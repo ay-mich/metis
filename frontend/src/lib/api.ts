@@ -160,7 +160,10 @@ function buildQuery(params: Record<string, string | number | undefined | null>):
 }
 
 export const api = {
-  authStatus: () => fetchJson<{ auth_mode: string; authenticated: boolean }>("/api/v1/auth/status"),
+  authStatus: () =>
+    fetchJson<{ auth_mode: string; authenticated: boolean; demo_mode: boolean }>(
+      "/api/v1/auth/status"
+    ),
   login: (password: string) =>
     fetchJson<{ authenticated: boolean }>("/api/v1/auth/login", {
       method: "POST",

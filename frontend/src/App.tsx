@@ -34,6 +34,7 @@ export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authMode, setAuthMode] = useState("none");
   const [authenticated, setAuthenticated] = useState(true);
+  const [demoMode, setDemoMode] = useState(false);
   const [password, setPassword] = useState("");
   const [loginError, setLoginError] = useState<string | null>(null);
 
@@ -50,6 +51,7 @@ export default function App() {
       .then((res) => {
         setAuthMode(res.auth_mode);
         setAuthenticated(res.authenticated);
+        setDemoMode(Boolean(res.demo_mode));
         setAuthChecked(true);
         if (res.authenticated) loadTeams();
       })
@@ -165,8 +167,15 @@ export default function App() {
       {/* Main Content */}
       <div className="flex flex-1 flex-col overflow-x-hidden">
         <header className="flex items-center justify-between border-b border-slate-200 bg-white px-6 py-3">
-          <div className="text-xs font-medium text-slate-500">
-            Open-Source AI Coding Agent Analytics
+          <div className="flex items-center gap-3">
+            <span className="text-xs font-medium text-slate-500">
+              Open-Source AI Coding Agent Analytics
+            </span>
+            {demoMode && (
+              <span className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-700">
+                Demo Mode · Synthetic Data
+              </span>
+            )}
           </div>
           {tab !== "setup" && (
             <div className="flex items-center gap-3">

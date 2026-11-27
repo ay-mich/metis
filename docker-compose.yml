@@ -34,6 +34,7 @@ services:
       SESSION_SECRET: ${SESSION_SECRET:-metis-local-dev-secret-change-me}
       RETENTION_DAYS: ${RETENTION_DAYS:-90}
       PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8000}
+      METIS_DEMO_MODE: ${METIS_DEMO_MODE:-false}
 
 volumes:
   metis_pgdata:

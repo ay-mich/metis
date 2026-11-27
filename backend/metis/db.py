@@ -25,7 +25,8 @@ def hash_api_key(raw_key: str) -> str:
 
 def run_alembic_migrations() -> None:
     """Run Alembic migrations synchronously on startup."""
-    backend_root = Path(__file__).resolve().parent.parent
+    cwd_ini = Path.cwd() / "alembic.ini"
+    backend_root = Path.cwd() if cwd_ini.is_file() else Path(__file__).resolve().parent.parent
     alembic_ini = backend_root / "alembic.ini"
     cfg = AlembicConfig(str(alembic_ini))
     cfg.set_main_option("script_location", str(backend_root / "migrations"))

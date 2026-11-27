@@ -3,9 +3,12 @@ from __future__ import annotations
 import argparse
 import gzip
 import io
+import logging
 import random
 import uuid
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import TYPE_CHECKING
 
 import httpx
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
@@ -25,6 +28,18 @@ from opentelemetry.proto.metrics.v1.metrics_pb2 import (
     Sum,
 )
 from opentelemetry.proto.resource.v1.resource_pb2 import Resource
+
+from metis.models import ActivityMetric, ApiEvent, IngestItem, ToolEvent
+
+if TYPE_CHECKING:
+    from uuid import UUID
+
+    import asyncpg
+
+    from metis.analytics.repository import AnalyticsRepository
+    from metis.ingest.worker import IngestWorker
+
+logger = logging.getLogger("metis.sim")
 
 TEAMS = ["Platform", "Core Product", "Data & ML", "Mobile", "Infrastructure", "Security"]
 MODELS = [
@@ -291,6 +306,209 @@ def simulate(
             f"Simulation complete: sent {total_logs:,} OTLP log events and "
             f"{total_metrics:,} OTLP metric points across {days} days for {num_seats} seats."
         )
+
+
+async def seed_demo_data(
+    pool: asyncpg.Pool,
+    worker: IngestWorker,
+    repo: AnalyticsRepository,
+    org_id: UUID,
+    num_seats: int = 120,
+    days: int = 30,
+    dormant_ratio: float = 0.18,
+    seat_cost: float = 30.0,
+) -> bool:
+    """Seed 30 days of synthetic 120-seat telemetry directly when DB is empty (METIS_DEMO_MODE=true)."""
+    async with pool.acquire() as conn:
+        has_data = await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM api_events WHERE org_id = $1 LIMIT 1)",
+            org_id,
+        )
+    if has_data:
+        logger.info("Demo mode enabled, but database already contains data; skipping seed.")
+        return False
+
+    rng = random.Random(42)
+    roster_rows = []
+    seats = []
+    for i in range(1, num_seats + 1):
+        team = TEAMS[(i - 1) % len(TEAMS)]
+        email = f"dev{i:03d}@acme.dev"
+        name = f"Engineer {i:03d}"
+        is_dormant = i > int(num_seats * (1.0 - dormant_ratio))
+        surface = "desktop" if rng.random() < 0.32 else "cli"
+        acct_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, email))
+        seats.append((email, name, team, is_dormant, surface, acct_uuid))
+        roster_rows.append(
+            {
+                "email": email,
+                "display_name": name,
+                "team_name": team,
+                "monthly_seat_cost": seat_cost,
+            }
+        )
+
+    await repo.import_roster(org_id, roster_rows)
+
+    now = datetime.now(UTC)
+    total_items = 0
+    for day_offset in range(days - 1, -1, -1):
+        day_dt = now - timedelta(days=day_offset)
+        is_weekend = day_dt.weekday() >= 5
+        day_items: list[IngestItem] = []
+
+        for email, _name, team, is_dormant, surface, acct_uuid in seats:
+            if is_dormant:
+                continue
+            if rng.random() > (0.15 if is_weekend else 0.72):
+                continue
+
+            for _ in range(rng.randint(1, 3)):
+                session_id = str(uuid.uuid4())
+                ts_dt = day_dt.replace(
+                    hour=rng.randint(8, 19),
+                    minute=rng.randint(0, 59),
+                    second=rng.randint(0, 59),
+                )
+                day_items.append(
+                    ActivityMetric(
+                        org_id=org_id,
+                        occurred_at=ts_dt,
+                        session_id=session_id,
+                        user_identifier=email,
+                        account_uuid=acct_uuid,
+                        team_name=team,
+                        client_surface=surface,
+                        metric_name="sessions",
+                        value=1.0,
+                    )
+                )
+                day_items.append(
+                    ActivityMetric(
+                        org_id=org_id,
+                        occurred_at=ts_dt,
+                        session_id=session_id,
+                        user_identifier=email,
+                        account_uuid=acct_uuid,
+                        team_name=team,
+                        client_surface=surface,
+                        metric_name="active_time_sec",
+                        value=float(rng.randint(180, 1800)),
+                    )
+                )
+
+                for req_idx in range(rng.randint(3, 12)):
+                    req_dt = ts_dt + timedelta(seconds=req_idx * 15)
+                    r_pick = rng.random()
+                    cum = 0.0
+                    chosen = MODELS[0]
+                    for m in MODELS:
+                        cum += m[1]
+                        if r_pick <= cum:
+                            chosen = m
+                            break
+                    model_name, _, inp_p, out_p, cw_p, cr_p = chosen
+
+                    inp = rng.randint(400, 4500)
+                    out = rng.randint(150, 2200)
+                    cache_create = (
+                        rng.randint(1000, 18000) if req_idx == 0 else rng.randint(0, 2000)
+                    )
+                    cache_read = (
+                        rng.randint(8000, 65000)
+                        if (hash(email) % 5 != 0)
+                        else rng.randint(500, 4000)
+                    )
+                    cost = Decimal(
+                        str(
+                            round(
+                                (inp * inp_p + out * out_p + cache_create * cw_p + cache_read * cr_p)
+                                / 1_000_000.0,
+                                6,
+                            )
+                        )
+                    )
+
+                    day_items.append(
+                        ApiEvent(
+                            org_id=org_id,
+                            occurred_at=req_dt,
+                            session_id=session_id,
+                            user_identifier=email,
+                            account_uuid=acct_uuid,
+                            team_name=team,
+                            agent_type="claude_code",
+                            client_surface=surface,
+                            client_version="1.0.50",
+                            model=model_name,
+                            event_type="api_request",
+                            input_tokens=inp,
+                            output_tokens=out,
+                            cache_read_tokens=cache_read,
+                            cache_creation_tokens=cache_create,
+                            cost_usd=cost,
+                            duration_ms=rng.randint(600, 4500),
+                        )
+                    )
+
+                    if rng.random() < 0.02:
+                        status_code = rng.choice([429, 529, 500])
+                        err_type = {429: "rate_limit", 529: "overloaded", 500: "server_error"}[
+                            status_code
+                        ]
+                        day_items.append(
+                            ApiEvent(
+                                org_id=org_id,
+                                occurred_at=req_dt + timedelta(milliseconds=500),
+                                session_id=session_id,
+                                user_identifier=email,
+                                account_uuid=acct_uuid,
+                                team_name=team,
+                                agent_type="claude_code",
+                                client_surface=surface,
+                                client_version="1.0.50",
+                                model=model_name,
+                                event_type="api_error",
+                                input_tokens=0,
+                                output_tokens=0,
+                                cache_read_tokens=0,
+                                cache_creation_tokens=0,
+                                cost_usd=Decimal(0),
+                                duration_ms=rng.randint(200, 1200),
+                                status_code=status_code,
+                                error_type=err_type,
+                            )
+                        )
+
+                    if rng.random() < 0.65:
+                        accepted = rng.random() < 0.88
+                        day_items.append(
+                            ToolEvent(
+                                org_id=org_id,
+                                occurred_at=req_dt + timedelta(seconds=1),
+                                session_id=session_id,
+                                user_identifier=email,
+                                account_uuid=acct_uuid,
+                                team_name=team,
+                                client_surface=surface,
+                                tool_name=rng.choice(TOOLS),
+                                decision="accept" if accepted else "reject",
+                                success=accepted and rng.random() < 0.94,
+                                duration_ms=rng.randint(25, 2500),
+                            )
+                        )
+
+        if day_items:
+            await worker.flush_batch(day_items)
+            total_items += len(day_items)
+
+    logger.info(
+        "Demo mode seeded %d synthetic telemetry events across %d days for %d seats.",
+        total_items,
+        days,
+        num_seats,
+    )
+    return True
 
 
 def main() -> None:

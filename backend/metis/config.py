@@ -25,9 +25,10 @@ class Settings(BaseSettings):
     retention_days: int = 90
     partition_months_ahead: int = 2
 
-    # UI / Onboarding
+    # UI / Onboarding / Demo
     public_url: str = "http://localhost:8000"
     static_dir: str = ""
+    metis_demo_mode: bool = False
 
 
 settings = Settings()

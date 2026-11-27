@@ -68,6 +68,7 @@ async def auth_status(request: Request) -> dict:
     return {
         "auth_mode": settings.auth_mode.lower(),
         "authenticated": authenticated,
+        "demo_mode": settings.metis_demo_mode,
     }
 
 

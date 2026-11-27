@@ -1,0 +1,19 @@
+# Caddy reverse proxy configuration for automatic HTTPS/TLS termination.
+# Set METIS_DOMAIN=metis.yourcompany.com in .env or environment.
+{$METIS_DOMAIN:localhost} {
+    encode gzip zstd
+
+    # Forward all dashboard, API, and OTLP/HTTP traffic to the Metis container.
+    reverse_proxy metis:8000 {
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+}

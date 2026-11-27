@@ -19,6 +19,7 @@ from metis.db import PartitionManager, bootstrap_default_org, run_alembic_migrat
 from metis.ingest.router import SlidingWindowRateLimiter
 from metis.ingest.router import router as otlp_router
 from metis.ingest.worker import IngestWorker
+from metis.sim import seed_demo_data
 
 logging.basicConfig(
     level=logging.INFO,
@@ -76,6 +77,10 @@ async def lifespan(app: FastAPI):
     worker = IngestWorker(pool)
     await worker.start()
     app.state.ingest_worker = worker
+
+    # 6. Optional Demo Mode auto-seeding when database has no telemetry yet
+    if settings.metis_demo_mode:
+        await seed_demo_data(pool, worker, app.state.analytics_repo, org_id)
 
     try:
         yield

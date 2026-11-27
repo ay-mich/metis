@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Download, Upload, UserCheck, UserMinus, Users, Wallet } from "lucide-react";
 import { api, formatUsd, type SeatsResponse } from "../lib/api";
+import { downloadCsv } from "../lib/csv";
 import { KpiCard } from "../components/KpiCard";
 
 interface Props {
@@ -46,21 +47,33 @@ export function SeatUtilization({ days, team, onTeamsChanged }: Props) {
 
   const exportCsv = () => {
     if (!data) return;
-    const rows = filteredSeats;
-    const header = "email,display_name,team,status,last_seen,sessions,requests,cost_usd,monthly_seat_cost\n";
-    const body = rows
-      .map(
-        (r) =>
-          `${r.user_identifier},"${r.display_name}",${r.team_name},${r.status},${r.last_seen_at ?? ""},${r.sessions},${r.requests},${r.cost_usd},${r.monthly_seat_cost}`
-      )
-      .join("\n");
-    const blob = new Blob([header + body], { type: "text/csv;charset=utf-8;" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `metis-seats-${statusFilter}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadCsv(
+      `metis-seats-${statusFilter}.csv`,
+      [
+        "email",
+        "display_name",
+        "team",
+        "status",
+        "last_seen",
+        "sessions",
+        "requests",
+        "active_hours",
+        "est_api_cost_usd",
+        "monthly_seat_cost_usd",
+      ],
+      filteredSeats.map((r) => [
+        r.user_identifier,
+        r.display_name,
+        r.team_name,
+        r.status,
+        r.last_seen_at ?? "",
+        r.sessions,
+        r.requests,
+        r.active_hours,
+        r.cost_usd,
+        r.monthly_seat_cost,
+      ])
+    );
   };
 
   const filteredSeats = (data?.seats ?? []).filter((s) => {

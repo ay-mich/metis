@@ -1,0 +1,30 @@
+# Optional TLS overlay using Caddy for automatic Let's Encrypt HTTPS.
+# Usage:
+#   METIS_DOMAIN=metis.yourcompany.com docker compose -f docker-compose.yml -f docker-compose.caddy.yml up -d
+services:
+  metis:
+    ports: !reset []
+    expose:
+      - "8000"
+    environment:
+      PUBLIC_URL: https://${METIS_DOMAIN:-localhost}
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - metis
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      METIS_DOMAIN: ${METIS_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

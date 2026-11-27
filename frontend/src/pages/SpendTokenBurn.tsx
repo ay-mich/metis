@@ -10,8 +10,9 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { Cpu, DollarSign, Layers, Zap } from "lucide-react";
+import { Cpu, DollarSign, Download, Layers, Zap } from "lucide-react";
 import { api, formatNumber, formatUsd, type SpendResponse } from "../lib/api";
+import { downloadCsv } from "../lib/csv";
 import { KpiCard } from "../components/KpiCard";
 
 interface Props {
@@ -34,13 +35,51 @@ export function SpendTokenBurn({ days, team }: Props) {
   const avgPerReq =
     summary.total_requests > 0 ? summary.total_cost_usd / summary.total_requests : 0;
 
+  const exportSpendCsv = () => {
+    downloadCsv(
+      `metis-spend-${days}d.csv`,
+      [
+        "email",
+        "display_name",
+        "team",
+        "requests",
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_tokens",
+        "cache_read_tokens",
+        "estimated_cost_usd",
+      ],
+      data.top_users.map((u) => [
+        u.user_identifier,
+        u.display_name,
+        u.team_name,
+        u.requests,
+        u.input_tokens,
+        u.output_tokens,
+        u.cache_creation_tokens,
+        u.cache_read_tokens,
+        u.cost_usd,
+      ])
+    );
+  };
+
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold text-slate-900">Spend &amp; Token Burn</h1>
-        <p className="text-sm text-slate-500">
-          Estimated API cost and token mix across models, teams, and developers.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold text-slate-900">Spend &amp; Token Burn</h1>
+          <p className="text-sm text-slate-500">
+            Estimated API cost and token mix across models, teams, and developers.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={exportSpendCsv}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-700"
+        >
+          <Download className="h-3.5 w-3.5" />
+          Export CSV
+        </button>
       </div>
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
