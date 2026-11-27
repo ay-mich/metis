@@ -1,0 +1,69 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from uuid import UUID
+
+
+@dataclass(slots=True)
+class ApiEvent:
+    org_id: UUID
+    occurred_at: datetime
+    session_id: str
+    user_identifier: str
+    account_uuid: str | None
+    team_name: str
+    agent_type: str
+    client_surface: str
+    client_version: str | None
+    model: str
+    event_type: str  # 'api_request' | 'api_error'
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_creation_tokens: int
+    cost_usd: Decimal
+    duration_ms: int
+    status_code: int | None = None
+    error_type: str | None = None
+
+
+@dataclass(slots=True)
+class ToolEvent:
+    org_id: UUID
+    occurred_at: datetime
+    session_id: str
+    user_identifier: str
+    account_uuid: str | None
+    team_name: str
+    client_surface: str
+    tool_name: str
+    decision: str | None
+    success: bool | None
+    duration_ms: int
+
+
+@dataclass(slots=True)
+class ActivityMetric:
+    org_id: UUID
+    occurred_at: datetime
+    session_id: str | None
+    user_identifier: str
+    account_uuid: str | None
+    team_name: str
+    client_surface: str
+    metric_name: str  # sessions | active_time_sec | loc_added | loc_removed | commits | prs
+    value: float
+
+
+@dataclass(slots=True)
+class SeatPing:
+    org_id: UUID
+    occurred_at: datetime
+    user_identifier: str
+    account_uuid: str | None
+    team_name: str
+
+
+IngestItem = ApiEvent | ToolEvent | ActivityMetric | SeatPing

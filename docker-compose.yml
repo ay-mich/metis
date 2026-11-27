@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-metis}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-metis}
+      POSTGRES_DB: ${POSTGRES_DB:-metis}
+    volumes:
+      - metis_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-metis} -d ${POSTGRES_DB:-metis}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  metis:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${METIS_PORT:-8000}:8000"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-metis}:${POSTGRES_PASSWORD:-metis}@postgres:5432/${POSTGRES_DB:-metis}
+      DEFAULT_ORG_NAME: ${DEFAULT_ORG_NAME:-My Engineering Team}
+      DEFAULT_ORG_SLUG: ${DEFAULT_ORG_SLUG:-default}
+      INITIAL_INGEST_KEY: ${INITIAL_INGEST_KEY:-}
+      AUTH_MODE: ${AUTH_MODE:-none}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      SESSION_SECRET: ${SESSION_SECRET:-metis-local-dev-secret-change-me}
+      RETENTION_DAYS: ${RETENTION_DAYS:-90}
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8000}
+
+volumes:
+  metis_pgdata:
