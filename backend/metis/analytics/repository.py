@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import math
+from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from decimal import Decimal
+from typing import Any, Literal
 from uuid import UUID
 
 import asyncpg
@@ -15,8 +17,12 @@ from metis.analytics.insights import (
     compute_spend_insights,
 )
 
+AdoptionInterval = Literal["day", "week", "month"]
+InsightSection = Literal["spend", "adoption", "productivity", "mcp", "reliability"]
+
 DEFAULT_APP_SETTINGS: dict[str, Any] = {
     "timezone": "UTC",
+    "display_currency": "auto",
     "date_format": "iso",
     "time_format": "24h",
     "week_starts_on": "monday",
@@ -77,25 +83,74 @@ def _sql_in_expr(column: str, values: list[str] | None, idx: int) -> str:
     return f"AND {column} = ANY(${idx}::text[])"
 
 
+def _safe_date_sub(d: date, delta: timedelta) -> date:
+    try:
+        return d - delta
+    except OverflowError:
+        return date.min
+
+
+def _safe_date_add(d: date, delta: timedelta) -> date:
+    try:
+        return d + delta
+    except OverflowError:
+        return date.max
+
+
 def _resolve_date_window(
     days: int,
     start_date: date | None = None,
     end_date: date | None = None,
-) -> tuple[date, date | None, datetime, datetime | None, int]:
-    now = datetime.now(UTC)
-    if start_date is not None:
-        end_d = end_date if (end_date is not None and end_date >= start_date) else now.date()
+) -> tuple[date, date, datetime, datetime, int]:
+    """Return UTC calendar dates and an equivalent half-open timestamp window."""
+    today = datetime.now(UTC).date()
+    if start_date is None:
+        until_day = end_date or today
+        since_day = _safe_date_sub(until_day, timedelta(days=days - 1))
+    else:
         since_day = start_date
-        until_day: date | None = end_d
-        since_ts = datetime.combine(start_date, datetime.min.time(), tzinfo=UTC)
-        until_ts: datetime | None = datetime.combine(
-            end_d + timedelta(days=1), datetime.min.time(), tzinfo=UTC
+        until_day = max(start_date, end_date or today)
+    since_ts = datetime.combine(since_day, datetime.min.time(), tzinfo=UTC)
+    try:
+        until_ts = datetime.combine(until_day + timedelta(days=1), datetime.min.time(), tzinfo=UTC)
+    except OverflowError:
+        until_ts = datetime.max.replace(tzinfo=UTC)
+    return since_day, until_day, since_ts, until_ts, (until_day - since_day).days + 1
+
+
+# Both raw events and daily rollups use the workspace's configured UTC week boundary.
+_WEEK_OFFSET = """COALESCE((
+    SELECT CASE WHEN app_settings->>'week_starts_on' = 'sunday' THEN 1 ELSE 0 END
+    FROM organizations WHERE id = $1
+), 0)"""
+
+
+def _week_start(day_expr: str) -> str:
+    return f"(date_trunc('week', ({day_expr})::date + {_WEEK_OFFSET})::date - {_WEEK_OFFSET})"
+
+
+def _daily_cost_columns(prefix: str = "") -> str:
+    return ", ".join(
+        f"COALESCE(SUM({prefix}{name}), 0)::bigint AS {alias}"
+        for name, alias in (
+            ("request_count", "cost_requests"),
+            ("reported_cost_count", "reported_cost_count"),
+            ("estimated_cost_count", "estimated_cost_count"),
+            ("historical_cost_count", "historical_cost_count"),
         )
-        span_days = max(1, (end_d - start_date).days + 1)
-        return since_day, until_day, since_ts, until_ts, span_days
-    since_day = (now - timedelta(days=days)).date()
-    since_ts = now - timedelta(days=days)
-    return since_day, None, since_ts, None, days
+    )
+
+
+def cost_coverage(row: Any) -> dict[str, int]:
+    reported = int(row.get("reported_cost_count") or 0)
+    estimated = int(row.get("estimated_cost_count") or 0)
+    historical = int(row.get("historical_cost_count") or 0)
+    return {
+        "reported": reported,
+        "estimated": estimated,
+        "historical": historical,
+        "unavailable": max(0, int(row.get("cost_requests") or 0) - reported - estimated - historical),
+    }
 
 
 class AnalyticsRepository:
@@ -135,7 +190,7 @@ class AnalyticsRepository:
         cutoff_7d = now - timedelta(days=7)
         cutoff_30d = now - timedelta(days=30)
         cutoff_dormant = now - timedelta(days=dormant_days)
-        since_day, until_day, _since_ts, until_ts, _span = _resolve_date_window(
+        since_day, until_day, _since_ts, until_ts, span_days = _resolve_date_window(
             days, start_date, end_date
         )
         team_vals = _normalize_filter_values(team)
@@ -182,6 +237,7 @@ class AnalyticsRepository:
                         user_identifier,
                         SUM(request_count) AS requests,
                         SUM(cost_usd) AS cost_usd,
+                        {_daily_cost_columns()},
                         SUM(active_time_seconds) AS active_time_seconds,
                         SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens) AS total_tokens
                     FROM daily_user_stats
@@ -191,9 +247,9 @@ class AnalyticsRepository:
                 distinct_sessions AS (
                     SELECT
                         user_identifier,
-                        COUNT(DISTINCT session_id) AS session_count
+                        COUNT(DISTINCT NULLIF(NULLIF(session_id, ''), 'unknown')) AS session_count
                     FROM api_events
-                    WHERE org_id = $1 AND occurred_at >= $2::timestamptz {until_ts_filter} {agent_filter}
+                    WHERE org_id = $1 AND occurred_at >= ($2::date::timestamp AT TIME ZONE 'UTC') {until_ts_filter} {agent_filter}
                     GROUP BY user_identifier
                 ){agent_seen_cte}
                 SELECT
@@ -207,6 +263,8 @@ class AnalyticsRepository:
                     COALESCE(ps.requests, 0)::int AS requests,
                     COALESCE(ds.session_count, 0)::int AS sessions,
                     COALESCE(ps.cost_usd, 0)::float AS cost_usd,
+                    ps.cost_requests, ps.reported_cost_count, ps.estimated_cost_count,
+                    ps.historical_cost_count,
                     COALESCE(ps.active_time_seconds, 0)::float AS active_time_seconds,
                     COALESCE(ps.total_tokens, 0)::bigint AS total_tokens,
                     {dormant_expr}
@@ -231,9 +289,9 @@ class AnalyticsRepository:
             last_seen = r["last_seen_at"]
             if r["is_licensed"]:
                 licensed_total += 1
-            if last_seen and last_seen >= cutoff_7d:
+            if r["is_licensed"] and last_seen and last_seen >= cutoff_7d:
                 active_7d += 1
-            if last_seen and last_seen >= cutoff_30d:
+            if r["is_licensed"] and last_seen and last_seen >= cutoff_30d:
                 active_30d += 1
             if r["is_dormant"] and r["is_licensed"]:
                 dormant_count += 1
@@ -251,6 +309,7 @@ class AnalyticsRepository:
                     "requests": r["requests"],
                     "sessions": r["sessions"],
                     "cost_usd": round(r["cost_usd"], 4),
+                    "cost_coverage": cost_coverage(r),
                     "active_hours": round(r["active_time_seconds"] / 3600.0, 2),
                     "total_tokens": r["total_tokens"],
                     "status": "dormant" if r["is_dormant"] else "active",
@@ -273,7 +332,7 @@ class AnalyticsRepository:
             },
             "seats": seats_out,
         }
-        result["insights"] = compute_seat_insights(result, days=days)
+        result["insights"] = compute_seat_insights(result, days=span_days)
         return result
 
     async def import_roster(self, org_id: UUID, rows: list[dict[str, Any]]) -> int:
@@ -319,8 +378,9 @@ class AnalyticsRepository:
         agent: str | list[str] | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
+        user_limit: int | None = 50,
     ) -> dict[str, Any]:
-        since_day, until_day, _since_ts, _until_ts, _span = _resolve_date_window(
+        since_day, until_day, _since_ts, _until_ts, span_days = _resolve_date_window(
             days, start_date, end_date
         )
         team_vals = _normalize_filter_values(team)
@@ -337,6 +397,7 @@ class AnalyticsRepository:
             totals = await conn.fetchrow(
                 f"""
                 SELECT
+                    {_daily_cost_columns("d.")},
                     COALESCE(SUM(d.cost_usd), 0)::float AS total_cost_usd,
                     COALESCE(SUM(d.request_count), 0)::bigint AS total_requests,
                     COALESCE(SUM(d.input_tokens), 0)::bigint AS input_tokens,
@@ -355,6 +416,7 @@ class AnalyticsRepository:
                 f"""
                 SELECT
                     d.day,
+                    {_daily_cost_columns("d.")},
                     COALESCE(SUM(d.cost_usd), 0)::float AS cost_usd,
                     COALESCE(SUM(d.input_tokens), 0)::bigint AS input_tokens,
                     COALESCE(SUM(d.output_tokens), 0)::bigint AS output_tokens,
@@ -375,6 +437,7 @@ class AnalyticsRepository:
                 SELECT
                     d.model,
                     COALESCE(SUM(d.request_count), 0)::bigint AS requests,
+                    {_daily_cost_columns("d.")},
                     COALESCE(SUM(d.cost_usd), 0)::float AS cost_usd,
                     COALESCE(SUM(d.input_tokens), 0)::bigint AS input_tokens,
                     COALESCE(SUM(d.output_tokens), 0)::bigint AS output_tokens,
@@ -395,6 +458,7 @@ class AnalyticsRepository:
                 SELECT
                     COALESCE(s.team_name, d.team_name) AS team_name,
                     COUNT(DISTINCT d.user_identifier)::int AS active_users,
+                    {_daily_cost_columns("d.")},
                     COALESCE(SUM(d.cost_usd), 0)::float AS cost_usd,
                     COALESCE(SUM(d.input_tokens + d.output_tokens + d.cache_read_tokens + d.cache_creation_tokens), 0)::bigint AS total_tokens
                 FROM daily_user_stats d
@@ -408,6 +472,12 @@ class AnalyticsRepository:
                 *params,
             )
 
+            user_params = list(params)
+            user_limit_clause = ""
+            if user_limit is not None:
+                user_params.append(user_limit)
+                user_limit_clause = f"LIMIT ${len(user_params)}"
+
             by_user_rows = await conn.fetch(
                 f"""
                 SELECT
@@ -415,6 +485,7 @@ class AnalyticsRepository:
                     COALESCE(s.display_name, d.user_identifier) AS display_name,
                     COALESCE(s.team_name, d.team_name) AS team_name,
                     COALESCE(SUM(d.request_count), 0)::bigint AS requests,
+                    {_daily_cost_columns("d.")},
                     COALESCE(SUM(d.cost_usd), 0)::float AS cost_usd,
                     COALESCE(SUM(d.input_tokens), 0)::bigint AS input_tokens,
                     COALESCE(SUM(d.output_tokens), 0)::bigint AS output_tokens,
@@ -427,9 +498,9 @@ class AnalyticsRepository:
                     {team_join_clause} {agent_d_clause}
                 GROUP BY d.user_identifier, COALESCE(s.display_name, d.user_identifier), COALESCE(s.team_name, d.team_name)
                 ORDER BY cost_usd DESC
-                LIMIT 50
+                {user_limit_clause}
                 """,
-                *params,
+                *user_params,
             )
 
         total_tokens = (
@@ -441,7 +512,8 @@ class AnalyticsRepository:
 
         result: dict[str, Any] = {
             "summary": {
-                "total_cost_usd": round(totals["total_cost_usd"], 2),
+                "total_cost_usd": round(totals["total_cost_usd"], 6),
+                "cost_coverage": cost_coverage(totals),
                 "total_requests": totals["total_requests"],
                 "total_tokens": total_tokens,
                 "input_tokens": totals["input_tokens"],
@@ -452,7 +524,8 @@ class AnalyticsRepository:
             "daily": [
                 {
                     "day": r["day"].isoformat(),
-                    "cost_usd": round(r["cost_usd"], 2),
+                    "cost_usd": round(r["cost_usd"], 6),
+                    "cost_coverage": cost_coverage(r),
                     "input_tokens": r["input_tokens"],
                     "output_tokens": r["output_tokens"],
                     "cache_read_tokens": r["cache_read_tokens"],
@@ -464,7 +537,8 @@ class AnalyticsRepository:
                 {
                     "model": r["model"],
                     "requests": r["requests"],
-                    "cost_usd": round(r["cost_usd"], 2),
+                    "cost_usd": round(r["cost_usd"], 6),
+                    "cost_coverage": cost_coverage(r),
                     "total_tokens": (
                         r["input_tokens"]
                         + r["output_tokens"]
@@ -478,7 +552,8 @@ class AnalyticsRepository:
                 {
                     "team_name": r["team_name"],
                     "active_users": r["active_users"],
-                    "cost_usd": round(r["cost_usd"], 2),
+                    "cost_usd": round(r["cost_usd"], 6),
+                    "cost_coverage": cost_coverage(r),
                     "total_tokens": r["total_tokens"],
                 }
                 for r in by_team_rows
@@ -489,7 +564,8 @@ class AnalyticsRepository:
                     "display_name": r["display_name"],
                     "team_name": r["team_name"],
                     "requests": r["requests"],
-                    "cost_usd": round(r["cost_usd"], 2),
+                    "cost_usd": round(r["cost_usd"], 6),
+                    "cost_coverage": cost_coverage(r),
                     "input_tokens": r["input_tokens"],
                     "output_tokens": r["output_tokens"],
                     "cache_read_tokens": r["cache_read_tokens"],
@@ -498,7 +574,7 @@ class AnalyticsRepository:
                 for r in by_user_rows
             ],
         }
-        result["insights"] = compute_spend_insights(result, days=days)
+        result["insights"] = compute_spend_insights(result, days=span_days)
         return result
 
     async def get_cache_efficiency(
@@ -509,8 +585,9 @@ class AnalyticsRepository:
         agent: str | list[str] | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
+        user_limit: int | None = 50,
     ) -> dict[str, Any]:
-        since_day, until_day, _since_ts, _until_ts, _span = _resolve_date_window(
+        since_day, until_day, _since_ts, _until_ts, span_days = _resolve_date_window(
             days, start_date, end_date
         )
         team_vals = _normalize_filter_values(team)
@@ -524,16 +601,18 @@ class AnalyticsRepository:
             until_clause = f"AND d.day <= ${len(params)}"
 
         async with self.pool.acquire() as conn:
-            # Join model_pricing to compute exact USD saved:
+            # Estimate the value of cache reads using the matching catalog rate:
             # cache_read_tokens * (input_per_1m - cache_read_per_1m) / 1e6
             summary_row = await conn.fetchrow(
                 f"""
                 SELECT
+                    (SELECT app_settings FROM organizations WHERE id = $1) AS app_settings,
                     COALESCE(SUM(d.input_tokens), 0)::bigint AS input_tokens,
                     COALESCE(SUM(d.cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
                     COALESCE(SUM(d.cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                    COALESCE(SUM(d.cache_read_tokens) FILTER (WHERE mp.input_per_1m IS NOT NULL), 0)::bigint AS priced_cache_reads,
                     COALESCE(SUM(
-                        d.cache_read_tokens * COALESCE(mp.input_per_1m - mp.cache_read_per_1m, 2.70) / 1000000.0
+                        d.cache_read_tokens * (mp.input_per_1m - mp.cache_read_per_1m) / 1000000.0
                     ), 0)::float AS estimated_savings_usd
                 FROM daily_user_stats d
                 LEFT JOIN seats s
@@ -542,6 +621,7 @@ class AnalyticsRepository:
                     SELECT input_per_1m, cache_read_per_1m
                     FROM model_pricing
                     WHERE lower(d.model) LIKE lower(model_pattern)
+                    ORDER BY length(replace(model_pattern, '%', '')) DESC, model_pattern
                     LIMIT 1
                 ) mp ON TRUE
                 WHERE d.org_id = $1 AND d.day >= $2 {until_clause} AND d.model <> '' {team_join_clause} {agent_clause}
@@ -566,6 +646,12 @@ class AnalyticsRepository:
                 *params,
             )
 
+            user_params = list(params)
+            user_limit_clause = ""
+            if user_limit is not None:
+                user_params.append(user_limit)
+                user_limit_clause = f"LIMIT ${len(user_params)}"
+
             by_user_rows = await conn.fetch(
                 f"""
                 SELECT
@@ -575,8 +661,9 @@ class AnalyticsRepository:
                     COALESCE(SUM(d.input_tokens), 0)::bigint AS input_tokens,
                     COALESCE(SUM(d.cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
                     COALESCE(SUM(d.cache_read_tokens), 0)::bigint AS cache_read_tokens,
+                    COALESCE(SUM(d.cache_read_tokens) FILTER (WHERE mp.input_per_1m IS NOT NULL), 0)::bigint AS priced_cache_reads,
                     COALESCE(SUM(
-                        d.cache_read_tokens * COALESCE(mp.input_per_1m - mp.cache_read_per_1m, 2.70) / 1000000.0
+                        d.cache_read_tokens * (mp.input_per_1m - mp.cache_read_per_1m) / 1000000.0
                     ), 0)::float AS estimated_savings_usd
                 FROM daily_user_stats d
                 LEFT JOIN seats s
@@ -585,6 +672,7 @@ class AnalyticsRepository:
                     SELECT input_per_1m, cache_read_per_1m
                     FROM model_pricing
                     WHERE lower(d.model) LIKE lower(model_pattern)
+                    ORDER BY length(replace(model_pattern, '%', '')) DESC, model_pattern
                     LIMIT 1
                 ) mp ON TRUE
                 WHERE d.org_id = $1 AND d.day >= $2 {until_clause} AND d.model <> ''
@@ -592,9 +680,9 @@ class AnalyticsRepository:
                 GROUP BY d.user_identifier, COALESCE(s.display_name, d.user_identifier), COALESCE(s.team_name, d.team_name)
                 HAVING SUM(d.input_tokens + d.cache_creation_tokens + d.cache_read_tokens) > 0
                 ORDER BY (SUM(d.cache_read_tokens)::float / NULLIF(SUM(d.input_tokens + d.cache_creation_tokens + d.cache_read_tokens), 0)) ASC
-                LIMIT 50
+                {user_limit_clause}
                 """,
-                *params,
+                *user_params,
             )
 
         def _hit_ratio(inp: int, cc: int, cr: int) -> float:
@@ -610,8 +698,9 @@ class AnalyticsRepository:
         result: dict[str, Any] = {
             "summary": {
                 "cache_hit_ratio_pct": org_ratio,
-                "estimated_savings_usd": round(summary_row["estimated_savings_usd"], 2),
+                "estimated_savings_usd": round(summary_row["estimated_savings_usd"], 6),
                 "cache_read_tokens": summary_row["cache_read_tokens"],
+                "priced_cache_reads": summary_row.get("priced_cache_reads", summary_row["cache_read_tokens"]),
                 "cache_creation_tokens": summary_row["cache_creation_tokens"],
                 "uncached_input_tokens": summary_row["input_tokens"],
             },
@@ -633,8 +722,9 @@ class AnalyticsRepository:
                     "cache_hit_ratio_pct": _hit_ratio(
                         r["input_tokens"], r["cache_creation_tokens"], r["cache_read_tokens"]
                     ),
-                    "estimated_savings_usd": round(r["estimated_savings_usd"], 2),
+                    "estimated_savings_usd": round(r["estimated_savings_usd"], 6),
                     "cache_read_tokens": r["cache_read_tokens"],
+                    "priced_cache_reads": r.get("priced_cache_reads", r["cache_read_tokens"]),
                     "total_prompt_tokens": (
                         r["input_tokens"] + r["cache_creation_tokens"] + r["cache_read_tokens"]
                     ),
@@ -642,7 +732,11 @@ class AnalyticsRepository:
                 for r in by_user_rows
             ],
         }
-        result["insights"] = compute_cache_insights(result, days=days)
+        result["insights"] = compute_cache_insights(
+            result,
+            days=span_days,
+            target_ratio=normalize_app_settings(summary_row.get("app_settings"))["cache_hit_target_pct"],
+        )
         return result
 
     async def get_weekly_adoption(
@@ -653,9 +747,11 @@ class AnalyticsRepository:
         agent: str | list[str] | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
+        days: int | None = None,
+        interval: AdoptionInterval = "week",
     ) -> dict[str, Any]:
         since_day, until_day, since_ts, until_ts, _span = _resolve_date_window(
-            weeks * 7, start_date, end_date
+            days if days is not None else weeks * 7, start_date, end_date
         )
         team_vals = _normalize_filter_values(team)
         agent_vals = _normalize_filter_values(agent)
@@ -688,17 +784,27 @@ class AnalyticsRepository:
             u_idx = len(params_ts)
             until_e_clause = f"AND e.occurred_at < ${u_idx}"
             until_d_clause = f"AND d.day <= ${u_idx}"
-            until_wt_clause = f"AND d.day < ${u_idx}::date"
+            until_wt_clause = f"AND d.day < (${u_idx}::timestamptz AT TIME ZONE 'UTC')::date"
 
+        # SQL expressions are selected from trusted literals, independent of query input text.
+        event_day = "e.occurred_at AT TIME ZONE 'UTC'"
+        event_period, rollup_period = {
+            "day": (f"({event_day})::date", "d.day"),
+            "week": (_week_start(event_day), _week_start("d.day")),
+            "month": (
+                f"date_trunc('month', {event_day})::date",
+                "date_trunc('month', d.day::timestamp)::date",
+            ),
+        }[interval]
         async with self.pool.acquire() as conn:
             # Weekly active users + distinct sessions from api_events (guaranteed zero double-counting)
-            weekly_rows = await conn.fetch(
+            period_rows = await conn.fetch(
                 f"""
-                WITH weekly_api AS (
+                WITH period_api AS (
                     SELECT
-                        date_trunc('week', e.occurred_at)::date AS week_start,
+                        {event_period} AS period_start,
                         COUNT(DISTINCT e.user_identifier)::int AS wau,
-                        COUNT(DISTINCT e.session_id)::int AS distinct_sessions,
+                        COUNT(DISTINCT NULLIF(NULLIF(e.session_id, ''), 'unknown'))::int AS distinct_sessions,
                         COUNT(*) FILTER (WHERE e.event_type = 'api_request')::int AS requests,
                         COUNT(*) FILTER (WHERE e.event_type = 'api_error')::int AS errors
                     FROM api_events e
@@ -707,27 +813,27 @@ class AnalyticsRepository:
                     WHERE e.org_id = $1 AND e.occurred_at >= $2 {until_e_clause} {team_e_clause} {agent_e_clause}
                     GROUP BY 1
                 ),
-                weekly_time AS (
+                period_time AS (
                     SELECT
-                        date_trunc('week', d.day)::date AS week_start,
+                        {rollup_period} AS period_start,
                         COALESCE(SUM(d.active_time_seconds), 0)::float AS active_seconds,
                         COALESCE(SUM(d.session_count), 0)::int AS metric_sessions
                     FROM daily_user_stats d
                     LEFT JOIN seats s
                         ON s.org_id = d.org_id AND s.user_identifier = d.user_identifier
-                    WHERE d.org_id = $1 AND d.day >= $2::date {until_wt_clause} {team_d_clause} {agent_d_clause}
+                    WHERE d.org_id = $1 AND d.day >= ($2::timestamptz AT TIME ZONE 'UTC')::date {until_wt_clause} {team_d_clause} {agent_d_clause}
                     GROUP BY 1
                 )
                 SELECT
-                    COALESCE(a.week_start, t.week_start) AS week_start,
+                    COALESCE(a.period_start, t.period_start) AS period_start,
                     COALESCE(a.wau, 0)::int AS wau,
                     GREATEST(COALESCE(a.distinct_sessions, 0), COALESCE(t.metric_sessions, 0))::int AS sessions,
                     COALESCE(a.requests, 0)::int AS requests,
                     COALESCE(a.errors, 0)::int AS errors,
                     COALESCE(t.active_seconds, 0)::float AS active_seconds
-                FROM weekly_api a
-                FULL OUTER JOIN weekly_time t ON a.week_start = t.week_start
-                ORDER BY week_start ASC
+                FROM period_api a
+                FULL OUTER JOIN period_time t ON a.period_start = t.period_start
+                ORDER BY period_start ASC
                 """,
                 *params_ts,
             )
@@ -753,6 +859,7 @@ class AnalyticsRepository:
                 SELECT
                     e.tool_name,
                     COUNT(*)::int AS calls,
+                    SUM(COUNT(*)) OVER () AS total_tool_calls,
                     COUNT(*) FILTER (WHERE e.decision = 'accept')::int AS accepted,
                     COUNT(*) FILTER (WHERE e.decision = 'reject')::int AS rejected,
                     COUNT(*) FILTER (WHERE e.success IS TRUE)::int AS succeeded,
@@ -783,15 +890,29 @@ class AnalyticsRepository:
                 *params_ts,
             )
 
-        weekly_out = []
-        for r in weekly_rows:
+        periods = []
+        # The current UTC day is in progress even if it is the end of a report week.
+        completed_through = min(until_day, datetime.now(UTC).date() - timedelta(days=1))
+        for r in period_rows:
             total_calls = r["requests"] + r["errors"]
             err_rate = round((r["errors"] / total_calls) * 100.0, 2) if total_calls > 0 else 0.0
             sessions_per_user = round(r["sessions"] / r["wau"], 1) if r["wau"] > 0 else 0.0
-            weekly_out.append(
+            period_start = r["period_start"]
+            if interval == "month":
+                try:
+                    last_day = period_start.replace(day=28) + timedelta(days=4)
+                    last_day = last_day.replace(day=1) - timedelta(days=1)
+                except OverflowError:
+                    last_day = date.max
+            else:
+                last_day = _safe_date_add(
+                    period_start, timedelta(days=6 if interval == "week" else 0)
+                )
+            periods.append(
                 {
-                    "week_start": r["week_start"].isoformat(),
-                    "wau": r["wau"],
+                    "period_start": period_start.isoformat(),
+                    "is_complete": period_start >= since_day and last_day <= completed_through,
+                    "active_users": r["wau"],
                     "sessions": r["sessions"],
                     "sessions_per_user": sessions_per_user,
                     "active_hours": round(r["active_seconds"] / 3600.0, 1),
@@ -802,7 +923,7 @@ class AnalyticsRepository:
             )
 
         result: dict[str, Any] = {
-            "weekly": weekly_out,
+            "total_tool_calls": int(tool_rows[0]["total_tool_calls"]) if tool_rows else 0,
             "surfaces": [
                 {
                     "surface": r["client_surface"],
@@ -831,7 +952,18 @@ class AnalyticsRepository:
                 for r in error_rows
             ],
         }
-        result["insights"] = compute_adoption_insights(result)
+        if interval == "week":
+            # Preserve the historical response shape for weekly API consumers.
+            result["weekly"] = [
+                {"week_start": row["period_start"], "wau": row["active_users"], **{
+                    key: value for key, value in row.items()
+                    if key not in {"period_start", "active_users"}
+                }}
+                for row in periods
+            ]
+            result["insights"] = compute_adoption_insights(result)
+        else:
+            result["periods"] = periods
         return result
 
     async def get_user_detail(
@@ -848,11 +980,14 @@ class AnalyticsRepository:
         since_day, until_day, since_ts, until_ts, span_days = _resolve_date_window(
             days, start_date, end_date
         )
-        prev_since_day = since_day - timedelta(days=span_days)
-        prev_since_ts = since_ts - timedelta(days=span_days)
+        prev_since_day = _safe_date_sub(since_day, timedelta(days=span_days))
+        prev_since_ts = datetime.combine(prev_since_day, datetime.min.time(), tzinfo=UTC)
         cutoff_dormant = now - timedelta(days=dormant_days)
         weeks = max(8, math.ceil(span_days / 7))
-        weekly_since_ts = (until_ts or now) - timedelta(weeks=weeks)
+        try:
+            weekly_since_ts = until_ts - timedelta(weeks=weeks)
+        except OverflowError:
+            weekly_since_ts = datetime.min.replace(tzinfo=UTC)
 
         agent_vals = _normalize_filter_values(agent)
         agent_extra: list[Any] = (
@@ -946,6 +1081,7 @@ class AnalyticsRepository:
             curr_stats = await conn.fetchrow(
                 f"""
                 SELECT
+                    {_daily_cost_columns("d.")},
                     COALESCE(SUM(d.cost_usd), 0)::float AS total_cost_usd,
                     COALESCE(SUM(d.request_count), 0)::bigint AS total_requests,
                     COALESCE(SUM(d.error_count), 0)::bigint AS errors,
@@ -955,9 +1091,10 @@ class AnalyticsRepository:
                     COALESCE(SUM(d.cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
                     COALESCE(SUM(d.active_time_seconds), 0)::float AS active_time_seconds,
                     COALESCE(SUM(d.tool_calls), 0)::bigint AS tool_calls,
+                    COALESCE(SUM(d.cache_read_tokens) FILTER (WHERE d.model <> '' AND mp.input_per_1m IS NOT NULL), 0)::bigint AS priced_cache_reads,
                     COALESCE(SUM(
                         CASE WHEN d.model <> '' THEN
-                            d.cache_read_tokens * COALESCE(mp.input_per_1m - mp.cache_read_per_1m, 2.70) / 1000000.0
+                            d.cache_read_tokens * (mp.input_per_1m - mp.cache_read_per_1m) / 1000000.0
                         ELSE 0 END
                     ), 0)::float AS estimated_savings_usd
                 FROM daily_user_stats d
@@ -965,6 +1102,7 @@ class AnalyticsRepository:
                     SELECT input_per_1m, cache_read_per_1m
                     FROM model_pricing
                     WHERE lower(d.model) LIKE lower(model_pattern)
+                    ORDER BY length(replace(model_pattern, '%', '')) DESC, model_pattern
                     LIMIT 1
                 ) mp ON TRUE
                 WHERE d.org_id = $1 AND d.user_identifier = $2 AND d.day >= $3 {agent_d_4} {ud_d_4}
@@ -979,6 +1117,7 @@ class AnalyticsRepository:
             prev_stats = await conn.fetchrow(
                 f"""
                 SELECT
+                    {_daily_cost_columns()},
                     COALESCE(SUM(cost_usd), 0)::float AS total_cost_usd,
                     COALESCE(SUM(request_count), 0)::bigint AS total_requests,
                     COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
@@ -998,9 +1137,9 @@ class AnalyticsRepository:
             api_summary = await conn.fetchrow(
                 f"""
                 SELECT
-                    COUNT(DISTINCT session_id) FILTER (WHERE occurred_at >= $3)::int AS curr_sessions,
-                    COUNT(DISTINCT session_id) FILTER (WHERE occurred_at >= $4 AND occurred_at < $3)::int AS prev_sessions,
-                    COALESCE(AVG(duration_ms) FILTER (WHERE occurred_at >= $3 AND event_type = 'api_request'), 0)::float AS avg_latency_ms
+                    COUNT(DISTINCT NULLIF(NULLIF(session_id, ''), 'unknown')) FILTER (WHERE occurred_at >= $3)::int AS curr_sessions,
+                    COUNT(DISTINCT NULLIF(NULLIF(session_id, ''), 'unknown')) FILTER (WHERE occurred_at >= $4 AND occurred_at < $3)::int AS prev_sessions,
+                    COALESCE(AVG(duration_ms) FILTER (WHERE occurred_at >= $3 AND event_type = 'api_request' AND duration_ms > 0), 0)::float AS avg_latency_ms
                 FROM api_events
                 WHERE org_id = $1 AND user_identifier = $2 AND occurred_at >= $4 {agent_5} {ut_5}
                 """,
@@ -1017,7 +1156,8 @@ class AnalyticsRepository:
                 WITH daily_rollup AS (
                     SELECT
                         day,
-                        COALESCE(SUM(cost_usd), 0)::float AS cost_usd,
+                        {_daily_cost_columns()},
+                    COALESCE(SUM(cost_usd), 0)::float AS cost_usd,
                         COALESCE(SUM(request_count), 0)::bigint AS requests,
                         COALESCE(SUM(error_count), 0)::bigint AS errors,
                         COALESCE(SUM(input_tokens), 0)::bigint AS input_tokens,
@@ -1032,15 +1172,17 @@ class AnalyticsRepository:
                 ),
                 daily_sessions AS (
                     SELECT
-                        occurred_at::date AS day,
-                        COUNT(DISTINCT session_id)::int AS distinct_sessions
+                        (occurred_at AT TIME ZONE 'UTC')::date AS day,
+                        COUNT(DISTINCT NULLIF(NULLIF(session_id, ''), 'unknown'))::int AS distinct_sessions
                     FROM api_events
-                    WHERE org_id = $1 AND user_identifier = $2 AND occurred_at >= $3::timestamptz {agent_4} {f"AND occurred_at < (${4 + len(agent_extra)}::date + 1)::timestamptz" if until_day is not None else ""}
+                    WHERE org_id = $1 AND user_identifier = $2 AND occurred_at >= ($3::date::timestamp AT TIME ZONE 'UTC') {agent_4} {f"AND occurred_at < ((${4 + len(agent_extra)}::date + 1)::timestamp AT TIME ZONE 'UTC')" if until_day is not None else ""}
                     GROUP BY 1
                 )
                 SELECT
                     COALESCE(r.day, s.day) AS day,
                     COALESCE(r.cost_usd, 0)::float AS cost_usd,
+                    r.cost_requests, r.reported_cost_count, r.estimated_cost_count,
+                    r.historical_cost_count,
                     COALESCE(r.requests, 0)::bigint AS requests,
                     COALESCE(r.errors, 0)::bigint AS errors,
                     COALESCE(r.input_tokens, 0)::bigint AS input_tokens,
@@ -1064,8 +1206,8 @@ class AnalyticsRepository:
                 f"""
                 WITH weekly_api AS (
                     SELECT
-                        date_trunc('week', occurred_at)::date AS week_start,
-                        COUNT(DISTINCT session_id)::int AS distinct_sessions,
+                        {_week_start("occurred_at AT TIME ZONE 'UTC'")} AS week_start,
+                        COUNT(DISTINCT NULLIF(NULLIF(session_id, ''), 'unknown'))::int AS distinct_sessions,
                         COUNT(*) FILTER (WHERE event_type = 'api_request')::int AS requests,
                         COUNT(*) FILTER (WHERE event_type = 'api_error')::int AS errors
                     FROM api_events
@@ -1074,12 +1216,14 @@ class AnalyticsRepository:
                 ),
                 weekly_rollup AS (
                     SELECT
-                        date_trunc('week', day)::date AS week_start,
-                        COALESCE(SUM(cost_usd), 0)::float AS cost_usd,
+                        {_week_start("day")} AS week_start,
+                        {_daily_cost_columns()},
+                    COALESCE(SUM(cost_usd), 0)::float AS cost_usd,
                         COALESCE(SUM(active_time_seconds), 0)::float AS active_seconds,
                         COALESCE(SUM(session_count), 0)::int AS metric_sessions
                     FROM daily_user_stats
-                    WHERE org_id = $1 AND user_identifier = $2 AND day >= $3::date {agent_4} {f"AND day < ${4 + len(agent_extra)}::date" if until_ts is not None else ""}
+                    WHERE org_id = $1 AND user_identifier = $2 AND day >= ($3::timestamptz AT TIME ZONE 'UTC')::date {agent_4}
+                       {f"AND day < (${4 + len(agent_extra)}::timestamptz AT TIME ZONE 'UTC')::date" if until_ts is not None else ""}
                     GROUP BY 1
                 )
                 SELECT
@@ -1088,6 +1232,9 @@ class AnalyticsRepository:
                     COALESCE(a.requests, 0)::int AS requests,
                     COALESCE(a.errors, 0)::int AS errors,
                     COALESCE(r.cost_usd, 0)::float AS cost_usd,
+                    COALESCE(r.cost_requests, a.requests) AS cost_requests,
+                    r.reported_cost_count, r.estimated_cost_count,
+                    r.historical_cost_count,
                     COALESCE(r.active_seconds, 0)::float AS active_seconds
                 FROM weekly_api a
                 FULL OUTER JOIN weekly_rollup r ON a.week_start = r.week_start
@@ -1105,6 +1252,7 @@ class AnalyticsRepository:
                 SELECT
                     model,
                     COALESCE(SUM(request_count), 0)::bigint AS requests,
+                    {_daily_cost_columns()},
                     COALESCE(SUM(cost_usd), 0)::float AS cost_usd,
                     COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0)::bigint AS total_tokens
                 FROM daily_user_stats
@@ -1124,6 +1272,7 @@ class AnalyticsRepository:
                 SELECT
                     client_surface,
                     COALESCE(SUM(request_count), 0)::bigint AS requests,
+                    {_daily_cost_columns()},
                     COALESCE(SUM(cost_usd), 0)::float AS cost_usd
                 FROM daily_user_stats
                 WHERE org_id = $1 AND user_identifier = $2 AND day >= $3 AND model <> '' {agent_4} {ud_4}
@@ -1224,11 +1373,16 @@ class AnalyticsRepository:
 
         return {
             "profile": profile,
-            "days": days,
+            "days": span_days,
             "summary": {
-                "total_cost_usd": round(curr_cost, 2),
-                "prev_cost_usd": round(prev_cost, 2),
-                "cost_change_pct": _pct_change(curr_cost, prev_cost),
+                "total_cost_usd": round(curr_cost, 6),
+                "cost_coverage": cost_coverage(curr_stats),
+                "prev_cost_usd": round(prev_cost, 6),
+                "cost_change_pct": (
+                    _pct_change(curr_cost, prev_cost)
+                    if not (cost_coverage(curr_stats)["unavailable"] or cost_coverage(prev_stats)["unavailable"])
+                    else None
+                ),
                 "total_requests": curr_reqs,
                 "prev_requests": prev_reqs,
                 "requests_change_pct": _pct_change(float(curr_reqs), float(prev_reqs)),
@@ -1245,7 +1399,8 @@ class AnalyticsRepository:
                 "cache_creation_tokens": curr_stats["cache_creation_tokens"],
                 "cache_hit_ratio_pct": curr_hit,
                 "prev_cache_hit_ratio_pct": prev_hit,
-                "estimated_savings_usd": round(curr_stats["estimated_savings_usd"], 2),
+                "estimated_savings_usd": round(curr_stats["estimated_savings_usd"], 6),
+                "priced_cache_reads": curr_stats.get("priced_cache_reads", curr_stats["cache_read_tokens"]),
                 "errors": curr_stats["errors"],
                 "error_rate_pct": error_rate_pct,
                 "avg_latency_ms": round(api_summary["avg_latency_ms"], 0),
@@ -1254,7 +1409,8 @@ class AnalyticsRepository:
             "daily": [
                 {
                     "day": r["day"].isoformat(),
-                    "cost_usd": round(r["cost_usd"], 2),
+                    "cost_usd": round(r["cost_usd"], 6),
+                    "cost_coverage": cost_coverage(r),
                     "requests": r["requests"],
                     "sessions": r["sessions"],
                     "active_hours": round(r["active_time_seconds"] / 3600.0, 2),
@@ -1274,7 +1430,8 @@ class AnalyticsRepository:
                     "week_start": r["week_start"].isoformat(),
                     "sessions": r["sessions"],
                     "requests": r["requests"],
-                    "cost_usd": round(r["cost_usd"], 2),
+                    "cost_usd": round(r["cost_usd"], 6),
+                    "cost_coverage": cost_coverage(r),
                     "active_hours": round(r["active_seconds"] / 3600.0, 1),
                     "errors": r["errors"],
                     "error_rate_pct": (
@@ -1289,7 +1446,8 @@ class AnalyticsRepository:
                 {
                     "model": r["model"],
                     "requests": r["requests"],
-                    "cost_usd": round(r["cost_usd"], 2),
+                    "cost_usd": round(r["cost_usd"], 6),
+                    "cost_coverage": cost_coverage(r),
                     "total_tokens": r["total_tokens"],
                 }
                 for r in by_model_rows
@@ -1298,7 +1456,8 @@ class AnalyticsRepository:
                 {
                     "surface": r["client_surface"],
                     "requests": r["requests"],
-                    "cost_usd": round(r["cost_usd"], 2),
+                    "cost_usd": round(r["cost_usd"], 6),
+                    "cost_coverage": cost_coverage(r),
                 }
                 for r in surface_rows
             ],
@@ -1398,6 +1557,9 @@ class AnalyticsRepository:
                     ELSE NULL
                 END AS cache_hit_ratio_pct,
                 cost_usd::float AS cost_usd,
+                CASE WHEN event_type = 'api_request' THEN
+                    COALESCE(cost_source, CASE WHEN cost_usd > 0 THEN 'historical' ELSE 'unavailable' END)
+                END AS cost_source,
                 duration_ms::int AS duration_ms,
                 status_code::int AS status_code,
                 error_type::text AS error_type,
@@ -1423,6 +1585,7 @@ class AnalyticsRepository:
                 0::bigint AS total_tokens,
                 NULL::float AS cache_hit_ratio_pct,
                 0.0::float AS cost_usd,
+                NULL::text AS cost_source,
                 duration_ms::int AS duration_ms,
                 NULL::int AS status_code,
                 NULL::text AS error_type,
@@ -1482,6 +1645,7 @@ class AnalyticsRepository:
                     "total_tokens": r["total_tokens"],
                     "cache_hit_ratio_pct": r["cache_hit_ratio_pct"],
                     "cost_usd": round(r["cost_usd"], 6),
+                    "cost_source": r.get("cost_source"),
                     "duration_ms": r["duration_ms"],
                     "status_code": r["status_code"],
                     "error_type": r["error_type"],
@@ -1703,6 +1867,78 @@ class AnalyticsRepository:
 
         return profile
 
+    async def update_developer_seats(
+        self,
+        org_id: UUID,
+        identifiers: list[str],
+        *,
+        team_name: str | None,
+        monthly_seat_cost: Decimal | None,
+        actor: str,
+    ) -> int | None:
+        """Patch existing seats atomically and audit changed fields once per batch."""
+        unique_ids = list(dict.fromkeys(identifiers))
+        async with self.pool.acquire() as conn, conn.transaction():
+            existing = await conn.fetch(
+                """
+                SELECT user_identifier, team_name, monthly_seat_cost FROM seats
+                WHERE org_id = $1 AND user_identifier = ANY($2::text[])
+                ORDER BY user_identifier
+                FOR UPDATE
+                """,
+                org_id,
+                unique_ids,
+            )
+            if len(existing) != len(unique_ids):
+                return None
+
+            rows = await conn.fetch(
+                """
+                UPDATE seats
+                SET team_name = COALESCE($3::text, team_name),
+                    monthly_seat_cost = COALESCE($4::numeric, monthly_seat_cost)
+                WHERE org_id = $1 AND user_identifier = ANY($2::text[])
+                  AND (($3::text IS NOT NULL AND team_name IS DISTINCT FROM $3)
+                    OR ($4::numeric IS NOT NULL AND monthly_seat_cost IS DISTINCT FROM $4))
+                RETURNING user_identifier, team_name, monthly_seat_cost
+                """,
+                org_id,
+                unique_ids,
+                team_name,
+                monthly_seat_cost,
+            )
+            if not rows:
+                return 0
+
+            previous = {row["user_identifier"]: row for row in existing}
+            changes: dict[str, Any] = {}
+            for key in ("team_name", "monthly_seat_cost"):
+                before = {previous[row["user_identifier"]][key] for row in rows
+                          if previous[row["user_identifier"]][key] != row[key]}
+                if before:
+                    old = [float(value) if isinstance(value, Decimal) else value
+                           for value in sorted(before)]
+                    value = rows[0][key]
+                    changes[key] = {
+                        "from": old[0] if len(old) == 1 else old,
+                        "to": float(value) if isinstance(value, Decimal) else value,
+                    }
+            changes["affected_developers"] = {
+                "from": None, "to": sorted(row["user_identifier"] for row in rows),
+            }
+            await self.record_audit_log(
+                org_id=org_id,
+                actor=actor,
+                category="account" if "team_name" in changes else "budget",
+                action="account.bulk_updated",
+                entity_type="seat_group",
+                entity_id="developer_seats",
+                summary=f"Updated {len(rows)} developer seat{'s' if len(rows) != 1 else ''} in bulk",
+                changes=changes,
+                connection=conn,
+            )
+            return len(rows)
+
     async def list_ingest_keys(
         self,
         org_id: UUID,
@@ -1711,7 +1947,7 @@ class AnalyticsRepository:
         days: int = 30,
     ) -> list[dict[str, Any]]:
         now = datetime.now(UTC)
-        since_day = (now - timedelta(days=days)).date()
+        since_day, *_ = _resolve_date_window(days)
         day_24h = (now - timedelta(days=1)).date()
         day_7d = (now - timedelta(days=7)).date()
         day_30d = (now - timedelta(days=30)).date()
@@ -1900,7 +2136,7 @@ class AnalyticsRepository:
         days: int = 30,
     ) -> dict[str, Any] | None:
         now = datetime.now(UTC)
-        since_day = (now - timedelta(days=days)).date()
+        since_day, *_ = _resolve_date_window(days)
         stale_cutoff = now - timedelta(days=14)
 
         async with self.pool.acquire() as conn:
@@ -2088,10 +2324,11 @@ class AnalyticsRepository:
         summary: str,
         changes: dict[str, Any] | None = None,
         occurred_at: datetime | None = None,
+        connection: asyncpg.Connection | None = None,
     ) -> None:
         """Persist an in-app audit log entry."""
         payload = json.dumps(changes or {})
-        async with self.pool.acquire() as conn:
+        async with (self.pool.acquire() if connection is None else nullcontext(connection)) as conn:
             execute_fn = getattr(conn, "execute", None)
             if execute_fn is None:
                 return
@@ -2145,7 +2382,7 @@ class AnalyticsRepository:
         search: str | None = None,
         limit: int = 200,
     ) -> dict[str, Any]:
-        _since_day, _until_day, since_ts, until_ts, _span = _resolve_date_window(
+        _since_day, _until_day, since_ts, until_ts, span_days = _resolve_date_window(
             days, start_date, end_date
         )
         params: list[Any] = [org_id, since_ts]
@@ -2200,7 +2437,8 @@ class AnalyticsRepository:
                 f"""
                 SELECT
                     category,
-                    COUNT(*)::int AS cnt
+                    COUNT(*)::int AS cnt,
+                    MAX(occurred_at) AS latest_at
                 FROM audit_logs
                 WHERE org_id = $1 AND occurred_at >= $2 {summary_until}
                 GROUP BY category
@@ -2226,11 +2464,15 @@ class AnalyticsRepository:
             "system": 0,
         }
         total_changes = 0
+        latest_ts: datetime | None = None
         for r in summary_rows:
             cat = str(r["category"])
             cnt = int(r["cnt"])
             by_category[cat] = by_category.get(cat, 0) + cnt
             total_changes += cnt
+            row_latest = r.get("latest_at")
+            if row_latest is not None and (latest_ts is None or row_latest > latest_ts):
+                latest_ts = row_latest
 
         entries: list[dict[str, Any]] = []
         for r in rows:
@@ -2260,10 +2502,10 @@ class AnalyticsRepository:
             )
 
         actors = [str(r["actor"]) for r in actor_rows]
-        latest_change_at = entries[0]["occurred_at"] if entries else None
+        latest_change_at = latest_ts.isoformat() if latest_ts is not None else None
 
         return {
-            "days": days,
+            "days": span_days,
             "summary": {
                 "total_changes": total_changes,
                 "by_category": by_category,
@@ -2283,810 +2525,833 @@ class AnalyticsRepository:
         start_date: date | None = None,
         end_date: date | None = None,
         timezone: str = "UTC",
+        section: InsightSection | None = None,
     ) -> dict[str, Any]:
-        """Return OTLP-native deep analytics: Productivity (LOC/Commits/PRs),
-        MCP Server analytics, Session Depth distribution, Time-of-Day Cadence Heatmap,
-        and Adoption Maturity Cohorts (Power / Regular / Casual / Dormant).
-        """
+        """Return the analytics for one Insights page, or the full legacy payload."""
         since_day, until_day, since_ts, until_ts, span_days = _resolve_date_window(
             days, start_date, end_date
         )
         team_vals = _normalize_filter_values(team)
         agent_vals = _normalize_filter_values(agent)
 
+        event_params: list[Any] = [org_id, since_ts]
+        roster_join = ""
+        event_team_f = ""
+        if team_vals:
+            roster_join = "LEFT JOIN seats s USING (org_id, user_identifier)"
+            event_team_f = _sql_in_clause(
+                "COALESCE(NULLIF(s.team_name, ''), NULLIF(e.team_name, ''), 'Unassigned')",
+                team_vals,
+                event_params,
+            )
+        event_agent_f = _sql_in_clause("e.agent_type", agent_vals, event_params)
+        event_until_f = ""
+        if until_ts is not None:
+            event_params.append(until_ts)
+            event_until_f = f"AND e.occurred_at < ${len(event_params)}"
+
+        result: dict[str, Any] = {"days": span_days}
         async with self.pool.acquire() as conn:
-            # 1. Productivity metrics (loc_added, loc_removed, commits, prs) from activity_metrics
-            prod_params: list[Any] = [org_id, since_ts]
-            prod_team_f = _sql_in_clause("team_name", team_vals, prod_params)
-            prod_agent_f = _sql_in_clause("agent_type", agent_vals, prod_params)
-            prod_until_f = ""
-            if until_ts is not None:
-                prod_params.append(until_ts)
-                prod_until_f = f"AND occurred_at < ${len(prod_params)}"
-
-            prod_daily_rows = await conn.fetch(
-                f"""
-                SELECT
-                    DATE(occurred_at AT TIME ZONE 'UTC') AS day,
-                    COALESCE(SUM(value) FILTER (WHERE metric_name = 'loc_added'), 0) AS loc_added,
-                    COALESCE(SUM(value) FILTER (WHERE metric_name = 'loc_removed'), 0) AS loc_removed,
-                    COALESCE(SUM(value) FILTER (WHERE metric_name = 'commits'), 0) AS commits,
-                    COALESCE(SUM(value) FILTER (WHERE metric_name = 'prs'), 0) AS prs
-                FROM activity_metrics
-                WHERE org_id = $1
-                  AND occurred_at >= $2
-                  {prod_until_f}
-                  {prod_team_f}
-                  {prod_agent_f}
-                  AND metric_name IN ('loc_added', 'loc_removed', 'commits', 'prs')
-                GROUP BY 1
-                ORDER BY 1 ASC
-                """,
-                *prod_params,
-            )
-
-            prod_team_rows = await conn.fetch(
-                f"""
-                SELECT
-                    team_name,
-                    COALESCE(SUM(value) FILTER (WHERE metric_name = 'loc_added'), 0) AS loc_added,
-                    COALESCE(SUM(value) FILTER (WHERE metric_name = 'loc_removed'), 0) AS loc_removed,
-                    COALESCE(SUM(value) FILTER (WHERE metric_name = 'commits'), 0) AS commits,
-                    COALESCE(SUM(value) FILTER (WHERE metric_name = 'prs'), 0) AS prs
-                FROM activity_metrics
-                WHERE org_id = $1
-                  AND occurred_at >= $2
-                  {prod_until_f}
-                  {prod_team_f}
-                  {prod_agent_f}
-                  AND metric_name IN ('loc_added', 'loc_removed', 'commits', 'prs')
-                GROUP BY team_name
-                ORDER BY loc_added DESC
-                """,
-                *prod_params,
-            )
-
-            # 2. MCP Server analytics from tool_events (MCP:<server> and mcp__<server>__<tool>)
-            mcp_params: list[Any] = [org_id, since_ts]
-            mcp_team_f = _sql_in_clause("team_name", team_vals, mcp_params)
-            mcp_agent_f = _sql_in_clause("agent_type", agent_vals, mcp_params)
-            mcp_until_f = ""
-            if until_ts is not None:
-                mcp_params.append(until_ts)
-                mcp_until_f = f"AND occurred_at < ${len(mcp_params)}"
-
-            total_tools_row = await conn.fetchrow(
-                f"""
-                SELECT COUNT(*) AS total_tool_calls
-                FROM tool_events
-                WHERE org_id = $1 AND occurred_at >= $2 {mcp_until_f} {mcp_team_f} {mcp_agent_f}
-                """,
-                *mcp_params,
-            )
-
-            mcp_rows = await conn.fetch(
-                f"""
-                WITH parsed_mcp AS (
+            if section in (None, "productivity"):
+                # 1. Productivity metrics (loc_added, loc_removed, commits, prs) from activity_metrics
+                prod_daily_rows = await conn.fetch(
+                    f"""
                     SELECT
-                        CASE
-                            WHEN tool_name ILIKE 'MCP:%' THEN LOWER(SPLIT_PART(SUBSTRING(tool_name FROM 5), ':', 1))
-                            WHEN tool_name ILIKE 'mcp__%' THEN LOWER(SPLIT_PART(SUBSTRING(tool_name FROM 6), '__', 1))
-                            ELSE NULL
-                        END AS server_name,
-                        user_identifier,
-                        decision,
-                        success,
-                        duration_ms
-                    FROM tool_events
-                    WHERE org_id = $1
+                        DATE(occurred_at AT TIME ZONE 'UTC') AS day,
+                        COALESCE(SUM(value) FILTER (WHERE metric_name = 'loc_added'), 0) AS loc_added,
+                        COALESCE(SUM(value) FILTER (WHERE metric_name = 'loc_removed'), 0) AS loc_removed,
+                        COALESCE(SUM(value) FILTER (WHERE metric_name = 'commits'), 0) AS commits,
+                        COALESCE(SUM(value) FILTER (WHERE metric_name = 'prs'), 0) AS prs
+                    FROM activity_metrics e {roster_join}
+                    WHERE e.org_id = $1
                       AND occurred_at >= $2
-                      {mcp_until_f}
-                      {mcp_team_f}
-                      {mcp_agent_f}
-                      AND (tool_name ILIKE 'MCP:%' OR tool_name ILIKE 'mcp__%')
+                      {event_until_f}
+                      {event_team_f}
+                      {event_agent_f}
+                      AND metric_name IN ('loc_added', 'loc_removed', 'commits', 'prs')
+                    GROUP BY 1
+                    ORDER BY 1 ASC
+                    """,
+                    *event_params,
                 )
-                SELECT
-                    server_name,
-                    COUNT(*) AS calls,
-                    COUNT(DISTINCT user_identifier) AS unique_users,
-                    COUNT(*) FILTER (WHERE decision = 'accept') AS accepted,
-                    COUNT(*) FILTER (WHERE decision = 'reject') AS rejected,
-                    COUNT(*) FILTER (WHERE success IS TRUE) AS succeeded,
-                    COUNT(*) FILTER (WHERE success IS NOT NULL) AS success_known,
-                    COALESCE(AVG(duration_ms), 0) AS avg_duration_ms
-                FROM parsed_mcp
-                WHERE server_name IS NOT NULL AND server_name <> ''
-                GROUP BY server_name
-                ORDER BY calls DESC
-                LIMIT 25
-                """,
-                *mcp_params,
-            )
 
-            # 3. Session depth & duration distribution from api_events
-            sess_params: list[Any] = [org_id, since_ts]
-            sess_team_f = _sql_in_clause("team_name", team_vals, sess_params)
-            sess_agent_f = _sql_in_clause("agent_type", agent_vals, sess_params)
-            sess_until_f = ""
-            if until_ts is not None:
-                sess_params.append(until_ts)
-                sess_until_f = f"AND occurred_at < ${len(sess_params)}"
-
-            sess_summary_row = await conn.fetchrow(
-                f"""
-                WITH per_session AS (
+                prod_team_rows = await conn.fetch(
+                    f"""
                     SELECT
-                        session_id,
-                        COUNT(*) AS turns,
-                        COALESCE(SUM(cost_usd), 0) AS cost_usd,
-                        COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0) AS tokens,
-                        EXTRACT(EPOCH FROM (MAX(occurred_at) - MIN(occurred_at))) / 60.0 AS duration_min
-                    FROM api_events
-                    WHERE org_id = $1
+                        COALESCE(NULLIF(s.team_name, ''), NULLIF(e.team_name, ''), 'Unassigned') AS team_name,
+                        COALESCE(SUM(value) FILTER (WHERE metric_name = 'loc_added'), 0) AS loc_added,
+                        COALESCE(SUM(value) FILTER (WHERE metric_name = 'loc_removed'), 0) AS loc_removed,
+                        COALESCE(SUM(value) FILTER (WHERE metric_name = 'commits'), 0) AS commits,
+                        COALESCE(SUM(value) FILTER (WHERE metric_name = 'prs'), 0) AS prs
+                    FROM activity_metrics e
+                    LEFT JOIN seats s USING (org_id, user_identifier)
+                    WHERE e.org_id = $1
                       AND occurred_at >= $2
-                      AND event_type = 'api_request'
-                      AND session_id IS NOT NULL
-                      AND session_id <> ''
-                      AND session_id <> 'unknown'
-                      {sess_until_f}
-                      {sess_team_f}
-                      {sess_agent_f}
-                    GROUP BY session_id
+                      {event_until_f}
+                      {event_team_f}
+                      {event_agent_f}
+                      AND metric_name IN ('loc_added', 'loc_removed', 'commits', 'prs')
+                    GROUP BY 1
+                    ORDER BY loc_added DESC
+                    """,
+                    *event_params,
                 )
-                SELECT
-                    COUNT(*) AS total_sessions,
-                    COALESCE(AVG(turns), 0) AS avg_turns,
-                    COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY turns), 0) AS median_turns,
-                    COALESCE(PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY turns), 0) AS p90_turns,
-                    COALESCE(AVG(cost_usd), 0) AS avg_cost_usd,
-                    COALESCE(AVG(tokens), 0) AS avg_tokens,
-                    COALESCE(AVG(duration_min), 0) AS avg_duration_min
-                FROM per_session
-                """,
-                *sess_params,
-            )
 
-            sess_bucket_rows = await conn.fetch(
-                f"""
-                WITH per_session AS (
+                # Format Productivity
+                total_loc_added = sum(int(r["loc_added"] or 0) for r in prod_daily_rows)
+                total_loc_removed = sum(int(r["loc_removed"] or 0) for r in prod_daily_rows)
+                total_commits = sum(int(r["commits"] or 0) for r in prod_daily_rows)
+                total_prs = sum(int(r["prs"] or 0) for r in prod_daily_rows)
+                net_loc = total_loc_added - total_loc_removed
+                loc_per_commit = round(total_loc_added / total_commits, 1) if total_commits > 0 else 0.0
+                result["productivity"] = {
+                    "summary": {
+                        "loc_added": total_loc_added,
+                        "loc_removed": total_loc_removed,
+                        "net_loc": net_loc,
+                        "commits": total_commits,
+                        "prs": total_prs,
+                        "loc_per_commit": loc_per_commit,
+                    },
+                    "daily": [
+                        {
+                            "day": r["day"].isoformat(),
+                            "loc_added": int(r["loc_added"] or 0),
+                            "loc_removed": int(r["loc_removed"] or 0),
+                            "commits": int(r["commits"] or 0),
+                            "prs": int(r["prs"] or 0),
+                        }
+                        for r in prod_daily_rows
+                    ],
+                    "by_team": [
+                        {
+                            "team_name": str(r["team_name"] or "Unassigned"),
+                            "loc_added": int(r["loc_added"] or 0),
+                            "loc_removed": int(r["loc_removed"] or 0),
+                            "net_loc": int(r["loc_added"] or 0) - int(r["loc_removed"] or 0),
+                            "commits": int(r["commits"] or 0),
+                            "prs": int(r["prs"] or 0),
+                        }
+                        for r in prod_team_rows
+                    ],
+                }
+
+            if section in (None, "mcp"):
+                # 2. MCP Server analytics from tool_events (MCP:<server> and mcp__<server>__<tool>)
+                total_tools_row = await conn.fetchrow(
+                    f"""
+                    SELECT COUNT(*) AS total_tool_calls
+                    FROM tool_events e {roster_join}
+                    WHERE e.org_id = $1 AND occurred_at >= $2 {event_until_f} {event_team_f} {event_agent_f}
+                    """,
+                    *event_params,
+                )
+
+                mcp_rows = await conn.fetch(
+                    f"""
+                    WITH parsed_mcp AS (
+                        SELECT
+                            CASE
+                                WHEN tool_name ILIKE 'MCP:%' THEN LOWER(SPLIT_PART(SUBSTRING(tool_name FROM 5), ':', 1))
+                                WHEN LEFT(LOWER(tool_name), 5) = 'mcp__' THEN LOWER(SPLIT_PART(SUBSTRING(tool_name FROM 6), '__', 1))
+                                ELSE NULL
+                            END AS server_name,
+                            user_identifier,
+                            decision,
+                            success,
+                            duration_ms
+                        FROM tool_events e {roster_join}
+                        WHERE e.org_id = $1
+                          AND occurred_at >= $2
+                          {event_until_f}
+                          {event_team_f}
+                          {event_agent_f}
+                          AND (tool_name ILIKE 'MCP:%' OR tool_name ILIKE 'mcp__%')
+                    )
                     SELECT
-                        session_id,
-                        COUNT(*) AS turns,
-                        COALESCE(SUM(cost_usd), 0) AS cost_usd
-                    FROM api_events
-                    WHERE org_id = $1
-                      AND occurred_at >= $2
-                      AND event_type = 'api_request'
-                      AND session_id IS NOT NULL
-                      AND session_id <> ''
-                      AND session_id <> 'unknown'
-                      {sess_until_f}
-                      {sess_team_f}
-                      {sess_agent_f}
-                    GROUP BY session_id
-                ),
-                bucketed AS (
+                        server_name,
+                        COUNT(*) AS calls,
+                        SUM(COUNT(*)) OVER () AS total_mcp_calls,
+                        COUNT(*) OVER () AS total_servers,
+                        COUNT(DISTINCT user_identifier) AS unique_users,
+                        COUNT(*) FILTER (WHERE decision = 'accept') AS accepted,
+                        COUNT(*) FILTER (WHERE decision = 'reject') AS rejected,
+                        COUNT(*) FILTER (WHERE success IS TRUE) AS succeeded,
+                        COUNT(*) FILTER (WHERE success IS NOT NULL) AS success_known,
+                        COALESCE(AVG(duration_ms), 0) AS avg_duration_ms
+                    FROM parsed_mcp
+                    WHERE server_name IS NOT NULL AND server_name <> ''
+                    GROUP BY server_name
+                    ORDER BY calls DESC
+                    LIMIT 25
+                    """,
+                    *event_params,
+                )
+
+                # Format MCP Servers
+                total_tool_calls = int(total_tools_row["total_tool_calls"] or 0) if total_tools_row else 0
+                total_mcp_calls = int(mcp_rows[0]["total_mcp_calls"]) if mcp_rows else 0
+                total_servers = int(mcp_rows[0]["total_servers"]) if mcp_rows else 0
+                mcp_share_pct = (
+                    round((total_mcp_calls / total_tool_calls) * 100.0, 1) if total_tool_calls > 0 else 0.0
+                )
+                mcp_servers = []
+                for r in mcp_rows:
+                    acc = int(r["accepted"] or 0)
+                    rej = int(r["rejected"] or 0)
+                    dec_total = acc + rej
+                    succ = int(r["succeeded"] or 0)
+                    succ_known = int(r["success_known"] or 0)
+                    mcp_servers.append(
+                        {
+                            "server_name": str(r["server_name"]),
+                            "calls": int(r["calls"] or 0),
+                            "unique_users": int(r["unique_users"] or 0),
+                            "accepted": acc,
+                            "rejected": rej,
+                            "accept_rate_pct": round((acc / dec_total) * 100.0, 1) if dec_total > 0 else None,
+                            "success_rate_pct": (
+                                round((succ / succ_known) * 100.0, 1) if succ_known > 0 else None
+                            ),
+                            "avg_duration_ms": round(float(r["avg_duration_ms"] or 0.0), 0),
+                        }
+                    )
+                result["mcp"] = {
+                    "summary": {
+                        "total_mcp_calls": total_mcp_calls,
+                        "total_tool_calls": total_tool_calls,
+                        "mcp_share_pct": mcp_share_pct,
+                        "unique_servers": total_servers,
+                    },
+                    "servers": mcp_servers,
+                }
+
+            if section in (None, "productivity"):
+                # 3. Session depth & duration distribution from api_events
+                sess_summary_row = await conn.fetchrow(
+                    f"""
+                    WITH per_session AS (
+                        SELECT
+                            session_id,
+                            COUNT(*) AS turns,
+                            COALESCE(SUM(cost_usd), 0) AS cost_usd,
+                            BOOL_AND(COALESCE(cost_source <> 'unavailable', cost_usd > 0)) AS fully_priced,
+                            COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0) AS tokens,
+                            EXTRACT(EPOCH FROM (MAX(occurred_at) - MIN(occurred_at))) / 60.0 AS duration_min
+                        FROM api_events e {roster_join}
+                        WHERE e.org_id = $1
+                          AND occurred_at >= $2
+                          AND event_type = 'api_request'
+                          AND session_id IS NOT NULL
+                          AND session_id <> ''
+                          AND session_id <> 'unknown'
+                          {event_until_f}
+                          {event_team_f}
+                          {event_agent_f}
+                        GROUP BY session_id
+                    )
                     SELECT
-                        CASE
-                            WHEN turns <= 2 THEN '1-2 turns'
-                            WHEN turns <= 5 THEN '3-5 turns'
-                            WHEN turns <= 15 THEN '6-15 turns'
-                            WHEN turns <= 30 THEN '16-30 turns'
-                            ELSE '31+ turns'
-                        END AS bucket,
-                        CASE
-                            WHEN turns <= 2 THEN 1
-                            WHEN turns <= 5 THEN 2
-                            WHEN turns <= 15 THEN 3
-                            WHEN turns <= 30 THEN 4
-                            ELSE 5
-                        END AS sort_order,
-                        cost_usd
+                        COUNT(*) AS total_sessions,
+                        COALESCE(AVG(turns), 0) AS avg_turns,
+                        COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY turns), 0) AS median_turns,
+                        COALESCE(PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY turns), 0) AS p90_turns,
+                        COALESCE(AVG(cost_usd) FILTER (WHERE fully_priced), 0) AS avg_cost_usd,
+                        COUNT(*) FILTER (WHERE fully_priced) AS priced_sessions,
+                        COALESCE(AVG(tokens), 0) AS avg_tokens,
+                        COALESCE(AVG(duration_min), 0) AS avg_duration_min
                     FROM per_session
+                    """,
+                    *event_params,
                 )
-                SELECT
-                    bucket,
-                    sort_order,
-                    COUNT(*) AS sessions,
-                    COALESCE(AVG(cost_usd), 0) AS avg_cost_usd
-                FROM bucketed
-                GROUP BY bucket, sort_order
-                ORDER BY sort_order ASC
-                """,
-                *sess_params,
-            )
 
-            # 4. Time-of-Day x Day-of-Week Activity Cadence Heatmap (configured timezone)
-            tz_name = timezone or "UTC"
-            hm_params = [*sess_params, tz_name]
-            tz_idx = len(hm_params)
-            heatmap_rows = await conn.fetch(
-                f"""
-                SELECT
-                    EXTRACT(DOW FROM occurred_at AT TIME ZONE ${tz_idx})::INT AS dow,
-                    EXTRACT(HOUR FROM occurred_at AT TIME ZONE ${tz_idx})::INT AS hour,
-                    COUNT(*) AS requests,
-                    COUNT(DISTINCT user_identifier) AS active_users
-                FROM api_events
-                WHERE org_id = $1
-                  AND occurred_at >= $2
-                  AND event_type = 'api_request'
-                  {sess_until_f}
-                  {sess_team_f}
-                  {sess_agent_f}
-                GROUP BY 1, 2
-                ORDER BY 1, 2
-                """,
-                *hm_params,
-            )
-
-            # 5. Adoption Maturity Cohorts (Power / Regular / Casual / Dormant)
-            coh_params: list[Any] = [org_id, since_day]
-            coh_team_f = _sql_in_clause("s.team_name", team_vals, coh_params)
-            coh_agent_f = _sql_in_clause("agent_type", agent_vals, coh_params)
-            coh_until_f = ""
-            if until_day is not None:
-                coh_params.append(until_day)
-                coh_until_f = f"AND day <= ${len(coh_params)}"
-
-            cohort_rows = await conn.fetch(
-                f"""
-                WITH user_activity AS (
+                sess_bucket_rows = await conn.fetch(
+                    f"""
+                    WITH per_session AS (
+                        SELECT
+                            session_id,
+                            COUNT(*) AS turns,
+                            COALESCE(SUM(cost_usd), 0) AS cost_usd,
+                            BOOL_AND(COALESCE(cost_source <> 'unavailable', cost_usd > 0)) AS fully_priced
+                        FROM api_events e {roster_join}
+                        WHERE e.org_id = $1
+                          AND occurred_at >= $2
+                          AND event_type = 'api_request'
+                          AND session_id IS NOT NULL
+                          AND session_id <> ''
+                          AND session_id <> 'unknown'
+                          {event_until_f}
+                          {event_team_f}
+                          {event_agent_f}
+                        GROUP BY session_id
+                    ),
+                    bucketed AS (
+                        SELECT
+                            CASE
+                                WHEN turns <= 2 THEN '1-2 turns'
+                                WHEN turns <= 5 THEN '3-5 turns'
+                                WHEN turns <= 15 THEN '6-15 turns'
+                                WHEN turns <= 30 THEN '16-30 turns'
+                                ELSE '31+ turns'
+                            END AS bucket,
+                            CASE
+                                WHEN turns <= 2 THEN 1
+                                WHEN turns <= 5 THEN 2
+                                WHEN turns <= 15 THEN 3
+                                WHEN turns <= 30 THEN 4
+                                ELSE 5
+                            END AS sort_order,
+                            cost_usd,
+                            fully_priced
+                        FROM per_session
+                    )
                     SELECT
-                        user_identifier,
-                        COUNT(DISTINCT day) FILTER (WHERE request_count > 0) AS active_days,
-                        COALESCE(SUM(request_count), 0) AS requests,
-                        COALESCE(SUM(cost_usd), 0) AS cost_usd
-                    FROM daily_user_stats
-                    WHERE org_id = $1
-                      AND day >= $2
-                      {coh_until_f}
-                      {coh_agent_f}
-                    GROUP BY user_identifier
+                        bucket,
+                        sort_order,
+                        COUNT(*) AS sessions,
+                        COUNT(*) FILTER (WHERE fully_priced) AS priced_sessions,
+                        COALESCE(AVG(cost_usd) FILTER (WHERE fully_priced), 0) AS avg_cost_usd
+                    FROM bucketed
+                    GROUP BY bucket, sort_order
+                    ORDER BY sort_order ASC
+                    """,
+                    *event_params,
                 )
-                SELECT
-                    s.team_name,
-                    COALESCE(u.active_days, 0) AS active_days,
-                    COALESCE(u.requests, 0) AS requests,
-                    COALESCE(u.cost_usd, 0) AS cost_usd
-                FROM seats s
-                LEFT JOIN user_activity u ON u.user_identifier = s.user_identifier
-                WHERE s.org_id = $1 {coh_team_f}
-                """,
-                *coh_params,
-            )
+                result["session_depth"] = {
+                    "summary": {
+                        "total_sessions": int(sess_summary_row["total_sessions"] or 0)
+                        if sess_summary_row
+                        else 0,
+                        "avg_turns": round(float(sess_summary_row["avg_turns"] or 0.0), 1)
+                        if sess_summary_row
+                        else 0.0,
+                        "median_turns": round(float(sess_summary_row["median_turns"] or 0.0), 1)
+                        if sess_summary_row
+                        else 0.0,
+                        "p90_turns": round(float(sess_summary_row["p90_turns"] or 0.0), 1)
+                        if sess_summary_row
+                        else 0.0,
+                        "priced_sessions": int(sess_summary_row.get("priced_sessions") or 0)
+                        if sess_summary_row else 0,
+                        "avg_cost_usd": round(float(sess_summary_row["avg_cost_usd"] or 0.0), 4)
+                        if sess_summary_row
+                        else 0.0,
+                        "avg_tokens": round(float(sess_summary_row["avg_tokens"] or 0.0), 0)
+                        if sess_summary_row
+                        else 0.0,
+                        "avg_duration_min": round(float(sess_summary_row["avg_duration_min"] or 0.0), 1)
+                        if sess_summary_row
+                        else 0.0,
+                    },
+                    "buckets": [
+                        {
+                            "bucket": str(r["bucket"]),
+                            "sessions": int(r["sessions"]),
+                            "priced_sessions": int(r.get("priced_sessions") or 0),
+                            "avg_cost_usd": round(float(r["avg_cost_usd"] or 0.0), 4),
+                        }
+                        for r in sess_bucket_rows
+                    ],
+                }
 
-            # 6. Reasoning / Thinking Token Split (api_events)
-            reasoning_rows = await conn.fetch(
-                f"""
-                SELECT
-                    model,
-                    agent_type,
-                    COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
-                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
-                    COUNT(*) AS requests,
-                    COUNT(*) FILTER (WHERE reasoning_tokens > 0) AS reasoning_requests
-                FROM api_events
-                WHERE org_id = $1
-                  AND occurred_at >= $2
-                  AND event_type = 'api_request'
-                  {sess_until_f}
-                  {sess_team_f}
-                  {sess_agent_f}
-                GROUP BY model, agent_type
-                ORDER BY reasoning_tokens DESC, output_tokens DESC
-                LIMIT 15
-                """,
-                *sess_params,
-            )
-
-            # 7. Client Version Drift (IT Fleet Hygiene)
-            version_rows = await conn.fetch(
-                f"""
-                SELECT
-                    agent_type,
-                    client_surface,
-                    COALESCE(NULLIF(client_version, ''), 'unknown') AS client_version,
-                    COUNT(DISTINCT user_identifier) AS active_users,
-                    COUNT(*) AS requests,
-                    MAX(occurred_at) AS last_seen_at
-                FROM api_events
-                WHERE org_id = $1
-                  AND occurred_at >= $2
-                  AND event_type = 'api_request'
-                  {sess_until_f}
-                  {sess_team_f}
-                  {sess_agent_f}
-                GROUP BY 1, 2, 3
-                ORDER BY agent_type ASC, active_users DESC, requests DESC
-                LIMIT 40
-                """,
-                *sess_params,
-            )
-
-            # 8. Model Latency Percentiles (P50 / P95 / P99) & Rate-Limit Reliability
-            latency_summary_row = await conn.fetchrow(
-                f"""
-                SELECT
-                    COUNT(*) FILTER (WHERE event_type = 'api_request') AS requests,
-                    COUNT(*) FILTER (WHERE event_type = 'api_error') AS errors,
-                    COUNT(*) FILTER (
-                        WHERE event_type = 'api_error'
-                          AND (error_type IN ('rate_limit', 'overloaded') OR status_code IN (429, 529))
-                    ) AS rate_limit_errors,
-                    COALESCE(
-                        PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY duration_ms)
-                        FILTER (WHERE event_type = 'api_request' AND duration_ms > 0),
-                        0
-                    ) AS p50_ms,
-                    COALESCE(
-                        PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms)
-                        FILTER (WHERE event_type = 'api_request' AND duration_ms > 0),
-                        0
-                    ) AS p95_ms,
-                    COALESCE(
-                        PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY duration_ms)
-                        FILTER (WHERE event_type = 'api_request' AND duration_ms > 0),
-                        0
-                    ) AS p99_ms
-                FROM api_events
-                WHERE org_id = $1
-                  AND occurred_at >= $2
-                  {sess_until_f}
-                  {sess_team_f}
-                  {sess_agent_f}
-                """,
-                *sess_params,
-            )
-
-            latency_model_rows = await conn.fetch(
-                f"""
-                SELECT
-                    model,
-                    agent_type,
-                    COUNT(*) FILTER (WHERE event_type = 'api_request') AS requests,
-                    COUNT(*) FILTER (WHERE event_type = 'api_error') AS errors,
-                    COUNT(*) FILTER (
-                        WHERE event_type = 'api_error'
-                          AND (error_type IN ('rate_limit', 'overloaded') OR status_code IN (429, 529))
-                    ) AS rate_limit_errors,
-                    COALESCE(
-                        PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY duration_ms)
-                        FILTER (WHERE event_type = 'api_request' AND duration_ms > 0),
-                        0
-                    ) AS p50_ms,
-                    COALESCE(
-                        PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms)
-                        FILTER (WHERE event_type = 'api_request' AND duration_ms > 0),
-                        0
-                    ) AS p95_ms,
-                    COALESCE(
-                        PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY duration_ms)
-                        FILTER (WHERE event_type = 'api_request' AND duration_ms > 0),
-                        0
-                    ) AS p99_ms
-                FROM api_events
-                WHERE org_id = $1
-                  AND occurred_at >= $2
-                  {sess_until_f}
-                  {sess_team_f}
-                  {sess_agent_f}
-                GROUP BY model, agent_type
-                ORDER BY requests DESC, errors DESC
-                LIMIT 25
-                """,
-                *sess_params,
-            )
-
-            # 9. Model Right-Sizing / Cost Optimization Score (frontier models on 1-2 turn sessions)
-            right_sizing_rows = await conn.fetch(
-                f"""
-                WITH frontier_sessions AS (
+            if section in (None, "adoption"):
+                # 4. Time-of-Day x Day-of-Week Activity Cadence Heatmap (configured timezone)
+                tz_name = timezone or "UTC"
+                hm_params = [*event_params, tz_name]
+                tz_idx = len(hm_params)
+                heatmap_rows = await conn.fetch(
+                    f"""
                     SELECT
-                        session_id,
+                        EXTRACT(DOW FROM occurred_at AT TIME ZONE ${tz_idx})::INT AS dow,
+                        EXTRACT(HOUR FROM occurred_at AT TIME ZONE ${tz_idx})::INT AS hour,
+                        COUNT(*) AS requests,
+                        COUNT(DISTINCT user_identifier) AS active_users
+                    FROM api_events e {roster_join}
+                    WHERE e.org_id = $1
+                      AND occurred_at >= $2
+                      AND event_type = 'api_request'
+                      {event_until_f}
+                      {event_team_f}
+                      {event_agent_f}
+                    GROUP BY 1, 2
+                    ORDER BY 1, 2
+                    """,
+                    *hm_params,
+                )
+
+                # Format Heatmap
+                heatmap_cells = [
+                    {
+                        "dow": int(r["dow"]),
+                        "hour": int(r["hour"]),
+                        "requests": int(r["requests"]),
+                        "active_users": int(r["active_users"]),
+                    }
+                    for r in heatmap_rows
+                ]
+                peak_cell = max(heatmap_cells, key=lambda c: c["requests"], default=None)
+                result["heatmap"] = {
+                    "timezone": tz_name,
+                    "cells": heatmap_cells,
+                    "peak_dow": peak_cell["dow"] if peak_cell else None,
+                    "peak_hour": peak_cell["hour"] if peak_cell else None,
+                    "peak_requests": peak_cell["requests"] if peak_cell else 0,
+                }
+
+            if section in (None, "adoption"):
+                # 5. Adoption Maturity Cohorts (Power / Regular / Casual / Dormant)
+                coh_params: list[Any] = [org_id, since_day]
+                coh_team_f = _sql_in_clause("s.team_name", team_vals, coh_params)
+                coh_agent_f = _sql_in_clause("agent_type", agent_vals, coh_params)
+                coh_until_f = ""
+                if until_day is not None:
+                    coh_params.append(until_day)
+                    coh_until_f = f"AND day <= ${len(coh_params)}"
+
+                cohort_rows = await conn.fetch(
+                    f"""
+                    WITH user_activity AS (
+                        SELECT
+                            user_identifier,
+                            COUNT(DISTINCT day) FILTER (WHERE request_count > 0) AS active_days,
+                            COALESCE(SUM(request_count), 0) AS requests,
+                            COALESCE(SUM(cost_usd), 0) AS cost_usd
+                        FROM daily_user_stats
+                        WHERE org_id = $1
+                          AND day >= $2
+                          {coh_until_f}
+                          {coh_agent_f}
+                        GROUP BY user_identifier
+                    )
+                    SELECT
+                        s.team_name,
+                        COALESCE(u.active_days, 0) AS active_days,
+                        COALESCE(u.requests, 0) AS requests,
+                        COALESCE(u.cost_usd, 0) AS cost_usd
+                    FROM seats s
+                    LEFT JOIN user_activity u ON u.user_identifier = s.user_identifier
+                    WHERE s.org_id = $1 {coh_team_f}
+                    """,
+                    *coh_params,
+                )
+
+                # Format Adoption Maturity Cohorts
+                tier_meta = {
+                    "power": {"label": "Power Users", "users": 0, "requests": 0, "cost_usd": 0.0},
+                    "regular": {"label": "Regular", "users": 0, "requests": 0, "cost_usd": 0.0},
+                    "casual": {"label": "Casual", "users": 0, "requests": 0, "cost_usd": 0.0},
+                    "dormant": {"label": "Dormant", "users": 0, "requests": 0, "cost_usd": 0.0},
+                }
+                team_cohorts: dict[str, dict[str, int]] = {}
+                total_seats = len(cohort_rows)
+                for r in cohort_rows:
+                    ad = int(r["active_days"] or 0)
+                    reqs = int(r["requests"] or 0)
+                    cost = float(r["cost_usd"] or 0.0)
+                    tname = str(r["team_name"] or "Unassigned")
+                    if ad >= 10 or reqs >= 50:
+                        tier = "power"
+                    elif ad >= 3:
+                        tier = "regular"
+                    elif ad >= 1:
+                        tier = "casual"
+                    else:
+                        tier = "dormant"
+                    tier_meta[tier]["users"] += 1
+                    tier_meta[tier]["requests"] += reqs
+                    tier_meta[tier]["cost_usd"] += cost
+                    tc = team_cohorts.setdefault(
+                        tname, {"power": 0, "regular": 0, "casual": 0, "dormant": 0, "total": 0}
+                    )
+                    tc[tier] += 1
+                    tc["total"] += 1
+
+                cohort_summary = [
+                    {
+                        "tier": tier,
+                        "label": meta["label"],
+                        "users": meta["users"],
+                        "pct": round((meta["users"] / total_seats) * 100.0, 1) if total_seats > 0 else 0.0,
+                        "total_requests": meta["requests"],
+                        "total_cost_usd": round(meta["cost_usd"], 2),
+                    }
+                    for tier, meta in tier_meta.items()
+                ]
+                cohort_by_team = [
+                    {"team_name": tname, **counts}
+                    for tname, counts in sorted(
+                        team_cohorts.items(), key=lambda kv: kv[1]["power"], reverse=True
+                    )
+                ]
+                result["cohorts"] = {
+                    "total_seats": total_seats,
+                    "summary": cohort_summary,
+                    "by_team": cohort_by_team,
+                }
+
+            if section in (None, "spend"):
+                # 6. Reasoning / Thinking Token Split (api_events)
+                reasoning_rows = await conn.fetch(
+                    f"""
+                    SELECT
                         model,
                         agent_type,
-                        COUNT(*) AS turns,
-                        COALESCE(SUM(cost_usd), 0) AS cost_usd
-                    FROM api_events
-                    WHERE org_id = $1
+                        COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
+                        COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                        COUNT(*) AS requests,
+                        SUM(SUM(reasoning_tokens)) OVER () AS total_reasoning_tokens,
+                        SUM(SUM(output_tokens)) OVER () AS total_output_tokens,
+                        SUM(COUNT(*) FILTER (WHERE reasoning_tokens > 0)) OVER () AS reasoning_requests
+                    FROM api_events e {roster_join}
+                    WHERE e.org_id = $1
                       AND occurred_at >= $2
                       AND event_type = 'api_request'
-                      AND session_id IS NOT NULL
-                      AND session_id <> ''
-                      AND session_id <> 'unknown'
-                      AND (
-                          model ILIKE '%opus%'
-                          OR model ILIKE '%gpt-5%'
-                          OR model ILIKE '%o3%'
-                          OR model ILIKE '%pro%'
-                      )
-                      {sess_until_f}
-                      {sess_team_f}
-                      {sess_agent_f}
-                    GROUP BY session_id, model, agent_type
+                      {event_until_f}
+                      {event_team_f}
+                      {event_agent_f}
+                    GROUP BY model, agent_type
+                    ORDER BY reasoning_tokens DESC, output_tokens DESC
+                    LIMIT 15
+                    """,
+                    *event_params,
                 )
-                SELECT
-                    model,
-                    agent_type,
-                    COUNT(*) AS total_sessions,
-                    COUNT(*) FILTER (WHERE turns <= 2) AS short_sessions,
-                    COALESCE(SUM(cost_usd) FILTER (WHERE turns <= 2), 0) AS short_cost_usd
-                FROM frontier_sessions
-                GROUP BY model, agent_type
-                ORDER BY short_cost_usd DESC, short_sessions DESC
-                LIMIT 15
-                """,
-                *sess_params,
-            )
 
-            # 10. Tool Latency & Error Hotspots (tool_events)
-            tool_hotspot_rows = await conn.fetch(
-                f"""
-                SELECT
-                    tool_name,
-                    COUNT(*) AS calls,
-                    COUNT(*) FILTER (WHERE success IS FALSE) AS failure_count,
-                    COUNT(*) FILTER (WHERE success IS NOT NULL) AS success_known,
-                    COUNT(*) FILTER (WHERE decision = 'reject') AS reject_count,
-                    COUNT(*) FILTER (WHERE decision IN ('accept', 'reject')) AS decision_known,
-                    COALESCE(AVG(duration_ms) FILTER (WHERE duration_ms > 0), 0) AS avg_duration_ms,
-                    COALESCE(
-                        PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms)
-                        FILTER (WHERE duration_ms > 0),
-                        0
-                    ) AS p95_duration_ms
-                FROM tool_events
-                WHERE org_id = $1
-                  AND occurred_at >= $2
-                  {mcp_until_f}
-                  {mcp_team_f}
-                  {mcp_agent_f}
-                GROUP BY tool_name
-                ORDER BY failure_count DESC, p95_duration_ms DESC, calls DESC
-                LIMIT 25
-                """,
-                *mcp_params,
-            )
-
-        # Format Productivity
-        total_loc_added = sum(int(r["loc_added"] or 0) for r in prod_daily_rows)
-        total_loc_removed = sum(int(r["loc_removed"] or 0) for r in prod_daily_rows)
-        total_commits = sum(int(r["commits"] or 0) for r in prod_daily_rows)
-        total_prs = sum(int(r["prs"] or 0) for r in prod_daily_rows)
-        net_loc = total_loc_added - total_loc_removed
-        loc_per_commit = round(total_loc_added / total_commits, 1) if total_commits > 0 else 0.0
-
-        # Format MCP Servers
-        total_tool_calls = int(total_tools_row["total_tool_calls"] or 0) if total_tools_row else 0
-        total_mcp_calls = sum(int(r["calls"] or 0) for r in mcp_rows)
-        mcp_share_pct = (
-            round((total_mcp_calls / total_tool_calls) * 100.0, 1) if total_tool_calls > 0 else 0.0
-        )
-        mcp_servers = []
-        for r in mcp_rows:
-            acc = int(r["accepted"] or 0)
-            rej = int(r["rejected"] or 0)
-            dec_total = acc + rej
-            succ = int(r["succeeded"] or 0)
-            succ_known = int(r["success_known"] or 0)
-            mcp_servers.append(
-                {
-                    "server_name": str(r["server_name"]),
-                    "calls": int(r["calls"] or 0),
-                    "unique_users": int(r["unique_users"] or 0),
-                    "accepted": acc,
-                    "rejected": rej,
-                    "accept_rate_pct": round((acc / dec_total) * 100.0, 1) if dec_total > 0 else None,
-                    "success_rate_pct": (
-                        round((succ / succ_known) * 100.0, 1) if succ_known > 0 else None
-                    ),
-                    "avg_duration_ms": round(float(r["avg_duration_ms"] or 0.0), 0),
+                # Format Reasoning / Thinking Token Split
+                reasoning_totals = reasoning_rows[0] if reasoning_rows else {}
+                total_reasoning_tok = int(reasoning_totals.get("total_reasoning_tokens") or 0)
+                total_output_tok = int(reasoning_totals.get("total_output_tokens") or 0)
+                total_reasoning_reqs = int(reasoning_totals.get("reasoning_requests") or 0)
+                reasoning_share_pct = (
+                    round((total_reasoning_tok / total_output_tok) * 100.0, 1)
+                    if total_output_tok > 0
+                    else 0.0
+                )
+                reasoning_by_model = []
+                for r in reasoning_rows:
+                    rtok = int(r["reasoning_tokens"] or 0)
+                    otok = int(r["output_tokens"] or 0)
+                    reasoning_by_model.append(
+                        {
+                            "model": str(r["model"]),
+                            "agent_type": str(r["agent_type"]),
+                            "reasoning_tokens": rtok,
+                            "output_tokens": otok,
+                            "reasoning_share_pct": (
+                                round((rtok / otok) * 100.0, 1) if otok > 0 else 0.0
+                            ),
+                            "requests": int(r["requests"] or 0),
+                        }
+                    )
+                result["reasoning"] = {
+                    "summary": {
+                        "total_reasoning_tokens": total_reasoning_tok,
+                        "total_output_tokens": total_output_tok,
+                        "reasoning_share_pct": reasoning_share_pct,
+                        "requests_with_reasoning": total_reasoning_reqs,
+                    },
+                    "by_model": reasoning_by_model,
                 }
-            )
 
-        # Format Heatmap
-        heatmap_cells = [
-            {
-                "dow": int(r["dow"]),
-                "hour": int(r["hour"]),
-                "requests": int(r["requests"]),
-                "active_users": int(r["active_users"]),
-            }
-            for r in heatmap_rows
-        ]
-        peak_cell = max(heatmap_cells, key=lambda c: c["requests"], default=None)
+            if section in (None, "reliability"):
+                # 7. Client Version Drift (IT Fleet Hygiene)
+                version_rows = await conn.fetch(
+                    f"""
+                    SELECT
+                        agent_type,
+                        client_surface,
+                        COALESCE(NULLIF(client_version, ''), 'unknown') AS client_version,
+                        COUNT(DISTINCT user_identifier) AS active_users,
+                        COUNT(*) AS requests,
+                        MAX(occurred_at) AS last_seen_at
+                    FROM api_events e {roster_join}
+                    WHERE e.org_id = $1
+                      AND occurred_at >= $2
+                      AND event_type = 'api_request'
+                      {event_until_f}
+                      {event_team_f}
+                      {event_agent_f}
+                    GROUP BY 1, 2, 3
+                    ORDER BY agent_type ASC, active_users DESC, requests DESC
+                    LIMIT 40
+                    """,
+                    *event_params,
+                )
 
-        # Format Adoption Maturity Cohorts
-        tier_meta = {
-            "power": {"label": "Power Users", "users": 0, "requests": 0, "cost_usd": 0.0},
-            "regular": {"label": "Regular", "users": 0, "requests": 0, "cost_usd": 0.0},
-            "casual": {"label": "Casual", "users": 0, "requests": 0, "cost_usd": 0.0},
-            "dormant": {"label": "Dormant", "users": 0, "requests": 0, "cost_usd": 0.0},
-        }
-        team_cohorts: dict[str, dict[str, int]] = {}
-        total_seats = len(cohort_rows)
-        for r in cohort_rows:
-            ad = int(r["active_days"] or 0)
-            reqs = int(r["requests"] or 0)
-            cost = float(r["cost_usd"] or 0.0)
-            tname = str(r["team_name"] or "Unassigned")
-            if ad >= 10 or reqs >= 50:
-                tier = "power"
-            elif ad >= 3:
-                tier = "regular"
-            elif ad >= 1:
-                tier = "casual"
-            else:
-                tier = "dormant"
-            tier_meta[tier]["users"] += 1
-            tier_meta[tier]["requests"] += reqs
-            tier_meta[tier]["cost_usd"] += cost
-            tc = team_cohorts.setdefault(
-                tname, {"power": 0, "regular": 0, "casual": 0, "dormant": 0, "total": 0}
-            )
-            tc[tier] += 1
-            tc["total"] += 1
-
-        cohort_summary = [
-            {
-                "tier": tier,
-                "label": meta["label"],
-                "users": meta["users"],
-                "pct": round((meta["users"] / total_seats) * 100.0, 1) if total_seats > 0 else 0.0,
-                "total_requests": meta["requests"],
-                "total_cost_usd": round(meta["cost_usd"], 2),
-            }
-            for tier, meta in tier_meta.items()
-        ]
-        cohort_by_team = [
-            {"team_name": tname, **counts}
-            for tname, counts in sorted(
-                team_cohorts.items(), key=lambda kv: kv[1]["power"], reverse=True
-            )
-        ]
-
-        # Format Reasoning / Thinking Token Split
-        total_reasoning_tok = sum(int(r["reasoning_tokens"] or 0) for r in reasoning_rows)
-        total_output_tok = sum(int(r["output_tokens"] or 0) for r in reasoning_rows)
-        total_reasoning_reqs = sum(int(r["reasoning_requests"] or 0) for r in reasoning_rows)
-        reasoning_share_pct = (
-            round((total_reasoning_tok / total_output_tok) * 100.0, 1)
-            if total_output_tok > 0
-            else 0.0
-        )
-        reasoning_by_model = []
-        for r in reasoning_rows:
-            rtok = int(r["reasoning_tokens"] or 0)
-            otok = int(r["output_tokens"] or 0)
-            reasoning_by_model.append(
-                {
-                    "model": str(r["model"]),
-                    "agent_type": str(r["agent_type"]),
-                    "reasoning_tokens": rtok,
-                    "output_tokens": otok,
-                    "reasoning_share_pct": (
-                        round((rtok / otok) * 100.0, 1) if otok > 0 else 0.0
-                    ),
-                    "requests": int(r["requests"] or 0),
-                }
-            )
-
-        # Format Client Version Drift
-        client_versions = [
-            {
-                "agent_type": str(r["agent_type"]),
-                "client_surface": str(r["client_surface"] or "unknown"),
-                "client_version": str(r["client_version"] or "unknown"),
-                "active_users": int(r["active_users"] or 0),
-                "requests": int(r["requests"] or 0),
-                "last_seen_at": r["last_seen_at"].isoformat() if r["last_seen_at"] else None,
-            }
-            for r in version_rows
-        ]
-
-        # Format Latency Percentiles & Rate-Limit Reliability
-        lat_reqs = int(latency_summary_row["requests"] or 0) if latency_summary_row else 0
-        lat_errs = int(latency_summary_row["errors"] or 0) if latency_summary_row else 0
-        lat_rl_errs = (
-            int(latency_summary_row["rate_limit_errors"] or 0) if latency_summary_row else 0
-        )
-        lat_total = lat_reqs + lat_errs
-        latency_by_model = []
-        for r in latency_model_rows:
-            m_reqs = int(r["requests"] or 0)
-            m_errs = int(r["errors"] or 0)
-            m_rl = int(r["rate_limit_errors"] or 0)
-            m_tot = m_reqs + m_errs
-            latency_by_model.append(
-                {
-                    "model": str(r["model"]),
-                    "agent_type": str(r["agent_type"]),
-                    "requests": m_reqs,
-                    "errors": m_errs,
-                    "rate_limit_errors": m_rl,
-                    "error_rate_pct": round((m_errs / m_tot) * 100.0, 2) if m_tot > 0 else 0.0,
-                    "p50_ms": round(float(r["p50_ms"] or 0.0), 0),
-                    "p95_ms": round(float(r["p95_ms"] or 0.0), 0),
-                    "p99_ms": round(float(r["p99_ms"] or 0.0), 0),
-                }
-            )
-
-        # Format Model Right-Sizing / Cost Optimization Score
-        month_scale = 30.0 / max(span_days, 1)
-        rs_total_sessions = sum(int(r["total_sessions"] or 0) for r in right_sizing_rows)
-        rs_short_sessions = sum(int(r["short_sessions"] or 0) for r in right_sizing_rows)
-        rs_short_cost = sum(float(r["short_cost_usd"] or 0.0) for r in right_sizing_rows)
-        rs_est_savings = round(rs_short_cost * 0.70 * month_scale, 2)
-        rs_candidates = [
-            {
-                "model": str(r["model"]),
-                "agent_type": str(r["agent_type"]),
-                "total_sessions": int(r["total_sessions"] or 0),
-                "short_sessions": int(r["short_sessions"] or 0),
-                "short_cost_usd": round(float(r["short_cost_usd"] or 0.0), 2),
-                "estimated_monthly_savings_usd": round(
-                    float(r["short_cost_usd"] or 0.0) * 0.70 * month_scale, 2
-                ),
-            }
-            for r in right_sizing_rows
-            if int(r["short_sessions"] or 0) > 0
-        ]
-
-        # Format Tool Latency & Error Hotspots
-        tool_hotspots = []
-        for r in tool_hotspot_rows:
-            t_calls = int(r["calls"] or 0)
-            t_fail = int(r["failure_count"] or 0)
-            t_sk = int(r["success_known"] or 0)
-            t_rej = int(r["reject_count"] or 0)
-            t_dk = int(r["decision_known"] or 0)
-            tool_hotspots.append(
-                {
-                    "tool_name": str(r["tool_name"]),
-                    "calls": t_calls,
-                    "failure_count": t_fail,
-                    "failure_rate_pct": round((t_fail / t_sk) * 100.0, 1) if t_sk > 0 else 0.0,
-                    "reject_count": t_rej,
-                    "reject_rate_pct": round((t_rej / t_dk) * 100.0, 1) if t_dk > 0 else 0.0,
-                    "avg_duration_ms": round(float(r["avg_duration_ms"] or 0.0), 0),
-                    "p95_duration_ms": round(float(r["p95_duration_ms"] or 0.0), 0),
-                }
-            )
-
-        return {
-            "days": span_days,
-            "productivity": {
-                "summary": {
-                    "loc_added": total_loc_added,
-                    "loc_removed": total_loc_removed,
-                    "net_loc": net_loc,
-                    "commits": total_commits,
-                    "prs": total_prs,
-                    "loc_per_commit": loc_per_commit,
-                },
-                "daily": [
+                # Format Client Version Drift
+                client_versions = [
                     {
-                        "day": r["day"].isoformat(),
-                        "loc_added": int(r["loc_added"] or 0),
-                        "loc_removed": int(r["loc_removed"] or 0),
-                        "commits": int(r["commits"] or 0),
-                        "prs": int(r["prs"] or 0),
+                        "agent_type": str(r["agent_type"]),
+                        "client_surface": str(r["client_surface"] or "unknown"),
+                        "client_version": str(r["client_version"] or "unknown"),
+                        "active_users": int(r["active_users"] or 0),
+                        "requests": int(r["requests"] or 0),
+                        "last_seen_at": r["last_seen_at"].isoformat() if r["last_seen_at"] else None,
                     }
-                    for r in prod_daily_rows
-                ],
-                "by_team": [
+                    for r in version_rows
+                ]
+                result["client_versions"] = client_versions
+
+            if section in (None, "reliability"):
+                # 8. Model Latency Percentiles (P50 / P95 / P99) & Rate-Limit Reliability
+                latency_summary_row = await conn.fetchrow(
+                    f"""
+                    SELECT
+                        COUNT(*) FILTER (WHERE event_type = 'api_request') AS requests,
+                        COUNT(*) FILTER (WHERE event_type = 'api_error') AS errors,
+                        COUNT(*) FILTER (
+                            WHERE event_type = 'api_error'
+                              AND (error_type IN ('rate_limit', 'overloaded') OR status_code IN (429, 529))
+                        ) AS rate_limit_errors,
+                        COALESCE(
+                            PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY duration_ms)
+                            FILTER (WHERE event_type = 'api_request' AND duration_ms > 0),
+                            0
+                        ) AS p50_ms,
+                        COALESCE(
+                            PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                            FILTER (WHERE event_type = 'api_request' AND duration_ms > 0),
+                            0
+                        ) AS p95_ms,
+                        COALESCE(
+                            PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY duration_ms)
+                            FILTER (WHERE event_type = 'api_request' AND duration_ms > 0),
+                            0
+                        ) AS p99_ms
+                    FROM api_events e {roster_join}
+                    WHERE e.org_id = $1
+                      AND occurred_at >= $2
+                      {event_until_f}
+                      {event_team_f}
+                      {event_agent_f}
+                    """,
+                    *event_params,
+                )
+
+                latency_model_rows = await conn.fetch(
+                    f"""
+                    SELECT
+                        model,
+                        agent_type,
+                        COUNT(*) FILTER (WHERE event_type = 'api_request') AS requests,
+                        COUNT(*) FILTER (WHERE event_type = 'api_error') AS errors,
+                        COUNT(*) FILTER (
+                            WHERE event_type = 'api_error'
+                              AND (error_type IN ('rate_limit', 'overloaded') OR status_code IN (429, 529))
+                        ) AS rate_limit_errors,
+                        COALESCE(
+                            PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY duration_ms)
+                            FILTER (WHERE event_type = 'api_request' AND duration_ms > 0),
+                            0
+                        ) AS p50_ms,
+                        COALESCE(
+                            PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                            FILTER (WHERE event_type = 'api_request' AND duration_ms > 0),
+                            0
+                        ) AS p95_ms,
+                        COALESCE(
+                            PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY duration_ms)
+                            FILTER (WHERE event_type = 'api_request' AND duration_ms > 0),
+                            0
+                        ) AS p99_ms
+                    FROM api_events e {roster_join}
+                    WHERE e.org_id = $1
+                      AND occurred_at >= $2
+                      {event_until_f}
+                      {event_team_f}
+                      {event_agent_f}
+                    GROUP BY model, agent_type
+                    ORDER BY requests DESC, errors DESC
+                    LIMIT 25
+                    """,
+                    *event_params,
+                )
+
+                # Format Latency Percentiles & Rate-Limit Reliability
+                lat_reqs = int(latency_summary_row["requests"] or 0) if latency_summary_row else 0
+                lat_errs = int(latency_summary_row["errors"] or 0) if latency_summary_row else 0
+                lat_rl_errs = (
+                    int(latency_summary_row["rate_limit_errors"] or 0) if latency_summary_row else 0
+                )
+                lat_total = lat_reqs + lat_errs
+                latency_by_model = []
+                for r in latency_model_rows:
+                    m_reqs = int(r["requests"] or 0)
+                    m_errs = int(r["errors"] or 0)
+                    m_rl = int(r["rate_limit_errors"] or 0)
+                    m_tot = m_reqs + m_errs
+                    latency_by_model.append(
+                        {
+                            "model": str(r["model"]),
+                            "agent_type": str(r["agent_type"]),
+                            "requests": m_reqs,
+                            "errors": m_errs,
+                            "rate_limit_errors": m_rl,
+                            "error_rate_pct": round((m_errs / m_tot) * 100.0, 2) if m_tot > 0 else 0.0,
+                            "p50_ms": round(float(r["p50_ms"] or 0.0), 0),
+                            "p95_ms": round(float(r["p95_ms"] or 0.0), 0),
+                            "p99_ms": round(float(r["p99_ms"] or 0.0), 0),
+                        }
+                    )
+                result["latency_reliability"] = {
+                    "summary": {
+                        "total_requests": lat_reqs,
+                        "total_errors": lat_errs,
+                        "rate_limit_errors": lat_rl_errs,
+                        "error_rate_pct": (
+                            round((lat_errs / lat_total) * 100.0, 2) if lat_total > 0 else 0.0
+                        ),
+                        "p50_ms": round(float(latency_summary_row["p50_ms"] or 0.0), 0)
+                        if latency_summary_row
+                        else 0.0,
+                        "p95_ms": round(float(latency_summary_row["p95_ms"] or 0.0), 0)
+                        if latency_summary_row
+                        else 0.0,
+                        "p99_ms": round(float(latency_summary_row["p99_ms"] or 0.0), 0)
+                        if latency_summary_row
+                        else 0.0,
+                    },
+                    "by_model": latency_by_model,
+                }
+
+            if section in (None, "spend"):
+                # 9. Model Right-Sizing / Cost Optimization Score (frontier models on 1-2 turn sessions)
+                right_sizing_rows = await conn.fetch(
+                    f"""
+                    WITH frontier_sessions AS (
+                        SELECT
+                            session_id,
+                            model,
+                            agent_type,
+                            COUNT(*) AS turns,
+                            COALESCE(SUM(cost_usd), 0) AS cost_usd,
+                            BOOL_AND(COALESCE(cost_source <> 'unavailable', cost_usd > 0)) AS fully_priced
+                        FROM api_events e {roster_join}
+                        WHERE e.org_id = $1
+                          AND occurred_at >= $2
+                          AND event_type = 'api_request'
+                          AND session_id IS NOT NULL
+                          AND session_id <> ''
+                          AND session_id <> 'unknown'
+                          AND (
+                              model ILIKE '%opus%'
+                              OR model ILIKE '%gpt-5%'
+                              OR model ILIKE '%o3%'
+                              OR model ILIKE '%pro%'
+                          )
+                          {event_until_f}
+                          {event_team_f}
+                          {event_agent_f}
+                        GROUP BY session_id, model, agent_type
+                    )
+                    SELECT
+                        model,
+                        agent_type,
+                        COUNT(*) AS total_sessions,
+                        COUNT(*) FILTER (WHERE turns <= 2) AS short_sessions,
+                        COUNT(*) FILTER (WHERE turns <= 2 AND fully_priced) AS priced_short_sessions,
+                        COALESCE(SUM(cost_usd) FILTER (WHERE turns <= 2 AND fully_priced), 0) AS short_cost_usd,
+                        SUM(COUNT(*)) OVER () AS total_frontier_sessions,
+                        SUM(COUNT(*) FILTER (WHERE turns <= 2)) OVER () AS total_short_sessions,
+                        SUM(COUNT(*) FILTER (WHERE turns <= 2 AND fully_priced)) OVER () AS total_priced_short_sessions,
+                        SUM(SUM(cost_usd) FILTER (WHERE turns <= 2 AND fully_priced)) OVER () AS total_short_cost_usd
+                    FROM frontier_sessions
+                    GROUP BY model, agent_type
+                    ORDER BY short_cost_usd DESC, short_sessions DESC
+                    LIMIT 15
+                    """,
+                    *event_params,
+                )
+
+                # Format Model Right-Sizing / Cost Optimization Score
+                month_scale = 30.0 / max(span_days, 1)
+                rs_totals = right_sizing_rows[0] if right_sizing_rows else {}
+                rs_total_sessions = int(rs_totals.get("total_frontier_sessions") or 0)
+                rs_short_sessions = int(rs_totals.get("total_short_sessions") or 0)
+                rs_short_cost = float(rs_totals.get("total_short_cost_usd") or 0.0)
+                rs_est_savings = round(rs_short_cost * 0.70 * month_scale, 2)
+                rs_candidates = [
                     {
-                        "team_name": str(r["team_name"]),
-                        "loc_added": int(r["loc_added"] or 0),
-                        "loc_removed": int(r["loc_removed"] or 0),
-                        "net_loc": int(r["loc_added"] or 0) - int(r["loc_removed"] or 0),
-                        "commits": int(r["commits"] or 0),
-                        "prs": int(r["prs"] or 0),
+                        "model": str(r["model"]),
+                        "agent_type": str(r["agent_type"]),
+                        "total_sessions": int(r["total_sessions"] or 0),
+                        "short_sessions": int(r["short_sessions"] or 0),
+                        "priced_short_sessions": int(r.get("priced_short_sessions") or 0),
+                        "short_cost_usd": round(float(r["short_cost_usd"] or 0.0), 2),
+                        "estimated_monthly_savings_usd": round(
+                            float(r["short_cost_usd"] or 0.0) * 0.70 * month_scale, 2
+                        ),
                     }
-                    for r in prod_team_rows
-                ],
-            },
-            "mcp": {
-                "summary": {
-                    "total_mcp_calls": total_mcp_calls,
-                    "total_tool_calls": total_tool_calls,
-                    "mcp_share_pct": mcp_share_pct,
-                    "unique_servers": len(mcp_servers),
-                },
-                "servers": mcp_servers,
-            },
-            "session_depth": {
-                "summary": {
-                    "total_sessions": int(sess_summary_row["total_sessions"] or 0)
-                    if sess_summary_row
-                    else 0,
-                    "avg_turns": round(float(sess_summary_row["avg_turns"] or 0.0), 1)
-                    if sess_summary_row
-                    else 0.0,
-                    "median_turns": round(float(sess_summary_row["median_turns"] or 0.0), 1)
-                    if sess_summary_row
-                    else 0.0,
-                    "p90_turns": round(float(sess_summary_row["p90_turns"] or 0.0), 1)
-                    if sess_summary_row
-                    else 0.0,
-                    "avg_cost_usd": round(float(sess_summary_row["avg_cost_usd"] or 0.0), 4)
-                    if sess_summary_row
-                    else 0.0,
-                    "avg_tokens": round(float(sess_summary_row["avg_tokens"] or 0.0), 0)
-                    if sess_summary_row
-                    else 0.0,
-                    "avg_duration_min": round(float(sess_summary_row["avg_duration_min"] or 0.0), 1)
-                    if sess_summary_row
-                    else 0.0,
-                },
-                "buckets": [
-                    {
-                        "bucket": str(r["bucket"]),
-                        "sessions": int(r["sessions"]),
-                        "avg_cost_usd": round(float(r["avg_cost_usd"] or 0.0), 4),
-                    }
-                    for r in sess_bucket_rows
-                ],
-            },
-            "heatmap": {
-                "timezone": tz_name,
-                "cells": heatmap_cells,
-                "peak_dow": peak_cell["dow"] if peak_cell else None,
-                "peak_hour": peak_cell["hour"] if peak_cell else None,
-                "peak_requests": peak_cell["requests"] if peak_cell else 0,
-            },
-            "cohorts": {
-                "total_seats": total_seats,
-                "summary": cohort_summary,
-                "by_team": cohort_by_team,
-            },
-            "reasoning": {
-                "summary": {
-                    "total_reasoning_tokens": total_reasoning_tok,
-                    "total_output_tokens": total_output_tok,
-                    "reasoning_share_pct": reasoning_share_pct,
-                    "requests_with_reasoning": total_reasoning_reqs,
-                },
-                "by_model": reasoning_by_model,
-            },
-            "client_versions": client_versions,
-            "latency_reliability": {
-                "summary": {
-                    "total_requests": lat_reqs,
-                    "total_errors": lat_errs,
-                    "rate_limit_errors": lat_rl_errs,
-                    "error_rate_pct": (
-                        round((lat_errs / lat_total) * 100.0, 2) if lat_total > 0 else 0.0
-                    ),
-                    "p50_ms": round(float(latency_summary_row["p50_ms"] or 0.0), 0)
-                    if latency_summary_row
-                    else 0.0,
-                    "p95_ms": round(float(latency_summary_row["p95_ms"] or 0.0), 0)
-                    if latency_summary_row
-                    else 0.0,
-                    "p99_ms": round(float(latency_summary_row["p99_ms"] or 0.0), 0)
-                    if latency_summary_row
-                    else 0.0,
-                },
-                "by_model": latency_by_model,
-            },
-            "right_sizing": {
-                "summary": {
-                    "frontier_total_sessions": rs_total_sessions,
-                    "frontier_short_sessions": rs_short_sessions,
-                    "short_session_pct": (
-                        round((rs_short_sessions / rs_total_sessions) * 100.0, 1)
-                        if rs_total_sessions > 0
-                        else 0.0
-                    ),
-                    "frontier_short_cost_usd": round(rs_short_cost, 2),
-                    "estimated_monthly_savings_usd": rs_est_savings,
-                },
-                "candidates": rs_candidates,
-            },
-            "tool_hotspots": tool_hotspots,
-        }
+                    for r in right_sizing_rows
+                    if int(r["short_sessions"] or 0) > 0
+                ]
+                result["right_sizing"] = {
+                    "summary": {
+                        "frontier_total_sessions": rs_total_sessions,
+                        "frontier_short_sessions": rs_short_sessions,
+                        "priced_short_sessions": int(rs_totals.get("total_priced_short_sessions") or 0),
+                        "short_session_pct": (
+                            round((rs_short_sessions / rs_total_sessions) * 100.0, 1)
+                            if rs_total_sessions > 0
+                            else 0.0
+                        ),
+                        "frontier_short_cost_usd": round(rs_short_cost, 2),
+                        "estimated_monthly_savings_usd": rs_est_savings,
+                    },
+                    "candidates": rs_candidates,
+                }
+
+            if section in (None, "mcp"):
+                # 10. Tool Latency & Error Hotspots (tool_events)
+                tool_hotspot_rows = await conn.fetch(
+                    f"""
+                    SELECT
+                        tool_name,
+                        COUNT(*) AS calls,
+                        COUNT(*) FILTER (WHERE success IS FALSE) AS failure_count,
+                        COUNT(*) FILTER (WHERE success IS NOT NULL) AS success_known,
+                        COUNT(*) FILTER (WHERE decision = 'reject') AS reject_count,
+                        COUNT(*) FILTER (WHERE decision IN ('accept', 'reject')) AS decision_known,
+                        COALESCE(AVG(duration_ms) FILTER (WHERE duration_ms > 0), 0) AS avg_duration_ms,
+                        COALESCE(
+                            PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                            FILTER (WHERE duration_ms > 0),
+                            0
+                        ) AS p95_duration_ms
+                    FROM tool_events e {roster_join}
+                    WHERE e.org_id = $1
+                      AND occurred_at >= $2
+                      {event_until_f}
+                      {event_team_f}
+                      {event_agent_f}
+                    GROUP BY tool_name
+                    ORDER BY failure_count DESC, p95_duration_ms DESC, calls DESC
+                    LIMIT 25
+                    """,
+                    *event_params,
+                )
+
+                # Format Tool Latency & Error Hotspots
+                tool_hotspots = []
+                for r in tool_hotspot_rows:
+                    t_calls = int(r["calls"] or 0)
+                    t_fail = int(r["failure_count"] or 0)
+                    t_sk = int(r["success_known"] or 0)
+                    t_rej = int(r["reject_count"] or 0)
+                    t_dk = int(r["decision_known"] or 0)
+                    tool_hotspots.append(
+                        {
+                            "tool_name": str(r["tool_name"]),
+                            "calls": t_calls,
+                            "failure_count": t_fail,
+                            "failure_rate_pct": round((t_fail / t_sk) * 100.0, 1) if t_sk > 0 else 0.0,
+                            "reject_count": t_rej,
+                            "reject_rate_pct": round((t_rej / t_dk) * 100.0, 1) if t_dk > 0 else 0.0,
+                            "avg_duration_ms": round(float(r["avg_duration_ms"] or 0.0), 0),
+                            "p95_duration_ms": round(float(r["p95_duration_ms"] or 0.0), 0),
+                        }
+                    )
+                result["tool_hotspots"] = tool_hotspots
+
+        return result
 
     # ── Application Settings ──────────────────────────────────────────────────
 

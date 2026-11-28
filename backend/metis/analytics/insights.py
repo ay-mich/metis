@@ -39,9 +39,7 @@ def _linear_regression(ys: list[float]) -> tuple[float, float]:
 
 
 def _fmt_usd(amount: float) -> str:
-    if abs(amount) >= 1000:
-        return f"${amount:,.0f}"
-    return f"${amount:,.2f}"
+    return f"USD {amount:,.2f}"
 
 
 def compute_spend_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
@@ -59,9 +57,35 @@ def compute_spend_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
     anomalies: list[dict[str, Any]] = []
     forecast: list[dict[str, Any]] = []
 
+    coverage = summary.get("cost_coverage", {})
+    unavailable = int(coverage.get("unavailable", 0))
+    if unavailable:
+        priced = total_requests - unavailable
+        return {
+            "headline": f"Cost unavailable for {unavailable:,} of {total_requests:,} requests.",
+            "highlights": [{
+                "id": "spend_cost_coverage",
+                "kind": "benchmark",
+                "severity": "warning",
+                "title": "Incomplete cost coverage",
+                "metric": f"{priced:,} of {total_requests:,} priced",
+                "detail": "Spend totals include known costs. Forecasts and cost comparisons require pricing for every recorded request in the selected period.",
+            }],
+            "metrics": {
+                "avg_daily_cost_usd": 0.0, "projected_30d_cost_usd": 0.0,
+                "annualized_cost_usd": 0.0, "trend_pct": None, "median_user_cost_usd": 0.0,
+                "top_share_pct": 0.0, "outlier_user_count": 0, "anomaly_count": 0,
+            },
+            "forecast": [],
+            "anomalies": [],
+        }
+
     daily_costs = [float(d.get("cost_usd", 0.0) or 0.0) for d in daily]
-    avg_daily_cost = _mean(daily_costs)
-    std_daily_cost = _stddev(daily_costs, avg_daily_cost)
+    window_days = max(1, days)
+    avg_daily_cost = total_cost / window_days
+    active_avg_cost = _mean(daily_costs)
+    std_daily_cost = _stddev(daily_costs, active_avg_cost)
+    active_day_ratio = min(1.0, len(daily_costs) / window_days)
 
     # 1. Trend & 30-day forecast (blend of recent 7-day run rate and linear trend)
     slope, intercept = _linear_regression(daily_costs)
@@ -76,7 +100,7 @@ def compute_spend_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
         if first_half > 0:
             trend_pct = round(((second_half - first_half) / first_half) * 100.0, 1)
 
-    if daily and total_cost > 0:
+    if len(daily) >= 2 and total_cost > 0:
         last_day = date.fromisoformat(daily[-1]["day"])
         n = len(daily_costs)
         # Forecast next 7 days, damped so extreme slopes don't explode or go negative
@@ -95,13 +119,13 @@ def compute_spend_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
             )
 
         avg_forecast_daily = _mean([f["projected_cost_usd"] for f in forecast])
-        projected_30d = round(avg_forecast_daily * 30.0, 2)
+        projected_30d = round(avg_forecast_daily * active_day_ratio * 30.0, 2)
         annualized_usd = round(projected_30d * 12.0, 0)
 
         trend_note = (
             f"Trending {trend_pct:+.1f}% vs. the first half of the window."
             if trend_pct is not None
-            else f"Based on a {len(daily)}-day observed average of {_fmt_usd(avg_daily_cost)}/day."
+            else f"Based on a {window_days}-day average of {_fmt_usd(avg_daily_cost)}/day."
         )
         highlights.append(
             {
@@ -123,14 +147,18 @@ def compute_spend_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
     # 2. Daily spend anomaly detection (z-score >= 1.8 & meaningful absolute deviation)
     if len(daily_costs) >= 5 and std_daily_cost > 0:
         for d, cost in zip(daily, daily_costs, strict=False):
-            z = (cost - avg_daily_cost) / std_daily_cost
-            if z >= 1.8 and cost >= avg_daily_cost * 1.25:
-                pct_above = round(((cost - avg_daily_cost) / avg_daily_cost) * 100.0, 0) if avg_daily_cost > 0 else 0.0
+            z = (cost - active_avg_cost) / std_daily_cost
+            if z >= 1.8 and cost >= active_avg_cost * 1.25:
+                pct_above = (
+                    round(((cost - active_avg_cost) / active_avg_cost) * 100.0, 0)
+                    if active_avg_cost > 0
+                    else 0.0
+                )
                 anomalies.append(
                     {
                         "day": d["day"],
                         "value": round(cost, 2),
-                        "baseline": round(avg_daily_cost, 2),
+                        "baseline": round(active_avg_cost, 2),
                         "z_score": round(z, 2),
                         "direction": "spike",
                         "delta_pct": pct_above,
@@ -168,6 +196,7 @@ def compute_spend_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
         outlier_user_count = sum(1 for c in user_costs if median_user_cost > 0 and c >= median_user_cost * 2.0)
 
         if top5_share_pct >= 40.0 and len(user_costs) >= 5:
+            median_label = "top-50 median" if len(top_users) >= 50 else "org median"
             highlights.append(
                 {
                     "id": "spend_concentration",
@@ -177,7 +206,7 @@ def compute_spend_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
                     "metric": f"{top5_share_pct:.0f}% by top {top_n}",
                     "detail": (
                         f"The top {top_n} developer{'s' if top_n != 1 else ''} generated {top5_share_pct:.1f}% "
-                        f"of total spend (org median is {_fmt_usd(median_user_cost)}/dev"
+                        f"of total spend ({median_label} is {_fmt_usd(median_user_cost)}/dev"
                         f"{f', with {outlier_user_count} outlier(s) ≥2× median' if outlier_user_count else ''})."
                     ),
                     "action": "Click top spenders in the table below to check their model choice and cache reuse.",
@@ -267,7 +296,9 @@ def compute_spend_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
                 )
 
     if total_cost == 0:
-        headline = f"No API spend recorded in the last {days} days."
+        headline = (f"Recorded API usage cost {_fmt_usd(total_cost)}." if total_requests else f"No API requests recorded in this {days}-day period.")
+    elif not forecast:
+        headline = f"Recorded API usage cost {_fmt_usd(total_cost)} on the only day with data."
     elif anomalies:
         headline = (
             f"Projected 30-day burn is {_fmt_usd(projected_30d)}/mo with "
@@ -463,7 +494,7 @@ def compute_seat_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
     }
 
 
-def compute_cache_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
+def compute_cache_insights(data: dict[str, Any], days: int, target_ratio: float = 70.0) -> dict[str, Any]:
     """Compute cache reuse multiplier, drop anomalies, and unrealized savings upside."""
     summary = data.get("summary", {})
     daily = data.get("daily", [])
@@ -482,9 +513,10 @@ def compute_cache_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
     # 1. Cache reuse multiplier (reads per write)
     reuse_multiplier = round(cache_read / cache_create, 1) if cache_create > 0 else 0.0
 
-    # 2. Unrealized savings upside if users < 70% hit ratio reached 70%
-    target_ratio = 70.0
-    avg_savings_per_read_token = (saved_usd / cache_read) if cache_read > 0 else (2.70 / 1_000_000.0)
+    # 2. Estimated savings if developers reach the configured cache hit target
+    priced_cache_reads = int(summary.get("priced_cache_reads", cache_read))
+    estimate_coverage_complete = priced_cache_reads == cache_read and priced_cache_reads > 0
+    avg_savings_per_read_token = saved_usd / priced_cache_reads if estimate_coverage_complete else 0.0
     low_cache_users = [u for u in by_user if float(u.get("cache_hit_ratio_pct", 0.0) or 0.0) < 50.0]
     below_target_users = [u for u in by_user if float(u.get("cache_hit_ratio_pct", 0.0) or 0.0) < target_ratio]
 
@@ -518,6 +550,13 @@ def compute_cache_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
                 )
 
     # Build highlight cards
+    if cache_read > priced_cache_reads:
+        highlights.append({
+            "id": "cache_pricing_coverage", "kind": "benchmark", "severity": "warning",
+            "title": "Incomplete cache pricing coverage",
+            "metric": f"{cache_read - priced_cache_reads:,} unpriced read tokens",
+            "detail": "Savings estimates cover cache reads with matching model prices.",
+        })
     if total_prompt > 0:
         if hit_ratio >= 75.0:
             highlights.append(
@@ -528,8 +567,9 @@ def compute_cache_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
                     "title": "Strong Prompt Cache Efficiency",
                     "metric": f"{hit_ratio:.1f}% hit rate",
                     "detail": (
-                        f"Each cached prefix is reused {reuse_multiplier:.1f}× on average, "
-                        f"saving an estimated {_fmt_usd(saved_usd)} over the last {days} days."
+                        f"Cache reads were {reuse_multiplier:.1f}× cache writes, "
+                        + (f"saving an estimated {_fmt_usd(saved_usd)} on priced reads in this {days}-day period."
+                         if priced_cache_reads > 0 else "with savings unavailable at the current pricing coverage.")
                     ),
                     "action": None,
                 }
@@ -543,7 +583,7 @@ def compute_cache_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
                     "title": "Room to Improve Cache Reuse",
                     "metric": f"{reuse_multiplier:.1f}× prefix reuse",
                     "detail": (
-                        f"Org hit ratio is {hit_ratio:.1f}% (target ≥70%). Short sessions or frequent "
+                        f"Org hit ratio is {hit_ratio:.1f}% (target ≥{target_ratio:g}%). Short sessions or frequent "
                         f"context resets rebuild the cache before it pays off."
                     ),
                     "action": "Keep related edits in the same session and avoid clearing context mid-task.",
@@ -561,7 +601,7 @@ def compute_cache_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
                 "metric": f"+{_fmt_usd(potential_extra_usd)} ({days}d)",
                 "detail": (
                     f"Bringing {len(below_target_users)} developer{'s' if len(below_target_users) != 1 else ''} "
-                    f"up to a 70% hit ratio could save an extra {_fmt_usd(potential_extra_usd)} "
+                    f"up to a {target_ratio:g}% hit ratio could save an extra {_fmt_usd(potential_extra_usd)} "
                     f"(~{_fmt_usd(annualized_upside)}/yr)."
                 ),
                 "action": "Coach developers highlighted in amber in the table below.",
@@ -613,9 +653,12 @@ def compute_cache_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
         headline = f"No prompt token telemetry recorded in the last {days} days."
     else:
         headline = (
-            f"Prompt caching saved {_fmt_usd(saved_usd)} ({hit_ratio:.1f}% hit ratio, {reuse_multiplier:.1f}× reuse)"
-            f"{f' with +{_fmt_usd(potential_extra_usd)} additional upside.' if potential_extra_usd >= 1.0 else '.'}"
+            f"Prompt caching saved an estimated {_fmt_usd(saved_usd)} on priced reads ({hit_ratio:.1f}% hit ratio)."
+            if priced_cache_reads
+            else f"Prompt cache hit ratio was {hit_ratio:.1f}%. Savings are unavailable without priced reads."
         )
+        if potential_extra_usd >= 1.0:
+            headline += f" Listed developers could save another {_fmt_usd(potential_extra_usd)}."
 
     return {
         "headline": headline,
@@ -633,6 +676,16 @@ def compute_cache_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
     }
 
 
+def _week_gap_days(w1: dict[str, Any], w2: dict[str, Any]) -> int | None:
+    s1, s2 = w1.get("week_start"), w2.get("week_start")
+    if not isinstance(s1, str) or not isinstance(s2, str):
+        return None
+    try:
+        return (date.fromisoformat(s2) - date.fromisoformat(s1)).days
+    except ValueError:
+        return None
+
+
 def compute_adoption_insights(data: dict[str, Any]) -> dict[str, Any]:
     """Compute WAU momentum, next-week forecast, session depth, reliability spikes, and tool friction."""
     weekly = data.get("weekly", [])
@@ -643,30 +696,39 @@ def compute_adoption_insights(data: dict[str, Any]) -> dict[str, Any]:
     highlights: list[dict[str, Any]] = []
     anomalies: list[dict[str, Any]] = []
 
-    wau_series = [float(w.get("wau", 0) or 0) for w in weekly]
+    complete_weeks = [w for w in weekly if w.get("is_complete", True)]
+    can_project = len(complete_weeks) >= 3
+    wau_series = [float(w.get("wau", 0) or 0) for w in complete_weeks]
     err_series = [float(w.get("error_rate_pct", 0.0) or 0.0) for w in weekly]
     latest = weekly[-1] if weekly else None
     prev = weekly[-2] if len(weekly) >= 2 else None
+    depth_week = complete_weeks[-1] if complete_weeks else latest
 
     # 1. WAU Momentum & next-week projection
     wau_slope, wau_intercept = _linear_regression(wau_series)
-    projected_next_wau = max(0, round(wau_intercept + wau_slope * len(wau_series))) if weekly else 0
+    projected_next_wau = max(0, round(wau_intercept + wau_slope * len(wau_series))) if can_project else 0
     wau_4w_change_pct: float | None = None
-    if len(weekly) >= 4:
-        base_wau = weekly[-4]["wau"]
-        if base_wau > 0 and latest:
-            wau_4w_change_pct = round(((latest["wau"] - base_wau) / base_wau) * 100.0, 1)
+    if len(complete_weeks) >= 5 and _week_gap_days(complete_weeks[-5], complete_weeks[-1]) == 28:
+        base_wau = complete_weeks[-5]["wau"]
+        if base_wau > 0:
+            wau_4w_change_pct = round(((complete_weeks[-1]["wau"] - base_wau) / base_wau) * 100.0, 1)
 
     hours_per_active_user = (
-        round(latest["active_hours"] / latest["wau"], 1)
-        if latest and latest["wau"] > 0
+        round(depth_week["active_hours"] / depth_week["wau"], 1)
+        if depth_week and depth_week["wau"] > 0
         else 0.0
     )
 
     if latest:
         wow_pct = (
             round(((latest["wau"] - prev["wau"]) / prev["wau"]) * 100.0, 1)
-            if prev and prev["wau"] > 0
+            if (
+                prev
+                and prev["wau"] > 0
+                and latest.get("is_complete", True)
+                and prev.get("is_complete", True)
+                and _week_gap_days(prev, latest) == 7
+            )
             else None
         )
         sev = (
@@ -677,12 +739,12 @@ def compute_adoption_insights(data: dict[str, Any]) -> dict[str, Any]:
         highlights.append(
             {
                 "id": "wau_momentum",
-                "kind": "forecast" if len(weekly) >= 3 else "trend",
+                "kind": "forecast" if can_project else "trend",
                 "severity": sev,
-                "title": "Adoption Momentum & Next-Week WAU",
-                "metric": f"~{projected_next_wau} WAU next wk",
+                "title": "Weekly Adoption Forecast" if can_project else "Weekly Active Developers",
+                "metric": f"~{projected_next_wau} next full week" if can_project else f"{latest['wau']} active",
                 "detail": (
-                    f"Latest week reached {latest['wau']} active engineers"
+                    f"The latest {'week' if latest.get('is_complete', True) else 'partial week'} reached {latest['wau']} active developers"
                     f"{f' ({wow_pct:+.1f}% WoW)' if wow_pct is not None else ''}"
                     f"{f' and {wau_4w_change_pct:+.1f}% over 4 weeks' if wau_4w_change_pct is not None else ''}."
                 ),
@@ -692,20 +754,22 @@ def compute_adoption_insights(data: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
-        highlights.append(
-            {
-                "id": "session_depth",
-                "kind": "benchmark",
-                "severity": "positive" if hours_per_active_user >= 3.0 else "info",
-                "title": "Engagement Depth",
-                "metric": f"{hours_per_active_user:.1f}h / dev / wk",
-                "detail": (
-                    f"Active engineers averaged {latest['sessions_per_user']} sessions and "
-                    f"{hours_per_active_user:.1f} active coding hours in the latest week."
-                ),
-                "action": None,
-            }
-        )
+        if depth_week:
+            week_label = "the latest full week" if complete_weeks else "the latest partial week"
+            highlights.append(
+                {
+                    "id": "session_depth",
+                    "kind": "benchmark",
+                    "severity": "positive" if hours_per_active_user >= 3.0 else "info",
+                    "title": "Engagement Depth",
+                    "metric": f"{hours_per_active_user:.1f}h / dev / wk",
+                    "detail": (
+                        f"Active engineers averaged {depth_week['sessions_per_user']} sessions and "
+                        f"{hours_per_active_user:.1f} active coding hours in {week_label}."
+                    ),
+                    "action": None,
+                }
+            )
 
     # 2. API reliability & error spikes
     avg_err = _mean(err_series)
@@ -774,9 +838,11 @@ def compute_adoption_insights(data: dict[str, Any]) -> dict[str, Any]:
     if not weekly:
         headline = "No weekly adoption activity recorded yet."
     else:
+        assert latest is not None and depth_week is not None
         headline = (
             f"{latest['wau']} weekly active developers averaging {hours_per_active_user:.1f}h/dev "
-            f"({latest['sessions_per_user']} sessions/dev); projected ~{projected_next_wau} WAU next week."
+            f"({depth_week['sessions_per_user']} sessions/dev)."
+            + (f" Forecast from full weeks: ~{projected_next_wau} active developers." if can_project else "")
         )
 
     return {

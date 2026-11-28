@@ -41,40 +41,26 @@ async def lifespan(app: FastAPI):
     run_alembic_migrations()
 
     # 2. Create asyncpg pool
-    pool = await asyncpg.create_pool(dsn=settings.database_url, min_size=2, max_size=15)
+    pool = await asyncpg.create_pool(
+        dsn=settings.database_url,
+        min_size=2,
+        max_size=15,
+        server_settings={"timezone": "UTC"},
+    )
     app.state.pool = pool
 
-    # 3. Ensure monthly partitions (+2 months ahead) and start daily maintenance task
+    # 3. Ensure monthly partitions (+N months ahead), enforce retention, and start daily maintenance task
     partition_mgr = PartitionManager(pool)
     await partition_mgr.ensure_partitions()
+    await partition_mgr.drop_expired_partitions()
     partition_mgr.start_daily_loop()
     app.state.partition_manager = partition_mgr
 
     # 4. Seed default (Live) org + initial ingest key, and isolated Demo org
-    org_id, initial_key = await bootstrap_default_org(pool)
+    org_id = await bootstrap_default_org(pool)
     demo_org_id = await bootstrap_demo_org(pool)
     app.state.default_org_id = org_id
     app.state.demo_org_id = demo_org_id
-    if initial_key:
-        pub = settings.public_url.rstrip("/")
-        logger.info(
-            "\n"
-            "========================================================================\n"
-            "  Metis initialized! Your initial Claude Code OTLP ingest key:\n"
-            "  %s\n\n"
-            "  Quick start (paste into ~/.zshrc or ~/.claude/settings.json):\n"
-            "    export CLAUDE_CODE_ENABLE_TELEMETRY=1\n"
-            "    export OTEL_METRICS_EXPORTER=otlp\n"
-            "    export OTEL_LOGS_EXPORTER=otlp\n"
-            "    export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\n"
-            "    export OTEL_EXPORTER_OTLP_ENDPOINT=%s\n"
-            "    export OTEL_EXPORTER_OTLP_HEADERS=\"Authorization=Bearer %s\"\n"
-            "    export OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta\n"
-            "========================================================================",
-            initial_key,
-            pub,
-            initial_key,
-        )
 
     # 5. Initialize caches, rate limiter, analytics repository, and async batch ingest worker
     app.state.key_cache = IngestKeyCache(pool)
@@ -158,6 +144,23 @@ app.include_router(otlp_router)
 app.include_router(installer_router)
 app.include_router(analytics_router)
 
+def _resolve_spa_file(static_dir: Path, full_path: str) -> Path:
+    """Resolve a requested SPA path safely within static_dir, preventing path traversal."""
+    static_root = static_dir.resolve()
+    if full_path:
+        try:
+            candidate = (static_root / full_path).resolve()
+        except (OSError, ValueError):
+            candidate = None
+        if (
+            candidate is not None
+            and candidate.is_relative_to(static_root)
+            and candidate.is_file()
+        ):
+            return candidate
+    return static_root / "index.html"
+
+
 # Serve built React SPA when STATIC_DIR is present (Docker / production)
 _static_dir = Path(settings.static_dir) if settings.static_dir else None
 if _static_dir and _static_dir.is_dir():
@@ -167,7 +170,4 @@ if _static_dir and _static_dir.is_dir():
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
-        candidate = _static_dir / full_path
-        if full_path and candidate.is_file():
-            return FileResponse(str(candidate))
-        return FileResponse(str(_static_dir / "index.html"))
+        return FileResponse(str(_resolve_spa_file(_static_dir, full_path)))

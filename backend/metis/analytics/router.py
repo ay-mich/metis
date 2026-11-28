@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 import secrets
-from datetime import date
+from datetime import UTC, date, datetime
+from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -18,10 +20,21 @@ from fastapi import (
     Response,
     UploadFile,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from metis import __version__
-from metis.analytics.repository import AnalyticsRepository
+from metis.analytics.exchange_rates import get_aud_exchange_rate
+from metis.analytics.exports import (
+    DeveloperReportNotFound,
+    ReportExportRequest,
+    build_report_archive,
+)
+from metis.analytics.repository import (
+    AdoptionInterval,
+    AnalyticsRepository,
+    InsightSection,
+    cost_coverage,
+)
 from metis.auth import (
     IngestKeyCache,
     get_current_actor,
@@ -53,6 +66,29 @@ def _get_org_id(request: Request) -> UUID:
     return request.app.state.default_org_id
 
 
+_MAX_CSV_UPLOAD_BYTES = 5 * 1024 * 1024
+
+
+def _validate_date_range(start_date: date | None, end_date: date | None) -> None:
+    if end_date is not None and start_date is None:
+        raise HTTPException(status_code=422, detail="Provide a start date with an end date")
+    for bound in (start_date, end_date):
+        if bound is not None and (bound.year < 2000 or bound.year > 2100):
+            raise HTTPException(
+                status_code=422,
+                detail="Dates must be between 2000-01-01 and 2100-12-31",
+            )
+    if start_date is not None and end_date is not None and start_date > end_date:
+        raise HTTPException(status_code=422, detail="The start date must precede the end date")
+    if start_date is not None:
+        effective_end = end_date or datetime.now(UTC).date()
+        if (effective_end - start_date).days + 1 > 365:
+            raise HTTPException(
+                status_code=422,
+                detail="Custom date range cannot exceed 365 days",
+            )
+
+
 class LoginRequest(BaseModel):
     password: str
 
@@ -72,13 +108,13 @@ VALID_AGENTS = frozenset(AGENT_LABELS.keys())
 
 
 class CreateKeyRequest(BaseModel):
-    name: str
-    default_team: str | None = None
+    name: str = Field(max_length=120)
+    default_team: str | None = Field(default=None, max_length=120)
 
 
 class UpdateKeyRequest(BaseModel):
-    name: str | None = None
-    default_team: str | None = None
+    name: str | None = Field(default=None, max_length=120)
+    default_team: str | None = Field(default=None, max_length=120)
 
 
 class UpdatePreferencesRequest(BaseModel):
@@ -87,10 +123,22 @@ class UpdatePreferencesRequest(BaseModel):
 
 
 class UpdateUserRequest(BaseModel):
-    display_name: str | None = None
-    team_name: str | None = None
-    monthly_seat_cost: float | None = None
+    display_name: str | None = Field(default=None, max_length=120)
+    team_name: str | None = Field(default=None, max_length=120)
+    monthly_seat_cost: float | None = Field(
+        default=None, allow_inf_nan=False, ge=0.0, le=99999999.99
+    )
     is_licensed: bool | None = None
+
+
+class BulkDeveloperUpdateRequest(BaseModel):
+    identifiers: list[Annotated[str, Field(min_length=1, max_length=512)]] = Field(
+        min_length=1, max_length=1000
+    )
+    team_name: str | None = Field(default=None, max_length=120)
+    monthly_seat_cost: Decimal | None = Field(
+        default=None, ge=0, le=Decimal("99999999.99"), decimal_places=2,
+    )
 
 
 class UpdateAppSettingsRequest(BaseModel):
@@ -98,11 +146,19 @@ class UpdateAppSettingsRequest(BaseModel):
     timezone: str | None = None
     date_format: Literal["iso", "dmy", "mdy", "medium"] | None = None
     time_format: Literal["24h", "12h"] | None = None
+    display_currency: Literal["auto", "USD", "AUD"] | None = None
     week_starts_on: Literal["monday", "sunday"] | None = None
     default_date_range_days: Literal[7, 14, 30, 90] | None = None
     default_dormant_days: int | None = Field(default=None, ge=1, le=365)
     cache_hit_target_pct: int | None = Field(default=None, ge=10, le=95)
     default_seat_cost_usd: float | None = Field(default=None, ge=0.0, le=10000.0)
+
+    @field_validator("org_name")
+    @classmethod
+    def _org_name_not_blank(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("Organization name cannot be blank")
+        return value.strip() if value is not None else None
 
 
 @router.get("/health")
@@ -135,7 +191,9 @@ async def auth_status(request: Request) -> dict:
 async def login(payload: LoginRequest, response: Response) -> dict:
     if settings.auth_mode.lower() != "password":
         return {"authenticated": True}
-    if not settings.admin_password or payload.password != settings.admin_password:
+    if not settings.admin_password or not secrets.compare_digest(
+        payload.password, settings.admin_password
+    ):
         raise HTTPException(status_code=401, detail="Invalid password")
     response.set_cookie(
         key="metis_session",
@@ -164,12 +222,13 @@ async def get_teams(request: Request) -> dict:
 async def get_seats(
     request: Request,
     days: int = Query(30, ge=1, le=365),
-    dormant_days: int = Query(14, ge=1, le=180),
-    team: str | None = Query(None),
-    agent: str | None = Query(None),
+    dormant_days: int = Query(14, ge=1, le=365),
+    team: str | None = Query(None, max_length=5000),
+    agent: str | None = Query(None, max_length=1500),
     start_date: Annotated[date | None, Query()] = None,
     end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
+    _validate_date_range(start_date, end_date)
     repo = _get_repo(request)
     return await repo.get_seat_utilization(
         _get_org_id(request),
@@ -187,7 +246,12 @@ async def import_seats_csv(
     request: Request,
     file: Annotated[UploadFile, File(...)],
 ) -> dict:
-    raw = await file.read()
+    raw = await file.read(_MAX_CSV_UPLOAD_BYTES + 1)
+    if len(raw) > _MAX_CSV_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="CSV file exceeds maximum size of 5 MiB",
+        )
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
@@ -203,8 +267,16 @@ async def import_seats_csv(
         cost_str = norm.get("monthly_seat_cost") or norm.get("seat_cost") or "0"
         try:
             cost = float(cost_str)
-        except ValueError:
-            cost = 0.0
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid monthly_seat_cost for {email}: {cost_str!r}",
+            ) from exc
+        if not math.isfinite(cost) or cost < 0 or cost > 99999999.99:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid monthly_seat_cost for {email}: must be between 0 and 99999999.99",
+            )
         rows.append(
             {
                 "email": email,
@@ -240,11 +312,12 @@ async def import_seats_csv(
 async def get_spend(
     request: Request,
     days: int = Query(30, ge=1, le=365),
-    team: str | None = Query(None),
-    agent: str | None = Query(None),
+    team: str | None = Query(None, max_length=5000),
+    agent: str | None = Query(None, max_length=1500),
     start_date: Annotated[date | None, Query()] = None,
     end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
+    _validate_date_range(start_date, end_date)
     repo = _get_repo(request)
     return await repo.get_spend_and_tokens(
         _get_org_id(request),
@@ -260,11 +333,12 @@ async def get_spend(
 async def get_cache(
     request: Request,
     days: int = Query(30, ge=1, le=365),
-    team: str | None = Query(None),
-    agent: str | None = Query(None),
+    team: str | None = Query(None, max_length=5000),
+    agent: str | None = Query(None, max_length=1500),
     start_date: Annotated[date | None, Query()] = None,
     end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
+    _validate_date_range(start_date, end_date)
     repo = _get_repo(request)
     return await repo.get_cache_efficiency(
         _get_org_id(request),
@@ -280,15 +354,20 @@ async def get_cache(
 async def get_adoption(
     request: Request,
     weeks: int = Query(8, ge=1, le=52),
-    team: str | None = Query(None),
-    agent: str | None = Query(None),
+    team: str | None = Query(None, max_length=5000),
+    agent: str | None = Query(None, max_length=1500),
     start_date: Annotated[date | None, Query()] = None,
     end_date: Annotated[date | None, Query()] = None,
+    days: Annotated[int | None, Query(ge=1, le=365)] = None,
+    interval: AdoptionInterval = "week",
 ) -> dict:
+    _validate_date_range(start_date, end_date)
     repo = _get_repo(request)
     return await repo.get_weekly_adoption(
         _get_org_id(request),
         weeks=weeks,
+        days=days,
+        interval=interval,
         team=team or None,
         agent=agent or None,
         start_date=start_date,
@@ -300,15 +379,19 @@ async def get_adoption(
 async def get_deep_insights(
     request: Request,
     days: int = Query(30, ge=1, le=365),
-    team: str | None = Query(None),
-    agent: str | None = Query(None),
+    team: str | None = Query(None, max_length=5000),
+    agent: str | None = Query(None, max_length=1500),
     start_date: Annotated[date | None, Query()] = None,
     end_date: Annotated[date | None, Query()] = None,
+    section: Annotated[InsightSection | None, Query()] = None,
 ) -> dict:
+    _validate_date_range(start_date, end_date)
     repo = _get_repo(request)
     org_id = _get_org_id(request)
-    app_cfg = await repo.get_app_settings(org_id)
-    tz_name = str(app_cfg["settings"].get("timezone") or "UTC")
+    tz_name = "UTC"
+    if section in (None, "adoption"):
+        app_cfg = await repo.get_app_settings(org_id)
+        tz_name = str(app_cfg["settings"].get("timezone") or "UTC")
     return await repo.get_deep_insights(
         org_id,
         days=days,
@@ -317,7 +400,30 @@ async def get_deep_insights(
         start_date=start_date,
         end_date=end_date,
         timezone=tz_name,
+        section=section,
     )
+
+
+@router.patch("/seats/bulk", dependencies=[Depends(require_dashboard_auth)])
+async def update_developer_seats(request: Request, payload: BulkDeveloperUpdateRequest) -> dict:
+    """Update selected developer seats within the active workspace."""
+    if payload.team_name is None and payload.monthly_seat_cost is None:
+        raise HTTPException(status_code=422, detail="Choose at least one field to update")
+    cleaned_ids = [identifier.strip() for identifier in payload.identifiers]
+    if any(not identifier or identifier == "unknown" for identifier in cleaned_ids):
+        raise HTTPException(status_code=422, detail="Select identified developers")
+    ids = list(dict.fromkeys(cleaned_ids))
+    team = (payload.team_name.strip() or "Unassigned") if payload.team_name is not None else None
+    changed = await _get_repo(request).update_developer_seats(
+        _get_org_id(request),
+        ids,
+        team_name=team,
+        monthly_seat_cost=payload.monthly_seat_cost,
+        actor=get_current_actor(request),
+    )
+    if changed is None:
+        raise HTTPException(status_code=404, detail="One or more selected developer seats were not found")
+    return {"updated": changed, "selected": len(ids)}
 
 
 @router.get("/users/{user_identifier:path}/events", dependencies=[Depends(require_dashboard_auth)])
@@ -325,7 +431,7 @@ async def get_user_events(
     request: Request,
     user_identifier: str,
     days: int = Query(30, ge=1, le=365),
-    agent: str | None = Query(None),
+    agent: str | None = Query(None, max_length=1500),
     start_date: Annotated[date | None, Query()] = None,
     end_date: Annotated[date | None, Query()] = None,
     kind: str = Query("all", pattern="^(all|api|tool)$"),
@@ -336,8 +442,9 @@ async def get_user_events(
     ),
     sort_dir: str = Query("desc", pattern="^(asc|desc)$"),
     limit: int = Query(50, ge=1, le=200),
-    offset: int = Query(0, ge=0),
+    offset: int = Query(0, ge=0, le=1_000_000),
 ) -> dict:
+    _validate_date_range(start_date, end_date)
     repo = _get_repo(request)
     return await repo.get_user_events(
         _get_org_id(request),
@@ -360,11 +467,12 @@ async def get_user_detail(
     request: Request,
     user_identifier: str,
     days: int = Query(30, ge=1, le=365),
-    dormant_days: int = Query(14, ge=1, le=180),
-    agent: str | None = Query(None),
+    dormant_days: int = Query(14, ge=1, le=365),
+    agent: str | None = Query(None, max_length=1500),
     start_date: Annotated[date | None, Query()] = None,
     end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
+    _validate_date_range(start_date, end_date)
     repo = _get_repo(request)
     detail = await repo.get_user_detail(
         _get_org_id(request),
@@ -387,13 +495,6 @@ async def update_user_profile(
     payload: UpdateUserRequest,
 ) -> dict:
     fields = payload.model_fields_set
-    if (
-        "monthly_seat_cost" in fields
-        and payload.monthly_seat_cost is not None
-        and payload.monthly_seat_cost < 0
-    ):
-        raise HTTPException(status_code=400, detail="Monthly seat cost cannot be negative")
-
     repo = _get_repo(request)
     profile = await repo.update_user_profile(
         _get_org_id(request),
@@ -541,10 +642,38 @@ async def update_setup_preferences(
     }
 
 
+async def _settings_with_exchange_rate(result: dict) -> dict:
+    preferences = result["settings"]
+    currency = preferences.get("display_currency", "auto")
+    use_aud = currency == "AUD" or (
+        currency == "auto" and str(preferences["timezone"]).startswith("Australia/")
+    )
+    return {**result, "display_exchange_rate": await get_aud_exchange_rate() if use_aud else None}
+
+
+@router.post("/exports", dependencies=[Depends(require_dashboard_auth)])
+async def export_reports(request: Request, payload: ReportExportRequest) -> Response:
+    if "developer" in payload.sections and not payload.developer_id:
+        raise HTTPException(status_code=422, detail="Select a developer to export their report")
+    _validate_date_range(payload.start_date, payload.end_date)
+    try:
+        archive = await build_report_archive(_get_repo(request), _get_org_id(request), payload)
+    except DeveloperReportNotFound as exc:
+        raise HTTPException(status_code=404, detail="Developer not found") from exc
+    return Response(
+        archive,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="metis-reports.zip"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @router.get("/settings", dependencies=[Depends(require_dashboard_auth)])
 async def get_app_settings(request: Request) -> dict:
     repo = _get_repo(request)
-    return await repo.get_app_settings(_get_org_id(request))
+    return await _settings_with_exchange_rate(await repo.get_app_settings(_get_org_id(request)))
 
 
 @router.put("/settings", dependencies=[Depends(require_dashboard_auth)])
@@ -567,6 +696,7 @@ async def update_app_settings(
     if tz_candidate is not None:
         updates["timezone"] = tz_candidate
     for field_name in (
+        "display_currency",
         "date_format",
         "time_format",
         "week_starts_on",
@@ -608,7 +738,7 @@ async def update_app_settings(
             changes=changes,
         )
 
-    return after
+    return await _settings_with_exchange_rate(after)
 
 
 @router.get("/providers/{agent_id}", dependencies=[Depends(require_dashboard_auth)])
@@ -639,7 +769,15 @@ async def get_provider_detail(request: Request, agent_id: str) -> dict:
                 COUNT(*) FILTER (WHERE event_type = 'api_request') AS api_requests,
                 COUNT(*) FILTER (WHERE event_type = 'api_error') AS api_errors,
                 COUNT(*) FILTER (WHERE cache_read_tokens > 0) AS cache_events,
-                COUNT(*) FILTER (WHERE cost_usd > 0) AS cost_events,
+                COUNT(*) FILTER (WHERE event_type = 'api_request') AS cost_requests,
+                COUNT(*) FILTER (WHERE event_type = 'api_request' AND cost_source = 'reported') AS reported_cost_count,
+                COUNT(*) FILTER (WHERE event_type = 'api_request' AND cost_source = 'estimated') AS estimated_cost_count,
+                COUNT(*) FILTER (
+                    WHERE event_type = 'api_request' AND cost_source IS NULL AND cost_usd > 0
+                ) AS historical_cost_count,
+                COUNT(*) FILTER (
+                    WHERE cost_source IN ('reported', 'estimated') OR cost_usd > 0
+                ) AS cost_events,
                 COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0) AS total_tokens,
                 COALESCE(SUM(cost_usd), 0) AS total_cost_usd,
                 COUNT(DISTINCT user_identifier) AS active_seats,
@@ -649,7 +787,7 @@ async def get_provider_detail(request: Request, agent_id: str) -> dict:
                 MAX(occurred_at) FILTER (WHERE event_type = 'api_request') AS last_request_at,
                 MAX(occurred_at) FILTER (WHERE event_type = 'api_error') AS last_error_at,
                 MAX(occurred_at) FILTER (WHERE cache_read_tokens > 0) AS last_cache_at,
-                MAX(occurred_at) FILTER (WHERE cost_usd > 0) AS last_cost_at
+                MAX(occurred_at) FILTER (WHERE cost_source IN ('reported', 'estimated') OR cost_usd > 0) AS last_cost_at
             FROM api_events
             WHERE org_id = $1 AND agent_type = $2
             """,
@@ -742,12 +880,12 @@ async def get_provider_detail(request: Request, agent_id: str) -> dict:
             m_add = metrics_by_name.get("loc_added")
             m_rem = metrics_by_name.get("loc_removed")
             cnt = int(m_add["cnt"] if m_add else 0) + int(m_rem["cnt"] if m_rem else 0)
-            ts = (m_add["last_at"] if m_add else None) or (m_rem["last_at"] if m_rem else None)
+            ts = max((m["last_at"] for m in (m_add, m_rem) if m and m["last_at"]), default=None)
         elif capture_key == "commits":
             m_c = metrics_by_name.get("commits")
             m_p = metrics_by_name.get("prs")
             cnt = int(m_c["cnt"] if m_c else 0) + int(m_p["cnt"] if m_p else 0)
-            ts = (m_c["last_at"] if m_c else None) or (m_p["last_at"] if m_p else None)
+            ts = max((m["last_at"] for m in (m_c, m_p) if m and m["last_at"]), default=None)
         else:
             cnt, ts = 0, None
         return ("capturing" if cnt > 0 else "not_seen"), cnt, (ts.isoformat() if ts else None)
@@ -784,6 +922,7 @@ async def get_provider_detail(request: Request, agent_id: str) -> dict:
             "tool_calls": int(tool_stats["tool_calls"] or 0),
             "total_tokens": int(api_stats["total_tokens"] or 0),
             "total_cost_usd": float(api_stats["total_cost_usd"] or 0),
+            "cost_coverage": cost_coverage(api_stats),
             "models_seen": [
                 {"model": r["model"], "requests": int(r["requests"])} for r in model_rows
             ],
@@ -1000,6 +1139,7 @@ async def get_changes(
     search: str | None = Query(None),
     limit: int = Query(200, ge=1, le=500),
 ) -> dict:
+    _validate_date_range(start_date, end_date)
     repo = _get_repo(request)
     return await repo.get_audit_logs(
         _get_org_id(request),
