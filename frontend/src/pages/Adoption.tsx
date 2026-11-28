@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
   Bar,
   CartesianGrid,
@@ -11,40 +11,99 @@ import {
 } from "recharts";
 import { AlertTriangle, Clock, Monitor, Terminal, TrendingUp } from "lucide-react";
 import { ChartCard, DataTable, InfoTooltip, InsightsPanel, KpiCard, type Column } from "../components/ui";
-import { api, type AdoptionResponse } from "../lib/api";
+import { api, type AdoptionInterval, type AdoptionResponse } from "../lib/api";
+import { useLocalization } from "../lib/localization";
 import { useChartTheme } from "../lib/chartTheme";
 
+import { AnalyticsError } from "../components/AnalyticsError";
+import { InsightHeading } from "../components/InsightHeading";
+import { useAnalyticsData } from "../lib/useAnalyticsData";
+import { InsightSection } from "../components/InsightSection";
+import { AdoptionPatterns } from "./AdoptionPatterns";
+
 interface Props {
+  days: number;
   startDate?: string;
   endDate?: string;
   team: string;
   agent: string;
+  interval?: AdoptionInterval;
+  onIntervalChange?: (next: AdoptionInterval) => void;
 }
 
 type ToolRow = AdoptionResponse["top_tools"][number];
 
-export function WeeklyAdoption({ startDate, endDate, team, agent }: Props) {
+const INTERVAL_LABELS: Record<AdoptionInterval, string> = { day: "Daily", week: "Weekly", month: "Monthly" };
+
+export function Adoption({ interval: controlledInterval, onIntervalChange, ...filters }: Props) {
+  const [localInterval, setLocalInterval] = useState<AdoptionInterval>("week");
+  const activeInterval = controlledInterval ?? localInterval;
+  const handleIntervalChange = (next: AdoptionInterval) => {
+    setLocalInterval(next);
+    onIntervalChange?.(next);
+  };
+
+  return (
+    <div className="space-y-6">
+      <InsightHeading
+        page="adoption"
+        sections={[
+          { id: "adoption-patterns", label: "Cohorts and activity" },
+          { id: "adoption-tools", label: "Tool usage" },
+        ]}
+        actions={
+          <div className="flex items-center gap-2">
+            <div role="group" aria-label="Adoption interval" className="flex rounded-lg border border-slate-200 bg-white p-0.5">
+              {(["day", "week", "month"] as const).map((item) => (
+                <button key={item} type="button" aria-pressed={activeInterval === item}
+                  onClick={() => handleIntervalChange(item)}
+                  className={`rounded-md px-3 py-1.5 text-xs font-medium focus-visible:outline-2 focus-visible:outline-indigo-600 ${activeInterval === item ? "bg-indigo-600 text-white" : "text-slate-700 hover:bg-slate-100"}`}>
+                  {INTERVAL_LABELS[item]}
+                </button>
+              ))}
+            </div>
+            <InfoTooltip tooltipKey="adoption_interval" />
+          </div>
+        }
+      />
+      <AdoptionReport {...filters} interval={activeInterval} />
+
+      <section id="adoption-patterns" tabIndex={-1} aria-label="Cohorts and activity">
+        <InsightSection section="adoption" label="adoption patterns" {...filters}>
+          {(metrics) => <AdoptionPatterns {...metrics} />}
+        </InsightSection>
+      </section>
+    </div>
+  );
+}
+
+function AdoptionReport({ days, startDate, endDate, team, agent, interval }: Props & { interval: AdoptionInterval }) {
   const chartTheme = useChartTheme();
-  const [data, setData] = useState<AdoptionResponse | null>(null);
+  const { formatChartDate } = useLocalization();
+  const load = useCallback(
+    () => api.adoption(days, team, agent, startDate, endDate, interval),
+    [days, team, agent, startDate, endDate, interval]
+  );
+  const { data, failed, retry } = useAnalyticsData(load);
 
-  useEffect(() => {
-    api.adoption(8, team, agent, startDate, endDate).then(setData).catch(console.error);
-  }, [startDate, endDate, team, agent]);
+  const totalToolCalls = data?.total_tool_calls ?? 0;
 
-  const totalToolCalls = useMemo(
-    () => (data?.top_tools ?? []).reduce((sum, t) => sum + t.calls, 0),
-    [data?.top_tools]
+  const periods = useMemo(() => {
+    if (data?.periods) return data.periods;
+    return (data?.weekly ?? []).map(({ week_start, wau, ...row }) => ({
+      ...row, period_start: week_start, active_users: wau,
+    }));
+  }, [data]);
+
+  const partialPeriodStarts = useMemo(
+    () => new Set(periods.filter((p) => p.is_complete === false).map((p) => p.period_start)),
+    [periods]
   );
 
-  const depthReliabilitySeries = useMemo(
-    () =>
-      (data?.weekly ?? []).map((w) => ({
-        week_start: w.week_start,
-        hours_per_user: w.wau > 0 ? Number((w.active_hours / w.wau).toFixed(1)) : 0,
-        error_rate_pct: w.error_rate_pct,
-      })),
-    [data?.weekly]
-  );
+  const depthReliabilitySeries = periods.map((period) => ({
+    ...period,
+    hours_per_user: period.active_users > 0 ? Number((period.active_hours / period.active_users).toFixed(1)) : 0,
+  }));
 
   const toolColumns = useMemo<Column<ToolRow>[]>(
     () => [
@@ -137,49 +196,50 @@ export function WeeklyAdoption({ startDate, endDate, team, agent }: Props) {
         tooltipKey: "tool_avg_duration",
         align: "right",
         sortValue: (t) => t.avg_duration_ms,
-        searchValue: (t) => `${t.avg_duration_ms} ms`,
+        searchValue: (t) => `${t.avg_duration_ms.toLocaleString()} ms`,
         cellClassName: "tabular-nums text-slate-600",
-        render: (t) => `${t.avg_duration_ms} ms`,
+        render: (t) => `${t.avg_duration_ms.toLocaleString()} ms`,
       },
     ],
     [totalToolCalls]
   );
 
   if (!data) {
-    return <div className="p-8 text-sm text-slate-500">Loading weekly adoption trends…</div>;
+    return failed ? (
+      <AnalyticsError retry={retry}>Could not load adoption metrics.</AnalyticsError>
+    ) : (
+      <p role="status" className="text-sm text-slate-500">Loading adoption metrics…</p>
+    );
   }
 
-  const latest = data.weekly[data.weekly.length - 1];
-  const prev = data.weekly[data.weekly.length - 2];
-  const wauDelta = latest && prev ? latest.wau - prev.wau : null;
+  const label = INTERVAL_LABELS[interval];
+  const latest = periods.at(-1);
+  const previous = periods.at(-2);
+  const change = latest?.is_complete && previous?.is_complete
+    ? latest.active_users - previous.active_users
+    : null;
+  const formatPeriod = (day: unknown) =>
+    interval === "month"
+      ? formatChartDate(day, { monthOnly: true })
+      : formatChartDate(day);
+  const formatTooltipPeriod = (day: unknown) => {
+    const formatted = formatPeriod(day);
+    return typeof day === "string" && partialPeriodStarts.has(day)
+      ? `${formatted} (partial ${interval})`
+      : formatted;
+  };
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold text-slate-900">Weekly Adoption Trends</h1>
-        <p className="text-sm text-slate-500">
-          Week-over-week WAU, session depth, CLI vs. Desktop mix, tool usage, and API reliability.
-        </p>
-      </div>
-
-      {data.insights && (
-        <InsightsPanel
-          storageKey="adoption"
-          title="Adoption Insights, Forecast & Reliability"
-          headline={data.insights.headline}
-          highlights={data.insights.highlights}
-        />
-      )}
-
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
-          label="Latest WAU"
+          label={`${label} Active Developers`}
           tooltipKey="latest_wau"
-          value={latest ? latest.wau.toLocaleString() : "0"}
+          value={latest ? latest.active_users.toLocaleString() : "0"}
           subtext={
-            wauDelta !== null
-              ? `${wauDelta >= 0 ? "+" : ""}${wauDelta} vs prior week`
-              : "Active engineers this week"
+            latest?.is_complete === false
+              ? `Partial ${interval} · ${formatPeriod(latest.period_start)}`
+              : change !== null ? `${change >= 0 ? "+" : ""}${change} vs prior ${interval}` : undefined
           }
           accent="indigo"
           icon={<TrendingUp className="h-4 w-4" />}
@@ -188,42 +248,65 @@ export function WeeklyAdoption({ startDate, endDate, team, agent }: Props) {
           label="Sessions / Active User"
           tooltipKey="sessions_per_user"
           value={latest ? String(latest.sessions_per_user) : "0"}
-          subtext={latest ? `${latest.sessions.toLocaleString()} distinct sessions` : undefined}
+          subtext={
+            latest
+              ? latest.is_complete === false
+                ? `Partial ${interval} · ${latest.sessions.toLocaleString()} distinct sessions`
+                : `${latest.sessions.toLocaleString()} distinct sessions`
+              : undefined
+          }
           icon={<Terminal className="h-4 w-4" />}
         />
         <KpiCard
           label="Active Coding Hours"
           tooltipKey="active_coding_hours"
           value={latest ? `${latest.active_hours}h` : "0h"}
-          subtext="Latest week total"
+          subtext={latest?.is_complete === false ? `Partial ${interval}` : `Latest ${interval} total`}
           accent="emerald"
           icon={<Clock className="h-4 w-4" />}
         />
         <KpiCard
           label="API Error Rate"
           tooltipKey="api_error_rate"
-          value={latest ? `${latest.error_rate_pct}%` : "0%"}
-          subtext={latest ? `${latest.errors} errors` : undefined}
+          value={latest && latest.requests + latest.errors > 0 ? `${latest.error_rate_pct}%` : "—"}
+          subtext={
+            latest
+              ? latest.is_complete === false
+                ? `Partial ${interval} · ${latest.errors.toLocaleString()} errors`
+                : `${latest.errors.toLocaleString()} errors`
+              : undefined
+          }
           accent={latest && latest.error_rate_pct > 5 ? "amber" : "default"}
           icon={<AlertTriangle className="h-4 w-4" />}
         />
       </div>
 
+      {data.insights && (
+        <InsightsPanel
+          storageKey="adoption"
+          title="Adoption Insights"
+          headline={data.insights.headline}
+          highlights={data.insights.highlights}
+        />
+      )}
+
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <ChartCard
-          title="Weekly Active Users & Sessions"
+          title={`${label} Active Developers and Sessions`}
+          isEmpty={periods.length === 0}
+          emptyMessage="No activity in the selected date range."
           tooltipKey="wau_and_sessions_chart"
           className="lg:col-span-2"
         >
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
-              <ComposedChart data={data.weekly}>
+              <ComposedChart data={periods}>
                 <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
                 <XAxis
-                  dataKey="week_start"
+                  dataKey="period_start"
                   tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                   stroke={chartTheme.axisStroke}
-                  tickFormatter={(v) => v.slice(5)}
+                  tickFormatter={formatPeriod}
                 />
                 <YAxis
                   yAxisId="left"
@@ -240,12 +323,13 @@ export function WeeklyAdoption({ startDate, endDate, team, agent }: Props) {
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
+                  labelFormatter={(v) => formatTooltipPeriod(v)}
                   cursor={{ fill: chartTheme.cursorFill }}
                 />
                 <Bar
                   yAxisId="left"
-                  dataKey="wau"
-                  name="WAU"
+                  dataKey="active_users"
+                  name="Active developers"
                   fill={chartTheme.series.indigo}
                   radius={[4, 4, 0, 0]}
                 />
@@ -274,7 +358,7 @@ export function WeeklyAdoption({ startDate, endDate, team, agent }: Props) {
                 <div key={s.surface} className="flex items-center justify-between text-xs">
                   <span className="font-medium uppercase text-slate-700">{s.surface}</span>
                   <span className="tabular-nums text-slate-600">
-                    {s.users} users · {s.requests.toLocaleString()} reqs
+                    {s.users.toLocaleString()} users · {s.requests.toLocaleString()} reqs
                   </span>
                 </div>
               ))}
@@ -294,7 +378,7 @@ export function WeeklyAdoption({ startDate, endDate, team, agent }: Props) {
                 <div key={e.error_type} className="flex items-center justify-between text-xs">
                   <span className="font-mono text-slate-700">{e.error_type}</span>
                   <span className="rounded-full bg-rose-50 px-2 py-0.5 font-medium tabular-nums text-rose-700">
-                    {e.count}
+                    {e.count.toLocaleString()}
                   </span>
                 </div>
               ))}
@@ -308,7 +392,7 @@ export function WeeklyAdoption({ startDate, endDate, team, agent }: Props) {
 
       {depthReliabilitySeries.length > 0 && (
         <ChartCard
-          title="Weekly Engagement Depth (Hours/Dev) & Error Rate (%)"
+          title={`${label} Engagement and Error Rate`}
           tooltipKey="adoption_depth_reliability_chart"
           headerRight={
             <div className="flex items-center gap-3 text-[11px] text-slate-500">
@@ -326,10 +410,10 @@ export function WeeklyAdoption({ startDate, endDate, team, agent }: Props) {
               <ComposedChart data={depthReliabilitySeries}>
                 <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
                 <XAxis
-                  dataKey="week_start"
+                  dataKey="period_start"
                   tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                   stroke={chartTheme.axisStroke}
-                  tickFormatter={(v) => String(v).slice(5)}
+                  tickFormatter={formatPeriod}
                 />
                 <YAxis
                   yAxisId="left"
@@ -348,6 +432,7 @@ export function WeeklyAdoption({ startDate, endDate, team, agent }: Props) {
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
+                  labelFormatter={(v) => formatTooltipPeriod(v)}
                   cursor={{ fill: chartTheme.cursorFill }}
                 />
                 <Bar
@@ -371,17 +456,19 @@ export function WeeklyAdoption({ startDate, endDate, team, agent }: Props) {
         </ChartCard>
       )}
 
-      <DataTable
-        title="Top Tool Calls & Accept Rates"
-        titleTooltipKey="top_tool_calls"
-        rows={data.top_tools}
-        columns={toolColumns}
-        rowKey={(t) => t.tool_name}
-        defaultSortKey="calls"
-        defaultSortDir="desc"
-        searchPlaceholder="Search tools…"
-        emptyMessage="No tool calls recorded yet."
-      />
+      <section id="adoption-tools" tabIndex={-1} aria-label="Tool usage">
+        <DataTable
+          title="Top Tool Calls & Accept Rates"
+          titleTooltipKey="top_tool_calls"
+          rows={data.top_tools}
+          columns={toolColumns}
+          rowKey={(t) => t.tool_name}
+          defaultSortKey="calls"
+          defaultSortDir="desc"
+          searchPlaceholder="Search tools…"
+          emptyMessage="No tool calls recorded yet."
+        />
+      </section>
     </div>
   );
 }

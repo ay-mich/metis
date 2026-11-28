@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   ArrowLeft,
@@ -12,6 +12,8 @@ import {
   Users,
   XCircle,
 } from "lucide-react";
+import { AnalyticsError } from "../components/AnalyticsError";
+import { useAnalyticsData } from "../lib/useAnalyticsData";
 import { AgentInstallCard } from "../components/AgentInstallCard";
 import { AlertBanner, DataTable, KpiCard, type Column } from "../components/ui";
 import { AGENT_BY_ID, isAgentId } from "../lib/agents";
@@ -19,8 +21,8 @@ import {
   api,
   formatNumber,
   formatRelativeTime,
-  formatUsd,
-  type ProviderDetailResponse,
+  formatKnownCost,
+  formatCostCoverage,
   type ProviderSignal,
   type ProviderTestResult,
   type SetupResponse,
@@ -52,28 +54,24 @@ const CAPABILITY_LABELS: Array<{ key: string; label: string }> = [
 ];
 
 export function ProviderDetail({ providerId, setup, onBack, onOpenView }: Props) {
-  const [data, setData] = useState<ProviderDetailResponse | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(() => api.providerDetail(providerId), [providerId]);
+  const { data, failed, retry } = useAnalyticsData(load);
+  const [testFailed, setTestFailed] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<ProviderTestResult | null>(null);
 
   useEffect(() => {
-    setData(null);
-    setError(null);
     setTestResult(null);
-    api
-      .providerDetail(providerId)
-      .then(setData)
-      .catch((err) => setError((err as Error).message));
   }, [providerId]);
 
   const handleRunTest = async () => {
     setTesting(true);
+    setTestFailed(false);
     try {
       const res = await api.testProvider(providerId);
       setTestResult(res);
-    } catch (err) {
-      setError((err as Error).message);
+    } catch {
+      setTestFailed(true);
     } finally {
       setTesting(false);
     }
@@ -181,7 +179,7 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView }: Props)
     [onOpenView, providerId]
   );
 
-  if (error) {
+  if (failed) {
     return (
       <div className="space-y-4">
         <button
@@ -192,9 +190,7 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView }: Props)
           <ArrowLeft className="h-3.5 w-3.5" />
           Back to Settings &amp; Agent Setup
         </button>
-        <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-700">
-          Failed to load provider details: {error}
-        </div>
+        <AnalyticsError retry={retry}>Could not load provider details.</AnalyticsError>
       </div>
     );
   }
@@ -271,13 +267,16 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView }: Props)
             onClick={() => onOpenView("spend", providerId)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
-            Open in Spend &amp; Tokens
+            Open Spend
             <ArrowUpRight className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
 
       {/* Dry-Run Test Result Panel */}
+      {testFailed && (
+        <AnalyticsError retry={handleRunTest}>Could not run the provider test.</AnalyticsError>
+      )}
       {testResult && (
         <AlertBanner
           variant={testResult.passed ? "emerald" : "rose"}
@@ -318,6 +317,7 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView }: Props)
           label="Signals Capturing"
           value={`${capturingCount} / ${supportedCount}`}
           subtext={`Endpoints: ${data.endpoints.join(", ")}`}
+          tooltipKey="provider_signals_capturing"
           accent={capturingCount > 0 ? "emerald" : "amber"}
           icon={<Activity className="h-4 w-4" />}
         />
@@ -329,12 +329,14 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView }: Props)
               ? `${data.stats.errors.toLocaleString()} errors recorded`
               : "0 errors recorded"
           }
+          tooltipKey="provider_api_requests"
           icon={<Cpu className="h-4 w-4" />}
         />
         <KpiCard
-          label="Tokens & Spend"
-          value={formatUsd(data.stats.total_cost_usd)}
-          subtext={`${formatNumber(data.stats.total_tokens)} total tokens`}
+          label="Known API Spend"
+          value={formatKnownCost(data.stats.total_cost_usd, data.stats.cost_coverage)}
+          subtext={formatCostCoverage(data.stats.cost_coverage)}
+          tooltipKey="estimated_spend"
           accent="indigo"
           icon={<Layers className="h-4 w-4" />}
         />
@@ -342,6 +344,7 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView }: Props)
           label="Active Seats & Tools"
           value={data.stats.active_seats.toLocaleString()}
           subtext={`${formatNumber(data.stats.tool_calls)} tool calls captured`}
+          tooltipKey="provider_active_seats_tools"
           icon={<Users className="h-4 w-4" />}
         />
       </div>

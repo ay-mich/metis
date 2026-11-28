@@ -1,9 +1,9 @@
+import { ReportExportLink } from "../components/ReportExportLink";
 import { useEffect, useMemo, useState } from "react";
 import {
   Bot,
   Cpu,
   DollarSign,
-  Download,
   History,
   KeyRound,
   Layers,
@@ -19,7 +19,6 @@ import {
   type AuditChangeEntry,
   type ChangesResponse,
 } from "../lib/api";
-import { downloadCsv } from "../lib/csv";
 import { formatDateTime, useAppSettings } from "../lib/localization";
 
 interface ChangesPageProps {
@@ -73,6 +72,7 @@ const FIELD_LABELS: Record<string, string> = {
   team_name: "Team",
   default_team: "Team label",
   display_name: "Display name",
+  affected_developers: "Affected developers",
   monthly_seat_cost: "Monthly seat cost",
   is_licensed: "Licensed",
   provider: "Provider",
@@ -80,6 +80,7 @@ const FIELD_LABELS: Record<string, string> = {
   status: "Status",
   org_name: "Organization name",
   timezone: "Timezone",
+  display_currency: "Display currency",
   date_format: "Date format",
   time_format: "Time format",
   week_starts_on: "Week starts on",
@@ -91,9 +92,16 @@ const FIELD_LABELS: Record<string, string> = {
 
 function formatDiffValue(field: string, value: unknown): string {
   if (value === null || value === undefined || value === "") return "None";
+  if (Array.isArray(value)) {
+    if (field === "affected_developers") {
+      return `${value.length} ${value.length === 1 ? "developer" : "developers"}`;
+    }
+    if (value.length === 0) return "None";
+    return value.map((item) => formatDiffValue(field, item)).join(", ");
+  }
   if (typeof value === "boolean") return value ? "Yes" : "No";
-  if (field === "monthly_seat_cost" && typeof value === "number") {
-    return `$${value.toFixed(2)}/mo`;
+  if ((field === "monthly_seat_cost" || field === "default_seat_cost_usd") && typeof value === "number") {
+    return `USD ${value.toFixed(2)}/mo`;
   }
   return String(value);
 }
@@ -156,6 +164,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
     let active = true;
     setLoading(true);
     setError(null);
+    setData(null);
     api
       .changes(
         days,
@@ -169,7 +178,10 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
         if (active) setData(res);
       })
       .catch((err: unknown) => {
-        if (active) setError(err instanceof Error ? err.message : "Failed to load changes");
+        if (active) {
+          setData(null);
+          setError(err instanceof Error ? err.message : "Failed to load changes");
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -279,23 +291,11 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
     [onSelectUser]
   );
 
-  const handleExportCsv = () => {
-    if (!data?.changes.length) return;
-    downloadCsv(
-      `metis-changes-${days}d.csv`,
-      ["Timestamp", "Changed By", "Category", "Action", "Target Type", "Target", "Summary", "Details"],
-      data.changes.map((c) => [
-        c.occurred_at,
-        c.actor,
-        c.category,
-        c.action,
-        c.entity_type,
-        c.entity_id,
-        c.summary,
-        JSON.stringify(c.changes),
-      ])
-    );
-  };
+
+  const actorOptions = useMemo(() => {
+    const list = data?.actors ?? [];
+    return actor && !list.includes(actor) ? [actor, ...list] : list;
+  }, [data?.actors, actor]);
 
   const summary = data?.summary;
   const byCat = summary?.by_category ?? {};
@@ -318,15 +318,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
             Refresh
           </button>
-          <button
-            type="button"
-            onClick={handleExportCsv}
-            disabled={!data?.changes.length}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            Export CSV
-          </button>
+          <ReportExportLink />
         </div>
       </div>
 
@@ -420,7 +412,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
             className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700"
           >
             <option value="">All Users</option>
-            {(data?.actors ?? []).map((a) => (
+            {actorOptions.map((a) => (
               <option key={a} value={a}>
                 {a}
               </option>
@@ -440,9 +432,11 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
         defaultSortDir="desc"
         searchPlaceholder="Search changes, users, targets…"
         emptyMessage={
-          loading
-            ? "Loading change history…"
-            : "No changes recorded in this date window yet."
+          error
+            ? "Could not load change history."
+            : loading
+              ? "Loading change history…"
+              : "No changes recorded in this date window yet."
         }
       />
     </div>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo } from "react";
 import {
   Area,
   Bar,
@@ -12,30 +12,47 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { ChevronRight, Cpu, DollarSign, Download, Layers, Zap } from "lucide-react";
-import { ChartCard, DataTable, InfoTooltip, InsightsPanel, KpiCard, type Column } from "../components/ui";
-import { api, formatNumber, formatUsd, type SpendResponse } from "../lib/api";
+import { Cpu, DollarSign, Layers, Zap } from "lucide-react";
+import { ChartCard, DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { api, formatCostCoverage, formatKnownCost, formatNumber, formatMoney, knownCost, type SpendResponse } from "../lib/api";
+import { formatMoneyAxis } from "../lib/money";
+import { useLocalization } from "../lib/localization";
 import { useChartTheme } from "../lib/chartTheme";
-import { downloadCsv } from "../lib/csv";
 
-interface Props {
+import { DeveloperBulkEdit } from "../components/DeveloperBulkEdit";
+import { useBulkDeveloperSelection } from "../lib/useBulkDeveloperSelection";
+import { AnalyticsError } from "../components/AnalyticsError";
+import { InsightHeading } from "../components/InsightHeading";
+import { useAnalyticsData } from "../lib/useAnalyticsData";
+import { DeveloperLink, type DeveloperNavigation } from "../components/DeveloperLink";
+import { InsightSection } from "../components/InsightSection";
+import { ModelCosts } from "./ModelCosts";
+
+interface Props extends DeveloperNavigation {
   days: number;
   startDate?: string;
   endDate?: string;
   team: string;
+  availableTeams: string[];
+  onTeamsChanged: () => void;
   agent: string;
-  onSelectUser: (userIdentifier: string) => void;
 }
 
 type TopUserRow = SpendResponse["top_users"][number];
+type TeamSpendRow = SpendResponse["by_team"][number];
+type ModelSpendRow = SpendResponse["by_model"][number];
 
-export function SpendTokenBurn({ days, startDate, endDate, team, agent, onSelectUser }: Props) {
+export function SpendTokenBurn({ days, startDate, endDate, team, agent, availableTeams, onTeamsChanged, onSelectUser, getUserHref }: Props) {
   const chartTheme = useChartTheme();
-  const [data, setData] = useState<SpendResponse | null>(null);
-
-  useEffect(() => {
-    api.spend(days, team, agent, startDate, endDate).then(setData).catch(console.error);
-  }, [days, startDate, endDate, team, agent]);
+  const { formatChartDate } = useLocalization();
+  const load = useCallback(
+    () => api.spend(days, team, agent, startDate, endDate),
+    [days, team, agent, startDate, endDate]
+  );
+  const { data, failed, retry } = useAnalyticsData(load);
+  const bulk = useBulkDeveloperSelection(
+    JSON.stringify([days, startDate, endDate, team, agent]), retry, onTeamsChanged
+  );
 
   const totalSpendUsd = data?.summary.total_cost_usd ?? 0;
   const medianUserCost = data?.insights?.metrics.median_user_cost_usd ?? 0;
@@ -47,59 +64,53 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, onSelect
         label: "Developer",
         sortValue: (u) => u.display_name || u.user_identifier,
         searchValue: (u) => `${u.display_name} ${u.user_identifier}`,
+        tooltipKey: "developer_profile_link",
         render: (u) => (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onSelectUser(u.user_identifier);
-            }}
-            className="flex items-center gap-1.5 rounded text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-          >
-            <div>
-              <div className="font-medium text-slate-900 group-hover:text-indigo-600">
-                {u.display_name}
-              </div>
-              <div className="text-[11px] text-slate-500">{u.user_identifier}</div>
+          <div>
+            <DeveloperLink developer={u} getUserHref={getUserHref} onSelectUser={onSelectUser} />
+            <div className="mt-0.5 text-[11px] text-slate-500 [overflow-wrap:anywhere] lg:hidden">
+              {u.team_name}
+              <span className="tabular-nums sm:hidden"> · {u.requests.toLocaleString()} requests</span>
             </div>
-            <ChevronRight
-              className="h-3.5 w-3.5 text-slate-300 transition group-hover:translate-x-0.5 group-hover:text-indigo-500"
-              aria-hidden="true"
-            />
-          </button>
+          </div>
         ),
       },
       {
         key: "team",
+        headerClassName: "hidden lg:table-cell",
         label: "Team",
         sortValue: (u) => u.team_name,
-        cellClassName: "text-slate-600",
+        cellClassName: "hidden lg:table-cell text-slate-600",
         render: (u) => u.team_name,
       },
       {
         key: "requests",
         label: "Requests",
+        headerClassName: "hidden sm:table-cell",
         tooltipKey: "api_requests",
         align: "right",
         sortValue: (u) => u.requests,
-        cellClassName: "tabular-nums",
+        cellClassName: "hidden tabular-nums sm:table-cell",
         render: (u) => u.requests.toLocaleString(),
       },
       {
         key: "cost_per_req",
+        headerClassName: "hidden lg:table-cell",
         label: "Cost / Req",
         tooltipKey: "spend_cost_per_req",
         align: "right",
-        sortValue: (u) => (u.requests > 0 ? u.cost_usd / u.requests : 0),
-        cellClassName: "tabular-nums text-slate-600",
+        sortValue: (u) => u.requests > 0 && !u.cost_coverage?.unavailable ? u.cost_usd / u.requests : null,
+        cellClassName: "hidden lg:table-cell tabular-nums text-slate-600",
         render: (u) =>
-          u.requests > 0 ? `$${(u.cost_usd / u.requests).toFixed(4)}` : "—",
+          u.requests > 0 && !u.cost_coverage?.unavailable ? formatMoney(u.cost_usd / u.requests) : "—",
       },
       {
         key: "user_cache_hit",
+        headerClassName: "hidden lg:table-cell",
         label: "Cache Hit",
         tooltipKey: "spend_user_cache_hit",
         align: "right",
+        cellClassName: "hidden lg:table-cell",
         sortValue: (u) => {
           const denom = u.input_tokens + u.cache_creation_tokens + u.cache_read_tokens;
           return denom > 0 ? (u.cache_read_tokens / denom) * 100 : 0;
@@ -121,13 +132,21 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, onSelect
       },
       {
         key: "share_pct",
+        headerClassName: "hidden lg:table-cell",
         label: "Share",
         tooltipKey: "spend_share_pct",
         align: "right",
-        sortValue: (u) => (totalSpendUsd > 0 ? (u.cost_usd / totalSpendUsd) * 100 : 0),
+        cellClassName: "hidden lg:table-cell",
+        sortValue: (u) => {
+          const cost = knownCost(u.cost_usd, u.cost_coverage);
+          if (cost === null) return null;
+          return totalSpendUsd > 0 ? (cost / totalSpendUsd) * 100 : 0;
+        },
         render: (u) => {
-          const share = totalSpendUsd > 0 ? (u.cost_usd / totalSpendUsd) * 100 : 0;
-          const mult = medianUserCost > 0 ? u.cost_usd / medianUserCost : 0;
+          const cost = knownCost(u.cost_usd, u.cost_coverage);
+          if (cost === null) return <span className="text-slate-400">—</span>;
+          const share = totalSpendUsd > 0 ? (cost / totalSpendUsd) * 100 : 0;
+          const mult = medianUserCost > 0 ? cost / medianUserCost : 0;
           return (
             <div className="inline-flex flex-col items-end gap-0.5 tabular-nums">
               <span className="text-slate-700">{share.toFixed(1)}%</span>
@@ -142,16 +161,112 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, onSelect
       },
       {
         key: "cost_usd",
-        label: "Est. Cost",
+        label: "Known Cost",
         tooltipKey: "estimated_spend",
         align: "right",
-        sortValue: (u) => u.cost_usd,
-        searchValue: (u) => formatUsd(u.cost_usd),
+        sortValue: (u) => knownCost(u.cost_usd, u.cost_coverage),
+        searchValue: (u) => formatKnownCost(u.cost_usd, u.cost_coverage),
         cellClassName: "font-semibold tabular-nums text-slate-900",
-        render: (u) => formatUsd(u.cost_usd),
+        render: (u) => (
+          <div>
+            {formatKnownCost(u.cost_usd, u.cost_coverage)}
+            {u.cost_coverage?.unavailable ? (
+              <div className="text-[11px] text-slate-500">{u.cost_coverage.unavailable.toLocaleString()} unpriced</div>
+            ) : null}
+          </div>
+        ),
       },
     ],
-    [onSelectUser, totalSpendUsd, medianUserCost]
+    [getUserHref, onSelectUser, totalSpendUsd, medianUserCost]
+  );
+
+  const teamColumns = useMemo<Column<TeamSpendRow>[]>(
+    () => [
+      {
+        key: "team",
+        label: "Team",
+        sortValue: (row) => row.team_name,
+        render: (row) => (
+          <div className="[overflow-wrap:anywhere]">
+            <div className="font-medium text-slate-900">{row.team_name}</div>
+            <div className="mt-0.5 text-[11px] tabular-nums text-slate-500 sm:hidden">
+              {row.active_users.toLocaleString()} active · {formatNumber(row.total_tokens)} tokens
+            </div>
+          </div>
+        ),
+      },
+      {
+        key: "developers",
+        label: "Active Developers",
+        tooltipKey: "spend_team_developers",
+        align: "right",
+        headerClassName: "hidden sm:table-cell",
+        cellClassName: "hidden sm:table-cell tabular-nums",
+        sortValue: (row) => row.active_users,
+        render: (row) => row.active_users.toLocaleString(),
+      },
+      {
+        key: "tokens",
+        label: "Tokens",
+        tooltipKey: "total_tokens",
+        align: "right",
+        headerClassName: "hidden sm:table-cell",
+        cellClassName: "hidden sm:table-cell tabular-nums",
+        sortValue: (row) => row.total_tokens,
+        render: (row) => formatNumber(row.total_tokens),
+      },
+      {
+        key: "cost",
+        label: "Known Cost",
+        tooltipKey: "estimated_spend",
+        align: "right",
+        cellClassName: "font-semibold tabular-nums",
+        sortValue: (row) => knownCost(row.cost_usd, row.cost_coverage),
+        searchValue: (row) => formatKnownCost(row.cost_usd, row.cost_coverage),
+        render: (row) => formatKnownCost(row.cost_usd, row.cost_coverage),
+      },
+    ],
+    []
+  );
+
+  const modelCoverageColumns = useMemo<Column<ModelSpendRow>[]>(
+    () => [
+      {
+        key: "model",
+        label: "Model",
+        sortValue: (row) => row.model,
+        cellClassName: "font-mono text-xs text-slate-900",
+        render: (row) => row.model,
+      },
+      {
+        key: "requests",
+        label: "Requests",
+        tooltipKey: "api_requests",
+        align: "right",
+        cellClassName: "tabular-nums",
+        sortValue: (row) => row.requests,
+        render: (row) => row.requests.toLocaleString(),
+      },
+      {
+        key: "cost",
+        label: "Known Cost",
+        tooltipKey: "estimated_spend",
+        align: "right",
+        cellClassName: "tabular-nums",
+        sortValue: (row) => knownCost(row.cost_usd, row.cost_coverage),
+        searchValue: (row) => formatKnownCost(row.cost_usd, row.cost_coverage),
+        render: (row) => formatKnownCost(row.cost_usd, row.cost_coverage),
+      },
+      {
+        key: "coverage",
+        label: "Request Pricing",
+        tooltipKey: "pricing_coverage",
+        sortValue: (row) => row.cost_coverage?.unavailable,
+        searchValue: (row) => formatCostCoverage(row.cost_coverage) ?? "",
+        render: (row) => formatCostCoverage(row.cost_coverage) ?? "—",
+      },
+    ],
+    []
   );
 
   // Merge historical daily spend with 7-day forecast and anomaly markers
@@ -162,12 +277,13 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, onSelect
     );
     const hist = data.daily.map((d, idx) => {
       const anom = anomalyMap.get(d.day);
-      const isLastHist = idx === data.daily.length - 1;
+      const known = knownCost(d.cost_usd, d.cost_coverage);
+      const isLastHist = idx === data.daily.length - 1 && Boolean(data.insights?.forecast.length);
       return {
         day: d.day,
-        cost_usd: d.cost_usd as number | null,
-        projected_cost_usd: isLastHist ? d.cost_usd : (null as number | null),
-        anomaly_cost_usd: anom ? d.cost_usd : (null as number | null),
+        cost_usd: known,
+        projected_cost_usd: isLastHist ? known : (null as number | null),
+        anomaly_cost_usd: anom ? known : (null as number | null),
       };
     });
     const proj = (data.insights?.forecast ?? []).map((f) => ({
@@ -179,77 +295,49 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, onSelect
     return [...hist, ...proj];
   }, [data]);
 
+  const modelSpendChartData = useMemo(
+    () =>
+      (data?.by_model ?? [])
+        .map((row) => ({ ...row, cost_usd: knownCost(row.cost_usd, row.cost_coverage) }))
+        .filter((row): row is typeof row & { cost_usd: number } => row.cost_usd !== null),
+    [data?.by_model]
+  );
+
   if (!data) {
-    return <div className="p-8 text-sm text-slate-500">Loading spend &amp; token burn…</div>;
+    return (
+      <div className="space-y-6">
+        <InsightHeading page="spend" />
+        {failed ? (
+          <AnalyticsError retry={retry}>Could not load spend metrics.</AnalyticsError>
+        ) : (
+          <p role="status" className="text-sm text-slate-500">Loading spend metrics…</p>
+        )}
+      </div>
+    );
   }
 
   const { summary } = data;
   const avgPerReq =
-    summary.total_requests > 0 ? summary.total_cost_usd / summary.total_requests : 0;
+    summary.total_requests > 0 && !summary.cost_coverage?.unavailable
+      ? summary.total_cost_usd / summary.total_requests : null;
 
-  const exportSpendCsv = () => {
-    const agentSuffix = agent ? `-${agent}` : "";
-    downloadCsv(
-      `metis-spend${agentSuffix}-${days}d.csv`,
-      [
-        "email",
-        "display_name",
-        "team",
-        "requests",
-        "input_tokens",
-        "output_tokens",
-        "cache_creation_tokens",
-        "cache_read_tokens",
-        "estimated_cost_usd",
-      ],
-      data.top_users.map((u) => [
-        u.user_identifier,
-        u.display_name,
-        u.team_name,
-        u.requests,
-        u.input_tokens,
-        u.output_tokens,
-        u.cache_creation_tokens,
-        u.cache_read_tokens,
-        u.cost_usd,
-      ])
-    );
-  };
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold text-slate-900">Spend &amp; Token Burn</h1>
-          <p className="text-sm text-slate-500">
-            Estimated API cost and token mix across models, teams, and developers.
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={exportSpendCsv}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-700"
-        >
-          <Download className="h-3.5 w-3.5" />
-          Export CSV
-        </button>
-      </div>
-
-      {data.insights && (
-        <InsightsPanel
-          storageKey="spend"
-          title="Spend Insights, Forecast & Anomalies"
-          headline={data.insights.headline}
-          highlights={data.insights.highlights}
-        />
-      )}
+      <InsightHeading
+        page="spend"
+        sections={[
+          { id: "model-costs", label: "Model optimization" },
+          { id: "developer-spend", label: "Developer spend" },
+        ]}
+      />
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
-          label="Estimated Spend"
+          label="Known API Spend"
           tooltipKey="estimated_spend"
-          value={formatUsd(summary.total_cost_usd)}
-          subtext={`Last ${days} days`}
+          value={formatKnownCost(summary.total_cost_usd, summary.cost_coverage)}
+          subtext={formatCostCoverage(summary.cost_coverage)}
           accent="indigo"
           icon={<DollarSign className="h-4 w-4" />}
         />
@@ -264,7 +352,7 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, onSelect
           label="API Requests"
           tooltipKey="api_requests"
           value={summary.total_requests.toLocaleString()}
-          subtext={`Avg $${avgPerReq.toFixed(4)} / req`}
+          subtext={avgPerReq === null ? undefined : `Avg ${formatMoney(avgPerReq)} / request`}
           icon={<Zap className="h-4 w-4" />}
         />
         <KpiCard
@@ -277,9 +365,20 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, onSelect
         />
       </div>
 
+      {data.insights && (
+        <InsightsPanel
+          storageKey="spend"
+          title="Spend Insights"
+          headline={data.insights.headline}
+          highlights={data.insights.highlights}
+        />
+      )}
+
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <ChartCard
-          title="Daily Spend & 7-Day Forecast (USD)"
+          title={data.insights?.forecast.length ? "Known Daily Spend and Forecast" : "Known Daily Spend"}
+          isEmpty={!chartSeries.some((day) => day.cost_usd !== null)}
+          emptyMessage="No priced requests in the selected period."
           tooltipKey="spend_forecast_chart"
           className="lg:col-span-2"
           headerRight={
@@ -287,9 +386,11 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, onSelect
               <span className="inline-flex items-center gap-1">
                 <span className="h-2 w-2 rounded-full bg-indigo-600" /> Actual
               </span>
-              <span className="inline-flex items-center gap-1">
-                <span className="h-0.5 w-3 border-t-2 border-dashed border-indigo-400" /> 7d Forecast
-              </span>
+              {Boolean(data.insights?.forecast.length) && (
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-0.5 w-3 border-t-2 border-dashed border-indigo-400" /> 7d Forecast
+                </span>
+              )}
               {(data.insights?.anomalies.length ?? 0) > 0 && (
                 <span className="inline-flex items-center gap-1 text-amber-700">
                   <span className="h-2 w-2 rounded-full bg-amber-500" /> Spike
@@ -306,19 +407,20 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, onSelect
                   dataKey="day"
                   tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                   stroke={chartTheme.axisStroke}
-                  tickFormatter={(v) => String(v).slice(5)}
+                  tickFormatter={(v) => formatChartDate(v)}
                 />
                 <YAxis
                   tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                   stroke={chartTheme.axisStroke}
-                  tickFormatter={(v) => `$${v}`}
+                  tickFormatter={formatMoneyAxis}
                 />
                 <Tooltip
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
+                  labelFormatter={(label) => formatChartDate(label)}
                   formatter={(val: number, name: string) => [
-                    formatUsd(Number(val)),
+                    formatMoney(Number(val)),
                     name === "projected_cost_usd"
                       ? "Forecast"
                       : name === "anomaly_cost_usd"
@@ -332,7 +434,7 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, onSelect
                     stroke={chartTheme.series.slate}
                     strokeDasharray="4 4"
                     label={{
-                      value: `Avg ${formatUsd(data.insights.metrics.avg_daily_cost_usd)}`,
+                      value: `Avg ${formatMoney(data.insights.metrics.avg_daily_cost_usd)}`,
                       position: "insideTopRight",
                       fontSize: 10,
                       fill: chartTheme.tickFill,
@@ -369,16 +471,21 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, onSelect
           </div>
         </ChartCard>
 
-        <ChartCard title="Spend by Model" tooltipKey="spend_by_model">
+        <ChartCard
+          title="Known Spend by Model"
+          tooltipKey="spend_by_model"
+          isEmpty={modelSpendChartData.length === 0}
+          emptyMessage="No priced model requests in the selected period."
+        >
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={data.by_model} layout="vertical" margin={{ left: 12 }}>
+              <BarChart data={modelSpendChartData} layout="vertical" margin={{ left: 12 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
                 <XAxis
                   type="number"
                   tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                   stroke={chartTheme.axisStroke}
-                  tickFormatter={(v) => `$${v}`}
+                  tickFormatter={formatMoneyAxis}
                 />
                 <YAxis
                   type="category"
@@ -393,7 +500,7 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, onSelect
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
                   cursor={{ fill: chartTheme.cursorFill }}
-                  formatter={(val: number) => [formatUsd(val), "Spend"]}
+                  formatter={(val: number) => [formatMoney(val), "Spend"]}
                 />
                 <Bar dataKey="cost_usd" fill={chartTheme.series.indigoSoft} radius={[0, 4, 4, 0]} />
               </BarChart>
@@ -402,47 +509,60 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, onSelect
         </ChartCard>
       </div>
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-          <h2 className="mb-3 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-            <span>Spend by Team</span>
-            <InfoTooltip tooltipKey="spend_by_team" />
-          </h2>
-          <div className="space-y-3">
-            {data.by_team.map((t) => (
-              <div key={t.team_name} className="flex items-center justify-between text-xs">
-                <div>
-                  <div className="font-medium text-slate-800">{t.team_name}</div>
-                  <div className="text-[11px] text-slate-500">
-                    {t.active_users} active · {formatNumber(t.total_tokens)} tokens
-                  </div>
-                </div>
-                <div className="font-semibold tabular-nums text-slate-900">
-                  {formatUsd(t.cost_usd)}
-                </div>
-              </div>
-            ))}
-            {data.by_team.length === 0 && (
-              <p className="text-xs text-slate-400">No team spend yet.</p>
-            )}
-          </div>
-        </div>
+      <DataTable
+        title="Spend by Team"
+        titleTooltipKey="spend_by_team"
+        rows={data.by_team}
+        rowKey={(row) => row.team_name}
+        defaultSortKey="cost"
+        defaultSortDir="desc"
+        searchPlaceholder="Search teams…"
+        emptyMessage="No team spend records in this period."
+        columns={teamColumns}
+      />
 
-        <div className="lg:col-span-2">
-          <DataTable
-            title="Top Spenders"
-            titleTooltipKey="top_spenders"
-            rows={data.top_users}
-            columns={columns}
-            rowKey={(u) => u.user_identifier}
-            defaultSortKey="cost_usd"
-            defaultSortDir="desc"
-            searchPlaceholder="Search spenders…"
-            emptyMessage="No spend records yet."
-            onRowClick={(u) => onSelectUser(u.user_identifier)}
-          />
-        </div>
-      </div>
+      <section id="developer-spend" tabIndex={-1} aria-label="Developer spend" className="min-w-0">
+        {bulk.notice && <p role="status" className="mb-2 text-xs font-medium text-emerald-700">{bulk.notice}</p>}
+        <DataTable
+          title="Developer Spend"
+          titleTooltipKey="top_spenders"
+          selection={bulk.selection}
+          toolbarRight={
+            <DeveloperBulkEdit
+              identifiers={bulk.selection.selected}
+              teams={availableTeams}
+              onClear={bulk.clear}
+              onSaved={bulk.saved}
+            />
+          }
+          rows={data.top_users}
+          columns={columns}
+          rowKey={(u) => u.user_identifier}
+          defaultSortKey="cost_usd"
+          defaultSortDir="desc"
+          searchPlaceholder="Search developers…"
+          emptyMessage="No spend records yet."
+          onRowClick={(u) => onSelectUser(u.user_identifier)}
+        />
+      </section>
+
+      <DataTable
+        title="Pricing Coverage by Model"
+        titleTooltipKey="pricing_coverage"
+        rows={data.by_model}
+        rowKey={(row) => row.model}
+        searchPlaceholder="Search models…"
+        emptyMessage="No model requests recorded in this period."
+        defaultSortKey="requests"
+        columns={modelCoverageColumns}
+      />
+
+      <section id="model-costs" tabIndex={-1} aria-label="Model optimization">
+        <InsightSection section="spend" label="model optimization metrics" days={days} team={team}
+          agent={agent} startDate={startDate} endDate={endDate}>
+          {(metrics) => <ModelCosts {...metrics} />}
+        </InsightSection>
+      </section>
     </div>
   );
 }

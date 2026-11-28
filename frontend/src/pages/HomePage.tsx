@@ -1,13 +1,7 @@
-import { useEffect, useState } from "react";
+import { useCallback } from "react";
 import {
-  Activity,
   ArrowRight,
-  DollarSign,
-  Gauge,
-  RotateCcw,
-  Settings,
   ShieldCheck,
-  Users,
 } from "lucide-react";
 import {
   Area,
@@ -18,21 +12,28 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { ChartCard, InfoTooltip, InsightsPanel, KpiCard } from "../components/ui";
+import { AnalyticsError } from "../components/AnalyticsError";
+import { useAnalyticsData } from "../lib/useAnalyticsData";
+import { useLocalization } from "../lib/localization";
+import { ReportExportLink } from "../components/ReportExportLink";
+import { ChartCard, InfoTooltip, InsightsPanel, KpiCard, PageHeading } from "../components/ui";
 import { AGENT_BY_ID, isAgentId } from "../lib/agents";
+import { INSIGHT_PAGES, type InsightTab } from "../lib/insightPages";
+import { formatMoneyAxis } from "../lib/money";
 import { useChartTheme } from "../lib/chartTheme";
 import {
   api,
   formatNumber,
-  formatUsd,
-  type CacheResponse,
+  formatMoney,
+  formatCostCoverage,
+  formatCacheSavings,
+  formatKnownCost,
+  knownCost,
   type InsightCard,
-  type SeatsResponse,
   type SetupResponse,
-  type SpendResponse,
 } from "../lib/api";
 
-type NavTarget = "seats" | "spend" | "cache" | "adoption" | "setup";
+type NavTarget = InsightTab | "setup";
 
 interface Props {
   days: number;
@@ -58,32 +59,40 @@ export function HomePage({
   onRedoOnboarding,
 }: Props) {
   const chartTheme = useChartTheme();
-  const [seats, setSeats] = useState<SeatsResponse | null>(null);
-  const [spend, setSpend] = useState<SpendResponse | null>(null);
-  const [cache, setCache] = useState<CacheResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-
+  const { settings: { default_dormant_days: dormantDays }, formatChartDate } = useLocalization();
   const agentParam = selectedAgents.join(",");
+  const seatsRequest = useAnalyticsData(useCallback(
+    () => api.seats(days, dormantDays, team, agentParam, startDate, endDate),
+    [days, dormantDays, team, agentParam, startDate, endDate]
+  ));
+  const spendRequest = useAnalyticsData(useCallback(
+    () => api.spend(days, team, agentParam, startDate, endDate),
+    [days, team, agentParam, startDate, endDate]
+  ));
+  const cacheRequest = useAnalyticsData(useCallback(
+    () => api.cache(days, team, agentParam, startDate, endDate),
+    [days, team, agentParam, startDate, endDate]
+  ));
+  const { data: seats } = seatsRequest;
+  const { data: spend } = spendRequest;
+  const { data: cache } = cacheRequest;
+  const failedRequests = [
+    { ...seatsRequest, label: "seat utilization" },
+    { ...spendRequest, label: "spend" },
+    { ...cacheRequest, label: "cache efficiency" },
+  ].filter((request) => request.failed);
+  const loading = [seatsRequest, spendRequest, cacheRequest].some(({ data, failed }) => !data && !failed);
 
-  useEffect(() => {
-    setLoading(true);
-    Promise.all([
-      api.seats(days, 14, team, agentParam, startDate, endDate).catch(() => null),
-      api.spend(days, team, agentParam, startDate, endDate).catch(() => null),
-      api.cache(days, team, agentParam, startDate, endDate).catch(() => null),
-    ])
-      .then(([seatsRes, spendRes, cacheRes]) => {
-        setSeats(seatsRes);
-        setSpend(spendRes);
-        setCache(cacheRes);
-      })
-      .finally(() => setLoading(false));
-  }, [days, startDate, endDate, team, agentParam]);
-
-  const enabledAgents = (setup?.enabled_agents ?? ["claude_code"]).filter(isAgentId);
+  const enabledAgents = (setup?.enabled_agents ?? []).filter(isAgentId);
   const observedSet = new Set(setup?.observed_agents ?? []);
+  const hasConfiguredProviders = Boolean(
+    observedSet.size || (setup?.onboarding_completed && setup.enabled_agents.length)
+  );
   const selectedSet = new Set(selectedAgents);
   const hasTelemetry = (spend?.summary.total_requests ?? 0) > 0;
+  const topModel = spend?.by_model.reduce<NonNullable<typeof spend>["by_model"][number] | undefined>(
+    (top, model) => !top || model.requests > top.requests ? model : top, undefined
+  );
   const activeAgentLabel =
     selectedAgents.length === 0
       ? null
@@ -96,8 +105,12 @@ export function HomePage({
   if (spend?.insights?.highlights) {
     const forecastCard = spend.insights.highlights.find((h) => h.id === "spend_forecast");
     const anomalyCard = spend.insights.highlights.find((h) => h.id === "spend_anomaly");
+    const coverageCard = spend.insights.highlights.find((h) => h.id === "spend_cost_coverage");
+    if (coverageCard) {
+      executiveHighlights.push({ ...coverageCard, action: "Review pricing coverage", action_target: "spend" });
+    }
     if (anomalyCard) {
-      executiveHighlights.push({ ...anomalyCard, action: "Inspect Spend & Tokens", action_target: "spend" });
+      executiveHighlights.push({ ...anomalyCard, action: "Inspect Spend", action_target: "spend" });
     }
     if (forecastCard) {
       executiveHighlights.push({ ...forecastCard, action: "View Spend Forecast", action_target: "spend" });
@@ -137,35 +150,11 @@ export function HomePage({
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold text-slate-900">
-            {setup?.org_name ? `${setup.org_name} Overview` : "Metis Overview"}
-          </h1>
-          <p className="text-sm text-slate-500">
-            Unified, privacy-first analytics across all connected AI coding agents.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onRedoOnboarding}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            Onboarding Wizard
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate("setup")}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700"
-          >
-            <Settings className="h-3.5 w-3.5" />
-            Configure Agents
-          </button>
-        </div>
-      </div>
+      <PageHeading
+        title={setup?.org_name ? `${setup.org_name} Overview` : "Metis Overview"}
+        description="Unified, privacy-first analytics across all connected AI coding agents."
+        actions={<ReportExportLink />}
+      />
 
       {/* Connected Agents Bar */}
       <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
@@ -184,34 +173,42 @@ export function HomePage({
           </button>
         </div>
         <div className="mt-3 flex flex-wrap gap-2">
-          {enabledAgents.map((id) => {
-            const def = AGENT_BY_ID[id];
-            const live = observedSet.has(id);
-            const selected = selectedSet.has(id);
-            return (
-              <button
-                key={id}
-                type="button"
-                aria-pressed={selected}
-                onClick={() => toggleHomeAgent(id)}
-                className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs transition ${
-                  selected
-                    ? "border-indigo-500 bg-indigo-50 ring-1 ring-indigo-500"
-                    : "border-slate-200 bg-slate-50 hover:border-indigo-300 hover:bg-indigo-50/40"
-                }`}
-              >
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    live ? "bg-emerald-500" : "bg-amber-400"
+          {setup === null ? (
+            <span className="text-xs text-slate-400">Loading connected providers…</span>
+          ) : enabledAgents.length === 0 ? (
+            <span className="text-xs text-slate-500">
+              No coding agents selected yet. Choose your agents in Settings.
+            </span>
+          ) : (
+            enabledAgents.map((id) => {
+              const def = AGENT_BY_ID[id];
+              const live = observedSet.has(id);
+              const selected = selectedSet.has(id);
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => toggleHomeAgent(id)}
+                  className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs transition ${
+                    selected
+                      ? "border-indigo-500 bg-indigo-50 ring-1 ring-indigo-500"
+                      : "border-slate-200 bg-slate-50 hover:border-indigo-300 hover:bg-indigo-50/40"
                   }`}
-                />
-                <span className="font-medium text-slate-900">{def.name}</span>
-                <span className="text-[11px] text-slate-500">
-                  {live ? "Receiving data" : "Awaiting telemetry"}
-                </span>
-              </button>
-            );
-          })}
+                >
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      live ? "bg-emerald-500" : "bg-amber-400"
+                    }`}
+                  />
+                  <span className="font-medium text-slate-900">{def.name}</span>
+                  <span className="text-[11px] text-slate-500">
+                    {live ? "Receiving data" : "Awaiting telemetry"}
+                  </span>
+                </button>
+              );
+            })
+          )}
           {selectedAgents.length > 0 && (
             <button
               type="button"
@@ -224,11 +221,56 @@ export function HomePage({
         </div>
       </div>
 
+      {failedRequests.map(({ label, retry }) => (
+        <AnalyticsError key={label} retry={retry}>{`Could not load ${label} metrics.`}</AnalyticsError>
+      ))}
+
       {/* KPI Strip */}
       {loading ? (
         <div className="p-8 text-center text-sm text-slate-500">Loading workspace metrics…</div>
       ) : (
         <>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <KpiCard
+              label="Active Licensed Seats (30d)"
+              tooltipKey="active_seats_overview"
+              value={seats ? `${seats.summary.active_30d} / ${seats.summary.licensed_seats}` : "—"}
+              subtext={
+                seats ? `${seats.summary.utilization_pct.toFixed(0)}% utilization` : undefined
+              }
+            />
+            <KpiCard
+              label="Known API Spend"
+              tooltipKey="estimated_spend"
+              value={spend ? formatKnownCost(spend.summary.total_cost_usd, spend.summary.cost_coverage) : "—"}
+              subtext={
+                formatCostCoverage(spend?.summary.cost_coverage)
+              }
+              accent="indigo"
+            />
+            <KpiCard
+              label="Prompt Cache Hit Ratio"
+              tooltipKey="cache_hit_ratio"
+              value={cache ? `${cache.summary.cache_hit_ratio_pct.toFixed(1)}%` : "—"}
+              subtext={
+                cache
+                  ? `Estimated savings · ${formatCacheSavings(
+                      cache.summary.estimated_savings_usd, cache.summary.cache_read_tokens, cache.summary.priced_cache_reads
+                    )}`
+                  : undefined
+              }
+              accent="emerald"
+            />
+            <KpiCard
+              label="API Requests"
+              tooltipKey="api_requests"
+              value={spend ? formatNumber(spend.summary.total_requests) : "—"}
+              subtext={
+                topModel ? `Most requested: ${topModel.model}` : undefined
+              }
+            />
+          </div>
+
           {executiveHighlights.length > 0 && (
             <InsightsPanel
               storageKey="home"
@@ -241,56 +283,15 @@ export function HomePage({
             />
           )}
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <KpiCard
-              label={`Active Seats (${days}d)`}
-              tooltipKey="active_seats_overview"
-              value={seats ? `${seats.summary.active_30d} / ${seats.summary.licensed_seats}` : "—"}
-              subtext={
-                seats ? `${seats.summary.utilization_pct.toFixed(0)}% utilization` : undefined
-              }
-            />
-            <KpiCard
-              label={`Total Spend (${days}d)`}
-              tooltipKey="estimated_spend"
-              value={spend ? formatUsd(spend.summary.total_cost_usd) : "—"}
-              subtext={
-                spend ? `${formatNumber(spend.summary.total_tokens)} total tokens` : undefined
-              }
-              accent="indigo"
-            />
-            <KpiCard
-              label="Prompt Cache Hit Ratio"
-              tooltipKey="cache_hit_ratio"
-              value={cache ? `${cache.summary.cache_hit_ratio_pct.toFixed(1)}%` : "—"}
-              subtext={
-                cache
-                  ? `${formatUsd(cache.summary.estimated_savings_usd)} est. saved`
-                  : undefined
-              }
-              accent="emerald"
-            />
-            <KpiCard
-              label={`API Requests (${days}d)`}
-              tooltipKey="api_requests"
-              value={spend ? formatNumber(spend.summary.total_requests) : "—"}
-              subtext={
-                spend && spend.by_model.length > 0
-                  ? `Top: ${spend.by_model[0].model}`
-                  : "No requests yet"
-              }
-            />
-          </div>
-
           {/* Trend or Empty State */}
           {hasTelemetry && spend && spend.daily.length > 0 ? (
             <ChartCard
-              title={`Daily Spend Trend (${activeAgentLabel ?? "All Connected Agents"})`}
+              title={`Daily Known Spend (${activeAgentLabel ?? "All Connected Agents"})`}
               tooltipKey="daily_spend_trend"
               subtitle={
                 activeAgentLabel
-                  ? `USD spend filtered to ${activeAgentLabel}.`
-                  : "Unified USD spend across all connected coding agents and providers."
+                  ? `Spend filtered to ${activeAgentLabel}.`
+                  : "Recorded and estimated costs. Days with entirely unavailable costs appear as gaps."
               }
               headerRight={
                 <button
@@ -305,23 +306,30 @@ export function HomePage({
             >
               <div className="h-60">
                 <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={spend.daily}>
+                  <AreaChart data={spend.daily.map((day) => ({ ...day, cost_usd: knownCost(day.cost_usd, day.cost_coverage) }))}>
                     <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
                     <XAxis
                       dataKey="day"
                       tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                       stroke={chartTheme.axisStroke}
+                      tickFormatter={(v) => formatChartDate(v)}
                     />
                     <YAxis
                       tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                       stroke={chartTheme.axisStroke}
-                      tickFormatter={(v) => `$${v}`}
+                      tickFormatter={formatMoneyAxis}
                     />
                     <Tooltip
                       contentStyle={chartTheme.tooltipContentStyle}
                       labelStyle={chartTheme.tooltipLabelStyle}
                       itemStyle={chartTheme.tooltipItemStyle}
-                      formatter={(val: number) => [formatUsd(Number(val)), "Spend"]}
+                      labelFormatter={(label) => formatChartDate(label)}
+                      formatter={(val: unknown) => [
+                        val === null || val === undefined || Array.isArray(val)
+                          ? "Unavailable"
+                          : formatMoney(Number(val)),
+                        "Spend",
+                      ]}
                     />
                     <Area
                       type="monotone"
@@ -334,67 +342,48 @@ export function HomePage({
                 </ResponsiveContainer>
               </div>
             </ChartCard>
-          ) : (
+          ) : spend ? (
             <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center">
               <h2 className="text-sm font-semibold text-slate-900">
-                Waiting for your first OpenTelemetry event
+                {hasConfiguredProviders ? "No API requests in this period" : "Waiting for your first OpenTelemetry event"}
               </h2>
-              <p className="mx-auto mt-1 max-w-md text-xs text-slate-500">
-                Point Claude Code, OpenAI Codex, Gemini CLI, or OpenRouter Broadcast at{" "}
-                <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-slate-700">
-                  {setup?.public_url || "http://localhost:8000"}
-                </code>{" "}
-                and charts will populate automatically.
-              </p>
-              <div className="mt-4 flex items-center justify-center gap-2">
-                <button
-                  type="button"
-                  onClick={onRedoOnboarding}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-700"
-                >
-                  Open Onboarding Wizard
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onNavigate("setup")}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                >
-                  View Setup &amp; Keys
-                </button>
-              </div>
+              {hasConfiguredProviders ? (
+                <p className="mt-1 text-xs text-slate-500">Change the date range or filters to find earlier activity.</p>
+              ) : (
+                <>
+                  <p className="mx-auto mt-1 max-w-md text-xs text-slate-500">
+                    Point Claude Code, OpenAI Codex, Gemini CLI, or OpenRouter Broadcast at{" "}
+                    <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-slate-700">
+                      {setup?.public_url || "http://localhost:8000"}
+                    </code>{" "}
+                    and charts will populate automatically.
+                  </p>
+                  <div className="mt-4 flex items-center justify-center gap-2">
+                    {setup && (
+                      <button
+                        type="button"
+                        onClick={onRedoOnboarding}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-indigo-700"
+                      >
+                        Open Onboarding Wizard
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => onNavigate("setup")}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      View Setup &amp; Keys
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
-          )}
+          ) : null}
 
           {/* Quick Navigation Cards */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            {(
-              [
-                {
-                  id: "seats" as const,
-                  title: "Seat Utilization",
-                  desc: "Active vs. dormant seats and reclaimable license spend.",
-                  icon: Users,
-                },
-                {
-                  id: "spend" as const,
-                  title: "Spend & Tokens",
-                  desc: "Cost and token breakdown by model, team, and developer.",
-                  icon: DollarSign,
-                },
-                {
-                  id: "cache" as const,
-                  title: "Cache Efficiency",
-                  desc: "Prompt cache hit ratio and estimated USD savings.",
-                  icon: Gauge,
-                },
-                {
-                  id: "adoption" as const,
-                  title: "Weekly Adoption",
-                  desc: "WAU, sessions, CLI vs. Desktop split, and tool usage.",
-                  icon: Activity,
-                },
-              ] as const
-            ).map(({ id, title, desc, icon: Icon }) => (
+            {INSIGHT_PAGES.map(({ id, label, description, icon: Icon }) => (
               <button
                 key={id}
                 type="button"
@@ -407,8 +396,8 @@ export function HomePage({
                   </div>
                   <ArrowRight className="h-4 w-4 text-slate-400 transition group-hover:translate-x-0.5 group-hover:text-indigo-600" />
                 </div>
-                <div className="mt-3 text-sm font-semibold text-slate-900">{title}</div>
-                <p className="mt-1 text-xs text-slate-500">{desc}</p>
+                <div className="mt-3 text-sm font-semibold text-slate-900">{label}</div>
+                <p className="mt-1 text-xs text-slate-500">{description}</p>
               </button>
             ))}
           </div>

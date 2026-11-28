@@ -13,6 +13,9 @@ import {
 import { AgentInstallCard } from "../components/AgentInstallCard";
 import { AlertBanner, SelectableCard } from "../components/ui";
 import { AGENT_CATALOG, isAgentId, type AgentId } from "../lib/agents";
+import { formatDate } from "../lib/localization";
+import { AnalyticsError } from "../components/AnalyticsError";
+import { useAnalyticsData } from "../lib/useAnalyticsData";
 import { api, formatNumber, formatRelativeTime, type SetupResponse } from "../lib/api";
 
 interface Props {
@@ -28,7 +31,7 @@ export function SetupPage({
   onOpenApiKeys,
   onInspectProvider,
 }: Props) {
-  const [data, setData] = useState<SetupResponse | null>(null);
+  const { data, failed, retry } = useAnalyticsData(api.setup);
   const [selectedAgents, setSelectedAgents] = useState<AgentId[]>(["claude_code"]);
   const [activeAgentTab, setActiveAgentTab] = useState<AgentId>("claude_code");
   const [showAllAdapters, setShowAllAdapters] = useState(false);
@@ -39,24 +42,18 @@ export function SetupPage({
   const [newKeyTeam, setNewKeyTeam] = useState("");
   const [createdKey, setCreatedKey] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-
-  const load = () => {
-    api
-      .setup()
-      .then((res) => {
-        setData(res);
-        const valid = res.enabled_agents.filter(isAgentId);
-        const nextAgents: AgentId[] = valid.length > 0 ? valid : ["claude_code"];
-        setSelectedAgents(nextAgents);
-        setActiveAgentTab((prev) => (nextAgents.includes(prev) ? prev : nextAgents[0]));
-        onSetupChanged?.(res);
-      })
-      .catch(console.error);
-  };
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
 
   useEffect(() => {
-    load();
-  }, []);
+    if (!data) return;
+    const valid = data.enabled_agents.filter(isAgentId);
+    const nextAgents: AgentId[] = valid.length > 0 ? valid : ["claude_code"];
+    setSelectedAgents(nextAgents);
+    setActiveAgentTab((prev) => (nextAgents.includes(prev) ? prev : nextAgents[0]));
+    onSetupChanged?.(data);
+  }, [data, onSetupChanged]);
 
   const toggleAgent = (id: AgentId) => {
     setSavedNotice(false);
@@ -72,11 +69,14 @@ export function SetupPage({
   const handleSaveAgents = async () => {
     setSavingAgents(true);
     setSavedNotice(false);
+    setActionError(null);
     try {
       await api.updatePreferences(selectedAgents);
       setSavedNotice(true);
-      load();
+      retry();
       setTimeout(() => setSavedNotice(false), 2000);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Could not save agent selection.");
     } finally {
       setSavingAgents(false);
     }
@@ -84,23 +84,45 @@ export function SetupPage({
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await api.createKey(newKeyName || "Team Key", newKeyTeam || undefined);
-    setCreatedKey(res.key);
-    setNewKeyName("");
-    setNewKeyTeam("");
-    load();
+    setActionError(null);
+    try {
+      const res = await api.createKey(newKeyName || "Team Key", newKeyTeam || undefined);
+      setCreatedKey(res.key);
+      setNewKeyName("");
+      setNewKeyTeam("");
+      retry();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Could not create API key.");
+    }
   };
 
   const handleRevoke = async (id: string) => {
-    await api.revokeKey(id);
-    load();
+    setActionError(null);
+    setRevokingId(id);
+    try {
+      await api.revokeKey(id);
+      setConfirmRevokeId(null);
+      retry();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Could not revoke API key.");
+    } finally {
+      setRevokingId(null);
+    }
   };
 
   const copyText = (id: string, text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 1500);
+    navigator.clipboard
+      ?.writeText(text)
+      .then(() => {
+        setCopiedId(id);
+        setTimeout(() => setCopiedId(null), 1500);
+      })
+      .catch(() => {
+        setActionError("Could not copy to clipboard.");
+      });
   };
+
+  if (failed) return <AnalyticsError retry={retry}>Could not load agent setup.</AnalyticsError>;
 
   if (!data) {
     return <div className="p-8 text-sm text-slate-500">Loading settings…</div>;
@@ -145,6 +167,12 @@ export function SetupPage({
         PostgreSQL.
       </AlertBanner>
 
+      {actionError && (
+        <AlertBanner variant="rose" className="px-4 py-3">
+          <span role="alert">{actionError}</span>
+        </AlertBanner>
+      )}
+
       {/* Admin Coding Agent Selector */}
       <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -174,6 +202,7 @@ export function SetupPage({
               <SelectableCard key={agent.id} selected={isSelected}>
                 <button
                   type="button"
+                  aria-pressed={isSelected}
                   onClick={() => toggleAgent(agent.id)}
                   className="flex flex-1 flex-col text-left"
                 >
@@ -243,16 +272,18 @@ export function SetupPage({
           <input
             type="text"
             placeholder="Key name (e.g. MDM Rollout)"
+            aria-label="New key name"
             value={newKeyName}
             onChange={(e) => setNewKeyName(e.target.value)}
-            className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
           />
           <input
             type="text"
             placeholder="Default team (optional)"
+            aria-label="Default team"
             value={newKeyTeam}
             onChange={(e) => setNewKeyTeam(e.target.value)}
-            className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
           />
           <button
             type="submit"
@@ -273,6 +304,7 @@ export function SetupPage({
               <span className="truncate">{createdKey}</span>
               <button
                 type="button"
+                aria-label="Copy new API key"
                 onClick={() => copyText("new-key", createdKey)}
                 className="text-indigo-600 hover:text-indigo-800"
               >
@@ -302,7 +334,7 @@ export function SetupPage({
                   <span>{k.key_prefix}…</span>
                   <span className="font-sans">
                     · first used{" "}
-                    {k.first_used_at ? new Date(k.first_used_at).toLocaleDateString() : "never"}
+                    {k.first_used_at ? formatDate(k.first_used_at) : "never"}
                   </span>
                   <span className="font-sans">
                     · last used {formatRelativeTime(k.last_used_at)}
@@ -317,14 +349,35 @@ export function SetupPage({
                   )}
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => handleRevoke(k.id)}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-rose-600 hover:bg-rose-50"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Revoke
-              </button>
+              {confirmRevokeId === k.id ? (
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={revokingId === k.id}
+                    onClick={() => handleRevoke(k.id)}
+                    className="inline-flex items-center gap-1 rounded-md bg-rose-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-60"
+                  >
+                    {revokingId === k.id ? "Revoking…" : "Confirm revoke"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={revokingId === k.id}
+                    onClick={() => setConfirmRevokeId(null)}
+                    className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmRevokeId(k.id)}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-rose-600 hover:bg-rose-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Revoke
+                </button>
+              )}
             </div>
           ))}
         </div>

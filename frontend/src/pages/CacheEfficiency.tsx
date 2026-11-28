@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo } from "react";
 import {
   CartesianGrid,
   Line,
@@ -9,35 +9,40 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { ChevronRight, Database, Gauge, PiggyBank, Sparkles } from "lucide-react";
+import { Database, Gauge, PiggyBank, Sparkles } from "lucide-react";
 import { ChartCard, DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
-import { api, formatNumber, formatUsd, type CacheResponse } from "../lib/api";
+import { api, formatCacheSavings, formatNumber, formatMoney, type CacheResponse } from "../lib/api";
 import { useChartTheme } from "../lib/chartTheme";
-import { useAppSettings } from "../lib/localization";
+import { useAppSettings, useLocalization } from "../lib/localization";
 
-interface Props {
+import { AnalyticsError } from "../components/AnalyticsError";
+import { InsightHeading } from "../components/InsightHeading";
+import { useAnalyticsData } from "../lib/useAnalyticsData";
+import { DeveloperLink, type DeveloperNavigation } from "../components/DeveloperLink";
+
+interface Props extends DeveloperNavigation {
   days: number;
   startDate?: string;
   endDate?: string;
   team: string;
   agent: string;
-  onSelectUser: (userIdentifier: string) => void;
 }
 
 type CacheUserRow = CacheResponse["by_user"][number];
 
-export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelectUser }: Props) {
+export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelectUser, getUserHref }: Props) {
   const chartTheme = useChartTheme();
   const appSettings = useAppSettings();
-  const [data, setData] = useState<CacheResponse | null>(null);
-
-  useEffect(() => {
-    api.cache(days, team, agent, startDate, endDate).then(setData).catch(console.error);
-  }, [days, startDate, endDate, team, agent]);
+  const { formatChartDate } = useLocalization();
+  const load = useCallback(
+    () => api.cache(days, team, agent, startDate, endDate),
+    [days, team, agent, startDate, endDate]
+  );
+  const { data, failed, retry } = useAnalyticsData(load);
 
   const orgHitRatio = data?.summary.cache_hit_ratio_pct ?? 0;
   const savingsPerReadToken =
-    data?.insights?.metrics.avg_savings_per_read_token ?? 2.7 / 1_000_000;
+    data?.insights?.metrics.avg_savings_per_read_token ?? 0;
   const targetHitPct = appSettings.cache_hit_target_pct || data?.insights?.metrics.target_hit_ratio_pct || 70;
 
   const userUpsideUsd = (u: CacheUserRow): number => {
@@ -45,6 +50,10 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
     const targetReads = u.total_prompt_tokens * (targetHitPct / 100);
     return Math.max(0, (targetReads - u.cache_read_tokens) * savingsPerReadToken);
   };
+  const potentialSavings = (data?.by_user ?? []).reduce(
+    (sum, developer) => sum + userUpsideUsd(developer),
+    0
+  );
 
   const columns = useMemo<Column<CacheUserRow>[]>(
     () => [
@@ -53,26 +62,9 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
         label: "Developer",
         sortValue: (u) => u.display_name || u.user_identifier,
         searchValue: (u) => `${u.display_name} ${u.user_identifier}`,
+        tooltipKey: "developer_profile_link",
         render: (u) => (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onSelectUser(u.user_identifier);
-            }}
-            className="flex items-center gap-1.5 rounded text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-          >
-            <div>
-              <div className="font-medium text-slate-900 group-hover:text-indigo-600">
-                {u.display_name}
-              </div>
-              <div className="text-[11px] text-slate-500">{u.user_identifier}</div>
-            </div>
-            <ChevronRight
-              className="h-3.5 w-3.5 text-slate-300 transition group-hover:translate-x-0.5 group-hover:text-indigo-500"
-              aria-hidden="true"
-            />
-          </button>
+          <DeveloperLink developer={u} getUserHref={getUserHref} onSelectUser={onSelectUser} />
         ),
       },
       {
@@ -134,10 +126,18 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
         label: "Est. Saved",
         tooltipKey: "cache_savings_usd",
         align: "right",
-        sortValue: (u) => u.estimated_savings_usd,
-        searchValue: (u) => formatUsd(u.estimated_savings_usd),
-        cellClassName: "font-medium tabular-nums text-emerald-700",
-        render: (u) => formatUsd(u.estimated_savings_usd),
+        sortValue: (u) =>
+          u.priced_cache_reads === 0 && u.cache_read_tokens > 0 ? null : u.estimated_savings_usd,
+        searchValue: (u) => formatCacheSavings(u.estimated_savings_usd, u.cache_read_tokens, u.priced_cache_reads),
+        cellClassName: "tabular-nums",
+        render: (u) => {
+          const text = formatCacheSavings(u.estimated_savings_usd, u.cache_read_tokens, u.priced_cache_reads);
+          return (
+            <span className={text === "Unavailable" ? "font-normal text-slate-400" : "font-medium text-emerald-700"}>
+              {text}
+            </span>
+          );
+        },
       },
       {
         key: "est_upside",
@@ -149,14 +149,14 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
         render: (u) => {
           const up = userUpsideUsd(u);
           return up >= 0.01 ? (
-            <span className="font-medium text-indigo-700">+{formatUsd(up)}</span>
+            <span className="font-medium text-indigo-700">+{formatMoney(up)}</span>
           ) : (
             <span className="text-slate-400">—</span>
           );
         },
       },
     ],
-    [onSelectUser, orgHitRatio, savingsPerReadToken, targetHitPct]
+    [getUserHref, onSelectUser, orgHitRatio, savingsPerReadToken, targetHitPct]
   );
 
   const dailySeries = useMemo(() => {
@@ -169,28 +169,29 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
   }, [data]);
 
   if (!data) {
-    return <div className="p-8 text-sm text-slate-500">Loading cache efficiency…</div>;
+    return (
+      <div className="space-y-6">
+        <InsightHeading page="cache" />
+        {failed ? (
+          <AnalyticsError retry={retry}>Could not load cache metrics.</AnalyticsError>
+        ) : (
+          <p role="status" className="text-sm text-slate-500">Loading cache metrics…</p>
+        )}
+      </div>
+    );
   }
 
   const { summary } = data;
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold text-slate-900">Prompt Cache Efficiency</h1>
-        <p className="text-sm text-slate-500">
-          Measure prompt cache hit ratios, dollars saved, and flag workflows with low cache reuse.
-        </p>
-      </div>
-
-      {data.insights && (
-        <InsightsPanel
-          storageKey="cache"
-          title="Cache Insights & Savings Upside"
-          headline={data.insights.headline}
-          highlights={data.insights.highlights}
-        />
-      )}
+      <InsightHeading
+        page="cache"
+        sections={[
+          ...(data.insights ? [{ id: "cache-opportunities", label: "Savings opportunities" }] : []),
+          { id: "developer-cache", label: "Developer cache usage" },
+        ]}
+      />
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
@@ -198,14 +199,16 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
           tooltipKey="cache_hit_ratio"
           value={`${summary.cache_hit_ratio_pct}%`}
           subtext="cache_read / all prompt tokens"
-          accent={summary.cache_hit_ratio_pct >= 70 ? "emerald" : "amber"}
+          accent={summary.cache_hit_ratio_pct >= targetHitPct ? "emerald" : "amber"}
           icon={<Gauge className="h-4 w-4" />}
         />
         <KpiCard
-          label="Est. Savings via Caching"
+          label="Estimated Cache Savings"
           tooltipKey="cache_savings_usd"
-          value={formatUsd(summary.estimated_savings_usd)}
-          subtext={`vs. uncached input rates (${days}d)`}
+          value={formatCacheSavings(summary.estimated_savings_usd, summary.cache_read_tokens, summary.priced_cache_reads)}
+          subtext={summary.priced_cache_reads !== undefined && summary.priced_cache_reads < summary.cache_read_tokens
+            ? `${formatNumber(summary.cache_read_tokens - summary.priced_cache_reads)} read tokens unpriced`
+            : "Compared with uncached input rates"}
           accent="emerald"
           icon={<PiggyBank className="h-4 w-4" />}
         />
@@ -225,9 +228,20 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
         />
       </div>
 
+      {data.insights && (
+        <InsightsPanel
+          storageKey="cache"
+          title="Cache Insights"
+          headline={data.insights.headline}
+          highlights={data.insights.highlights}
+        />
+      )}
+
       <ChartCard
         title={`Daily Cache Hit Ratio (%) vs. ${targetHitPct}% Target`}
         tooltipKey="daily_cache_hit_ratio"
+        isEmpty={dailySeries.length === 0}
+        emptyMessage="No prompt cache telemetry in the selected period."
         headerRight={
           <div className="flex items-center gap-3 text-[11px] text-slate-500">
             <span className="inline-flex items-center gap-1">
@@ -249,7 +263,7 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
                 dataKey="day"
                 tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                 stroke={chartTheme.axisStroke}
-                tickFormatter={(v) => v.slice(5)}
+                tickFormatter={(v) => formatChartDate(v)}
               />
               <YAxis
                 domain={[0, 100]}
@@ -261,6 +275,7 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
                 contentStyle={chartTheme.tooltipContentStyle}
                 labelStyle={chartTheme.tooltipLabelStyle}
                 itemStyle={chartTheme.tooltipItemStyle}
+                labelFormatter={(label) => formatChartDate(label)}
                 formatter={(val: number, name: string) => [
                   `${val}%`,
                   name === "anomaly_hit_ratio" ? "Drop Anomaly" : "Cache Hit Ratio",
@@ -296,18 +311,42 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
         </div>
       </ChartCard>
 
-      <DataTable
-        title="Per-User Cache Efficiency"
-        titleTooltipKey="per_user_cache_efficiency"
-        rows={data.by_user}
-        columns={columns}
-        rowKey={(u) => u.user_identifier}
-        defaultSortKey="hit_ratio"
-        defaultSortDir="asc"
-        searchPlaceholder="Search users or teams…"
-        emptyMessage="No cache efficiency records yet."
-        onRowClick={(u) => onSelectUser(u.user_identifier)}
-      />
+      {data.insights && (
+        <section id="cache-opportunities" tabIndex={-1} aria-label="Savings opportunities" className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+          <KpiCard
+            label="Potential Additional Savings"
+            value={savingsPerReadToken > 0 ? formatMoney(potentialSavings) : "Unavailable"}
+            subtext={`At the ${targetHitPct}% cache hit target`}
+            accent="emerald"
+            tooltipKey="cache_savings_upside"
+          />
+          <KpiCard
+            label="Listed Developers Below 50% Cache Hits"
+            value={data.insights.metrics.low_cache_user_count.toLocaleString()}
+            tooltipKey="cache_below_target"
+          />
+          <KpiCard
+            label="Cache Reuse"
+            value={summary.cache_creation_tokens > 0 ? `${data.insights.metrics.reuse_multiplier}×` : "—"}
+            tooltipKey="cache_reuse_multiplier"
+          />
+        </section>
+      )}
+
+      <section id="developer-cache" tabIndex={-1} aria-label="Developer cache usage">
+        <DataTable
+          title="Per-User Cache Efficiency"
+          titleTooltipKey="per_user_cache_efficiency"
+          rows={data.by_user}
+          columns={columns}
+          rowKey={(u) => u.user_identifier}
+          defaultSortKey="hit_ratio"
+          defaultSortDir="asc"
+          searchPlaceholder="Search users or teams…"
+          emptyMessage="No cache efficiency records yet."
+          onRowClick={(u) => onSelectUser(u.user_identifier)}
+        />
+      </section>
     </div>
   );
 }

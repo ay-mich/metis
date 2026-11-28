@@ -1,4 +1,5 @@
-import { useEffect, useId, useState } from "react";
+import { ReportExportLink } from "../components/ReportExportLink";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   Area,
   AreaChart,
@@ -20,7 +21,6 @@ import {
   Check,
   Clock,
   DollarSign,
-  Download,
   Gauge,
   Monitor,
   Pencil,
@@ -29,9 +29,12 @@ import {
   X,
   Zap,
 } from "lucide-react";
-import { api, formatNumber, formatUsd, type UserDetailResponse } from "../lib/api";
+import { api, formatCacheSavings, formatCostCoverage, formatKnownCost, formatNumber, formatMoney, knownCost } from "../lib/api";
+import { AnalyticsError } from "../components/AnalyticsError";
+import { formatDate, useAppSettings, useLocalization } from "../lib/localization";
+import { useAnalyticsData } from "../lib/useAnalyticsData";
+import { formatMoneyAxis } from "../lib/money";
 import { useChartTheme } from "../lib/chartTheme";
-import { downloadCsv } from "../lib/csv";
 import { ChartCard, InfoTooltip, KpiCard } from "../components/ui";
 import { UserActivityTable } from "../components/UserActivityTable";
 
@@ -65,9 +68,13 @@ export function UserDetail({
   onTeamsChanged,
 }: Props) {
   const chartTheme = useChartTheme();
-  const [data, setData] = useState<UserDetailResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const appSettings = useAppSettings();
+  const { formatChartDate } = useLocalization();
+  const load = useCallback(
+    () => api.userDetail(userIdentifier, days, agent, startDate, endDate, appSettings.default_dormant_days),
+    [userIdentifier, days, agent, startDate, endDate, appSettings.default_dormant_days]
+  );
+  const { data, failed, retry } = useAnalyticsData(load);
 
   const [editing, setEditing] = useState(false);
   const [editDisplayName, setEditDisplayName] = useState("");
@@ -77,6 +84,7 @@ export function UserDetail({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const saveNoticeTimerRef = useRef<number | null>(null);
 
   const formId = useId();
   const teamListId = `${formId}-teams`;
@@ -87,27 +95,17 @@ export function UserDetail({
   const editHeadingId = `${formId}-heading`;
 
   useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    api
-      .userDetail(userIdentifier, days, agent, startDate, endDate)
-      .then((res) => {
-        if (!cancelled) {
-          setData(res);
-          setLoading(false);
-        }
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setError((err as Error).message || "Failed to load user details.");
-          setLoading(false);
-        }
-      });
+    setEditing(false);
+    setSaveError(null);
+  }, [userIdentifier]);
+
+  useEffect(() => {
     return () => {
-      cancelled = true;
+      if (saveNoticeTimerRef.current !== null) {
+        window.clearTimeout(saveNoticeTimerRef.current);
+      }
     };
-  }, [userIdentifier, days, startDate, endDate, agent]);
+  }, []);
 
   useEffect(() => {
     if (data?.profile) {
@@ -115,7 +113,7 @@ export function UserDetail({
     }
   }, [data?.profile]);
 
-  if (loading && !data) {
+  if (!failed && !data) {
     return (
       <div className="space-y-4">
         <button
@@ -126,12 +124,12 @@ export function UserDetail({
           <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
           Back to {backLabel}
         </button>
-        <div className="p-8 text-sm text-slate-500">Loading developer analytics…</div>
+        <div role="status" className="p-8 text-sm text-slate-500">Loading developer analytics…</div>
       </div>
     );
   }
 
-  if (error || !data) {
+  if (failed || !data) {
     return (
       <div className="space-y-4">
         <button
@@ -142,12 +140,7 @@ export function UserDetail({
           <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
           Back to {backLabel}
         </button>
-        <div
-          role="alert"
-          className="rounded-xl border border-rose-200 bg-rose-50 px-5 py-4 text-sm text-rose-800"
-        >
-          {error ?? "User not found."}
-        </div>
+        <AnalyticsError retry={retry}>Could not load developer analytics.</AnalyticsError>
       </div>
     );
   }
@@ -169,25 +162,32 @@ export function UserDetail({
     setSaveError(null);
     setSaveNotice(null);
 
-    const parsedCost = Number(editSeatCost);
-    if (!Number.isFinite(parsedCost) || parsedCost < 0) {
+    const trimmedCost = editSeatCost.trim();
+    const parsedCost = Number(trimmedCost);
+    if (trimmedCost === "" || !Number.isFinite(parsedCost) || parsedCost < 0) {
       setSaveError("Monthly seat cost must be a valid non-negative number.");
       return;
     }
 
     setSaving(true);
     try {
-      const res = await api.updateUserProfile(userIdentifier, {
+      await api.updateUserProfile(userIdentifier, {
         display_name: editDisplayName.trim() || null,
         team_name: editTeamName.trim() || "Unassigned",
         monthly_seat_cost: parsedCost,
         is_licensed: editLicensed,
       });
-      setData((prev) => (prev ? { ...prev, profile: res.profile } : prev));
+      retry();
       setEditing(false);
       setSaveNotice("Developer settings updated.");
       onTeamsChanged?.();
-      setTimeout(() => setSaveNotice(null), 3000);
+      if (saveNoticeTimerRef.current !== null) {
+        window.clearTimeout(saveNoticeTimerRef.current);
+      }
+      saveNoticeTimerRef.current = window.setTimeout(() => {
+        setSaveNotice(null);
+        saveNoticeTimerRef.current = null;
+      }, 3000);
     } catch (err) {
       setSaveError((err as Error).message || "Failed to update developer settings.");
     } finally {
@@ -196,44 +196,27 @@ export function UserDetail({
   };
 
   const { profile, summary } = data;
+  const windowDays = data.days ?? days;
+  const windowPhrase = startDate || endDate ? "in the selected date range" : `in the last ${windowDays} days`;
   const cacheHitDelta =
     summary.prev_cache_hit_ratio_pct !== null
       ? Number((summary.cache_hit_ratio_pct - summary.prev_cache_hit_ratio_pct).toFixed(1))
       : null;
+  const formattedCacheSavings = formatCacheSavings(
+    summary.estimated_savings_usd,
+    summary.cache_read_tokens,
+    summary.priced_cache_reads
+  );
+  const cacheSavingsSubtext =
+    formattedCacheSavings === "Unavailable"
+      ? "Savings unavailable"
+      : cacheHitDelta !== null
+        ? `Saved ${formattedCacheSavings}`
+        : `Est. saved ${formattedCacheSavings}`;
+  const modelCostData = data.by_model
+    .map((row) => ({ ...row, cost_usd: knownCost(row.cost_usd, row.cost_coverage) }))
+    .filter((row): row is typeof row & { cost_usd: number } => row.cost_usd !== null);
 
-  const exportUserCsv = () => {
-    const safeName = profile.user_identifier.replace(/[^a-zA-Z0-9._-]/g, "_");
-    const agentSuffix = agent ? `-${agent}` : "";
-    downloadCsv(
-      `metis-user-${safeName}${agentSuffix}-${days}d.csv`,
-      [
-        "day",
-        "cost_usd",
-        "requests",
-        "sessions",
-        "active_hours",
-        "input_tokens",
-        "output_tokens",
-        "cache_creation_tokens",
-        "cache_read_tokens",
-        "cache_hit_ratio_pct",
-        "errors",
-      ],
-      data.daily.map((d) => [
-        d.day,
-        d.cost_usd,
-        d.requests,
-        d.sessions,
-        d.active_hours,
-        d.input_tokens,
-        d.output_tokens,
-        d.cache_creation_tokens,
-        d.cache_read_tokens,
-        d.cache_hit_ratio_pct,
-        d.errors,
-      ])
-    );
-  };
 
   return (
     <div className="space-y-6">
@@ -265,7 +248,7 @@ export function UserDetail({
             </span>
             {profile.is_licensed && (
               <span className="inline-flex items-center rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700">
-                Licensed · {formatUsd(profile.monthly_seat_cost)}/mo
+                Licensed · {formatMoney(profile.monthly_seat_cost)}/mo
               </span>
             )}
           </div>
@@ -277,7 +260,7 @@ export function UserDetail({
               First seen:{" "}
               <span className="tabular-nums text-slate-700">
                 {profile.first_seen_at
-                  ? new Date(profile.first_seen_at).toLocaleDateString()
+                  ? formatDate(profile.first_seen_at, appSettings)
                   : "Never"}
               </span>
             </span>
@@ -285,7 +268,7 @@ export function UserDetail({
               Last seen:{" "}
               <span className="tabular-nums text-slate-700">
                 {profile.last_seen_at
-                  ? new Date(profile.last_seen_at).toLocaleDateString()
+                  ? formatDate(profile.last_seen_at, appSettings)
                   : "Never"}
               </span>
             </span>
@@ -312,15 +295,7 @@ export function UserDetail({
               </>
             )}
           </button>
-          <button
-            type="button"
-            onClick={exportUserCsv}
-            disabled={data.daily.length === 0}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-          >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            Export Daily CSV
-          </button>
+          <ReportExportLink />
         </div>
       </div>
 
@@ -457,10 +432,10 @@ export function UserDetail({
       {/* Primary KPIs with period-over-period trends */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
-          label={`Est. Spend (${days}d)`}
+          label="Known API Spend"
           tooltipKey="estimated_spend"
-          value={formatUsd(summary.total_cost_usd)}
-          subtext={formatPctDelta(summary.cost_change_pct, days)}
+          value={formatKnownCost(summary.total_cost_usd, summary.cost_coverage)}
+          subtext={formatCostCoverage(summary.cost_coverage) ?? formatPctDelta(summary.cost_change_pct, windowDays)}
           accent="indigo"
           icon={<DollarSign className="h-4 w-4" aria-hidden="true" />}
         />
@@ -468,14 +443,14 @@ export function UserDetail({
           label="Sessions & Active Time"
           tooltipKey="user_sessions_active_time"
           value={`${summary.sessions.toLocaleString()} · ${summary.active_hours}h`}
-          subtext={formatPctDelta(summary.sessions_change_pct, days)}
+          subtext={formatPctDelta(summary.sessions_change_pct, windowDays)}
           icon={<Clock className="h-4 w-4" aria-hidden="true" />}
         />
         <KpiCard
           label="API Requests"
           tooltipKey="api_requests"
           value={summary.total_requests.toLocaleString()}
-          subtext={`${formatPctDelta(summary.requests_change_pct, days)} · ${summary.avg_latency_ms}ms avg`}
+          subtext={`${formatPctDelta(summary.requests_change_pct, windowDays)} · ${summary.avg_latency_ms.toLocaleString()}ms avg`}
           icon={<Zap className="h-4 w-4" aria-hidden="true" />}
         />
         <KpiCard
@@ -484,10 +459,10 @@ export function UserDetail({
           value={`${summary.cache_hit_ratio_pct}%`}
           subtext={
             cacheHitDelta !== null
-              ? `${cacheHitDelta >= 0 ? "+" : ""}${cacheHitDelta}pp vs prior ${days}d · Saved ${formatUsd(summary.estimated_savings_usd)}`
-              : `Est. saved ${formatUsd(summary.estimated_savings_usd)}`
+              ? `${cacheHitDelta >= 0 ? "+" : ""}${cacheHitDelta}pp vs prior ${windowDays}d · ${cacheSavingsSubtext}`
+              : cacheSavingsSubtext
           }
-          accent={summary.cache_hit_ratio_pct >= 70 ? "emerald" : "amber"}
+          accent={summary.cache_hit_ratio_pct >= appSettings.cache_hit_target_pct ? "emerald" : "amber"}
           icon={<Gauge className="h-4 w-4" aria-hidden="true" />}
         />
       </div>
@@ -542,33 +517,33 @@ export function UserDetail({
           >
             {summary.error_rate_pct}%
           </div>
-          <div className="text-[11px] text-slate-500">{summary.errors} errors in window</div>
+          <div className="text-[11px] tabular-nums text-slate-500">{summary.errors.toLocaleString()} errors in window</div>
         </div>
       </div>
 
       {/* Daily Spend & Requests + Daily Cache Hit Ratio */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <ChartCard
-          title="Daily Spend (USD) & Requests"
+          title="Daily Known Spend and Requests"
           tooltipKey="user_daily_spend_requests"
           isEmpty={data.daily.length === 0}
-          emptyMessage={`No daily activity recorded in the last ${days} days.`}
+          emptyMessage={`No daily activity recorded ${windowPhrase}.`}
         >
           <div className="h-60">
             <ResponsiveContainer width="100%" height="100%">
-              <ComposedChart data={data.daily}>
+              <ComposedChart data={data.daily.map((row) => ({ ...row, cost_usd: knownCost(row.cost_usd, row.cost_coverage) }))}>
                 <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
                 <XAxis
                   dataKey="day"
                   tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                   stroke={chartTheme.axisStroke}
-                  tickFormatter={(v) => v.slice(5)}
+                  tickFormatter={(v) => formatChartDate(v)}
                 />
                 <YAxis
                   yAxisId="left"
                   tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                   stroke={chartTheme.axisStroke}
-                  tickFormatter={(v) => `$${v}`}
+                  tickFormatter={formatMoneyAxis}
                 />
                 <YAxis
                   yAxisId="right"
@@ -580,8 +555,9 @@ export function UserDetail({
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
+                  labelFormatter={(label) => formatChartDate(label)}
                   formatter={(val: number, name: string) =>
-                    name === "Spend" ? [formatUsd(val), name] : [val.toLocaleString(), name]
+                    name === "Spend" ? [formatMoney(val), name] : [val.toLocaleString(), name]
                   }
                 />
                 <Area
@@ -611,7 +587,7 @@ export function UserDetail({
           title="Daily Cache Hit Ratio (%)"
           tooltipKey="daily_cache_hit_ratio"
           isEmpty={data.daily.length === 0}
-          emptyMessage={`No prompt cache telemetry in the last ${days} days.`}
+          emptyMessage={`No prompt cache telemetry ${windowPhrase}.`}
         >
           <div className="h-60">
             <ResponsiveContainer width="100%" height="100%">
@@ -621,7 +597,7 @@ export function UserDetail({
                   dataKey="day"
                   tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                   stroke={chartTheme.axisStroke}
-                  tickFormatter={(v) => v.slice(5)}
+                  tickFormatter={(v) => formatChartDate(v)}
                 />
                 <YAxis
                   domain={[0, 100]}
@@ -633,6 +609,7 @@ export function UserDetail({
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
+                  labelFormatter={(label) => formatChartDate(label)}
                   formatter={(val: number) => [`${val}%`, "Cache Hit Ratio"]}
                 />
                 <Line
@@ -664,7 +641,7 @@ export function UserDetail({
                   dataKey="week_start"
                   tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                   stroke={chartTheme.axisStroke}
-                  tickFormatter={(v) => v.slice(5)}
+                  tickFormatter={(v) => formatChartDate(v)}
                 />
                 <YAxis
                   yAxisId="left"
@@ -682,6 +659,7 @@ export function UserDetail({
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
+                  labelFormatter={(label) => formatChartDate(label)}
                   cursor={{ fill: chartTheme.cursorFill }}
                 />
                 <Bar
@@ -708,7 +686,7 @@ export function UserDetail({
           title="Daily Token Volume"
           tooltipKey="user_daily_token_volume"
           isEmpty={data.daily.length === 0}
-          emptyMessage={`No token telemetry in the last ${days} days.`}
+          emptyMessage={`No token telemetry ${windowPhrase}.`}
         >
           <div className="h-60">
             <ResponsiveContainer width="100%" height="100%">
@@ -718,7 +696,7 @@ export function UserDetail({
                   dataKey="day"
                   tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                   stroke={chartTheme.axisStroke}
-                  tickFormatter={(v) => v.slice(5)}
+                  tickFormatter={(v) => formatChartDate(v)}
                 />
                 <YAxis
                   tick={{ fontSize: 11, fill: chartTheme.tickFill }}
@@ -729,6 +707,7 @@ export function UserDetail({
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
+                  labelFormatter={(label) => formatChartDate(label)}
                   formatter={(val: number, name: string) => [formatNumber(val), name]}
                 />
                 <Area
@@ -776,18 +755,22 @@ export function UserDetail({
           tooltipKey="spend_by_model"
           icon={<Terminal className="h-4 w-4 text-slate-400" aria-hidden="true" />}
           className="lg:col-span-2"
-          isEmpty={data.by_model.length === 0}
-          emptyMessage={`No model usage in the last ${days} days.`}
+          isEmpty={modelCostData.length === 0}
+          emptyMessage={
+            data.by_model.length === 0
+              ? `No model usage ${windowPhrase}.`
+              : `No priced model requests ${windowPhrase}.`
+          }
         >
           <div className="h-52">
             <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={data.by_model} layout="vertical" margin={{ left: 12 }}>
+              <BarChart data={modelCostData} layout="vertical" margin={{ left: 12 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
                 <XAxis
                   type="number"
                   tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                   stroke={chartTheme.axisStroke}
-                  tickFormatter={(v) => `$${v}`}
+                  tickFormatter={formatMoneyAxis}
                 />
                 <YAxis
                   type="category"
@@ -802,7 +785,7 @@ export function UserDetail({
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
                   cursor={{ fill: chartTheme.cursorFill }}
-                  formatter={(val: number) => [formatUsd(val), "Spend"]}
+                  formatter={(val: number) => [formatMoney(val), "Spend"]}
                 />
                 <Bar dataKey="cost_usd" fill={chartTheme.series.indigoSoft} radius={[0, 4, 4, 0]} />
               </BarChart>
@@ -822,7 +805,7 @@ export function UserDetail({
                 <div key={s.surface} className="flex items-center justify-between text-xs">
                   <span className="font-medium uppercase text-slate-700">{s.surface}</span>
                   <span className="tabular-nums text-slate-600">
-                    {s.requests.toLocaleString()} reqs · {formatUsd(s.cost_usd)}
+                    {s.requests.toLocaleString()} reqs · {formatKnownCost(s.cost_usd, s.cost_coverage)}
                   </span>
                 </div>
               ))}
@@ -843,7 +826,7 @@ export function UserDetail({
                 <div key={e.error_type} className="flex items-center justify-between text-xs">
                   <span className="font-mono text-slate-700">{e.error_type}</span>
                   <span className="rounded-full bg-rose-50 px-2 py-0.5 font-medium tabular-nums text-rose-700">
-                    {e.count}
+                    {e.count.toLocaleString()}
                   </span>
                 </div>
               ))}
@@ -864,7 +847,7 @@ export function UserDetail({
             <InfoTooltip tooltipKey="top_tool_calls" />
           </h2>
         </div>
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Tool usage breakdown">
           <table className="w-full text-left text-xs">
             <thead className="border-b border-slate-200 bg-slate-50 text-slate-500">
               <tr>
@@ -917,14 +900,14 @@ export function UserDetail({
                     {t.accept_rate_pct !== null ? `${t.accept_rate_pct}%` : "—"}
                   </td>
                   <td className="px-5 py-2.5 text-right tabular-nums text-slate-600">
-                    {t.avg_duration_ms} ms
+                    {t.avg_duration_ms.toLocaleString()} ms
                   </td>
                 </tr>
               ))}
               {data.top_tools.length === 0 && (
                 <tr>
                   <td colSpan={6} className="px-5 py-6 text-center text-slate-400">
-                    No tool calls recorded in the last {days} days.
+                    No tool calls recorded {windowPhrase}.
                   </td>
                 </tr>
               )}
@@ -935,6 +918,7 @@ export function UserDetail({
 
       {/* Recent Activity Log (API Requests & Tool Calls) */}
       <UserActivityTable
+        key={userIdentifier}
         userIdentifier={userIdentifier}
         days={days}
         startDate={startDate}
