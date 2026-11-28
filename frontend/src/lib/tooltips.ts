@@ -18,15 +18,19 @@ export const TOOLTIPS = {
   },
   provider_filter: {
     title: "Provider Filter",
-    text: "Scope all charts, KPIs, and tables to a single coding agent or provider, or choose All Providers to see combined activity.",
+    text: "Select one or more coding agent providers to compare or isolate their metrics, or click All Providers to view combined activity.",
   },
   team_filter: {
     title: "Team Filter",
-    text: "Filter reporting metrics to a specific engineering team based on your imported seat roster or ingest key defaults.",
+    text: "Select one or more engineering teams to scope reporting metrics based on your imported seat roster or ingest key defaults.",
   },
   date_range_filter: {
     title: "Date Range",
-    text: "Controls the lookback window (in days) used to calculate totals, trends, and per-developer breakdowns.",
+    text: "Choose a relative lookback window (7d, 14d, 30d, 90d) or pick a custom start and end date for all charts and tables.",
+  },
+  theme_toggle: {
+    title: "Appearance",
+    text: "Switch between Light and Dark mode. Defaults to your system color scheme and remembers your override across sessions.",
   },
 
   // ── Home Overview ────────────────────────────────────────────────────────
@@ -216,6 +220,42 @@ export const TOOLTIPS = {
     title: "Daily Token Volume",
     text: "Stacked breakdown of daily cache reads, cache writes, uncached input, and output tokens.",
   },
+  user_recent_activity: {
+    title: "Recent Activity Log",
+    text: "Chronological metadata for individual API requests and tool calls. Prompts, assistant responses, code snippets, and tool arguments are never captured.",
+  },
+  activity_timestamp: {
+    title: "Timestamp",
+    text: "Local date and time when the API request or tool call was recorded.",
+  },
+  activity_target: {
+    title: "Model / Tool",
+    text: "The LLM model invoked (for API requests) or the tool executed (for tool calls), along with the coding agent and surface.",
+  },
+  activity_tokens: {
+    title: "Token Breakdown",
+    text: "Uncached input, output, and cache-read token counts for each API request.",
+  },
+  activity_cache_hit: {
+    title: "Request Cache Hit %",
+    text: "Percentage of prompt tokens served from the provider prompt cache on this request.",
+  },
+  activity_cost: {
+    title: "Request Cost",
+    text: "Estimated API cost in USD for this individual model call.",
+  },
+  activity_duration: {
+    title: "Duration",
+    text: "Wall-clock execution or API response time in milliseconds.",
+  },
+  activity_outcome: {
+    title: "Status / Outcome",
+    text: "HTTP status or error category for API calls, or accept/reject decision and execution result for tool calls.",
+  },
+  activity_session: {
+    title: "Session ID",
+    text: "Short identifier grouping requests and tool calls from the same coding session. Click a session chip to filter the table to that session.",
+  },
 
   // ── API Keys Telemetry ───────────────────────────────────────────────────
   key_requests: {
@@ -237,6 +277,210 @@ export const TOOLTIPS = {
   key_signal_breakdown: {
     title: "Signal Breakdown",
     text: "Share of OTLP traffic arriving on /v1/logs, /v1/metrics, and /v1/traces for this key.",
+  },
+
+  // ── In-App Changes / Audit Log ───────────────────────────────────────────
+  changes_total: {
+    title: "Total Recorded Changes",
+    text: "All workspace changes recorded in the selected date window, including account updates, team label changes, provider toggles, seat costs, and API keys.",
+  },
+  changes_accounts: {
+    title: "Account & Team Changes",
+    text: "New accounts discovered or imported, team label reassignments, display name edits, and license status updates.",
+  },
+  changes_providers: {
+    title: "Provider & Budget Changes",
+    text: "Coding agent providers added or removed in Settings, plus monthly seat cost and budget adjustments.",
+  },
+  changes_api_keys: {
+    title: "API Key Changes",
+    text: "Ingest API keys created, renamed, reassigned to a default team, or revoked.",
+  },
+  changes_table: {
+    title: "Workspace Change Log",
+    text: "Chronological audit trail of everything that changed inside this workspace, including who made the change and what values were updated.",
+  },
+
+  // ── Insights, Forecasts & Calculated Metrics ─────────────────────────────
+  insights_panel: {
+    title: "Automated Insights",
+    text: "Calculated forecasts, statistical anomalies, outliers, and opportunities derived from your telemetry. Click Why? on any row for details, or check off insights as done.",
+  },
+  spend_forecast_chart: {
+    title: "Daily Spend & 7-Day Forecast",
+    text: "Historical daily API spend (solid area) with a 7-day projected run-rate trend (dashed line), daily average reference, and flagged spend spikes (amber/rose dots).",
+  },
+  spend_cost_per_req: {
+    title: "Cost per Request",
+    text: "Average estimated USD spent per API call for this developer (Est. Cost ÷ Requests). High values typically reflect heavier models or large uncached contexts.",
+  },
+  spend_share_pct: {
+    title: "Share of Spend",
+    text: "Percentage of total workspace API spend generated by this developer. Developers spending ≥2× the org median are flagged as outliers.",
+  },
+  spend_user_cache_hit: {
+    title: "Developer Cache Hit %",
+    text: "Share of this developer's prompt tokens served from cache. Low cache hit % often explains unusually high per-request spend.",
+  },
+  seat_team_utilization_chart: {
+    title: "Team Utilization & Engagement",
+    text: "Compares active versus dormant seats across each team alongside the org-wide distribution of Power, Regular, Light, and Dormant developers.",
+  },
+  seat_engagement_tier: {
+    title: "Engagement Tier",
+    text: "Segments developers relative to org median requests: Power (≥1.75× median), Regular, Light (<35% of median), and Dormant (no recent activity).",
+  },
+  seat_total_cost: {
+    title: "Total Monthly Cost",
+    text: "Combined monthly seat license fee plus estimated API usage spend in the selected window.",
+  },
+  cache_vs_org_avg: {
+    title: "Variance vs. Org Avg",
+    text: "Percentage-point difference between this developer's cache hit ratio and the organization average. Negative values indicate lower-than-average prompt reuse.",
+  },
+  cache_est_upside: {
+    title: "Est. Savings Upside",
+    text: "Additional USD that could be saved in this period if this developer's prompt cache hit ratio reached the 70% target benchmark.",
+  },
+  adoption_depth_reliability_chart: {
+    title: "Engagement Depth & API Reliability",
+    text: "Tracks average weekly active coding hours per developer (bars) alongside weekly API error rate percentage (line) to spot friction or reliability regressions.",
+  },
+  tool_share_pct: {
+    title: "Share of Tool Calls",
+    text: "Percentage of all recorded agent tool invocations accounted for by this tool.",
+  },
+  tool_friction_signal: {
+    title: "Tool Trust Signal",
+    text: "Classifies developer approval behavior: High Trust (≥90% accepted), Normal (75–89%), or High Friction (<75% accepted).",
+  },
+
+  // ── Deep Insights, Productivity & MCP ────────────────────────────────────
+  productivity_net_loc: {
+    title: "Net Code Output",
+    text: "Lines of code added minus lines removed as emitted by OTLP productivity metrics (Claude Code and Gemini CLI).",
+  },
+  productivity_commits_prs: {
+    title: "AI-Assisted Commits & PRs",
+    text: "Count of git commits and pull requests created during agent sessions, alongside average lines added per commit.",
+  },
+  mcp_share: {
+    title: "MCP Server Share",
+    text: "Percentage of all recorded tool calls routed to Model Context Protocol (MCP) servers (MCP:* or mcp__*).",
+  },
+  session_depth_median: {
+    title: "Median Session Depth",
+    text: "Median number of LLM request turns per coding session, plus the 90th-percentile (P90) depth and average cost per session.",
+  },
+  adoption_cohorts: {
+    title: "Adoption Maturity Cohorts",
+    text: "Segments seats into Power (≥10 active days or ≥50 requests), Regular (3–9 active days), Casual (1–2 active days), and Dormant (0 activity).",
+  },
+  session_depth_chart: {
+    title: "Session Depth Distribution",
+    text: "Histogram of how many LLM turns developers run per session, distinguishing quick one-off questions from deep multi-step agent loops.",
+  },
+  cadence_heatmap: {
+    title: "Activity Cadence Heatmap",
+    text: "Request intensity by day of week and hour (UTC), highlighting peak engineering hours and weekend/off-hours usage.",
+  },
+  productivity_daily_chart: {
+    title: "Daily Lines of Code",
+    text: "Daily trend of lines added versus lines removed across AI coding agent sessions.",
+  },
+  productivity_by_team: {
+    title: "Productivity by Team",
+    text: "Lines added, removed, net LOC, commits, and pull requests aggregated per engineering team.",
+  },
+  mcp_server_table: {
+    title: "MCP Server Analytics",
+    text: "Usage, active developers, user approval rates, success rates, and average latency for every MCP server invoked by coding agents.",
+  },
+  mcp_server_col: {
+    title: "MCP Server",
+    text: "Server namespace parsed automatically from MCP:<server> and mcp__<server>__<tool> tool call telemetry.",
+  },
+  reasoning_share: {
+    title: "Reasoning / Thinking Token Share",
+    text: "Percentage of output tokens spent on internal chain-of-thought reasoning across reasoning-capable models (e.g. Claude Opus/Sonnet thinking, o3, Gemini thoughts).",
+  },
+  right_sizing_savings: {
+    title: "Model Right-Sizing Savings",
+    text: "Estimated monthly savings (~70% cost reduction) if short 1–2 turn sessions on expensive frontier models (Opus, GPT-5, o3, Pro) were routed to faster mid-tier models.",
+  },
+  latency_p95: {
+    title: "Model P95 Latency",
+    text: "95th-percentile API response duration across all model calls, alongside P50 median and P99 tail latency.",
+  },
+  rate_limit_errors: {
+    title: "Rate-Limit & Overload Errors",
+    text: "Count of HTTP 429 (rate limit) and 529 (overloaded) responses indicating quota exhaustion or provider throttling.",
+  },
+  reasoning_table: {
+    title: "Reasoning Token Breakdown by Model",
+    text: "Compares hidden thinking/reasoning tokens against total output tokens for each model to quantify thinking overhead.",
+  },
+  right_sizing_table: {
+    title: "Model Right-Sizing Candidates",
+    text: "Frontier models used on quick 1–2 turn sessions where a mid-tier model (e.g. Sonnet, Flash, Mini) would likely deliver similar quality at ~70% lower cost.",
+  },
+  latency_reliability_table: {
+    title: "Model Latency (P50 / P95 / P99) & Reliability",
+    text: "Per-model response latency percentiles alongside error rates and 429/529 rate-limit throttling counts.",
+  },
+  tool_hotspots_table: {
+    title: "Tool Latency & Error Hotspots",
+    text: "Agent tools ranked by execution failures, developer rejection rates, and P95 latency to pinpoint workflow friction.",
+  },
+  client_versions_table: {
+    title: "Client Version Drift (IT Fleet Hygiene)",
+    text: "Breakdown of coding agent CLI and IDE client versions active across your organization to spot outdated clients missing fixes or telemetry features.",
+  },
+
+  // ── Application Settings ──────────────────────────────────────────────────
+  app_settings_localization: {
+    title: "Localization & Timezone",
+    text: "Controls how dates, timestamps, and time-of-day heatmaps are formatted in the UI. All raw telemetry remains stored canonically in UTC.",
+  },
+  app_settings_timezone: {
+    title: "Display Timezone",
+    text: "IANA timezone (e.g. Australia/Sydney) used to convert stored UTC timestamps for display and to align the Activity Cadence Heatmap.",
+  },
+  app_settings_date_format: {
+    title: "Date Format",
+    text: "Preferred date layout applied across tables, audit logs, and activity timestamps.",
+  },
+  app_settings_time_format: {
+    title: "Time Format",
+    text: "Switch between 24-hour clock (14:30) and 12-hour clock (2:30 PM) across the dashboard.",
+  },
+  app_settings_week_start: {
+    title: "Week Starts On",
+    text: "Sets the first day of the week in weekly cadence visualizations such as the Activity Cadence Heatmap.",
+  },
+  app_settings_defaults: {
+    title: "Workspace & Analytics Defaults",
+    text: "Organization-wide default thresholds and reporting windows applied across Metis views.",
+  },
+  app_settings_org_name: {
+    title: "Organization Name",
+    text: "Display name for this workspace, recorded in audit logs and setup summaries.",
+  },
+  app_settings_default_range: {
+    title: "Default Date Range",
+    text: "Initial lookback window used when opening Metis without an explicit date range in the URL.",
+  },
+  app_settings_dormant_days: {
+    title: "Seat Dormancy Threshold",
+    text: "Default number of inactive days before a licensed seat is flagged as dormant on Seat Utilization.",
+  },
+  app_settings_cache_target: {
+    title: "Cache Hit Ratio Target",
+    text: "Target prompt cache hit percentage shown as the benchmark line on Cache Efficiency and used to estimate savings upside.",
+  },
+  app_settings_seat_cost: {
+    title: "Default Monthly Seat Cost",
+    text: "Default per-seat monthly license cost in USD used as the baseline for seat cost tracking.",
   },
 } as const satisfies Record<string, TooltipEntry>;
 

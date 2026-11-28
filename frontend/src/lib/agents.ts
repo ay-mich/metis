@@ -299,18 +299,24 @@ Privacy Mode:     ON (Metis also strips prompts & completions server-side)`,
     getSnippets: (publicUrl, token) => [
       {
         id: "copilot-settings",
-        title: "VS Code settings.json",
+        title: "VS Code User settings.json",
         filename: "settings.json",
         code: JSON.stringify(
           {
             "github.copilot.chat.otel.enabled": true,
             "github.copilot.chat.otel.exporterType": "otlp-http",
+            "github.copilot.chat.otel.protocol": "http/protobuf",
             "github.copilot.chat.otel.otlpEndpoint": publicUrl,
+            "github.copilot.chat.otel.headers": {
+              authorization: `Bearer ${token}`,
+            },
+            "github.copilot.chat.otel.serviceName": "copilot-chat",
+            "github.copilot.chat.otel.captureContent": false,
           },
           null,
           2
         ),
-        note: `Also export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${token}" in your shell profile (handled automatically by the 1-line installer).`,
+        note: "Reload your VS Code window (Cmd+Shift+P → Developer: Reload Window) after installing so Copilot Chat initializes the OTLP exporter.",
       },
     ],
   },
@@ -469,4 +475,8 @@ export const AGENT_BY_ID: Record<AgentId, AgentDefinition> = AGENT_CATALOG.reduc
 
 export function isAgentId(val: string): val is AgentId {
   return val in AGENT_BY_ID;
+}
+
+export function getAgentLabel(val: string): string {
+  return isAgentId(val) ? AGENT_BY_ID[val].name : val;
 }
