@@ -11,8 +11,8 @@ import {
   X,
 } from "lucide-react";
 import { AGENT_BY_ID, isAgentId } from "../lib/agents";
-import { api, formatNumber, formatUsd, type UserEventsResponse } from "../lib/api";
-import { formatDateTime } from "../lib/localization";
+import { api, formatNumber, formatMoney, type UserEventsResponse } from "../lib/api";
+import { formatDate, formatDateTime } from "../lib/localization";
 import type { TooltipKey } from "../lib/tooltips";
 import { InfoTooltip } from "./InfoTooltip";
 
@@ -34,6 +34,8 @@ const KIND_TABS: Array<{ id: EventKind; label: string }> = [
   { id: "tool", label: "Tool Calls" },
 ];
 
+const API_ONLY_SORTS = new Set<SortCol>(["tokens", "cache_hit_ratio_pct", "cost_usd"]);
+
 function formatTimestamp(iso: string): string {
   return formatDateTime(iso, undefined, true);
 }
@@ -45,12 +47,6 @@ function formatDuration(ms: number): string {
 
 function formatAgent(agentType: string): string {
   return isAgentId(agentType) ? AGENT_BY_ID[agentType].name : agentType;
-}
-
-function formatRequestCost(cost: number): string {
-  if (cost === 0) return "$0.00";
-  if (cost < 0.01) return `$${cost.toFixed(4)}`;
-  return formatUsd(cost);
 }
 
 export function UserActivityTable({ userIdentifier, days, startDate, endDate, agent }: Props) {
@@ -65,21 +61,39 @@ export function UserActivityTable({ userIdentifier, days, startDate, endDate, ag
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [sortAnnouncement, setSortAnnouncement] = useState("");
+  const [retryTick, setRetryTick] = useState(0);
+
+  const filterKey = `${days}|${startDate ?? ""}|${endDate ?? ""}|${agent}`;
+  const [prevUser, setPrevUser] = useState(userIdentifier);
+  const [prevFilterKey, setPrevFilterKey] = useState(filterKey);
+
+  if (userIdentifier !== prevUser) {
+    setPrevUser(userIdentifier);
+    setPrevFilterKey(filterKey);
+    setData(null);
+    setSearchInput("");
+    setDebouncedSearch("");
+    setKind("all");
+    setSortBy("occurred_at");
+    setSortDir("desc");
+    setOffset(0);
+  } else if (filterKey !== prevFilterKey) {
+    setPrevFilterKey(filterKey);
+    setOffset(0);
+  }
 
   const headingId = useId();
   const searchId = useId();
 
   useEffect(() => {
+    const trimmed = searchInput.trim();
+    if (trimmed === debouncedSearch) return;
     const timer = window.setTimeout(() => {
-      setDebouncedSearch(searchInput.trim());
+      setDebouncedSearch(trimmed);
       setOffset(0);
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [searchInput]);
-
-  useEffect(() => {
-    setOffset(0);
-  }, [userIdentifier, days, startDate, endDate, agent, kind, pageSize]);
+  }, [searchInput, debouncedSearch]);
 
   useEffect(() => {
     let cancelled = false;
@@ -113,7 +127,16 @@ export function UserActivityTable({ userIdentifier, days, startDate, endDate, ag
     return () => {
       cancelled = true;
     };
-  }, [userIdentifier, days, startDate, endDate, agent, kind, debouncedSearch, sortBy, sortDir, pageSize, offset]);
+  }, [userIdentifier, days, startDate, endDate, agent, kind, debouncedSearch, sortBy, sortDir, pageSize, offset, retryTick]);
+
+  const handleKindChange = (nextKind: EventKind) => {
+    setKind(nextKind);
+    setOffset(0);
+    if (nextKind === "tool" && API_ONLY_SORTS.has(sortBy)) {
+      setSortBy("occurred_at");
+      setSortDir("desc");
+    }
+  };
 
   const handleSort = (col: SortCol, label: string) => {
     const nextDir: SortDir =
@@ -199,7 +222,7 @@ export function UserActivityTable({ userIdentifier, days, startDate, endDate, ag
                 key={t.id}
                 type="button"
                 aria-pressed={kind === t.id}
-                onClick={() => setKind(t.id)}
+                onClick={() => handleKindChange(t.id)}
                 className={`rounded-md px-2.5 py-1 font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
                   kind === t.id
                     ? "bg-slate-900 text-white"
@@ -252,8 +275,15 @@ export function UserActivityTable({ userIdentifier, days, startDate, endDate, ag
       </div>
 
       {error ? (
-        <div role="alert" className="px-5 py-6 text-xs text-rose-700">
-          {error}
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 px-5 py-6 text-xs text-rose-700">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setRetryTick((t) => t + 1)}
+            className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 font-medium text-rose-700 hover:bg-rose-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600"
+          >
+            Retry
+          </button>
         </div>
       ) : (
         <div
@@ -295,7 +325,7 @@ export function UserActivityTable({ userIdentifier, days, startDate, endDate, ag
                 </th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody className={`divide-y divide-slate-100 transition-opacity ${loading && events.length > 0 ? "opacity-55" : ""}`}>
               {loading && events.length === 0 ? (
                 <tr>
                   <td colSpan={kind === "tool" ? 5 : 8} className="px-5 py-8 text-center text-slate-400">
@@ -305,7 +335,9 @@ export function UserActivityTable({ userIdentifier, days, startDate, endDate, ag
               ) : events.length === 0 ? (
                 <tr>
                   <td colSpan={kind === "tool" ? 5 : 8} className="px-5 py-8 text-center text-slate-400">
-                    No matching events recorded in the last {days} days.
+                    {startDate && endDate
+                      ? `No matching events recorded between ${formatDate(startDate)} and ${formatDate(endDate)}.`
+                      : `No matching events recorded in the last ${days} days.`}
                   </td>
                 </tr>
               ) : (
@@ -414,7 +446,9 @@ export function UserActivityTable({ userIdentifier, days, startDate, endDate, ag
 
                         <td className="whitespace-nowrap px-4 py-2.5 text-right font-medium tabular-nums text-slate-900">
                           {ev.kind === "api" && ev.event_type === "api_request" ? (
-                            formatRequestCost(ev.cost_usd)
+                            <span title={ev.cost_source ?? undefined}>
+                              {ev.cost_source === "unavailable" ? "Unavailable" : formatMoney(ev.cost_usd)}
+                            </span>
                           ) : (
                             <span className="font-normal text-slate-400">—</span>
                           )}
@@ -450,17 +484,27 @@ export function UserActivityTable({ userIdentifier, days, startDate, endDate, ag
 
       {/* Pagination Footer */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-5 py-3 text-xs text-slate-600">
-        <div className="tabular-nums">
-          {total === 0
-            ? "0 events"
-            : `Showing ${startRow.toLocaleString()}–${endRow.toLocaleString()} of ${total.toLocaleString()} events`}
+        <div className="flex items-center gap-2 tabular-nums">
+          <span>
+            {total === 0
+              ? "0 events"
+              : `Showing ${startRow.toLocaleString()}–${endRow.toLocaleString()} of ${total.toLocaleString()} events`}
+          </span>
+          {loading && events.length > 0 && (
+            <span className="text-[11px] text-slate-400" role="status">
+              Updating…
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-3">
           <label className="inline-flex items-center gap-1.5 text-xs text-slate-500">
             Rows
             <select
               value={pageSize}
-              onChange={(e) => setPageSize(Number(e.target.value))}
+              onChange={(e) => {
+                setPageSize(Number(e.target.value));
+                setOffset(0);
+              }}
               className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700"
             >
               <option value={25}>25</option>

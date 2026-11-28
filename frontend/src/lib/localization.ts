@@ -1,8 +1,11 @@
 import { useEffect, useState } from "react";
-import type { AppSettings, DateFormatOption, TimeFormatOption } from "./api";
+import { timezoneAbbreviation } from "./displayTime.ts";
+import { setDisplayCurrency } from "./money.ts";
+import type { AppSettings, DateFormatOption, DisplayExchangeRate, TimeFormatOption } from "./api";
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   timezone: "UTC",
+  display_currency: "auto",
   date_format: "iso",
   time_format: "24h",
   week_starts_on: "monday",
@@ -19,8 +22,9 @@ export function getAppSettings(): AppSettings {
   return currentSettings;
 }
 
-export function setAppSettings(next: AppSettings): void {
+export function setAppSettings(next: AppSettings, rate: DisplayExchangeRate | null = null): void {
   currentSettings = { ...DEFAULT_APP_SETTINGS, ...next };
+  setDisplayCurrency(currentSettings, rate);
   for (const listener of listeners) {
     listener(currentSettings);
   }
@@ -120,7 +124,8 @@ export function formatDate(
   if (Number.isNaN(d.getTime())) return String(iso);
 
   const cfg = getAppSettings();
-  const timeZone = override?.timezone ?? cfg.timezone ?? "UTC";
+  const isCalendarDate = typeof iso === "string" && /^\d{4}-\d{2}(-\d{2})?$/.test(iso);
+  const timeZone = isCalendarDate ? "UTC" : override?.timezone ?? cfg.timezone ?? "UTC";
   const dateFormat: DateFormatOption = override?.date_format ?? cfg.date_format ?? "iso";
 
   try {
@@ -153,7 +158,7 @@ export function formatTime(
       hour: "2-digit",
       minute: "2-digit",
       ...(includeSeconds ? { second: "2-digit" } : {}),
-      hour12: timeFormat === "12h",
+      hourCycle: timeFormat === "12h" ? "h12" : "h23",
     }).format(d);
   } catch {
     return d.toISOString().slice(11, includeSeconds ? 19 : 16);
@@ -168,17 +173,90 @@ export function formatDateTime(
   if (!iso) return "Never";
   const d = iso instanceof Date ? iso : new Date(iso);
   if (Number.isNaN(d.getTime())) return String(iso);
-  return `${formatDate(d, override)} ${formatTime(d, override, includeSeconds)}`;
+  const timeZone = override?.timezone ?? getAppSettings().timezone;
+  return `${formatDate(d, override)} ${formatTime(d, override, includeSeconds)} ${getTimezoneShortName(timeZone, d)}`;
 }
 
 export function getTimezoneShortName(timeZone: string, date: Date = new Date()): string {
-  try {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      timeZoneName: "short",
-    }).formatToParts(date);
-    return parts.find((p) => p.type === "timeZoneName")?.value ?? timeZone;
-  } catch {
-    return timeZone;
+  return timezoneAbbreviation(timeZone, date);
+}
+
+function parseChartUtcDate(raw: string | Date): { date: Date; isYearMonth: boolean } | null {
+  if (raw instanceof Date) {
+    return Number.isNaN(raw.getTime()) ? null : { date: raw, isYearMonth: false };
   }
+  const ym = /^(\d{4})-(\d{2})$/.exec(raw);
+  if (ym) {
+    const year = Number(ym[1]);
+    const month = Number(ym[2]);
+    if (month < 1 || month > 12) return null;
+    const d = new Date(Date.UTC(year, month - 1, 1));
+    if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1) return null;
+    return { date: d, isYearMonth: true };
+  }
+  const ymd = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+  if (ymd) {
+    const year = Number(ymd[1]);
+    const month = Number(ymd[2]);
+    const day = Number(ymd[3]);
+    const d = new Date(Date.UTC(year, month - 1, day));
+    if (
+      d.getUTCFullYear() !== year ||
+      d.getUTCMonth() !== month - 1 ||
+      d.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    return { date: d, isYearMonth: false };
+  }
+  const d = new Date(raw);
+  return Number.isNaN(d.getTime()) ? null : { date: d, isYearMonth: false };
+}
+
+export function formatChartDate(v: unknown, opts?: { monthOnly?: boolean }): string {
+  if (v === null || v === undefined || v === "") return "";
+  const raw = v instanceof Date ? v : String(v).trim();
+  if (typeof raw === "string" && raw === "") return "";
+
+  const parsed = parseChartUtcDate(raw);
+  if (!parsed) return String(v);
+
+  if (opts?.monthOnly) {
+    try {
+      return new Intl.DateTimeFormat("en-US", {
+        timeZone: "UTC",
+        month: "short",
+        year: "numeric",
+      }).format(parsed.date);
+    } catch {
+      return String(v);
+    }
+  }
+
+  if (parsed.isYearMonth) {
+    return formatDate(`${raw}-01`, { timezone: "UTC" });
+  }
+  return formatDate(raw);
+}
+
+export function useLocalization() {
+  const settings = useAppSettings();
+  return {
+    settings,
+    formatDate: (
+      iso: string | Date | null | undefined,
+      override?: Partial<Pick<AppSettings, "timezone" | "date_format">>
+    ) => formatDate(iso, override ? { ...settings, ...override } : settings),
+    formatTime: (
+      iso: string | Date | null | undefined,
+      override?: Partial<Pick<AppSettings, "timezone" | "time_format">>,
+      includeSeconds = false
+    ) => formatTime(iso, override ? { ...settings, ...override } : settings, includeSeconds),
+    formatDateTime: (
+      iso: string | Date | null | undefined,
+      override?: Partial<Pick<AppSettings, "timezone" | "date_format" | "time_format">>,
+      includeSeconds = false
+    ) => formatDateTime(iso, override ? { ...settings, ...override } : settings, includeSeconds),
+    formatChartDate: (v: unknown, opts?: { monthOnly?: boolean }) => formatChartDate(v, opts),
+  };
 }

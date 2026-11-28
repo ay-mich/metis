@@ -11,6 +11,86 @@ export interface TooltipEntry {
  * Keep copy plain-English and concise (1–2 sentences).
  */
 export const TOOLTIPS = {
+  report_export_link: {
+    title: "Export report data",
+    text: "Opens Data Exports in Application Settings with the current report and filters prefilled.",
+  },
+  report_exports: {
+    title: "Data exports",
+    text: "Download CSV tables from selected reports in this workspace. Exports contain aggregate report data and use the same ranking limits as the dashboard.",
+  },
+  report_export_selection: {
+    title: "Select all reports",
+    text: "Selects all reports available in this export view. Individual developer data is available when opening exports from a profile.",
+  },
+  bulk_developer_selection: {
+    title: "Select developers to edit",
+    text: "Use the row checkboxes to choose developers. The header checkbox applies to the visible search results, and earlier selections stay selected.",
+  },
+  bulk_developer_team: {
+    title: "Set developer team",
+    text: "Changes the team for every selected developer. An empty team field assigns them to Unassigned.",
+  },
+  display_currency: {
+    title: "Display currency",
+    text: "Automatic uses AUD for Australian timezones and USD elsewhere. AUD is an indicative ECB conversion applied to the report; stored amounts and CSV exports are in USD.",
+  },
+  adoption_interval: {
+    title: "Adoption interval",
+    text: "Group activity by UTC day, week, or calendar month. Each period counts distinct developers instead of adding daily totals.",
+  },
+  spend_team_developers: {
+    title: "Active developers",
+    text: "Distinct developers with recorded model activity for this team in the selected period.",
+  },
+  analytics_retry: {
+    title: "Retry loading metrics",
+    text: "Request fresh data for the current workspace and filters.",
+  },
+  pricing_coverage: {
+    title: "Pricing coverage",
+    text: "Reported costs come from telemetry and estimated costs use Metis's model rates. Historical amounts lack source attribution. Unavailable requests have no reliable price.",
+  },
+  monthly_seat_fee: {
+    title: "Monthly seat fee",
+    text: "Configured monthly license fee for this developer, displayed in your selected currency (stored in USD).",
+  },
+  insight_section_links: {
+    title: "On this page",
+    text: "Jump directly to a section while keeping your workspace and filters.",
+  },
+  developer_profile_link: {
+    title: "Developer profile",
+    text: "Open the developer’s activity, spend, model usage, and cache metrics. Date and provider filters carry over.",
+  },
+  developer_roster: {
+    title: "Developer roster",
+    text: "Search developer names and identifiers, check seat activity, and open an individual profile.",
+  },
+  cache_savings_upside: {
+    title: "Potential additional cache savings",
+    text: "Estimated savings for the listed developers if they reached your cache hit target. The estimate requires pricing coverage for the cache reads.",
+  },
+  cache_below_target: {
+    title: "Developers below 50% cache hits",
+    text: "Number of developers in the table whose cache reads account for less than half of their prompt tokens.",
+  },
+  cache_reuse_multiplier: {
+    title: "Cache reuse",
+    text: "Cache-read tokens per cache-write token during the selected period.",
+  },
+  mcp_servers_used: {
+    title: "MCP servers used",
+    text: "Number of distinct MCP servers called in the selected period.",
+  },
+  mcp_total_tool_calls: {
+    title: "Tool calls",
+    text: "Total recorded tool executions across MCP servers and other agent tools.",
+  },
+  reliability_error_rate: {
+    title: "API error rate",
+    text: "Recorded API errors as a share of recorded requests and errors combined.",
+  },
   // ── Global Header Controls ───────────────────────────────────────────────
   workspace_switcher: {
     title: "Workspace Mode",
@@ -26,7 +106,7 @@ export const TOOLTIPS = {
   },
   date_range_filter: {
     title: "Date Range",
-    text: "Choose a relative lookback window (7d, 14d, 30d, 90d) or pick a custom start and end date for all charts and tables.",
+    text: "Report dates use UTC. Relative ranges include the current UTC day, and custom ranges include both dates.",
   },
   theme_toggle: {
     title: "Appearance",
@@ -44,7 +124,7 @@ export const TOOLTIPS = {
   },
   daily_spend_trend: {
     title: "Daily Spend Trend",
-    text: "Estimated daily API spend in USD based on reported cost or token usage priced against standard model rates.",
+    text: "Estimated daily API spend based on reported cost or token usage priced against standard model rates.",
   },
 
   // ── Seat Utilization ─────────────────────────────────────────────────────
@@ -80,15 +160,11 @@ export const TOOLTIPS = {
     title: "Sessions",
     text: "Distinct coding sessions started by this developer during the selected date range.",
   },
-  seat_cost_monthly: {
-    title: "Monthly Seat Cost",
-    text: "Fixed monthly license fee for this developer's seat, imported from your roster CSV.",
-  },
 
   // ── Spend & Token Burn ───────────────────────────────────────────────────
   estimated_spend: {
     title: "Estimated Spend",
-    text: "Total estimated API cost in USD across the selected date range, using provider-reported cost or token-based pricing fallback.",
+    text: "Known API cost from provider reports, token estimates, and historical records, displayed in your selected currency. Requests with unavailable pricing are excluded.",
   },
   total_tokens: {
     title: "Total Tokens",
@@ -114,10 +190,6 @@ export const TOOLTIPS = {
     title: "Top Spenders",
     text: "Developers ranked by estimated API spend in the selected window. Click any row to inspect their individual analytics.",
   },
-  io_tokens: {
-    title: "Input / Output Tokens",
-    text: "Uncached input tokens sent to the model versus output tokens generated back. Output tokens typically cost 3–5× more than input.",
-  },
 
   // ── Prompt Cache Efficiency ──────────────────────────────────────────────
   cache_hit_ratio: {
@@ -126,7 +198,7 @@ export const TOOLTIPS = {
   },
   cache_savings_usd: {
     title: "Estimated Savings via Caching",
-    text: "Estimated USD saved because cache read tokens were billed at discounted cache rates instead of full uncached input rates.",
+    text: "Estimated amount saved because cache read tokens were billed at discounted cache rates instead of full uncached input rates.",
   },
   cache_read_tokens: {
     title: "Cache Read Tokens",
@@ -140,10 +212,6 @@ export const TOOLTIPS = {
     title: "Daily Cache Hit Ratio",
     text: "Tracks day-by-day cache reuse percentage. Sudden drops often point to short sessions, frequent context resets, or changing system prompts.",
   },
-  total_prompt_tokens: {
-    title: "Total Prompt Tokens",
-    text: "Sum of uncached input, cache write, and cache read tokens sent to the model (the denominator for Cache Hit Ratio).",
-  },
   per_user_cache_efficiency: {
     title: "Per-User Cache Efficiency",
     text: "Ranks developers from lowest to highest cache hit ratio so you can spot workflows with low prompt reuse. Below 50% is highlighted in amber.",
@@ -151,24 +219,24 @@ export const TOOLTIPS = {
 
   // ── Weekly Adoption ──────────────────────────────────────────────────────
   latest_wau: {
-    title: "Weekly Active Users (WAU)",
-    text: "Unique developers who made at least one coding agent API call during the most recent week.",
+    title: "Active developers",
+    text: "Distinct developers with recorded API activity in the latest selected day, week, or month.",
   },
   sessions_per_user: {
     title: "Sessions per Active User",
-    text: "Average number of distinct coding sessions per active developer in the latest week — a signal of habitual daily adoption.",
+    text: "Average number of distinct coding sessions per active developer in the latest period — a signal of habitual daily adoption.",
   },
   active_coding_hours: {
     title: "Active Coding Hours",
-    text: "Total time developers spent actively interacting with coding agents during the latest week, aggregated from session activity metrics.",
+    text: "Total time developers spent actively interacting with coding agents during the latest period, aggregated from session activity metrics.",
   },
   api_error_rate: {
     title: "API Error Rate",
     text: "Percentage of total API calls (requests + errors) that failed due to rate limits, overload, or server errors.",
   },
   wau_and_sessions_chart: {
-    title: "WAU & Sessions Trend",
-    text: "Compares weekly unique active developers (bars) against total coding sessions (line) over the last 8 weeks.",
+    title: "Active developers and sessions",
+    text: "Compares distinct active developers with recorded sessions for each period in your date selection.",
   },
   client_surfaces: {
     title: "Client Surfaces",
@@ -242,7 +310,7 @@ export const TOOLTIPS = {
   },
   activity_cost: {
     title: "Request Cost",
-    text: "Estimated API cost in USD for this individual model call.",
+    text: "Estimated API cost for this individual model call, displayed in your selected currency.",
   },
   activity_duration: {
     title: "Duration",
@@ -304,7 +372,7 @@ export const TOOLTIPS = {
   // ── Insights, Forecasts & Calculated Metrics ─────────────────────────────
   insights_panel: {
     title: "Automated Insights",
-    text: "Calculated forecasts, statistical anomalies, outliers, and opportunities derived from your telemetry. Click Why? on any row for details, or check off insights as done.",
+    text: "Calculated forecasts, statistical anomalies, outliers, and opportunities derived from your telemetry. Each finding explains the result and may suggest a next step. The first three open findings are visible. You can show more, mark them done, or restore reviewed findings.",
   },
   spend_forecast_chart: {
     title: "Daily Spend & 7-Day Forecast",
@@ -312,7 +380,7 @@ export const TOOLTIPS = {
   },
   spend_cost_per_req: {
     title: "Cost per Request",
-    text: "Average estimated USD spent per API call for this developer (Est. Cost ÷ Requests). High values typically reflect heavier models or large uncached contexts.",
+    text: "Average estimated spend per API call for this developer (Est. Cost ÷ Requests). High values typically reflect heavier models or large uncached contexts.",
   },
   spend_share_pct: {
     title: "Share of Spend",
@@ -330,25 +398,21 @@ export const TOOLTIPS = {
     title: "Engagement Tier",
     text: "Segments developers relative to org median requests: Power (≥1.75× median), Regular, Light (<35% of median), and Dormant (no recent activity).",
   },
-  seat_total_cost: {
-    title: "Total Monthly Cost",
-    text: "Combined monthly seat license fee plus estimated API usage spend in the selected window.",
-  },
   cache_vs_org_avg: {
     title: "Variance vs. Org Avg",
     text: "Percentage-point difference between this developer's cache hit ratio and the organization average. Negative values indicate lower-than-average prompt reuse.",
   },
   cache_est_upside: {
     title: "Est. Savings Upside",
-    text: "Additional USD that could be saved in this period if this developer's prompt cache hit ratio reached the 70% target benchmark.",
+    text: "Additional amount that could be saved in this period if this developer's prompt cache hit ratio reached the configured workspace target.",
   },
   adoption_depth_reliability_chart: {
     title: "Engagement Depth & API Reliability",
-    text: "Tracks average weekly active coding hours per developer (bars) alongside weekly API error rate percentage (line) to spot friction or reliability regressions.",
+    text: "Tracks active coding hours per developer and the API error rate for each period.",
   },
   tool_share_pct: {
     title: "Share of Tool Calls",
-    text: "Percentage of all recorded agent tool invocations accounted for by this tool.",
+    text: "Share of all recorded agent tool invocations. The table shows the most-used tools.",
   },
   tool_friction_signal: {
     title: "Tool Trust Signal",
@@ -370,7 +434,7 @@ export const TOOLTIPS = {
   },
   session_depth_median: {
     title: "Median Session Depth",
-    text: "Median number of LLM request turns per coding session, plus the 90th-percentile (P90) depth and average cost per session.",
+    text: "Median number of LLM request turns per coding session, plus the 90th-percentile (P90) depth and average cost among fully priced sessions.",
   },
   adoption_cohorts: {
     title: "Adoption Maturity Cohorts",
@@ -382,7 +446,7 @@ export const TOOLTIPS = {
   },
   cadence_heatmap: {
     title: "Activity Cadence Heatmap",
-    text: "Request intensity by day of week and hour (UTC), highlighting peak engineering hours and weekend/off-hours usage.",
+    text: "Request intensity by day of week and hour in the workspace’s configured timezone.",
   },
   productivity_daily_chart: {
     title: "Daily Lines of Code",
@@ -394,11 +458,7 @@ export const TOOLTIPS = {
   },
   mcp_server_table: {
     title: "MCP Server Analytics",
-    text: "Usage, active developers, user approval rates, success rates, and average latency for every MCP server invoked by coding agents.",
-  },
-  mcp_server_col: {
-    title: "MCP Server",
-    text: "Server namespace parsed automatically from MCP:<server> and mcp__<server>__<tool> tool call telemetry.",
+    text: "Usage, active developers, approval rates, success rates, and average latency for the 25 most-used MCP servers.",
   },
   reasoning_share: {
     title: "Reasoning / Thinking Token Share",
@@ -406,7 +466,7 @@ export const TOOLTIPS = {
   },
   right_sizing_savings: {
     title: "Model Right-Sizing Savings",
-    text: "Estimated monthly savings (~70% cost reduction) if short 1–2 turn sessions on expensive frontier models (Opus, GPT-5, o3, Pro) were routed to faster mid-tier models.",
+    text: "Estimated monthly savings from routing fully priced short sessions to cheaper models, assuming a 70% cost reduction.",
   },
   latency_p95: {
     title: "Model P95 Latency",
@@ -440,7 +500,7 @@ export const TOOLTIPS = {
   // ── Application Settings ──────────────────────────────────────────────────
   app_settings_localization: {
     title: "Localization & Timezone",
-    text: "Controls how dates, timestamps, and time-of-day heatmaps are formatted in the UI. All raw telemetry remains stored canonically in UTC.",
+    text: "Controls how timestamps and the hourly heatmap are displayed. Report date filters and daily and weekly buckets use UTC.",
   },
   app_settings_timezone: {
     title: "Display Timezone",
@@ -481,6 +541,208 @@ export const TOOLTIPS = {
   app_settings_seat_cost: {
     title: "Default Monthly Seat Cost",
     text: "Default per-seat monthly license cost in USD used as the baseline for seat cost tracking.",
+  },
+
+  // ── MCP & Tool Hotspots Columns ──────────────────────────────────────────
+  mcp_server_name: {
+    title: "MCP Server",
+    text: "Model Context Protocol server namespace parsed from recorded MCP tool call telemetry.",
+  },
+  mcp_calls: {
+    title: "MCP Calls",
+    text: "Total tool calls routed to this MCP server during the selected date range.",
+  },
+  mcp_unique_users: {
+    title: "Unique Developers",
+    text: "Distinct developers who invoked tools on this MCP server during the selected period.",
+  },
+  mcp_accept_rate: {
+    title: "Accept Rate",
+    text: "Percentage of decided calls to this MCP server that were approved by developers.",
+  },
+  mcp_success_rate: {
+    title: "Success Rate",
+    text: "Percentage of calls to this MCP server that completed without an execution error.",
+  },
+  mcp_avg_duration: {
+    title: "Average Duration",
+    text: "Mean execution latency in milliseconds for tool calls handled by this MCP server.",
+  },
+  hotspot_tool_name: {
+    title: "Tool",
+    text: "Agent or MCP tool name evaluated for execution failures, rejections, and tail latency.",
+  },
+  hotspot_calls: {
+    title: "Tool Calls",
+    text: "Total recorded invocations of this tool in the selected date window.",
+  },
+  hotspot_failure_rate: {
+    title: "Failure Rate",
+    text: "Percentage of tool executions that returned an error or failed to complete.",
+  },
+  hotspot_reject_rate: {
+    title: "Rejection Rate",
+    text: "Percentage of tool invocations denied or aborted by developers before execution.",
+  },
+  hotspot_avg_duration: {
+    title: "Average Duration",
+    text: "Mean wall-clock execution time in milliseconds for this tool.",
+  },
+  hotspot_p95_duration: {
+    title: "P95 Duration",
+    text: "95th-percentile execution latency in milliseconds, highlighting slow tail tool runs.",
+  },
+
+  // ── Reasoning & Model Right-Sizing Columns ───────────────────────────────
+  reasoning_model: {
+    title: "Model",
+    text: "Reasoning-capable LLM model that emitted thinking or reasoning token counts.",
+  },
+  reasoning_agent: {
+    title: "Agent",
+    text: "Coding agent provider through which requests to this model were sent.",
+  },
+  reasoning_tokens: {
+    title: "Reasoning Tokens",
+    text: "Internal chain-of-thought or thinking tokens generated by the model before producing its final output.",
+  },
+  reasoning_output_tokens: {
+    title: "Output Tokens",
+    text: "Total output tokens generated by this model, including reasoning tokens where reported together.",
+  },
+  reasoning_share_pct: {
+    title: "Reasoning Share",
+    text: "Percentage of total output tokens spent on internal reasoning for this model.",
+  },
+  rightsize_model: {
+    title: "Frontier Model",
+    text: "High-cost frontier model used on short sessions that may be served by a lower-cost tier.",
+  },
+  rightsize_short_sessions: {
+    title: "Short Sessions",
+    text: "Count of 1–2 turn coding sessions run on this frontier model during the selected window.",
+  },
+  rightsize_short_spend: {
+    title: "Short-Session Spend",
+    text: "Estimated API spend generated by fully priced short sessions on this frontier model.",
+  },
+  rightsize_est_savings: {
+    title: "Estimated Monthly Savings",
+    text: "Projected monthly savings if fully priced short sessions were routed to a mid-tier model at ~70% lower cost.",
+  },
+
+  // ── Productivity by Team Columns ─────────────────────────────────────────
+  prod_team: {
+    title: "Team",
+    text: "Engineering team attributed from your developer roster or ingest key default team.",
+  },
+  prod_loc_added: {
+    title: "Lines Added",
+    text: "Total lines of code added during AI coding agent sessions for this team.",
+  },
+  prod_loc_removed: {
+    title: "Lines Removed",
+    text: "Total lines of code deleted during AI coding agent sessions for this team.",
+  },
+  prod_net_loc: {
+    title: "Net LOC",
+    text: "Net change in lines of code (lines added minus lines removed) across agent sessions.",
+  },
+  prod_commits: {
+    title: "Commits",
+    text: "Git commits created during AI-assisted coding sessions for this team.",
+  },
+  prod_prs: {
+    title: "Pull Requests",
+    text: "Pull requests opened during AI-assisted coding sessions for this team.",
+  },
+
+  // ── Reliability & Client Versions Columns ────────────────────────────────
+  rel_model: {
+    title: "Model",
+    text: "LLM model evaluated for API error rates, throttling, and response latency.",
+  },
+  rel_agent: {
+    title: "Agent",
+    text: "Coding agent provider issuing requests to this model.",
+  },
+  rel_requests: {
+    title: "Requests",
+    text: "Total recorded model API requests in the selected period.",
+  },
+  rel_error_rate: {
+    title: "Error Rate",
+    text: "Percentage of total API calls (requests plus errors) that failed.",
+  },
+  rel_rate_limits: {
+    title: "Rate Limits",
+    text: "Count of HTTP 429 (rate limit) and 529 (overloaded) responses recorded for this model.",
+  },
+  rel_p50_ms: {
+    title: "P50 Latency",
+    text: "Median (50th-percentile) API response duration in milliseconds.",
+  },
+  rel_p95_ms: {
+    title: "P95 Latency",
+    text: "95th-percentile API response duration in milliseconds, reflecting tail slowdowns.",
+  },
+  rel_p99_ms: {
+    title: "P99 Latency",
+    text: "99th-percentile API response duration in milliseconds, capturing extreme tail latency.",
+  },
+  client_agent: {
+    title: "Agent",
+    text: "Coding agent provider emitting client version metadata.",
+  },
+  client_surface: {
+    title: "Client Surface",
+    text: "Environment where the agent runs, such as CLI, IDE extension, or desktop app.",
+  },
+  client_version: {
+    title: "Client Version",
+    text: "Reported version string of the coding agent client or extension.",
+  },
+  client_active_users: {
+    title: "Active Developers",
+    text: "Distinct developers observed running this client version during the selected window.",
+  },
+  client_requests: {
+    title: "Requests",
+    text: "Total API requests sent from this client version during the selected period.",
+  },
+  client_last_seen: {
+    title: "Last Seen",
+    text: "Most recent timestamp telemetry was received from this client version.",
+  },
+
+  // ── Provider Detail & API Keys Overview KPIs ─────────────────────────────
+  provider_signals_capturing: {
+    title: "Signals Capturing",
+    text: "Count of supported OpenTelemetry signals for this provider that have been observed in live telemetry.",
+  },
+  provider_api_requests: {
+    title: "API Requests",
+    text: "Total model API requests and errors recorded from this coding agent provider.",
+  },
+  provider_active_seats_tools: {
+    title: "Active Seats & Tools",
+    text: "Distinct developers observed using this provider alongside total tool calls captured.",
+  },
+  key_overview_total: {
+    title: "Events Ingested",
+    text: "Total telemetry events and raw OTLP payload volume ingested across all API keys in the selected window.",
+  },
+  key_overview_active: {
+    title: "Active Keys",
+    text: "Ingest API keys that received OTLP telemetry recently, compared against total, unused, and revoked keys.",
+  },
+  key_overview_requests: {
+    title: "Ingest Requests",
+    text: "Total authenticated OTLP HTTP requests received across all API keys in the selected window and lifetime.",
+  },
+  key_overview_errors: {
+    title: "Ingest Latency & Errors",
+    text: "Average server-side OTLP processing latency alongside the HTTP error rate across all API keys.",
   },
 } as const satisfies Record<string, TooltipEntry>;
 

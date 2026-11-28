@@ -1,22 +1,25 @@
-import type { WorkspaceMode } from "./api";
+import type { AdoptionInterval, ReportSection, WorkspaceMode } from "./api";
+import { reportSpanDays } from "./reportDates.ts";
+import type { InsightTab } from "./insightPages";
 
 export type Tab =
   | "home"
   | "changes"
-  | "seats"
-  | "spend"
-  | "cache"
-  | "adoption"
-  | "insights"
+  | InsightTab
   | "keys"
   | "setup"
-  | "settings";
+  | "settings"
+  | "exports";
 
 export interface RouteState {
   tab: Tab;
   selectedUser: string | null;
   selectedProvider: string | null;
   selectedKeyId: string | null;
+  exportReport?: ReportSection;
+  exportDeveloper?: string;
+  adoptionInterval?: AdoptionInterval;
+  hasExplicitDateRange: boolean;
   days: number;
   startDate: string; // YYYY-MM-DD or ""
   endDate: string; // YYYY-MM-DD or ""
@@ -32,28 +35,24 @@ export const TAB_PATHS: Record<Tab, string> = {
   spend: "/spend",
   cache: "/cache",
   adoption: "/adoption",
-  insights: "/insights",
+  productivity: "/productivity",
+  mcp: "/mcp",
+  reliability: "/reliability",
   keys: "/keys",
   setup: "/setup",
   settings: "/settings",
+  exports: "/settings/exports",
 };
 
-const PATH_TO_TAB: Record<string, Tab> = {
-  "/": "home",
-  "/home": "home",
-  "/changes": "changes",
-  "/seats": "seats",
-  "/spend": "spend",
-  "/cache": "cache",
-  "/adoption": "adoption",
-  "/insights": "insights",
-  "/keys": "keys",
-  "/setup": "setup",
-  "/settings": "settings",
-};
+const PATH_TO_TAB = new Map<string, Tab>([
+  ...Object.entries(TAB_PATHS).map(([tab, path]): [string, Tab] => [path, tab as Tab]),
+  ["/home", "home"],
+  ["/insights", "productivity"],
+  ["/deep-insights", "productivity"],
+]);
 
 const VALID_DAYS = new Set([7, 14, 30, 90]);
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const VALID_INTERVALS = new Set<AdoptionInterval>(["day", "week", "month"]);
 
 function normalizePathname(pathname: string): string {
   if (!pathname || pathname === "/") return "/";
@@ -100,22 +99,20 @@ export function parseRouteFromLocation(
 
   const rawStart = (params.get("start") ?? "").trim();
   const rawEnd = (params.get("end") ?? "").trim();
-  const hasCustomDates =
-    ISO_DATE_RE.test(rawStart) && ISO_DATE_RE.test(rawEnd) && rawStart <= rawEnd;
+  const spanDays = reportSpanDays(rawStart, rawEnd);
+  const startDate = spanDays !== null ? rawStart : "";
+  const endDate = spanDays !== null ? rawEnd : "";
+  const rawDaysParam = params.get("days");
+  const rawDays = rawDaysParam !== null && rawDaysParam.trim() !== "" ? Number(rawDaysParam) : NaN;
+  const hasValidDays = VALID_DAYS.has(rawDays);
+  const hasExplicitDateRange = spanDays !== null || hasValidDays;
+  const days = spanDays !== null ? Math.min(365, spanDays) : hasValidDays ? rawDays : 30;
 
-  const startDate = hasCustomDates ? rawStart : "";
-  const endDate = hasCustomDates ? rawEnd : "";
-
-  let days = 30;
-  if (hasCustomDates) {
-    const diffMs =
-      new Date(`${endDate}T00:00:00`).getTime() -
-      new Date(`${startDate}T00:00:00`).getTime();
-    days = Math.max(1, Math.min(365, Math.round(diffMs / 86_400_000) + 1));
-  } else {
-    const rawDays = Number(params.get("days"));
-    days = VALID_DAYS.has(rawDays) ? rawDays : 30;
-  }
+  const rawInterval = params.get("interval");
+  const adoptionInterval: AdoptionInterval | undefined =
+    rawInterval && VALID_INTERVALS.has(rawInterval as AdoptionInterval)
+      ? (rawInterval as AdoptionInterval)
+      : undefined;
 
   const teams = parseListParam(params.get("team"));
   const agents = parseListParam(params.get("agent"));
@@ -126,12 +123,15 @@ export function parseRouteFromLocation(
     if (userId) {
       const rawFrom = params.get("from");
       const fromTab: Tab =
-        rawFrom && rawFrom in TAB_PATHS ? (rawFrom as Tab) : "seats";
+        rawFrom === "insights" ? "productivity"
+          : rawFrom && Object.hasOwn(TAB_PATHS, rawFrom) ? (rawFrom as Tab) : "seats";
       return {
         tab: fromTab,
         selectedUser: userId,
         selectedProvider: null,
         selectedKeyId: null,
+        adoptionInterval,
+        hasExplicitDateRange,
         days,
         startDate,
         endDate,
@@ -150,6 +150,8 @@ export function parseRouteFromLocation(
         selectedUser: null,
         selectedProvider: providerId,
         selectedKeyId: null,
+        adoptionInterval,
+        hasExplicitDateRange,
         days,
         startDate,
         endDate,
@@ -168,6 +170,8 @@ export function parseRouteFromLocation(
         selectedUser: null,
         selectedProvider: null,
         selectedKeyId: keyId,
+        adoptionInterval,
+        hasExplicitDateRange,
         days,
         startDate,
         endDate,
@@ -178,9 +182,20 @@ export function parseRouteFromLocation(
     }
   }
 
-  const tab: Tab = PATH_TO_TAB[normPath] ?? "home";
+  const tab: Tab = PATH_TO_TAB.get(normPath) ?? "home";
+  const rawReport = params.get("report");
+  const exportDeveloper = tab === "exports" ? params.get("developer")?.trim() || undefined : undefined;
+  const exportReport =
+    tab === "exports" && rawReport &&
+    (["seats", "spend", "cache", "adoption", "productivity", "mcp", "reliability", "changes"].includes(rawReport)
+      || (rawReport === "developer" && exportDeveloper))
+      ? rawReport as ReportSection : undefined;
   return {
     tab,
+    exportReport,
+    exportDeveloper,
+    adoptionInterval,
+    hasExplicitDateRange,
     selectedUser: null,
     selectedProvider: null,
     selectedKeyId: null,
@@ -214,6 +229,18 @@ export function buildUrlFromRoute(state: RouteState): string {
     pathname = TAB_PATHS[state.tab];
   }
 
+  if (state.tab === "exports" && !state.selectedUser) {
+    if (state.exportReport) params.set("report", state.exportReport);
+    if (state.exportDeveloper) params.set("developer", state.exportDeveloper);
+  }
+  if (
+    state.adoptionInterval &&
+    state.adoptionInterval !== "week" &&
+    (state.tab === "adoption" || state.tab === "exports") &&
+    !state.selectedUser
+  ) {
+    params.set("interval", state.adoptionInterval);
+  }
   if (state.workspace === "demo") {
     params.set("workspace", "demo");
   }
@@ -226,7 +253,7 @@ export function buildUrlFromRoute(state: RouteState): string {
   if (state.startDate && state.endDate) {
     params.set("start", state.startDate);
     params.set("end", state.endDate);
-  } else if (state.days !== 30) {
+  } else if (state.hasExplicitDateRange && !state.startDate) {
     params.set("days", String(state.days));
   }
 

@@ -98,8 +98,14 @@ dialog::backdrop {
   interest-delay-end: var(--interest-delay-end);
 }
 
-.metis-tooltip-trigger:is(:interest-source, .interest-source) {
+.metis-tooltip-trigger.interest-source {
   color: var(--metis-accent);
+}
+
+@supports selector(:interest-source) {
+  .metis-tooltip-trigger:interest-source {
+    color: var(--metis-accent);
+  }
 }
 
 @supports not selector(:popover-open) {
@@ -122,39 +128,6 @@ dialog::backdrop {
   }
 }
 
-/* Native collapsible <details> Insights disclosure (accordion guide) */
-.insights-disclosure > summary {
-  list-style: none;
-}
-.insights-disclosure > summary::-webkit-details-marker {
-  display: none;
-}
-.insights-disclosure > summary .insights-chevron {
-  rotate: -90deg;
-}
-.insights-disclosure[open] > summary .insights-chevron {
-  rotate: 0deg;
-}
-.insights-disclosure::details-content {
-  interpolate-size: allow-keywords;
-  overflow: clip;
-  contain: layout;
-}
-.insights-disclosure:not([open])::details-content {
-  block-size: 0;
-}
-@media (prefers-reduced-motion: no-preference) {
-  .insights-disclosure > summary .insights-chevron {
-    transition: rotate 0.2s ease;
-  }
-  .insights-disclosure::details-content {
-    transition: block-size, content-visibility, display;
-    transition-duration: 0.25s;
-    transition-timing-function: ease-in-out;
-    transition-behavior: allow-discrete;
-  }
-}
-
 /* Viewport-aware filter popovers (TeamMultiSelect, DateRangePicker) */
 .metis-filter-popover[popover]:is(:popover-open, .\:popover-open) {
   display: block;
@@ -172,65 +145,6 @@ dialog::backdrop {
 /* ==========================================================================
    Metis Shared UI Kit Primitives (light-dark() native)
    ========================================================================== */
-
-/* Collapsible InsightsPanel */
-.metis-insights-panel {
-  border-color: light-dark(rgb(199 210 254 / 0.85), rgb(99 102 241 / 0.35));
-  background: light-dark(
-    linear-gradient(135deg, rgb(238 242 255 / 0.65) 0%, #ffffff 55%, rgb(248 250 252 / 0.8) 100%),
-    linear-gradient(135deg, rgb(30 27 75 / 0.45) 0%, #111827 55%, #0f172a 100%)
-  );
-}
-
-.metis-insights-summary:hover {
-  background-color: light-dark(rgb(238 242 255 / 0.65), rgb(99 102 241 / 0.14));
-}
-
-.metis-insights-body {
-  border-top-color: light-dark(rgb(224 231 255 / 0.9), rgb(99 102 241 / 0.25));
-}
-
-.metis-insight-card {
-  border-color: light-dark(#c7d2fe, rgb(99 102 241 / 0.32));
-  background-color: light-dark(rgb(238 242 255 / 0.45), rgb(99 102 241 / 0.1));
-}
-.metis-insight-card[data-severity="positive"] {
-  border-color: light-dark(#a7f3d0, rgb(16 185 129 / 0.32));
-  background-color: light-dark(rgb(236 253 245 / 0.55), rgb(16 185 129 / 0.1));
-}
-.metis-insight-card[data-severity="warning"] {
-  border-color: light-dark(#fde68a, rgb(245 158 11 / 0.34));
-  background-color: light-dark(rgb(255 251 235 / 0.65), rgb(245 158 11 / 0.1));
-}
-.metis-insight-card[data-severity="critical"] {
-  border-color: light-dark(#fecdd3, rgb(244 63 94 / 0.36));
-  background-color: light-dark(rgb(255 241 242 / 0.65), rgb(244 63 94 / 0.12));
-}
-
-.metis-insight-footer {
-  border-top-color: light-dark(rgb(226 232 240 / 0.8), rgb(51 65 85 / 0.7));
-}
-
-.metis-insights-toolbar {
-  border-bottom-color: light-dark(rgb(224 231 255 / 0.8), rgb(51 65 85 / 0.7));
-  background-color: light-dark(rgb(248 250 252 / 0.85), rgb(15 23 42 / 0.65));
-}
-.metis-insights-thead {
-  border-bottom-color: light-dark(#e2e8f0, #1e293b);
-  background-color: light-dark(rgb(248 250 252 / 0.7), rgb(15 23 42 / 0.5));
-}
-.metis-insights-tbody > tr {
-  border-color: light-dark(#f1f5f9, rgb(30 41 59 / 0.8));
-}
-.metis-insight-row {
-  background-color: light-dark(#ffffff, #111827);
-}
-.metis-insight-row:hover {
-  background-color: light-dark(rgb(238 242 255 / 0.45), rgb(99 102 241 / 0.08));
-}
-.metis-insight-why-row {
-  background-color: light-dark(rgb(248 250 252 / 0.9), rgb(15 23 42 / 0.75));
-}
 
 /* Shared AlertBanner */
 .metis-alert[data-variant="emerald"] {
@@ -325,6 +239,7 @@ dialog::backdrop {
 
   .metis-main-shell,
   dialog,
+  [role="dialog"],
   .metis-filter-popover {
     & .bg-white,
     &.bg-white,
@@ -358,13 +273,15 @@ dialog::backdrop {
       background-color: #1e293b;
     }
 
+    & .hover\:bg-indigo-50:hover,
     & .hover\:bg-indigo-50\/40:hover,
     & .hover\:bg-indigo-50\/50:hover,
     & .hover\:bg-indigo-100:hover {
       background-color: rgb(99 102 241 / 0.18);
     }
 
-    & .hover\:bg-rose-50:hover {
+    & .hover\:bg-rose-50:hover,
+    & .hover\:bg-rose-100:hover {
       background-color: rgb(244 63 94 / 0.16);
     }
 
@@ -510,6 +427,23 @@ dialog::backdrop {
       color: #7dd3fc;
     }
 
+    /* Ring colors */
+    & .ring-indigo-200 {
+      --tw-ring-color: rgb(99 102 241 / 0.42);
+    }
+    & .ring-amber-200 {
+      --tw-ring-color: rgb(245 158 11 / 0.38);
+    }
+    & .ring-emerald-200 {
+      --tw-ring-color: rgb(16 185 129 / 0.35);
+    }
+    & .ring-sky-200 {
+      --tw-ring-color: rgb(14 165 233 / 0.38);
+    }
+    & .ring-slate-200 {
+      --tw-ring-color: #334155;
+    }
+
     /* Active solid pill buttons keep crisp white text */
     & .bg-indigo-600,
     & .bg-slate-900 {
@@ -550,6 +484,7 @@ dialog::backdrop {
 
     .metis-main-shell,
     dialog,
+    [role="dialog"],
     .metis-filter-popover {
       & .bg-white,
       &.bg-white,
@@ -582,13 +517,15 @@ dialog::backdrop {
         background-color: #1e293b;
       }
 
+      & .hover\:bg-indigo-50:hover,
       & .hover\:bg-indigo-50\/40:hover,
       & .hover\:bg-indigo-50\/50:hover,
       & .hover\:bg-indigo-100:hover {
         background-color: rgb(99 102 241 / 0.18);
       }
 
-      & .hover\:bg-rose-50:hover {
+      & .hover\:bg-rose-50:hover,
+      & .hover\:bg-rose-100:hover {
         background-color: rgb(244 63 94 / 0.16);
       }
 
@@ -729,6 +666,22 @@ dialog::backdrop {
       }
       & .text-sky-700 {
         color: #7dd3fc;
+      }
+
+      & .ring-indigo-200 {
+        --tw-ring-color: rgb(99 102 241 / 0.42);
+      }
+      & .ring-amber-200 {
+        --tw-ring-color: rgb(245 158 11 / 0.38);
+      }
+      & .ring-emerald-200 {
+        --tw-ring-color: rgb(16 185 129 / 0.35);
+      }
+      & .ring-sky-200 {
+        --tw-ring-color: rgb(14 165 233 / 0.38);
+      }
+      & .ring-slate-200 {
+        --tw-ring-color: #334155;
       }
 
       & .bg-indigo-600,

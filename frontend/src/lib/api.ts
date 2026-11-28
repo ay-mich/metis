@@ -1,3 +1,6 @@
+import type { InsightTab } from "./insightPages";
+import { formatMoney } from "./money";
+
 export type InsightSeverity = "positive" | "info" | "warning" | "critical";
 export type InsightKind =
   | "anomaly"
@@ -124,6 +127,15 @@ export interface SeatSummary {
   reclaimable_monthly_usd: number;
 }
 
+export interface CostCoverage {
+  reported: number;
+  estimated: number;
+  historical: number;
+  unavailable: number;
+}
+
+export type CostSource = "reported" | "estimated" | "historical" | "unavailable";
+
 export interface SeatRow {
   user_identifier: string;
   display_name: string;
@@ -135,6 +147,7 @@ export interface SeatRow {
   requests: number;
   sessions: number;
   cost_usd: number;
+  cost_coverage?: CostCoverage;
   active_hours: number;
   total_tokens: number;
   status: "active" | "dormant";
@@ -149,6 +162,7 @@ export interface SeatsResponse {
 export interface SpendResponse {
   summary: {
     total_cost_usd: number;
+    cost_coverage?: CostCoverage;
     total_requests: number;
     total_tokens: number;
     input_tokens: number;
@@ -159,6 +173,7 @@ export interface SpendResponse {
   daily: Array<{
     day: string;
     cost_usd: number;
+    cost_coverage?: CostCoverage;
     input_tokens: number;
     output_tokens: number;
     cache_read_tokens: number;
@@ -168,12 +183,14 @@ export interface SpendResponse {
     model: string;
     requests: number;
     cost_usd: number;
+    cost_coverage?: CostCoverage;
     total_tokens: number;
   }>;
   by_team: Array<{
     team_name: string;
     active_users: number;
     cost_usd: number;
+    cost_coverage?: CostCoverage;
     total_tokens: number;
   }>;
   top_users: Array<{
@@ -182,6 +199,7 @@ export interface SpendResponse {
     team_name: string;
     requests: number;
     cost_usd: number;
+    cost_coverage?: CostCoverage;
     input_tokens: number;
     output_tokens: number;
     cache_read_tokens: number;
@@ -194,6 +212,7 @@ export interface CacheResponse {
   summary: {
     cache_hit_ratio_pct: number;
     estimated_savings_usd: number;
+    priced_cache_reads?: number;
     cache_read_tokens: number;
     cache_creation_tokens: number;
     uncached_input_tokens: number;
@@ -209,23 +228,31 @@ export interface CacheResponse {
     team_name: string;
     cache_hit_ratio_pct: number;
     estimated_savings_usd: number;
+    priced_cache_reads?: number;
     cache_read_tokens: number;
     total_prompt_tokens: number;
   }>;
   insights?: CacheInsights;
 }
 
+export type AdoptionInterval = "day" | "week" | "month";
+
+export interface AdoptionPeriod {
+  period_start: string;
+  active_users: number;
+  is_complete: boolean;
+  sessions: number;
+  sessions_per_user: number;
+  active_hours: number;
+  requests: number;
+  errors: number;
+  error_rate_pct: number;
+}
+
 export interface AdoptionResponse {
-  weekly: Array<{
-    week_start: string;
-    wau: number;
-    sessions: number;
-    sessions_per_user: number;
-    active_hours: number;
-    requests: number;
-    errors: number;
-    error_rate_pct: number;
-  }>;
+  total_tool_calls: number;
+  weekly?: Array<Omit<AdoptionPeriod, "period_start" | "active_users"> & { week_start: string; wau: number }>;
+  periods?: AdoptionPeriod[];
   surfaces: Array<{
     surface: string;
     users: number;
@@ -260,6 +287,7 @@ export interface UserDetailResponse {
   days: number;
   summary: {
     total_cost_usd: number;
+    cost_coverage?: CostCoverage;
     prev_cost_usd: number;
     cost_change_pct: number | null;
     total_requests: number;
@@ -279,6 +307,7 @@ export interface UserDetailResponse {
     cache_hit_ratio_pct: number;
     prev_cache_hit_ratio_pct: number | null;
     estimated_savings_usd: number;
+    priced_cache_reads?: number;
     errors: number;
     error_rate_pct: number;
     avg_latency_ms: number;
@@ -287,6 +316,7 @@ export interface UserDetailResponse {
   daily: Array<{
     day: string;
     cost_usd: number;
+    cost_coverage?: CostCoverage;
     requests: number;
     sessions: number;
     active_hours: number;
@@ -302,6 +332,7 @@ export interface UserDetailResponse {
     sessions: number;
     requests: number;
     cost_usd: number;
+    cost_coverage?: CostCoverage;
     active_hours: number;
     errors: number;
     error_rate_pct: number;
@@ -310,12 +341,14 @@ export interface UserDetailResponse {
     model: string;
     requests: number;
     cost_usd: number;
+    cost_coverage?: CostCoverage;
     total_tokens: number;
   }>;
   surfaces: Array<{
     surface: string;
     requests: number;
     cost_usd: number;
+    cost_coverage?: CostCoverage;
   }>;
   top_tools: Array<{
     tool_name: string;
@@ -346,6 +379,7 @@ export interface UserActivityEvent {
   total_tokens: number;
   cache_hit_ratio_pct: number | null;
   cost_usd: number;
+  cost_source: CostSource | null;
   duration_ms: number;
   status_code: number | null;
   error_type: string | null;
@@ -540,6 +574,7 @@ export interface ProviderDetailResponse {
     tool_calls: number;
     total_tokens: number;
     total_cost_usd: number;
+    cost_coverage?: CostCoverage;
     models_seen: Array<{ model: string; requests: number }>;
     surfaces_seen: string[];
   };
@@ -614,6 +649,7 @@ export interface RightSizingCandidateRow {
   agent_type: string;
   total_sessions: number;
   short_sessions: number;
+  priced_short_sessions: number;
   short_cost_usd: number;
   estimated_monthly_savings_usd: number;
 }
@@ -665,13 +701,15 @@ export interface DeepInsightsResponse {
       median_turns: number;
       p90_turns: number;
       avg_cost_usd: number;
+      priced_sessions: number;
       avg_tokens: number;
       avg_duration_min: number;
     };
     buckets: Array<{
       bucket: string;
       sessions: number;
-      avg_cost_usd: number;
+      avg_cost_usd: number | null;
+      priced_sessions?: number;
     }>;
   };
   heatmap: {
@@ -731,6 +769,7 @@ export interface DeepInsightsResponse {
     summary: {
       frontier_total_sessions: number;
       frontier_short_sessions: number;
+      priced_short_sessions: number;
       short_session_pct: number;
       frontier_short_cost_usd: number;
       estimated_monthly_savings_usd: number;
@@ -738,6 +777,35 @@ export interface DeepInsightsResponse {
     candidates: RightSizingCandidateRow[];
   };
   tool_hotspots: ToolHotspotRow[];
+}
+
+export interface DeepInsightSections {
+  spend: Pick<DeepInsightsResponse, "reasoning" | "right_sizing">;
+  adoption: Pick<DeepInsightsResponse, "heatmap" | "cohorts">;
+  productivity: Pick<DeepInsightsResponse, "productivity" | "session_depth">;
+  mcp: Pick<DeepInsightsResponse, "mcp" | "tool_hotspots">;
+  reliability: Pick<DeepInsightsResponse, "latency_reliability" | "client_versions">;
+}
+
+export type ReportSection = InsightTab | "changes" | "developer";
+
+export interface ReportExportRequest {
+  sections: ReportSection[];
+  days: number;
+  start_date?: string;
+  end_date?: string;
+  team?: string;
+  agent?: string;
+  adoption_interval?: AdoptionInterval;
+  developer_id?: string;
+}
+
+export interface AnalyticsFilters {
+  days: number;
+  team: string;
+  agent: string;
+  startDate?: string;
+  endDate?: string;
 }
 
 export type WorkspaceMode = "live" | "demo";
@@ -752,7 +820,7 @@ export function getApiWorkspace(): WorkspaceMode {
   return currentWorkspace;
 }
 
-async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+async function fetchResponse(url: string, init?: RequestInit): Promise<Response> {
   const headers = new Headers(init?.headers);
   headers.set("X-Metis-Workspace", currentWorkspace);
   const res = await fetch(url, { credentials: "include", ...init, headers });
@@ -760,7 +828,11 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
     const text = await res.text();
     throw new Error(text || `HTTP ${res.status}`);
   }
-  return res.json() as Promise<T>;
+  return res;
+}
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  return (await fetchResponse(url, init)).json() as Promise<T>;
 }
 
 function buildQuery(params: Record<string, string | number | undefined | null>): string {
@@ -805,6 +877,16 @@ export const api = {
         end_date: endDate,
       })}`
     ),
+  bulkUpdateDevelopers: (payload: {
+    identifiers: string[];
+    team_name?: string;
+    monthly_seat_cost?: number;
+  }) =>
+    fetchJson<{ updated: number; selected: number }>("/api/v1/seats/bulk", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
   importSeats: async (file: File) => {
     const fd = new FormData();
     fd.append("file", file);
@@ -833,22 +915,17 @@ export const api = {
     fetchJson<CacheResponse>(
       `/api/v1/cache${buildQuery({ days, team, agent, start_date: startDate, end_date: endDate })}`
     ),
-  adoption: (
-    weeks: number,
-    team: string,
-    agent?: string,
-    startDate?: string,
-    endDate?: string
-  ) =>
+  adoption: (days: number, team: string, agent: string, startDate?: string, endDate?: string, interval: AdoptionInterval = "week") =>
     fetchJson<AdoptionResponse>(
-      `/api/v1/adoption${buildQuery({ weeks, team, agent, start_date: startDate, end_date: endDate })}`
+      `/api/v1/adoption${buildQuery({ days, team, agent, start_date: startDate, end_date: endDate, interval })}`
     ),
   userDetail: (
     userIdentifier: string,
     days: number,
     agent?: string,
     startDate?: string,
-    endDate?: string
+    endDate?: string,
+    dormantDays?: number
   ) =>
     fetchJson<UserDetailResponse>(
       `/api/v1/users/${encodeURIComponent(userIdentifier)}${buildQuery({
@@ -856,6 +933,7 @@ export const api = {
         agent,
         start_date: startDate,
         end_date: endDate,
+        dormant_days: dormantDays,
       })}`
     ),
   userEvents: (
@@ -913,7 +991,7 @@ export const api = {
       `/api/v1/keys${buildQuery({ days, include_revoked: includeRevoked ? "true" : "false" })}`
     ),
   keyDetail: (id: string, days = 30) =>
-    fetchJson<IngestKeyDetailResponse>(`/api/v1/keys/${id}${buildQuery({ days })}`),
+    fetchJson<IngestKeyDetailResponse>(`/api/v1/keys/${encodeURIComponent(id)}${buildQuery({ days })}`),
   createKey: (name: string, defaultTeam?: string) =>
     fetchJson<{ id: string; name: string; key_prefix: string; key: string }>("/api/v1/keys", {
       method: "POST",
@@ -921,13 +999,13 @@ export const api = {
       body: JSON.stringify({ name, default_team: defaultTeam || null }),
     }),
   updateKey: (id: string, payload: { name?: string; default_team?: string | null }) =>
-    fetchJson<{ id: string; name: string; default_team: string | null }>(`/api/v1/keys/${id}`, {
+    fetchJson<{ id: string; name: string; default_team: string | null }>(`/api/v1/keys/${encodeURIComponent(id)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
   revokeKey: (id: string) =>
-    fetchJson<{ revoked: boolean }>(`/api/v1/keys/${id}`, { method: "DELETE" }),
+    fetchJson<{ revoked: boolean }>(`/api/v1/keys/${encodeURIComponent(id)}`, { method: "DELETE" }),
   changes: (
     days = 30,
     category?: string,
@@ -952,15 +1030,13 @@ export const api = {
     fetchJson<ProviderTestResult>(`/api/v1/providers/${encodeURIComponent(agentId)}/test`, {
       method: "POST",
     }),
-  deepInsights: (
-    days: number,
-    team: string,
-    agent?: string,
-    startDate?: string,
-    endDate?: string
+  deepInsights: <S extends keyof DeepInsightSections>(
+    section: S,
+    { days, team, agent, startDate, endDate }: AnalyticsFilters
   ) =>
-    fetchJson<DeepInsightsResponse>(
+    fetchJson<DeepInsightSections[S]>(
       `/api/v1/deep-insights${buildQuery({
+        section,
         days,
         team,
         agent,
@@ -968,6 +1044,12 @@ export const api = {
         end_date: endDate,
       })}`
     ),
+  exportReports: async (payload: ReportExportRequest) =>
+    (await fetchResponse("/api/v1/exports", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })).blob(),
   getSettings: () => fetchJson<AppSettingsResponse>("/api/v1/settings"),
   updateSettings: (payload: UpdateAppSettingsPayload) =>
     fetchJson<AppSettingsResponse>("/api/v1/settings", {
@@ -981,8 +1063,16 @@ export type DateFormatOption = "iso" | "dmy" | "mdy" | "medium";
 export type TimeFormatOption = "24h" | "12h";
 export type WeekStartOption = "monday" | "sunday";
 
+export type DisplayCurrency = "auto" | "USD" | "AUD";
+
+export interface DisplayExchangeRate {
+  aud_per_usd: number;
+  as_of: string;
+}
+
 export interface AppSettings {
   timezone: string;
+  display_currency: DisplayCurrency;
   date_format: DateFormatOption;
   time_format: TimeFormatOption;
   week_starts_on: WeekStartOption;
@@ -995,11 +1085,13 @@ export interface AppSettings {
 export interface AppSettingsResponse {
   org_name: string;
   storage_timezone: string;
+  display_exchange_rate?: DisplayExchangeRate | null;
   settings: AppSettings;
 }
 
 export interface UpdateAppSettingsPayload {
   org_name?: string;
+  display_currency?: DisplayCurrency;
   timezone?: string;
   date_format?: DateFormatOption;
   time_format?: TimeFormatOption;
@@ -1017,9 +1109,31 @@ export function formatNumber(n: number): string {
   return n.toLocaleString();
 }
 
-export function formatUsd(n: number): string {
-  return `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+export { formatMoney, formatMoneyAxis } from "./money";
+
+export function knownCost(amount: number, coverage?: CostCoverage): number | null {
+  if (coverage && amount === 0 && coverage.unavailable > 0 &&
+      coverage.reported + coverage.estimated + coverage.historical === 0) return null;
+  return amount;
 }
+
+export function formatKnownCost(amount: number, coverage?: CostCoverage): string {
+  const known = knownCost(amount, coverage);
+  return known === null ? "Unavailable" : formatMoney(known);
+}
+
+export function formatCacheSavings(amount: number, cacheReads: number, pricedReads = cacheReads): string {
+  return cacheReads > 0 && pricedReads === 0 ? "Unavailable" : formatMoney(amount);
+}
+
+export function formatCostCoverage(coverage?: CostCoverage): string | undefined {
+  if (!coverage) return undefined;
+  const entries = Object.entries(coverage).filter(([, count]) => count > 0);
+  return entries.length > 0
+    ? entries.map(([source, count]) => `${count.toLocaleString()} ${source}`).join(" · ")
+    : "No API requests";
+}
+
 
 export function formatBytes(bytes: number): string {
   if (bytes >= 1_073_741_824) return `${(bytes / 1_073_741_824).toFixed(2)} GB`;

@@ -40,6 +40,8 @@ import {
 } from "../lib/api";
 import { downloadCsv } from "../lib/csv";
 
+import { formatDate, formatDateTime } from "../lib/localization";
+
 interface Props {
   days?: number;
   selectedKeyId?: string | null;
@@ -115,7 +117,7 @@ export function ApiKeysSettings({
     }
   };
   const [detail, setDetail] = useState<IngestKeyDetailResponse | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
 
   const [newKeyName, setNewKeyName] = useState("");
   const [newKeyTeam, setNewKeyTeam] = useState("");
@@ -133,8 +135,13 @@ export function ApiKeysSettings({
   const [editName, setEditName] = useState("");
   const [editTeam, setEditTeam] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
   const editDialogRef = useRef<HTMLDialogElement | null>(null);
   const editTitleId = useId();
+
+  const overviewRequest = useRef(0);
+  const detailRequest = useRef(0);
+  const prevSelectedKeyId = useRef<string | null>(selectedKeyId);
 
   useEffect(() => {
     if (externalDays !== undefined) {
@@ -143,31 +150,39 @@ export function ApiKeysSettings({
   }, [externalDays]);
 
   const loadOverview = () => {
+    const req = ++overviewRequest.current;
     setLoading(true);
     setError(null);
     api
       .keys(days, includeRevoked)
       .then((res) => {
+        if (req !== overviewRequest.current) return;
         setOverview(res);
         setLoading(false);
       })
       .catch((err) => {
-        setError((err as Error).message || "Failed to load ingest API keys.");
+        if (req !== overviewRequest.current) return;
+        setError(err instanceof Error ? err.message : "Failed to load ingest API keys.");
         setLoading(false);
       });
   };
 
   const loadDetail = (keyId: string) => {
-    setDetailLoading(true);
+    const req = ++detailRequest.current;
+    setDetailError(null);
+    setError(null);
     api
       .keyDetail(keyId, days)
       .then((res) => {
+        if (req !== detailRequest.current) return;
         setDetail(res);
-        setDetailLoading(false);
+        setDetailError(null);
       })
       .catch((err) => {
-        setError((err as Error).message || "Failed to load key details.");
-        setDetailLoading(false);
+        if (req !== detailRequest.current) return;
+        const msg = err instanceof Error ? err.message : "Failed to load key details.";
+        setDetailError(msg);
+        setError(msg);
       });
   };
 
@@ -176,10 +191,17 @@ export function ApiKeysSettings({
   }, [days, includeRevoked]);
 
   useEffect(() => {
+    if (selectedKeyId !== prevSelectedKeyId.current) {
+      prevSelectedKeyId.current = selectedKeyId;
+      setDetail(null);
+      setDetailError(null);
+    }
     if (selectedKeyId) {
       loadDetail(selectedKeyId);
     } else {
+      ++detailRequest.current;
       setDetail(null);
+      setDetailError(null);
     }
   }, [selectedKeyId, days]);
 
@@ -218,24 +240,31 @@ export function ApiKeysSettings({
     const target = revokeTarget;
     setRevokeTarget(null);
     if (result === "revoke" && target) {
-      await api.revokeKey(target.id);
-      loadOverview();
-      if (selectedKeyId === target.id) {
-        loadDetail(target.id);
+      setError(null);
+      try {
+        await api.revokeKey(target.id);
+        loadOverview();
+        if (selectedKeyId === target.id) {
+          loadDetail(target.id);
+        }
+        onKeysChanged?.();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to revoke API key.");
       }
-      onKeysChanged?.();
     }
   };
 
   const openEditDialog = (key: { id: string; name: string; default_team: string | null }) => {
     setEditName(key.name);
     setEditTeam(key.default_team ?? "");
+    setEditError(null);
     setEditTarget(key);
   };
 
   const handleEditDialogClose = () => {
     const dialog = editDialogRef.current;
     if (dialog) dialog.returnValue = "";
+    setEditError(null);
     setEditTarget(null);
   };
 
@@ -243,6 +272,8 @@ export function ApiKeysSettings({
     e.preventDefault();
     if (!editTarget || !editName.trim()) return;
     setSavingEdit(true);
+    setEditError(null);
+    setError(null);
     try {
       await api.updateKey(editTarget.id, {
         name: editName.trim(),
@@ -255,6 +286,10 @@ export function ApiKeysSettings({
         loadDetail(editTarget.id);
       }
       onKeysChanged?.();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to update API key.";
+      setEditError(msg);
+      setError(msg);
     } finally {
       setSavingEdit(false);
     }
@@ -263,6 +298,7 @@ export function ApiKeysSettings({
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     setCreating(true);
+    setError(null);
     try {
       const res = await api.createKey(newKeyName || "Team Key", newKeyTeam || undefined);
       setCreatedKey(res.key);
@@ -271,15 +307,23 @@ export function ApiKeysSettings({
       onKeyCreated?.(res.key);
       onKeysChanged?.();
       loadOverview();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create API key.");
     } finally {
       setCreating(false);
     }
   };
 
   const copyText = (id: string, text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 1500);
+    navigator.clipboard
+      ?.writeText(text)
+      .then(() => {
+        setCopiedId(id);
+        setTimeout(() => setCopiedId(null), 1500);
+      })
+      .catch(() => {
+        setError("Could not copy to clipboard.");
+      });
   };
 
   const renderDialogs = () => (
@@ -292,9 +336,9 @@ export function ApiKeysSettings({
         {...({ closedby: "any" } as Record<string, string>)}
         className="m-auto w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 text-slate-900 shadow-2xl"
       >
-        <h1 id={revokeTitleId} className="text-base font-semibold text-slate-900">
+        <h2 id={revokeTitleId} className="text-base font-semibold text-slate-900">
           Revoke ingest API key?
-        </h1>
+        </h2>
         {revokeTarget && (
           <p className="mt-2 text-xs leading-relaxed text-slate-600">
             Revoking <span className="font-semibold text-slate-900">{revokeTarget.name}</span> (
@@ -333,9 +377,9 @@ export function ApiKeysSettings({
         {...({ closedby: "any" } as Record<string, string>)}
         className="m-auto w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 text-slate-900 shadow-2xl"
       >
-        <h1 id={editTitleId} className="text-base font-semibold text-slate-900">
+        <h2 id={editTitleId} className="text-base font-semibold text-slate-900">
           Edit API Key Settings
-        </h1>
+        </h2>
         <p className="mt-1 text-xs text-slate-500">
           Update the display name or default team attribution for incoming OTLP telemetry.
         </p>
@@ -351,7 +395,7 @@ export function ApiKeysSettings({
               autoFocus
               value={editName}
               onChange={(e) => setEditName(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+              className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
             />
           </div>
           <div>
@@ -364,9 +408,14 @@ export function ApiKeysSettings({
               placeholder="e.g. Platform"
               value={editTeam}
               onChange={(e) => setEditTeam(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+              className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
             />
           </div>
+          {editError && (
+            <AlertBanner variant="rose" className="px-3 py-2">
+              <span role="alert">{editError}</span>
+            </AlertBanner>
+          )}
           <div className="flex items-center justify-end gap-2 pt-2">
             <button
               type="button"
@@ -390,7 +439,8 @@ export function ApiKeysSettings({
 
   // ── Per-Key Deep-Dive View ──────────────────────────────────────────────
   if (selectedKeyId) {
-    if (detailLoading && !detail) {
+    const detailMatchesKey = detail?.key.id === selectedKeyId;
+    if (!detailMatchesKey && !detailError) {
       return (
         <div className="space-y-4">
           <button
@@ -407,7 +457,7 @@ export function ApiKeysSettings({
       );
     }
 
-    if (!detail) {
+    if (!detail || !detailMatchesKey) {
       return (
         <div className="space-y-4">
           <button
@@ -419,7 +469,7 @@ export function ApiKeysSettings({
             Back to API Keys
           </button>
           <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-800">
-            {error ?? "Ingest key not found."}
+            {detailError ?? error ?? "Ingest key not found."}
           </div>
           {renderDialogs()}
         </div>
@@ -490,8 +540,8 @@ export function ApiKeysSettings({
             </div>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
               <span className="font-mono text-slate-700">{k.key_prefix}…</span>
-              <span>First used: {k.first_used_at ? new Date(k.first_used_at).toLocaleString() : "Never"}</span>
-              <span>Last used: {k.last_used_at ? new Date(k.last_used_at).toLocaleString() : "Never"}</span>
+              <span>First used: {k.first_used_at ? formatDateTime(k.first_used_at) : "Never"}</span>
+              <span>Last used: {k.last_used_at ? formatDateTime(k.last_used_at) : "Never"}</span>
             </div>
           </div>
 
@@ -539,6 +589,11 @@ export function ApiKeysSettings({
         </div>
 
         {/* KPI Cards */}
+        {error && (
+          <AlertBanner variant="rose" className="px-4 py-3">
+            <span role="alert">{error}</span>
+          </AlertBanner>
+        )}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <KpiCard
             label={`Requests (${days}d)`}
@@ -740,26 +795,26 @@ export function ApiKeysSettings({
               </div>
               <div className="flex items-center justify-between py-2">
                 <dt className="text-slate-500">Created</dt>
-                <dd className="tabular-nums text-slate-900">{new Date(k.created_at).toLocaleString()}</dd>
+                <dd className="tabular-nums text-slate-900">{formatDateTime(k.created_at)}</dd>
               </div>
               <div className="flex items-center justify-between py-2">
                 <dt className="text-slate-500">First Used</dt>
                 <dd className="tabular-nums text-slate-900">
-                  {k.first_used_at ? new Date(k.first_used_at).toLocaleString() : "Never"}
+                  {k.first_used_at ? formatDateTime(k.first_used_at) : "Never"}
                 </dd>
               </div>
               <div className="flex items-center justify-between py-2">
                 <dt className="text-slate-500">Last Used</dt>
                 <dd className="tabular-nums text-slate-900">
                   {k.last_used_at
-                    ? `${formatRelativeTime(k.last_used_at)} (${new Date(k.last_used_at).toLocaleString()})`
+                    ? `${formatRelativeTime(k.last_used_at)} (${formatDateTime(k.last_used_at)})`
                     : "Never"}
                 </dd>
               </div>
               {k.revoked_at && (
                 <div className="flex items-center justify-between py-2">
                   <dt className="text-slate-500">Revoked At</dt>
-                  <dd className="tabular-nums text-rose-700">{new Date(k.revoked_at).toLocaleString()}</dd>
+                  <dd className="tabular-nums text-rose-700">{formatDateTime(k.revoked_at)}</dd>
                 </div>
               )}
               <div className="flex items-center justify-between py-2">
@@ -796,9 +851,16 @@ export function ApiKeysSettings({
         return (
           <div className="space-y-0.5">
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="font-medium text-slate-900 group-hover:text-indigo-700">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedKeyId(k.id);
+                }}
+                className="rounded text-left font-medium text-slate-900 hover:text-indigo-700 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+              >
                 {k.name}
-              </span>
+              </button>
               <span
                 className={`inline-flex items-center rounded-full border px-1.5 py-0.25 text-[10px] font-medium ${badge.className}`}
               >
@@ -821,10 +883,10 @@ export function ApiKeysSettings({
       sortValue: (k) => k.first_used_at ?? "",
       render: (k) => (
         <span
-          title={k.first_used_at ? new Date(k.first_used_at).toLocaleString() : "Never used"}
+          title={k.first_used_at ? formatDateTime(k.first_used_at) : "Never used"}
           className="whitespace-nowrap text-slate-700"
         >
-          {k.first_used_at ? new Date(k.first_used_at).toLocaleDateString() : "Never"}
+          {k.first_used_at ? formatDate(k.first_used_at) : "Never"}
         </span>
       ),
     },
@@ -834,7 +896,7 @@ export function ApiKeysSettings({
       sortValue: (k) => k.last_used_at ?? "",
       render: (k) => (
         <div
-          title={k.last_used_at ? new Date(k.last_used_at).toLocaleString() : "Never used"}
+          title={k.last_used_at ? formatDateTime(k.last_used_at) : "Never used"}
           className="whitespace-nowrap"
         >
           <div className="text-slate-900">{formatRelativeTime(k.last_used_at)}</div>
@@ -884,7 +946,7 @@ export function ApiKeysSettings({
       render: (k) => (
         <div className="tabular-nums whitespace-nowrap">
           <div className="font-medium text-slate-900">
-            {k.request_count > 0 ? `${k.window_avg_latency_ms} ms` : "—"}
+            {k.window_requests > 0 ? `${k.window_avg_latency_ms} ms` : "—"}
           </div>
           <div
             className={`text-[10px] ${
@@ -977,6 +1039,7 @@ export function ApiKeysSettings({
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <KpiCard
             label="Active Keys"
+            tooltipKey="key_overview_active"
             value={String(summary.active_keys)}
             subtext={`${summary.total_keys} total · ${summary.unused_keys} unused · ${summary.revoked_keys} revoked`}
             accent="emerald"
@@ -984,6 +1047,7 @@ export function ApiKeysSettings({
           />
           <KpiCard
             label={`Ingest Requests (${days}d)`}
+            tooltipKey="key_overview_requests"
             value={formatNumber(summary.window_requests)}
             subtext={`${formatNumber(summary.total_requests)} lifetime across all keys`}
             accent="indigo"
@@ -991,12 +1055,14 @@ export function ApiKeysSettings({
           />
           <KpiCard
             label={`Events Ingested (${days}d)`}
+            tooltipKey="key_overview_total"
             value={formatNumber(summary.window_events)}
             subtext={`${formatBytes(summary.window_bytes)} total OTLP payload`}
             icon={<Database className="h-4 w-4" />}
           />
           <KpiCard
             label="Avg Ingest Latency"
+            tooltipKey="key_overview_errors"
             value={`${summary.avg_latency_ms} ms`}
             subtext={`${summary.error_rate_pct}% error rate (${summary.window_errors} errors)`}
             accent={summary.error_rate_pct >= 5 ? "amber" : "default"}
@@ -1020,7 +1086,7 @@ export function ApiKeysSettings({
             aria-label="New key name"
             value={newKeyName}
             onChange={(e) => setNewKeyName(e.target.value)}
-            className="min-w-52 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+            className="min-w-52 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
           />
           <input
             type="text"
@@ -1028,7 +1094,7 @@ export function ApiKeysSettings({
             aria-label="Default team"
             value={newKeyTeam}
             onChange={(e) => setNewKeyTeam(e.target.value)}
-            className="min-w-44 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+            className="min-w-44 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-indigo-500 focus:outline-none"
           />
           <button
             type="submit"

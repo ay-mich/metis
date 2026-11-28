@@ -5,3 +5,6 @@ export { DataTable, type Column } from "../DataTable";
 export { InfoTooltip } from "../InfoTooltip";
 export { InsightsPanel } from "../InsightsPanel";
 export { KpiCard } from "../KpiCard";
+export { Button } from "./Button";
+export { PageHeading } from "./PageHeading";
+export { SettingsRow, SettingsSection, settingsControlClass } from "./SettingsSection";

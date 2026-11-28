@@ -5,8 +5,8 @@ export function downloadCsv(
 ): void {
   const escapeCell = (val: string | number | boolean | null | undefined): string => {
     if (val === null || val === undefined) return "";
-    const str = String(val);
-    if (str.includes(",") || str.includes('"') || str.includes("\n")) {
+    const str = typeof val === "string" && /^[=+\-@]/.test(val.trimStart()) ? `'${val}` : String(val);
+    if (str.includes(",") || str.includes('"') || str.includes("\n") || str.includes("\r")) {
       return `"${str.replaceAll('"', '""')}"`;
     }
     return str;
@@ -16,7 +16,10 @@ export function downloadCsv(
     headers.map(escapeCell).join(","),
     ...rows.map((row) => row.map(escapeCell).join(",")),
   ];
-  const blob = new Blob([lines.join("\n") + "\n"], { type: "text/csv;charset=utf-8;" });
+  downloadBlob(new Blob([lines.join("\n") + "\n"], { type: "text/csv;charset=utf-8;" }), filename);
+}
+
+export function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;

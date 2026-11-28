@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Calendar, Check, ChevronDown } from "lucide-react";
+import { formatDate } from "../lib/localization";
+import { reportSpanDays, utcReportRange } from "../lib/reportDates";
 
 export interface DateRangeValue {
   days: number;
@@ -10,6 +12,7 @@ export interface DateRangeValue {
 interface DateRangePickerProps {
   value: DateRangeValue;
   onChange: (next: DateRangeValue) => void;
+  defaultDays?: number;
 }
 
 const RELATIVE_PRESETS: Array<{ days: number; label: string }> = [
@@ -19,36 +22,9 @@ const RELATIVE_PRESETS: Array<{ days: number; label: string }> = [
   { days: 90, label: "Last 90 days" },
 ];
 
-function todayIso(): string {
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, "0");
-  const d = String(now.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
-}
-
-function daysAgoIso(days: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() - days);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
-
-function formatShortDate(iso: string): string {
-  const [y, m, d] = iso.split("-").map(Number);
-  if (!y || !m || !d) return iso;
-  return new Date(y, m - 1, d).toLocaleDateString(undefined, {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  });
-}
-
 export function formatDateRangeLabel(value: DateRangeValue): string {
   if (value.startDate && value.endDate) {
-    return `${formatShortDate(value.startDate)} – ${formatShortDate(value.endDate)}`;
+    return `${formatDate(value.startDate)} – ${formatDate(value.endDate)} UTC`;
   }
   const preset = RELATIVE_PRESETS.find((p) => p.days === value.days);
   return preset ? preset.label : `Last ${value.days} days`;
@@ -58,23 +34,24 @@ export function formatDateRangeLabel(value: DateRangeValue): string {
  * Date range picker supporting both relative presets (7d / 14d / 30d / 90d)
  * and custom Start Date / End Date selection via a native Popover panel.
  */
-export function DateRangePicker({ value, onChange }: DateRangePickerProps) {
+export function DateRangePicker({ value, onChange, defaultDays = 30 }: DateRangePickerProps) {
   const popoverId = useId();
   const startId = useId();
   const endId = useId();
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
+  const presetRange = utcReportRange(value.days);
   const [draftStart, setDraftStart] = useState(
-    value.startDate || daysAgoIso(value.days)
+    value.startDate || presetRange.start
   );
-  const [draftEnd, setDraftEnd] = useState(value.endDate || todayIso());
+  const [draftEnd, setDraftEnd] = useState(value.endDate || presetRange.end);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    setDraftStart(value.startDate || daysAgoIso(value.days));
-    setDraftEnd(value.endDate || todayIso());
+    setDraftStart(value.startDate || presetRange.start);
+    setDraftEnd(value.endDate || presetRange.end);
     setError(null);
-  }, [value.days, value.startDate, value.endDate]);
+  }, [presetRange.start, presetRange.end, value.startDate, value.endDate]);
 
   const closePopover = () => {
     const el = popoverRef.current as (HTMLDivElement & { hidePopover?: () => void }) | null;
@@ -103,10 +80,15 @@ export function DateRangePicker({ value, onChange }: DateRangePickerProps) {
       setError("Start date must be on or before end date.");
       return;
     }
-    const diffMs =
-      new Date(`${draftEnd}T00:00:00`).getTime() -
-      new Date(`${draftStart}T00:00:00`).getTime();
-    const spanDays = Math.max(1, Math.min(365, Math.round(diffMs / 86_400_000) + 1));
+    const spanDays = reportSpanDays(draftStart, draftEnd);
+    if (spanDays === null) {
+      setError("Choose valid calendar dates.");
+      return;
+    }
+    if (spanDays > 365) {
+      setError("Select a range of 365 days or fewer.");
+      return;
+    }
     setError(null);
     onChange({ days: spanDays, startDate: draftStart, endDate: draftEnd });
     closePopover();
@@ -114,7 +96,7 @@ export function DateRangePicker({ value, onChange }: DateRangePickerProps) {
 
   const isCustom = Boolean(value.startDate && value.endDate);
   const label = formatDateRangeLabel(value);
-  const maxDate = todayIso();
+  const maxDate = presetRange.end;
 
   return (
     <div className="relative inline-flex items-center">
@@ -143,7 +125,7 @@ export function DateRangePicker({ value, onChange }: DateRangePickerProps) {
         className="metis-filter-popover w-72 rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-700 shadow-xl"
       >
         <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-          Relative Range
+          Relative Range (UTC)
         </div>
         <div className="mt-1.5 grid grid-cols-2 gap-1.5">
           {RELATIVE_PRESETS.map((preset) => {
@@ -168,7 +150,7 @@ export function DateRangePicker({ value, onChange }: DateRangePickerProps) {
 
         <form onSubmit={applyCustom} className="mt-3 border-t border-slate-100 pt-3">
           <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-            Custom Range
+            Custom Range (UTC)
           </div>
           <div className="mt-2 grid grid-cols-2 gap-2">
             <div>
@@ -208,10 +190,10 @@ export function DateRangePicker({ value, onChange }: DateRangePickerProps) {
             {isCustom && (
               <button
                 type="button"
-                onClick={() => selectRelative(30)}
+                onClick={() => selectRelative(defaultDays)}
                 className="rounded-lg px-2.5 py-1 text-[11px] font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-700"
               >
-                Reset to 30d
+                Reset to {defaultDays}d
               </button>
             )}
             <button

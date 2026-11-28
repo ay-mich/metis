@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, ArrowUpDown, Search, X } from "lucide-react";
 import { InfoTooltip } from "./InfoTooltip";
 import type { TooltipKey } from "../lib/tooltips";
@@ -17,6 +17,14 @@ export interface Column<T> {
   cellClassName?: string;
 }
 
+interface RowSelection<T> {
+  selected: ReadonlySet<string>;
+  onChange: (selected: Set<string>) => void;
+  getLabel: (row: T) => string;
+  isSelectable?: (row: T) => boolean;
+  selectAllLabel?: string;
+}
+
 interface DataTableProps<T> {
   title?: string;
   titleTooltipKey?: TooltipKey;
@@ -30,6 +38,8 @@ interface DataTableProps<T> {
   toolbarLeft?: ReactNode;
   toolbarRight?: ReactNode;
   onRowClick?: (row: T) => void;
+  selection?: RowSelection<T>;
+  selectAllLabel?: string;
 }
 
 export function DataTable<T>({
@@ -45,6 +55,8 @@ export function DataTable<T>({
   toolbarLeft,
   toolbarRight,
   onRowClick,
+  selection,
+  selectAllLabel,
 }: DataTableProps<T>) {
   const [search, setSearch] = useState("");
   const [sortKey, setSortKey] = useState<string | null>(defaultSortKey ?? null);
@@ -102,8 +114,31 @@ export function DataTable<T>({
     return list;
   }, [rows, columns, search, sortKey, sortDir]);
 
+  const selectVisible = useRef<HTMLInputElement>(null);
+  const selectable = selection
+    ? processedRows.filter((row) => selection.isSelectable?.(row) ?? true)
+    : [];
+  const selectedVisible = selectable.filter((row) => selection?.selected.has(rowKey(row))).length;
+  const allVisibleSelected = selectable.length > 0 && selectedVisible === selectable.length;
+  useEffect(() => {
+    if (selectVisible.current) {
+      selectVisible.current.indeterminate = selectedVisible > 0 && !allVisibleSelected;
+    }
+  }, [selectedVisible, allVisibleSelected]);
+
+  const selectRows = (items: T[], checked: boolean) => {
+    if (!selection) return;
+    const next = new Set(selection.selected);
+    for (const row of items) {
+      const key = rowKey(row);
+      if (checked) next.add(key);
+      else next.delete(key);
+    }
+    selection.onChange(next);
+  };
+
   return (
-    <div className="rounded-xl border border-slate-200 bg-white shadow-xs">
+    <div className="min-w-0 rounded-xl border border-slate-200 bg-white shadow-xs">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5">
         <div className="flex flex-wrap items-center gap-3">
           {title && (
@@ -158,10 +193,18 @@ export function DataTable<T>({
         <table className="w-full text-left text-xs">
           <thead className="border-b border-slate-200 bg-slate-50 text-slate-500">
             <tr>
+              {selection && (
+                <th scope="col" className="w-9 py-3 pl-3 pr-1">
+                  <input ref={selectVisible} type="checkbox" aria-label={selection.selectAllLabel ?? selectAllLabel ?? "Select all visible rows"}
+                    checked={allVisibleSelected} disabled={selectable.length === 0}
+                    onChange={(event) => selectRows(selectable, event.target.checked)}
+                    className="h-4 w-4 accent-indigo-600" />
+                </th>
+              )}
               {columns.map((col, idx) => {
                 const isSorted = sortKey === col.key;
                 const sortable = Boolean(col.sortValue);
-                const pad =
+                const pad = selection ? "px-2 sm:px-4" :
                   idx === 0
                     ? "px-5"
                     : idx === columns.length - 1
@@ -221,7 +264,7 @@ export function DataTable<T>({
           <tbody className="divide-y divide-slate-100">
             {processedRows.length === 0 ? (
               <tr>
-                <td colSpan={columns.length} className="px-5 py-8 text-center text-slate-400">
+                <td colSpan={columns.length + (selection ? 1 : 0)} className="px-5 py-8 text-center text-slate-400">
                   {emptyMessage}
                 </td>
               </tr>
@@ -244,8 +287,17 @@ export function DataTable<T>({
                       : "hover:bg-slate-50/70"
                   }
                 >
+                  {selection && (
+                    <td className="py-3 pl-3 pr-1" onClick={(event) => event.stopPropagation()}>
+                      <input type="checkbox" aria-label={`Select ${selection.getLabel(row)}`}
+                        checked={selection.selected.has(rowKey(row))}
+                        disabled={selection.isSelectable?.(row) === false}
+                        onChange={(event) => selectRows([row], event.target.checked)}
+                        className="h-4 w-4 accent-indigo-600 disabled:opacity-40" />
+                    </td>
+                  )}
                   {columns.map((col, idx) => {
-                    const pad =
+                    const pad = selection ? "px-2 sm:px-4" :
                       idx === 0
                         ? "px-5"
                         : idx === columns.length - 1
