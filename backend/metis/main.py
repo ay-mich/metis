@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from metis import __version__
 from metis.analytics.repository import AnalyticsRepository
 from metis.analytics.router import router as analytics_router
 from metis.auth import IngestKeyCache, extract_bearer_token
@@ -101,7 +102,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Metis",
     description="Open-source, privacy-first analytics dashboard for AI coding agents",
-    version="0.1.0",
+    version=__version__,
     lifespan=lifespan,
 )
 

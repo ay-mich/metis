@@ -7,7 +7,7 @@
 - **Opinionated Views**: Seat Utilization (active vs. dormant), Spend & Token Burn, Prompt Cache Efficiency, and Weekly Adoption Trends.
 - **Single-Command Deploy**: 2-container `docker compose up` (Python/FastAPI + PostgreSQL 16).
 
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system design, database schema, and roadmap.
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system design, database schema, and roadmap, and [CHANGELOG.md](./CHANGELOG.md) for release history.
 
 ---
 
