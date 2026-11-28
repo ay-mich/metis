@@ -170,6 +170,16 @@ export function DataTable<T>({
                 return (
                   <th
                     key={col.key}
+                    scope="col"
+                    aria-sort={
+                      sortable
+                        ? isSorted
+                          ? sortDir === "asc"
+                            ? "ascending"
+                            : "descending"
+                          : "none"
+                        : undefined
+                    }
                     className={`${pad} py-3 font-medium ${
                       col.align === "right" ? "text-right" : "text-left"
                     } ${col.headerClassName ?? ""}`}

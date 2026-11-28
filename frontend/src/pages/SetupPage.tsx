@@ -11,6 +11,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { AgentInstallCard } from "../components/AgentInstallCard";
+import { AlertBanner, SelectableCard } from "../components/ui";
 import { AGENT_CATALOG, isAgentId, type AgentId } from "../lib/agents";
 import { api, formatNumber, formatRelativeTime, type SetupResponse } from "../lib/api";
 
@@ -18,9 +19,15 @@ interface Props {
   onSetupChanged?: (setup: SetupResponse) => void;
   onRedoOnboarding?: () => void;
   onOpenApiKeys?: () => void;
+  onInspectProvider?: (providerId: string) => void;
 }
 
-export function SetupPage({ onSetupChanged, onRedoOnboarding, onOpenApiKeys }: Props) {
+export function SetupPage({
+  onSetupChanged,
+  onRedoOnboarding,
+  onOpenApiKeys,
+  onInspectProvider,
+}: Props) {
   const [data, setData] = useState<SetupResponse | null>(null);
   const [selectedAgents, setSelectedAgents] = useState<AgentId[]>(["claude_code"]);
   const [activeAgentTab, setActiveAgentTab] = useState<AgentId>("claude_code");
@@ -128,15 +135,15 @@ export function SetupPage({ onSetupChanged, onRedoOnboarding, onOpenApiKeys }: P
         )}
       </div>
 
-      <div className="flex items-start gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-900">
-        <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
-        <div>
-          <span className="font-semibold">Privacy-first guarantee:</span> Metis enforces a strict
-          server-side attribute allowlist across every adapter. Raw prompts, assistant responses,
-          code snippets, and tool arguments are stripped in memory before anything touches
-          PostgreSQL.
-        </div>
-      </div>
+      <AlertBanner
+        variant="emerald"
+        icon={<ShieldCheck className="h-4 w-4" />}
+      >
+        <span className="font-semibold">Privacy-first guarantee:</span> Metis enforces a strict
+        server-side attribute allowlist across every adapter. Raw prompts, assistant responses,
+        code snippets, and tool arguments are stripped in memory before anything touches
+        PostgreSQL.
+      </AlertBanner>
 
       {/* Admin Coding Agent Selector */}
       <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4">
@@ -164,43 +171,50 @@ export function SetupPage({ onSetupChanged, onRedoOnboarding, onOpenApiKeys }: P
             const isSelected = selectedAgents.includes(agent.id);
             const live = observedSet.has(agent.id);
             return (
-              <button
-                key={agent.id}
-                type="button"
-                onClick={() => toggleAgent(agent.id)}
-                className={`flex flex-col rounded-xl border p-3.5 text-left transition ${
-                  isSelected
-                    ? "border-indigo-600 bg-indigo-50/40 ring-1 ring-indigo-600"
-                    : "border-slate-200 bg-white hover:border-slate-300"
-                }`}
-              >
-                <div className="flex w-full items-start justify-between gap-2">
-                  <div>
-                    <div className="text-[10px] font-semibold uppercase tracking-wide text-indigo-600">
-                      {agent.provider}
+              <SelectableCard key={agent.id} selected={isSelected}>
+                <button
+                  type="button"
+                  onClick={() => toggleAgent(agent.id)}
+                  className="flex flex-1 flex-col text-left"
+                >
+                  <div className="flex w-full items-start justify-between gap-2">
+                    <div>
+                      <div className="text-[10px] font-semibold uppercase tracking-wide text-indigo-600">
+                        {agent.provider}
+                      </div>
+                      <div className="text-xs font-semibold text-slate-900">{agent.name}</div>
                     </div>
-                    <div className="text-xs font-semibold text-slate-900">{agent.name}</div>
+                    <span
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+                        isSelected
+                          ? "border-indigo-600 bg-indigo-600 text-white"
+                          : "border-slate-300 bg-white"
+                      }`}
+                    >
+                      {isSelected && <Check className="h-2.5 w-2.5" />}
+                    </span>
                   </div>
-                  <span
-                    className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
-                      isSelected
-                        ? "border-indigo-600 bg-indigo-600 text-white"
-                        : "border-slate-300 bg-white"
-                    }`}
+                  <p className="mt-1.5 text-[11px] text-slate-600">{agent.surfaces}</p>
+                  <div className="mt-2.5 flex items-center gap-1.5 text-[10px] text-slate-500">
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        live ? "bg-emerald-500" : "bg-slate-300"
+                      }`}
+                    />
+                    {live ? "Receiving telemetry" : agent.protocol}
+                  </div>
+                </button>
+                {onInspectProvider && (
+                  <button
+                    type="button"
+                    onClick={() => onInspectProvider(agent.id)}
+                    className="mt-3 inline-flex items-center justify-between border-t border-slate-200/80 pt-2 text-[11px] font-medium text-indigo-600 hover:text-indigo-800"
                   >
-                    {isSelected && <Check className="h-2.5 w-2.5" />}
-                  </span>
-                </div>
-                <p className="mt-1.5 text-[11px] text-slate-600">{agent.surfaces}</p>
-                <div className="mt-2.5 flex items-center gap-1.5 text-[10px] text-slate-500">
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      live ? "bg-emerald-500" : "bg-slate-300"
-                    }`}
-                  />
-                  {live ? "Receiving telemetry" : agent.protocol}
-                </div>
-              </button>
+                    <span>Signals, status &amp; test</span>
+                    <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                )}
+              </SelectableCard>
             );
           })}
         </div>
@@ -250,8 +264,8 @@ export function SetupPage({ onSetupChanged, onRedoOnboarding, onOpenApiKeys }: P
         </form>
 
         {createdKey && (
-          <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs">
-            <div className="font-medium text-amber-900">
+          <AlertBanner variant="amber" className="p-3">
+            <div className="font-medium">
               Copy this key now—it will not be shown again (also pre-filled in installer commands
               below):
             </div>
@@ -269,7 +283,7 @@ export function SetupPage({ onSetupChanged, onRedoOnboarding, onOpenApiKeys }: P
                 )}
               </button>
             </div>
-          </div>
+          </AlertBanner>
         )}
 
         <div className="divide-y divide-slate-100 text-xs">

@@ -18,14 +18,15 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { InfoTooltip } from "../components/InfoTooltip";
-import { KpiCard } from "../components/KpiCard";
+import { ChartCard, InfoTooltip, InsightsPanel, KpiCard } from "../components/ui";
 import { AGENT_BY_ID, isAgentId } from "../lib/agents";
+import { useChartTheme } from "../lib/chartTheme";
 import {
   api,
   formatNumber,
   formatUsd,
   type CacheResponse,
+  type InsightCard,
   type SeatsResponse,
   type SetupResponse,
   type SpendResponse,
@@ -35,34 +36,41 @@ type NavTarget = "seats" | "spend" | "cache" | "adoption" | "setup";
 
 interface Props {
   days: number;
+  startDate?: string;
+  endDate?: string;
   team: string;
-  agent: string;
+  selectedAgents: string[];
   setup: SetupResponse | null;
-  onSelectAgent: (agent: string) => void;
+  onSelectAgents: (agents: string[]) => void;
   onNavigate: (tab: NavTarget) => void;
   onRedoOnboarding: () => void;
 }
 
 export function HomePage({
   days,
+  startDate,
+  endDate,
   team,
-  agent,
+  selectedAgents,
   setup,
-  onSelectAgent,
+  onSelectAgents,
   onNavigate,
   onRedoOnboarding,
 }: Props) {
+  const chartTheme = useChartTheme();
   const [seats, setSeats] = useState<SeatsResponse | null>(null);
   const [spend, setSpend] = useState<SpendResponse | null>(null);
   const [cache, setCache] = useState<CacheResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
+  const agentParam = selectedAgents.join(",");
+
   useEffect(() => {
     setLoading(true);
     Promise.all([
-      api.seats(days, 14, team, agent).catch(() => null),
-      api.spend(days, team, agent).catch(() => null),
-      api.cache(days, team, agent).catch(() => null),
+      api.seats(days, 14, team, agentParam, startDate, endDate).catch(() => null),
+      api.spend(days, team, agentParam, startDate, endDate).catch(() => null),
+      api.cache(days, team, agentParam, startDate, endDate).catch(() => null),
     ])
       .then(([seatsRes, spendRes, cacheRes]) => {
         setSeats(seatsRes);
@@ -70,16 +78,62 @@ export function HomePage({
         setCache(cacheRes);
       })
       .finally(() => setLoading(false));
-  }, [days, team, agent]);
+  }, [days, startDate, endDate, team, agentParam]);
 
   const enabledAgents = (setup?.enabled_agents ?? ["claude_code"]).filter(isAgentId);
   const observedSet = new Set(setup?.observed_agents ?? []);
+  const selectedSet = new Set(selectedAgents);
   const hasTelemetry = (spend?.summary.total_requests ?? 0) > 0;
-  const activeAgentLabel = agent
-    ? isAgentId(agent)
-      ? AGENT_BY_ID[agent].name
-      : agent
-    : null;
+  const activeAgentLabel =
+    selectedAgents.length === 0
+      ? null
+      : selectedAgents
+          .map((id) => (isAgentId(id) ? AGENT_BY_ID[id].name : id))
+          .join(", ");
+
+  // Synthesize top cross-workspace insights from already-loaded Seats, Spend, and Cache data
+  const executiveHighlights: InsightCard[] = [];
+  if (spend?.insights?.highlights) {
+    const forecastCard = spend.insights.highlights.find((h) => h.id === "spend_forecast");
+    const anomalyCard = spend.insights.highlights.find((h) => h.id === "spend_anomaly");
+    if (anomalyCard) {
+      executiveHighlights.push({ ...anomalyCard, action: "Inspect Spend & Tokens", action_target: "spend" });
+    }
+    if (forecastCard) {
+      executiveHighlights.push({ ...forecastCard, action: "View Spend Forecast", action_target: "spend" });
+    }
+  }
+  if (seats?.insights?.highlights) {
+    const reclaimCard = seats.insights.highlights.find((h) => h.id === "seat_reclamation");
+    const stickyCard = seats.insights.highlights.find((h) => h.id === "seat_stickiness");
+    if (reclaimCard) {
+      executiveHighlights.push({ ...reclaimCard, action: "Review Dormant Seats", action_target: "seats" });
+    } else if (stickyCard) {
+      executiveHighlights.push({ ...stickyCard, action: "Open Seat Utilization", action_target: "seats" });
+    }
+  }
+  if (cache?.insights?.highlights) {
+    const upsideCard = cache.insights.highlights.find((h) => h.id === "cache_upside");
+    const healthCard = cache.insights.highlights.find((h) => h.id === "cache_health");
+    if (upsideCard) {
+      executiveHighlights.push({ ...upsideCard, action: "Inspect Cache Efficiency", action_target: "cache" });
+    } else if (healthCard) {
+      executiveHighlights.push({ ...healthCard, action: "Inspect Cache Efficiency", action_target: "cache" });
+    }
+  }
+  const executiveHeadline =
+    spend?.insights?.headline ||
+    seats?.insights?.headline ||
+    cache?.insights?.headline ||
+    "Connect an agent or switch to Demo mode to see automated insights.";
+
+  const toggleHomeAgent = (id: string) => {
+    if (selectedSet.has(id)) {
+      onSelectAgents(selectedAgents.filter((a) => a !== id));
+    } else {
+      onSelectAgents([...selectedAgents, id]);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -133,13 +187,13 @@ export function HomePage({
           {enabledAgents.map((id) => {
             const def = AGENT_BY_ID[id];
             const live = observedSet.has(id);
-            const selected = agent === id;
+            const selected = selectedSet.has(id);
             return (
               <button
                 key={id}
                 type="button"
                 aria-pressed={selected}
-                onClick={() => onSelectAgent(selected ? "" : id)}
+                onClick={() => toggleHomeAgent(id)}
                 className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs transition ${
                   selected
                     ? "border-indigo-500 bg-indigo-50 ring-1 ring-indigo-500"
@@ -158,10 +212,10 @@ export function HomePage({
               </button>
             );
           })}
-          {agent && (
+          {selectedAgents.length > 0 && (
             <button
               type="button"
-              onClick={() => onSelectAgent("")}
+              onClick={() => onSelectAgents([])}
               className="inline-flex items-center rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
             >
               Show all providers
@@ -175,6 +229,18 @@ export function HomePage({
         <div className="p-8 text-center text-sm text-slate-500">Loading workspace metrics…</div>
       ) : (
         <>
+          {executiveHighlights.length > 0 && (
+            <InsightsPanel
+              storageKey="home"
+              title="At a Glance — Executive Insights"
+              headline={executiveHeadline}
+              highlights={executiveHighlights}
+              onActionClick={(card) => {
+                if (card.action_target) onNavigate(card.action_target);
+              }}
+            />
+          )}
+
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <KpiCard
               label={`Active Seats (${days}d)`}
@@ -218,19 +284,15 @@ export function HomePage({
 
           {/* Trend or Empty State */}
           {hasTelemetry && spend && spend.daily.length > 0 ? (
-            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-              <div className="mb-4 flex items-center justify-between">
-                <div>
-                  <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-                    <span>Daily Spend Trend ({activeAgentLabel ?? "All Connected Agents"})</span>
-                    <InfoTooltip tooltipKey="daily_spend_trend" />
-                  </h2>
-                  <p className="text-xs text-slate-500">
-                    {activeAgentLabel
-                      ? `USD spend filtered to ${activeAgentLabel}.`
-                      : "Unified USD spend across all connected coding agents and providers."}
-                  </p>
-                </div>
+            <ChartCard
+              title={`Daily Spend Trend (${activeAgentLabel ?? "All Connected Agents"})`}
+              tooltipKey="daily_spend_trend"
+              subtitle={
+                activeAgentLabel
+                  ? `USD spend filtered to ${activeAgentLabel}.`
+                  : "Unified USD spend across all connected coding agents and providers."
+              }
+              headerRight={
                 <button
                   type="button"
                   onClick={() => onNavigate("spend")}
@@ -239,31 +301,39 @@ export function HomePage({
                   Full breakdown
                   <ArrowRight className="h-3.5 w-3.5" />
                 </button>
-              </div>
+              }
+            >
               <div className="h-60">
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart data={spend.daily}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                    <XAxis dataKey="day" tick={{ fontSize: 11 }} stroke="#64748b" />
+                    <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
+                    <XAxis
+                      dataKey="day"
+                      tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                      stroke={chartTheme.axisStroke}
+                    />
                     <YAxis
-                      tick={{ fontSize: 11 }}
-                      stroke="#64748b"
+                      tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                      stroke={chartTheme.axisStroke}
                       tickFormatter={(v) => `$${v}`}
                     />
                     <Tooltip
+                      contentStyle={chartTheme.tooltipContentStyle}
+                      labelStyle={chartTheme.tooltipLabelStyle}
+                      itemStyle={chartTheme.tooltipItemStyle}
                       formatter={(val: number) => [formatUsd(Number(val)), "Spend"]}
                     />
                     <Area
                       type="monotone"
                       dataKey="cost_usd"
-                      stroke="#4f46e5"
-                      fill="#e0e7ff"
+                      stroke={chartTheme.series.indigo}
+                      fill={chartTheme.areaFill.indigo}
                       strokeWidth={2}
                     />
                   </AreaChart>
                 </ResponsiveContainer>
               </div>
-            </div>
+            </ChartCard>
           ) : (
             <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center">
               <h2 className="text-sm font-semibold text-slate-900">

@@ -10,24 +10,41 @@ import {
   YAxis,
 } from "recharts";
 import { AlertTriangle, Clock, Monitor, Terminal, TrendingUp } from "lucide-react";
-import { DataTable, type Column } from "../components/DataTable";
-import { InfoTooltip } from "../components/InfoTooltip";
-import { KpiCard } from "../components/KpiCard";
+import { ChartCard, DataTable, InfoTooltip, InsightsPanel, KpiCard, type Column } from "../components/ui";
 import { api, type AdoptionResponse } from "../lib/api";
+import { useChartTheme } from "../lib/chartTheme";
 
 interface Props {
+  startDate?: string;
+  endDate?: string;
   team: string;
   agent: string;
 }
 
 type ToolRow = AdoptionResponse["top_tools"][number];
 
-export function WeeklyAdoption({ team, agent }: Props) {
+export function WeeklyAdoption({ startDate, endDate, team, agent }: Props) {
+  const chartTheme = useChartTheme();
   const [data, setData] = useState<AdoptionResponse | null>(null);
 
   useEffect(() => {
-    api.adoption(8, team, agent).then(setData).catch(console.error);
-  }, [team, agent]);
+    api.adoption(8, team, agent, startDate, endDate).then(setData).catch(console.error);
+  }, [startDate, endDate, team, agent]);
+
+  const totalToolCalls = useMemo(
+    () => (data?.top_tools ?? []).reduce((sum, t) => sum + t.calls, 0),
+    [data?.top_tools]
+  );
+
+  const depthReliabilitySeries = useMemo(
+    () =>
+      (data?.weekly ?? []).map((w) => ({
+        week_start: w.week_start,
+        hours_per_user: w.wau > 0 ? Number((w.active_hours / w.wau).toFixed(1)) : 0,
+        error_rate_pct: w.error_rate_pct,
+      })),
+    [data?.weekly]
+  );
 
   const toolColumns = useMemo<Column<ToolRow>[]>(
     () => [
@@ -46,6 +63,16 @@ export function WeeklyAdoption({ team, agent }: Props) {
         sortValue: (t) => t.calls,
         cellClassName: "tabular-nums",
         render: (t) => t.calls.toLocaleString(),
+      },
+      {
+        key: "share_pct",
+        label: "Share",
+        tooltipKey: "tool_share_pct",
+        align: "right",
+        sortValue: (t) => (totalToolCalls > 0 ? (t.calls / totalToolCalls) * 100 : 0),
+        cellClassName: "tabular-nums text-slate-600",
+        render: (t) =>
+          totalToolCalls > 0 ? `${((t.calls / totalToolCalls) * 100).toFixed(1)}%` : "—",
       },
       {
         key: "accepted",
@@ -76,6 +103,35 @@ export function WeeklyAdoption({ team, agent }: Props) {
         render: (t) => (t.accept_rate_pct !== null ? `${t.accept_rate_pct}%` : "—"),
       },
       {
+        key: "friction",
+        label: "Signal",
+        tooltipKey: "tool_friction_signal",
+        align: "right",
+        sortValue: (t) => t.accept_rate_pct ?? -1,
+        render: (t) => {
+          if (t.accept_rate_pct === null) return <span className="text-slate-400">—</span>;
+          if (t.accept_rate_pct >= 90) {
+            return (
+              <span className="inline-flex rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700">
+                High Trust
+              </span>
+            );
+          }
+          if (t.accept_rate_pct < 75) {
+            return (
+              <span className="inline-flex rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-700">
+                High Friction
+              </span>
+            );
+          }
+          return (
+            <span className="inline-flex rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+              Normal
+            </span>
+          );
+        },
+      },
+      {
         key: "avg_duration_ms",
         label: "Avg Duration",
         tooltipKey: "tool_avg_duration",
@@ -86,7 +142,7 @@ export function WeeklyAdoption({ team, agent }: Props) {
         render: (t) => `${t.avg_duration_ms} ms`,
       },
     ],
-    []
+    [totalToolCalls]
   );
 
   if (!data) {
@@ -105,6 +161,15 @@ export function WeeklyAdoption({ team, agent }: Props) {
           Week-over-week WAU, session depth, CLI vs. Desktop mix, tool usage, and API reliability.
         </p>
       </div>
+
+      {data.insights && (
+        <InsightsPanel
+          storageKey="adoption"
+          title="Adoption Insights, Forecast & Reliability"
+          headline={data.insights.headline}
+          highlights={data.insights.highlights}
+        />
+      )}
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
@@ -145,32 +210,57 @@ export function WeeklyAdoption({ team, agent }: Props) {
       </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-2">
-          <h2 className="mb-4 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-            <span>Weekly Active Users &amp; Sessions</span>
-            <InfoTooltip tooltipKey="wau_and_sessions_chart" />
-          </h2>
+        <ChartCard
+          title="Weekly Active Users & Sessions"
+          tooltipKey="wau_and_sessions_chart"
+          className="lg:col-span-2"
+        >
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
               <ComposedChart data={data.weekly}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                <XAxis dataKey="week_start" tick={{ fontSize: 11 }} tickFormatter={(v) => v.slice(5)} />
-                <YAxis yAxisId="left" tick={{ fontSize: 11 }} />
-                <YAxis yAxisId="right" orientation="right" tick={{ fontSize: 11 }} />
-                <Tooltip />
-                <Bar yAxisId="left" dataKey="wau" name="WAU" fill="#4f46e5" radius={[4, 4, 0, 0]} />
+                <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
+                <XAxis
+                  dataKey="week_start"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(v) => v.slice(5)}
+                />
+                <YAxis
+                  yAxisId="left"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                />
+                <YAxis
+                  yAxisId="right"
+                  orientation="right"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                />
+                <Tooltip
+                  contentStyle={chartTheme.tooltipContentStyle}
+                  labelStyle={chartTheme.tooltipLabelStyle}
+                  itemStyle={chartTheme.tooltipItemStyle}
+                  cursor={{ fill: chartTheme.cursorFill }}
+                />
+                <Bar
+                  yAxisId="left"
+                  dataKey="wau"
+                  name="WAU"
+                  fill={chartTheme.series.indigo}
+                  radius={[4, 4, 0, 0]}
+                />
                 <Line
                   yAxisId="right"
                   type="monotone"
                   dataKey="sessions"
                   name="Sessions"
-                  stroke="#10b981"
+                  stroke={chartTheme.series.emerald}
                   strokeWidth={2}
                 />
               </ComposedChart>
             </ResponsiveContainer>
           </div>
-        </div>
+        </ChartCard>
 
         <div className="space-y-6">
           <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
@@ -215,6 +305,71 @@ export function WeeklyAdoption({ team, agent }: Props) {
           </div>
         </div>
       </div>
+
+      {depthReliabilitySeries.length > 0 && (
+        <ChartCard
+          title="Weekly Engagement Depth (Hours/Dev) & Error Rate (%)"
+          tooltipKey="adoption_depth_reliability_chart"
+          headerRight={
+            <div className="flex items-center gap-3 text-[11px] text-slate-500">
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-indigo-500" /> Hours / Active Dev
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-rose-500" /> API Error Rate %
+              </span>
+            </div>
+          }
+        >
+          <div className="h-56">
+            <ResponsiveContainer width="100%" height="100%">
+              <ComposedChart data={depthReliabilitySeries}>
+                <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
+                <XAxis
+                  dataKey="week_start"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(v) => String(v).slice(5)}
+                />
+                <YAxis
+                  yAxisId="left"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  unit="h"
+                />
+                <YAxis
+                  yAxisId="right"
+                  orientation="right"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  unit="%"
+                />
+                <Tooltip
+                  contentStyle={chartTheme.tooltipContentStyle}
+                  labelStyle={chartTheme.tooltipLabelStyle}
+                  itemStyle={chartTheme.tooltipItemStyle}
+                  cursor={{ fill: chartTheme.cursorFill }}
+                />
+                <Bar
+                  yAxisId="left"
+                  dataKey="hours_per_user"
+                  name="Hours / Active Dev"
+                  fill={chartTheme.series.indigoSoft}
+                  radius={[4, 4, 0, 0]}
+                />
+                <Line
+                  yAxisId="right"
+                  type="monotone"
+                  dataKey="error_rate_pct"
+                  name="API Error Rate %"
+                  stroke={chartTheme.series.rose}
+                  strokeWidth={2}
+                />
+              </ComposedChart>
+            </ResponsiveContainer>
+          </div>
+        </ChartCard>
+      )}
 
       <DataTable
         title="Top Tool Calls & Accept Rates"

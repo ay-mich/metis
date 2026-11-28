@@ -1,24 +1,27 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Area,
-  AreaChart,
   Bar,
   BarChart,
   CartesianGrid,
+  ComposedChart,
+  Line,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from "recharts";
 import { ChevronRight, Cpu, DollarSign, Download, Layers, Zap } from "lucide-react";
-import { DataTable, type Column } from "../components/DataTable";
-import { InfoTooltip } from "../components/InfoTooltip";
-import { KpiCard } from "../components/KpiCard";
+import { ChartCard, DataTable, InfoTooltip, InsightsPanel, KpiCard, type Column } from "../components/ui";
 import { api, formatNumber, formatUsd, type SpendResponse } from "../lib/api";
+import { useChartTheme } from "../lib/chartTheme";
 import { downloadCsv } from "../lib/csv";
 
 interface Props {
   days: number;
+  startDate?: string;
+  endDate?: string;
   team: string;
   agent: string;
   onSelectUser: (userIdentifier: string) => void;
@@ -26,12 +29,16 @@ interface Props {
 
 type TopUserRow = SpendResponse["top_users"][number];
 
-export function SpendTokenBurn({ days, team, agent, onSelectUser }: Props) {
+export function SpendTokenBurn({ days, startDate, endDate, team, agent, onSelectUser }: Props) {
+  const chartTheme = useChartTheme();
   const [data, setData] = useState<SpendResponse | null>(null);
 
   useEffect(() => {
-    api.spend(days, team, agent).then(setData).catch(console.error);
-  }, [days, team, agent]);
+    api.spend(days, team, agent, startDate, endDate).then(setData).catch(console.error);
+  }, [days, startDate, endDate, team, agent]);
+
+  const totalSpendUsd = data?.summary.total_cost_usd ?? 0;
+  const medianUserCost = data?.insights?.metrics.median_user_cost_usd ?? 0;
 
   const columns = useMemo<Column<TopUserRow>[]>(
     () => [
@@ -79,24 +86,59 @@ export function SpendTokenBurn({ days, team, agent, onSelectUser }: Props) {
         render: (u) => u.requests.toLocaleString(),
       },
       {
-        key: "io_tokens",
-        label: "In / Out",
-        tooltipKey: "io_tokens",
+        key: "cost_per_req",
+        label: "Cost / Req",
+        tooltipKey: "spend_cost_per_req",
         align: "right",
-        sortValue: (u) => u.input_tokens + u.output_tokens,
-        searchValue: (u) => `${formatNumber(u.input_tokens)} ${formatNumber(u.output_tokens)}`,
+        sortValue: (u) => (u.requests > 0 ? u.cost_usd / u.requests : 0),
         cellClassName: "tabular-nums text-slate-600",
-        render: (u) => `${formatNumber(u.input_tokens)} / ${formatNumber(u.output_tokens)}`,
+        render: (u) =>
+          u.requests > 0 ? `$${(u.cost_usd / u.requests).toFixed(4)}` : "—",
       },
       {
-        key: "cache_read",
-        label: "Cache Read",
-        tooltipKey: "cache_read_tokens",
+        key: "user_cache_hit",
+        label: "Cache Hit",
+        tooltipKey: "spend_user_cache_hit",
         align: "right",
-        sortValue: (u) => u.cache_read_tokens,
-        searchValue: (u) => formatNumber(u.cache_read_tokens),
-        cellClassName: "tabular-nums text-emerald-700",
-        render: (u) => formatNumber(u.cache_read_tokens),
+        sortValue: (u) => {
+          const denom = u.input_tokens + u.cache_creation_tokens + u.cache_read_tokens;
+          return denom > 0 ? (u.cache_read_tokens / denom) * 100 : 0;
+        },
+        render: (u) => {
+          const denom = u.input_tokens + u.cache_creation_tokens + u.cache_read_tokens;
+          if (denom === 0) return <span className="text-slate-400">—</span>;
+          const pct = (u.cache_read_tokens / denom) * 100;
+          return (
+            <span
+              className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums ${
+                pct < 50 ? "bg-amber-50 text-amber-700" : "bg-emerald-50 text-emerald-700"
+              }`}
+            >
+              {pct.toFixed(0)}%
+            </span>
+          );
+        },
+      },
+      {
+        key: "share_pct",
+        label: "Share",
+        tooltipKey: "spend_share_pct",
+        align: "right",
+        sortValue: (u) => (totalSpendUsd > 0 ? (u.cost_usd / totalSpendUsd) * 100 : 0),
+        render: (u) => {
+          const share = totalSpendUsd > 0 ? (u.cost_usd / totalSpendUsd) * 100 : 0;
+          const mult = medianUserCost > 0 ? u.cost_usd / medianUserCost : 0;
+          return (
+            <div className="inline-flex flex-col items-end gap-0.5 tabular-nums">
+              <span className="text-slate-700">{share.toFixed(1)}%</span>
+              {mult >= 2.0 && (
+                <span className="rounded bg-amber-100 px-1.5 py-0.25 text-[10px] font-semibold text-amber-800">
+                  {mult.toFixed(1)}× med
+                </span>
+              )}
+            </div>
+          );
+        },
       },
       {
         key: "cost_usd",
@@ -109,8 +151,33 @@ export function SpendTokenBurn({ days, team, agent, onSelectUser }: Props) {
         render: (u) => formatUsd(u.cost_usd),
       },
     ],
-    [onSelectUser]
+    [onSelectUser, totalSpendUsd, medianUserCost]
   );
+
+  // Merge historical daily spend with 7-day forecast and anomaly markers
+  const chartSeries = useMemo(() => {
+    if (!data) return [];
+    const anomalyMap = new Map(
+      (data.insights?.anomalies ?? []).map((a) => [a.day, a])
+    );
+    const hist = data.daily.map((d, idx) => {
+      const anom = anomalyMap.get(d.day);
+      const isLastHist = idx === data.daily.length - 1;
+      return {
+        day: d.day,
+        cost_usd: d.cost_usd as number | null,
+        projected_cost_usd: isLastHist ? d.cost_usd : (null as number | null),
+        anomaly_cost_usd: anom ? d.cost_usd : (null as number | null),
+      };
+    });
+    const proj = (data.insights?.forecast ?? []).map((f) => ({
+      day: f.day,
+      cost_usd: null as number | null,
+      projected_cost_usd: f.projected_cost_usd,
+      anomaly_cost_usd: null as number | null,
+    }));
+    return [...hist, ...proj];
+  }, [data]);
 
   if (!data) {
     return <div className="p-8 text-sm text-slate-500">Loading spend &amp; token burn…</div>;
@@ -168,6 +235,15 @@ export function SpendTokenBurn({ days, team, agent, onSelectUser }: Props) {
         </button>
       </div>
 
+      {data.insights && (
+        <InsightsPanel
+          storageKey="spend"
+          title="Spend Insights, Forecast & Anomalies"
+          headline={data.insights.headline}
+          highlights={data.insights.highlights}
+        />
+      )}
+
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
           label="Estimated Spend"
@@ -202,53 +278,128 @@ export function SpendTokenBurn({ days, team, agent, onSelectUser }: Props) {
       </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-2">
-          <h2 className="mb-4 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-            <span>Daily Estimated Spend (USD)</span>
-            <InfoTooltip tooltipKey="daily_spend_trend" />
-          </h2>
+        <ChartCard
+          title="Daily Spend & 7-Day Forecast (USD)"
+          tooltipKey="spend_forecast_chart"
+          className="lg:col-span-2"
+          headerRight={
+            <div className="flex items-center gap-3 text-[11px] text-slate-500">
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2 w-2 rounded-full bg-indigo-600" /> Actual
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-0.5 w-3 border-t-2 border-dashed border-indigo-400" /> 7d Forecast
+              </span>
+              {(data.insights?.anomalies.length ?? 0) > 0 && (
+                <span className="inline-flex items-center gap-1 text-amber-700">
+                  <span className="h-2 w-2 rounded-full bg-amber-500" /> Spike
+                </span>
+              )}
+            </div>
+          }
+        >
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={data.daily}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                <XAxis dataKey="day" tick={{ fontSize: 11 }} tickFormatter={(v) => v.slice(5)} />
-                <YAxis tick={{ fontSize: 11 }} tickFormatter={(v) => `$${v}`} />
-                <Tooltip formatter={(val: number) => [formatUsd(val), "Spend"]} />
+              <ComposedChart data={chartSeries}>
+                <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
+                <XAxis
+                  dataKey="day"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(v) => String(v).slice(5)}
+                />
+                <YAxis
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(v) => `$${v}`}
+                />
+                <Tooltip
+                  contentStyle={chartTheme.tooltipContentStyle}
+                  labelStyle={chartTheme.tooltipLabelStyle}
+                  itemStyle={chartTheme.tooltipItemStyle}
+                  formatter={(val: number, name: string) => [
+                    formatUsd(Number(val)),
+                    name === "projected_cost_usd"
+                      ? "Forecast"
+                      : name === "anomaly_cost_usd"
+                        ? "Anomaly Spike"
+                        : "Actual Spend",
+                  ]}
+                />
+                {data.insights && data.insights.metrics.avg_daily_cost_usd > 0 && (
+                  <ReferenceLine
+                    y={data.insights.metrics.avg_daily_cost_usd}
+                    stroke={chartTheme.series.slate}
+                    strokeDasharray="4 4"
+                    label={{
+                      value: `Avg ${formatUsd(data.insights.metrics.avg_daily_cost_usd)}`,
+                      position: "insideTopRight",
+                      fontSize: 10,
+                      fill: chartTheme.tickFill,
+                    }}
+                  />
+                )}
                 <Area
                   type="monotone"
                   dataKey="cost_usd"
-                  stroke="#4f46e5"
-                  fill="#e0e7ff"
+                  stroke={chartTheme.series.indigo}
+                  fill={chartTheme.areaFill.indigo}
                   strokeWidth={2}
+                  connectNulls={false}
                 />
-              </AreaChart>
+                <Line
+                  type="monotone"
+                  dataKey="projected_cost_usd"
+                  stroke={chartTheme.series.indigoSoft}
+                  strokeDasharray="5 4"
+                  strokeWidth={2}
+                  dot={false}
+                  connectNulls
+                />
+                <Line
+                  type="monotone"
+                  dataKey="anomaly_cost_usd"
+                  stroke="transparent"
+                  dot={{ r: 5, fill: chartTheme.series.amber, stroke: "#b45309", strokeWidth: 2 }}
+                  activeDot={{ r: 6 }}
+                  connectNulls={false}
+                />
+              </ComposedChart>
             </ResponsiveContainer>
           </div>
-        </div>
+        </ChartCard>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-          <h2 className="mb-4 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-            <span>Spend by Model</span>
-            <InfoTooltip tooltipKey="spend_by_model" />
-          </h2>
+        <ChartCard title="Spend by Model" tooltipKey="spend_by_model">
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={data.by_model} layout="vertical" margin={{ left: 12 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                <XAxis type="number" tick={{ fontSize: 11 }} tickFormatter={(v) => `$${v}`} />
+                <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
+                <XAxis
+                  type="number"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(v) => `$${v}`}
+                />
                 <YAxis
                   type="category"
                   dataKey="model"
                   width={120}
-                  tick={{ fontSize: 10 }}
+                  tick={{ fontSize: 10, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
                   tickFormatter={(v: string) => v.replace("claude-", "").slice(0, 18)}
                 />
-                <Tooltip formatter={(val: number) => [formatUsd(val), "Spend"]} />
-                <Bar dataKey="cost_usd" fill="#6366f1" radius={[0, 4, 4, 0]} />
+                <Tooltip
+                  contentStyle={chartTheme.tooltipContentStyle}
+                  labelStyle={chartTheme.tooltipLabelStyle}
+                  itemStyle={chartTheme.tooltipItemStyle}
+                  cursor={{ fill: chartTheme.cursorFill }}
+                  formatter={(val: number) => [formatUsd(val), "Spend"]}
+                />
+                <Bar dataKey="cost_usd" fill={chartTheme.series.indigoSoft} radius={[0, 4, 4, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
-        </div>
+        </ChartCard>
       </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">

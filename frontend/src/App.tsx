@@ -1,103 +1,137 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   DollarSign,
   Gauge,
+  History,
   Home,
   KeyRound,
   LogOut,
+  Menu,
   Settings,
   Shield,
+  SlidersHorizontal,
+  Sparkles,
   Users,
+  X,
 } from "lucide-react";
 import { ApiKeysSettings } from "./components/ApiKeysSettings";
+import { DateRangePicker } from "./components/DateRangePicker";
 import { InfoTooltip } from "./components/InfoTooltip";
 import { OnboardingModal } from "./components/OnboardingModal";
+import { ProviderFilterBar, type ProviderOption } from "./components/ProviderFilterBar";
+import { TeamMultiSelect } from "./components/TeamMultiSelect";
+import { ThemeToggle } from "./components/ThemeToggle";
 import { AGENT_BY_ID, AGENT_CATALOG, isAgentId } from "./lib/agents";
 import { api, setApiWorkspace, type SetupResponse, type WorkspaceMode } from "./lib/api";
+import { setAppSettings } from "./lib/localization";
+import {
+  buildUrlFromRoute,
+  isPlainLeftClick,
+  parseRouteFromLocation,
+  type RouteState,
+  type Tab,
+} from "./lib/router";
 import { HomePage } from "./pages/HomePage";
+import { ChangesPage } from "./pages/ChangesPage";
 import { SeatUtilization } from "./pages/SeatUtilization";
 import { SpendTokenBurn } from "./pages/SpendTokenBurn";
 import { CacheEfficiency } from "./pages/CacheEfficiency";
 import { WeeklyAdoption } from "./pages/WeeklyAdoption";
+import { DeepInsights } from "./pages/DeepInsights";
 import { SetupPage } from "./pages/SetupPage";
+import { AppSettingsPage } from "./pages/AppSettingsPage";
+import { ProviderDetail } from "./pages/ProviderDetail";
 import { UserDetail } from "./pages/UserDetail";
 
-type Tab = "home" | "seats" | "spend" | "cache" | "adoption" | "keys" | "setup";
+interface NavItem {
+  id: Tab;
+  label: string;
+  icon: typeof Users;
+}
 
-const NAV_ITEMS: Array<{ id: Tab; label: string; icon: typeof Users }> = [
+const OVERVIEW_NAV_ITEMS: NavItem[] = [
   { id: "home", label: "Home", icon: Home },
+  { id: "changes", label: "Changes", icon: History },
+];
+
+const INSIGHTS_NAV_ITEMS: NavItem[] = [
   { id: "seats", label: "Seat Utilization", icon: Users },
   { id: "spend", label: "Spend & Tokens", icon: DollarSign },
   { id: "cache", label: "Cache Efficiency", icon: Gauge },
   { id: "adoption", label: "Weekly Adoption", icon: Activity },
-  { id: "keys", label: "API Keys", icon: KeyRound },
-  { id: "setup", label: "Settings & Setup", icon: Settings },
+  { id: "insights", label: "Productivity & MCP", icon: Sparkles },
 ];
 
+const ADMIN_NAV_ITEMS: NavItem[] = [
+  { id: "keys", label: "API Keys", icon: KeyRound },
+  { id: "setup", label: "Agent Setup", icon: Settings },
+  { id: "settings", label: "Application Settings", icon: SlidersHorizontal },
+];
+
+const NAV_ITEMS: NavItem[] = [
+  ...OVERVIEW_NAV_ITEMS,
+  ...INSIGHTS_NAV_ITEMS,
+  ...ADMIN_NAV_ITEMS,
+];
+
+function getInitialRoute(): RouteState {
+  const savedWs = window.localStorage.getItem("metis_workspace");
+  const fallbackWs: WorkspaceMode = savedWs === "demo" ? "demo" : "live";
+  const initial = parseRouteFromLocation(
+    window.location.pathname,
+    window.location.search,
+    fallbackWs
+  );
+  setApiWorkspace(initial.workspace);
+  window.localStorage.setItem("metis_workspace", initial.workspace);
+  return initial;
+}
+
 export default function App() {
-  const [workspace, setWorkspace] = useState<WorkspaceMode>(() => {
-    const saved = window.localStorage.getItem("metis_workspace");
-    const initial: WorkspaceMode = saved === "demo" ? "demo" : "live";
-    setApiWorkspace(initial);
-    return initial;
-  });
-  const [tab, setTab] = useState<Tab>("home");
-  const [selectedUser, setSelectedUser] = useState<string | null>(null);
-  const [days, setDays] = useState(30);
-  const [team, setTeam] = useState("");
-  const [agent, setAgent] = useState("");
+  const [route, setRoute] = useState<RouteState>(getInitialRoute);
+  const {
+    tab,
+    selectedUser,
+    selectedProvider,
+    selectedKeyId,
+    days,
+    startDate,
+    endDate,
+    teams: selectedTeams,
+    agents: selectedAgents,
+    workspace,
+  } = route;
+
+  const teamParam = selectedTeams.join(",");
+  const agentParam = selectedAgents.join(",");
+
   const [teams, setTeams] = useState<string[]>([]);
   const [setupData, setSetupData] = useState<SetupResponse | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [authChecked, setAuthChecked] = useState(false);
   const [authMode, setAuthMode] = useState("none");
   const [authenticated, setAuthenticated] = useState(true);
   const [demoMode, setDemoMode] = useState(false);
+  const [appVersion, setAppVersion] = useState("0.11.0");
   const [password, setPassword] = useState("");
   const [loginError, setLoginError] = useState<string | null>(null);
 
-  const availableAgents = useMemo(() => {
-    const knownSet = new Set<string>([
-      ...(setupData?.enabled_agents ?? []),
-      ...(setupData?.observed_agents ?? []),
-    ]);
-    const ordered: Array<{ id: string; label: string }> = [];
-    for (const def of AGENT_CATALOG) {
-      if (knownSet.has(def.id)) {
-        ordered.push({ id: def.id, label: def.name });
-        knownSet.delete(def.id);
-      }
-    }
-    for (const extra of knownSet) {
-      ordered.push({
-        id: extra,
-        label: isAgentId(extra) ? AGENT_BY_ID[extra].name : extra,
-      });
-    }
-    return ordered;
-  }, [setupData?.enabled_agents, setupData?.observed_agents]);
+  const demoModeRef = useRef(demoMode);
+  demoModeRef.current = demoMode;
+  const workspaceRef = useRef(workspace);
+  workspaceRef.current = workspace;
 
-  const handleWorkspaceChange = (next: WorkspaceMode) => {
-    setApiWorkspace(next);
-    window.localStorage.setItem("metis_workspace", next);
-    setWorkspace(next);
-    setTeam("");
-    setAgent("");
-    setSelectedUser(null);
-    loadTeams();
-    loadSetup(next === "demo" || demoMode);
-  };
-
-  const loadTeams = () => {
+  const loadTeams = useCallback(() => {
     api
       .teams()
       .then((res) => setTeams(res.teams))
       .catch(() => {});
-  };
+  }, []);
 
-  const loadSetup = (isDemo: boolean) => {
+  const loadSetup = useCallback((isDemo: boolean) => {
     api
       .setup()
       .then((res) => {
@@ -107,6 +141,137 @@ export default function App() {
         }
       })
       .catch(() => {});
+    api
+      .getSettings()
+      .then((res) => {
+        setAppSettings(res.settings);
+      })
+      .catch(() => {});
+  }, []);
+
+  // Normalize unknown/legacy URLs on initial load without adding a history entry
+  useEffect(() => {
+    const canonical = buildUrlFromRoute(route);
+    const current = `${window.location.pathname}${window.location.search}`;
+    if (canonical !== current) {
+      window.history.replaceState(null, "", canonical);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Sync browser Back/Forward navigation via popstate
+  useEffect(() => {
+    const onPopState = () => {
+      const savedWs = window.localStorage.getItem("metis_workspace");
+      const fallbackWs: WorkspaceMode = savedWs === "demo" ? "demo" : "live";
+      const next = parseRouteFromLocation(
+        window.location.pathname,
+        window.location.search,
+        fallbackWs
+      );
+      const wsChanged = next.workspace !== workspaceRef.current;
+      if (wsChanged) {
+        setApiWorkspace(next.workspace);
+        window.localStorage.setItem("metis_workspace", next.workspace);
+        loadTeams();
+        loadSetup(next.workspace === "demo" || demoModeRef.current);
+      }
+      setRoute(next);
+      setMobileNavOpen(false);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [loadSetup, loadTeams]);
+
+  // Close mobile sidebar on Escape
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMobileNavOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileNavOpen]);
+
+  const navigate = useCallback(
+    (patch: Partial<RouteState>, options?: { replace?: boolean; scrollTop?: boolean }) => {
+      setRoute((prev) => {
+        const next: RouteState = { ...prev, ...patch };
+        const nextUrl = buildUrlFromRoute(next);
+        const currentUrl = `${window.location.pathname}${window.location.search}`;
+        if (nextUrl !== currentUrl) {
+          if (options?.replace) {
+            window.history.replaceState(null, "", nextUrl);
+          } else {
+            window.history.pushState(null, "", nextUrl);
+          }
+        }
+        const viewChanged =
+          prev.tab !== next.tab ||
+          prev.selectedUser !== next.selectedUser ||
+          prev.selectedProvider !== next.selectedProvider ||
+          prev.selectedKeyId !== next.selectedKeyId;
+        if (options?.scrollTop ?? viewChanged) {
+          window.scrollTo({ top: 0, behavior: "instant" });
+        }
+        return next;
+      });
+      setMobileNavOpen(false);
+    },
+    []
+  );
+
+  const navigateTab = useCallback(
+    (nextTab: Tab) => {
+      navigate({
+        tab: nextTab,
+        selectedUser: null,
+        selectedProvider: null,
+        selectedKeyId: null,
+      });
+    },
+    [navigate]
+  );
+
+  const availableAgents = useMemo<ProviderOption[]>(() => {
+    const observedSet = new Set<string>(setupData?.observed_agents ?? []);
+    const knownSet = new Set<string>([
+      ...(setupData?.enabled_agents ?? []),
+      ...(setupData?.observed_agents ?? []),
+    ]);
+    const ordered: ProviderOption[] = [];
+    for (const def of AGENT_CATALOG) {
+      if (knownSet.has(def.id)) {
+        ordered.push({ id: def.id, label: def.name, observed: observedSet.has(def.id) });
+        knownSet.delete(def.id);
+      }
+    }
+    for (const extra of knownSet) {
+      ordered.push({
+        id: extra,
+        label: isAgentId(extra) ? AGENT_BY_ID[extra].name : extra,
+        observed: observedSet.has(extra),
+      });
+    }
+    return ordered;
+  }, [setupData?.enabled_agents, setupData?.observed_agents]);
+
+  const handleWorkspaceChange = (next: WorkspaceMode) => {
+    setApiWorkspace(next);
+    window.localStorage.setItem("metis_workspace", next);
+    navigate(
+      {
+        workspace: next,
+        teams: [],
+        agents: [],
+        selectedUser: null,
+        selectedProvider: null,
+        selectedKeyId: null,
+      },
+      { replace: true }
+    );
+    loadTeams();
+    loadSetup(next === "demo" || demoMode);
   };
 
   useEffect(() => {
@@ -117,23 +282,31 @@ export default function App() {
         setAuthMode(res.auth_mode);
         setAuthenticated(res.authenticated);
         setDemoMode(isDemo);
+        if (res.version) setAppVersion(res.version);
         setAuthChecked(true);
         if (res.authenticated) {
           loadTeams();
-          loadSetup(isDemo);
+          loadSetup(workspaceRef.current === "demo" || isDemo);
         }
       })
       .catch(() => {
         setAuthChecked(true);
       });
-  }, []);
+  }, [loadSetup, loadTeams]);
 
+  // Keep document.title in sync with every route
   useEffect(() => {
-    if (!selectedUser) {
-      const current = NAV_ITEMS.find((n) => n.id === tab);
-      document.title = current ? `${current.label} | Metis` : "Metis";
+    if (selectedUser) return; // UserDetail updates title with the developer's display name
+    if (selectedProvider) {
+      const label = isAgentId(selectedProvider)
+        ? AGENT_BY_ID[selectedProvider].name
+        : selectedProvider;
+      document.title = `${label} | Metis`;
+      return;
     }
-  }, [tab, selectedUser]);
+    const current = NAV_ITEMS.find((n) => n.id === tab);
+    document.title = current ? `${current.label} | Metis` : "Metis";
+  }, [tab, selectedUser, selectedProvider]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -143,7 +316,7 @@ export default function App() {
       setAuthenticated(true);
       setPassword("");
       loadTeams();
-      loadSetup(demoMode);
+      loadSetup(workspace === "demo" || demoMode);
     } catch {
       setLoginError("Invalid password");
     }
@@ -164,95 +337,235 @@ export default function App() {
 
   if (!authenticated) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-950 p-4">
+      <main className="flex min-h-screen items-center justify-center bg-slate-950 p-4">
         <form
           onSubmit={handleLogin}
           className="w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-xl"
         >
           <div className="flex items-center gap-2 text-white">
-            <Shield className="h-5 w-5 text-indigo-400" />
-            <span className="text-lg font-semibold">Metis</span>
+            <Shield className="h-5 w-5 text-indigo-400" aria-hidden="true" />
+            <h1 className="text-lg font-semibold">Metis</h1>
           </div>
           <p className="mt-1 text-xs text-slate-400">
             Sign in to view AI coding agent analytics.
           </p>
+          <label
+            htmlFor="admin-password"
+            className="mt-4 block text-xs font-medium text-slate-300"
+          >
+            Admin password
+          </label>
           <input
+            id="admin-password"
             type="password"
-            placeholder="Admin password"
+            required
+            autoComplete="current-password"
+            placeholder="Enter admin password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            className="mt-4 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-white focus:border-indigo-500 focus:outline-none"
+            aria-invalid={Boolean(loginError)}
+            aria-describedby={loginError ? "login-error" : undefined}
+            className="mt-1.5 w-full rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-white placeholder:text-slate-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-500"
           />
-          {loginError && <p className="mt-2 text-xs text-rose-400">{loginError}</p>}
+          {loginError && (
+            <p id="login-error" role="alert" className="mt-2 text-xs text-rose-400">
+              {loginError}
+            </p>
+          )}
           <button
             type="submit"
-            className="mt-4 w-full rounded-lg bg-indigo-600 py-2 text-sm font-medium text-white hover:bg-indigo-500"
+            className="mt-4 w-full rounded-lg bg-indigo-600 py-2 text-sm font-medium text-white hover:bg-indigo-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400"
           >
             Sign In
           </button>
         </form>
-      </div>
+      </main>
     );
   }
 
-  return (
-    <div className="flex min-h-screen bg-slate-50">
-      {/* Sidebar */}
-      <aside className="flex w-60 shrink-0 flex-col bg-slate-900 text-slate-200">
-        <div className="flex items-center gap-2.5 border-b border-slate-800 px-5 py-4">
+  const renderNavList = (items: NavItem[], labelId: string) => (
+    <ul aria-labelledby={labelId} className="space-y-1">
+      {items.map(({ id, label, icon: Icon }) => {
+        const isExactPage =
+          tab === id && !selectedUser && !selectedProvider && !(id === "keys" && selectedKeyId);
+        const isParentSection =
+          (id === "setup" && Boolean(selectedProvider)) ||
+          (id === "keys" && tab === "keys" && Boolean(selectedKeyId));
+        const highlighted = isExactPage || isParentSection;
+        const href = buildUrlFromRoute({
+          ...route,
+          tab: id,
+          selectedUser: null,
+          selectedProvider: null,
+          selectedKeyId: null,
+        });
+        return (
+          <li key={id}>
+            <a
+              href={href}
+              aria-current={isExactPage ? "page" : undefined}
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  navigateTab(id);
+                }
+              }}
+              className={`relative flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-xs transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400 ${
+                highlighted
+                  ? "bg-indigo-600 font-semibold text-white"
+                  : "font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
+              }`}
+            >
+              {highlighted && (
+                <span
+                  aria-hidden="true"
+                  className="absolute inset-y-1.5 left-0 w-1 rounded-r-full bg-white"
+                />
+              )}
+              <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{label}</span>
+            </a>
+          </li>
+        );
+      })}
+    </ul>
+  );
+
+  const sidebarContent = (
+    <>
+      <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
+        <a
+          href={buildUrlFromRoute({
+            ...route,
+            tab: "home",
+            selectedUser: null,
+            selectedProvider: null,
+            selectedKeyId: null,
+          })}
+          onClick={(e) => {
+            if (isPlainLeftClick(e)) {
+              e.preventDefault();
+              navigateTab("home");
+            }
+          }}
+          className="flex items-center gap-2.5 rounded-lg focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400"
+        >
           <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600 text-white">
-            <Shield className="h-4 w-4" />
+            <Shield className="h-4 w-4" aria-hidden="true" />
           </div>
           <div>
             <div className="text-sm font-semibold text-white">Metis</div>
             <div className="text-[11px] text-slate-400">AI Coding Agent Analytics</div>
           </div>
-        </div>
+        </a>
+        <button
+          type="button"
+          onClick={() => setMobileNavOpen(false)}
+          aria-label="Close navigation menu"
+          className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white focus-visible:outline-2 focus-visible:outline-indigo-400 md:hidden"
+        >
+          <X className="h-4 w-4" aria-hidden="true" />
+        </button>
+      </div>
 
-        <nav className="flex-1 space-y-1 p-3" aria-label="Primary">
-          {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
-            const active = tab === id && !selectedUser;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => {
-                  setTab(id);
-                  setSelectedUser(null);
-                }}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium transition ${
-                  active
-                    ? "bg-indigo-600 text-white"
-                    : "text-slate-300 hover:bg-slate-800 hover:text-white"
-                }`}
-              >
-                <Icon className="h-4 w-4" aria-hidden="true" />
-                {label}
-              </button>
-            );
-          })}
-        </nav>
-
-        <div className="border-t border-slate-800 p-4 text-[11px] text-slate-400">
-          <div>Zero-proxy OTLP/HTTP</div>
-          <div className="text-emerald-400">Privacy allowlist active</div>
-          {authMode === "password" && (
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="mt-3 inline-flex items-center gap-1.5 text-slate-300 hover:text-white"
+      <nav className="flex flex-1 flex-col p-3" aria-label="Primary">
+        <div className="space-y-5">
+          <div>
+            <div
+              id="nav-group-overview"
+              className="mb-1.5 px-3 text-[10px] font-semibold uppercase tracking-wider text-slate-500"
             >
-              <LogOut className="h-3.5 w-3.5" />
-              Sign out
-            </button>
-          )}
+              Overview
+            </div>
+            {renderNavList(OVERVIEW_NAV_ITEMS, "nav-group-overview")}
+          </div>
+
+          <div>
+            <div
+              id="nav-group-insights"
+              className="mb-1.5 px-3 text-[10px] font-semibold uppercase tracking-wider text-slate-500"
+            >
+              Insights
+            </div>
+            {renderNavList(INSIGHTS_NAV_ITEMS, "nav-group-insights")}
+          </div>
         </div>
+
+        <div className="mt-auto border-t border-slate-800 pt-3">
+          <div
+            id="nav-group-admin"
+            className="mb-1.5 px-3 text-[10px] font-semibold uppercase tracking-wider text-slate-500"
+          >
+            Admin
+          </div>
+          {renderNavList(ADMIN_NAV_ITEMS, "nav-group-admin")}
+        </div>
+      </nav>
+
+      <div className="border-t border-slate-800 p-4 text-[11px] text-slate-400">
+        <div className="flex items-center justify-between">
+          <span>Zero-proxy OTLP/HTTP</span>
+          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+            v{appVersion}
+          </span>
+        </div>
+        <div className="text-emerald-400">Privacy allowlist active</div>
+        {authMode === "password" && (
+          <button
+            type="button"
+            onClick={handleLogout}
+            className="mt-3 inline-flex items-center gap-1.5 rounded text-slate-300 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400"
+          >
+            <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+            Sign out
+          </button>
+        )}
+      </div>
+    </>
+  );
+
+  return (
+    <div className="metis-app-root flex min-h-screen bg-slate-50">
+      <a href="#main-content" className="skip-link visually-hidden">
+        Skip to main content
+      </a>
+
+      {/* Desktop Sidebar */}
+      <aside className="metis-sidebar sticky top-0 hidden h-dvh w-60 shrink-0 flex-col overflow-y-auto bg-slate-900 text-slate-200 md:flex">
+        {sidebarContent}
       </aside>
 
+      {/* Mobile Slide-Over Sidebar */}
+      {mobileNavOpen && (
+        <div className="fixed inset-0 z-40 flex md:hidden" role="dialog" aria-modal="true" aria-label="Navigation menu">
+          <div
+            className="fixed inset-0 bg-slate-950/50 backdrop-blur-[1px]"
+            onClick={() => setMobileNavOpen(false)}
+          />
+          <aside
+            id="primary-sidebar"
+            className="metis-sidebar relative z-10 flex h-dvh w-64 max-w-[80vw] flex-col overflow-y-auto bg-slate-900 text-slate-200 shadow-2xl"
+          >
+            {sidebarContent}
+          </aside>
+        </div>
+      )}
+
       {/* Main Content */}
-      <div className="flex flex-1 flex-col overflow-x-hidden">
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-6 py-3">
+      <div className="metis-main-shell flex min-w-0 flex-1 flex-col overflow-x-hidden">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
           <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Open navigation menu"
+              aria-expanded={mobileNavOpen}
+              aria-controls="primary-sidebar"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 md:hidden"
+            >
+              <Menu className="h-4 w-4" aria-hidden="true" />
+            </button>
+
             {/* Live / Demo Workspace Switcher */}
             <div
               className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs"
@@ -261,20 +574,22 @@ export default function App() {
             >
               <button
                 type="button"
+                aria-pressed={workspace === "live"}
                 onClick={() => handleWorkspaceChange("live")}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
                   workspace === "live"
                     ? "bg-white text-slate-900 shadow-xs"
                     : "text-slate-600 hover:text-slate-900"
                 }`}
               >
-                <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                <span className="h-2 w-2 rounded-full bg-emerald-500" aria-hidden="true" />
                 Live Workspace
               </button>
               <button
                 type="button"
+                aria-pressed={workspace === "demo"}
                 onClick={() => handleWorkspaceChange("demo")}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition ${
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
                   workspace === "demo"
                     ? "bg-indigo-600 text-white shadow-xs"
                     : "text-slate-600 hover:text-slate-900"
@@ -285,119 +600,169 @@ export default function App() {
             </div>
             <InfoTooltip tooltipKey="workspace_switcher" />
             {workspace === "demo" && (
-              <span className="hidden text-xs text-indigo-600 sm:inline">
+              <span className="hidden text-xs text-indigo-600 lg:inline">
                 Viewing isolated Acme Corp sample data — your live telemetry is unaffected.
               </span>
             )}
           </div>
-          {(tab !== "setup" && tab !== "keys" || selectedUser) && (
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="inline-flex items-center gap-1">
-                <select
-                  aria-label="Filter by provider"
-                  value={agent}
-                  onChange={(e) => setAgent(e.target.value)}
-                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700"
-                >
-                  <option value="">All Providers</option>
-                  {availableAgents.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.label}
-                    </option>
-                  ))}
-                </select>
-                <InfoTooltip tooltipKey="provider_filter" />
-              </div>
-              {!selectedUser && (
+          <div className="flex flex-wrap items-center gap-3">
+            {((tab !== "setup" && tab !== "keys" && tab !== "settings") || selectedUser) && !selectedProvider && (
+              <>
+                {!selectedUser && tab !== "changes" && (
+                  <div className="inline-flex items-center gap-1">
+                    <TeamMultiSelect
+                      teams={teams}
+                      selected={selectedTeams}
+                      onChange={(nextTeams) => navigate({ teams: nextTeams }, { replace: true })}
+                    />
+                    <InfoTooltip tooltipKey="team_filter" />
+                  </div>
+                )}
                 <div className="inline-flex items-center gap-1">
-                  <select
-                    aria-label="Filter by team"
-                    value={team}
-                    onChange={(e) => setTeam(e.target.value)}
-                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700"
-                  >
-                    <option value="">All Teams</option>
-                    {teams.map((t) => (
-                      <option key={t} value={t}>
-                        {t}
-                      </option>
-                    ))}
-                  </select>
-                  <InfoTooltip tooltipKey="team_filter" />
-                </div>
-              )}
-              {(tab !== "adoption" || selectedUser) && (
-                <div className="inline-flex items-center gap-1">
-                  <select
-                    aria-label="Select date range"
-                    value={days}
-                    onChange={(e) => setDays(Number(e.target.value))}
-                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700"
-                  >
-                    <option value={7}>Last 7 days</option>
-                    <option value={14}>Last 14 days</option>
-                    <option value={30}>Last 30 days</option>
-                    <option value={90}>Last 90 days</option>
-                  </select>
+                  <DateRangePicker
+                    value={{ days, startDate, endDate }}
+                    onChange={(nextRange) =>
+                      navigate(
+                        {
+                          days: nextRange.days,
+                          startDate: nextRange.startDate,
+                          endDate: nextRange.endDate,
+                        },
+                        { replace: true }
+                      )
+                    }
+                  />
                   <InfoTooltip tooltipKey="date_range_filter" />
                 </div>
-              )}
+              </>
+            )}
+            <div className="inline-flex items-center gap-1">
+              <ThemeToggle />
+              <InfoTooltip tooltipKey="theme_toggle" />
             </div>
-          )}
+          </div>
         </header>
 
-        <main className="mx-auto w-full max-w-7xl flex-1 p-6" key={workspace}>
+        {/* Prominent Multi-Select Provider Filter Ribbon */}
+        {((tab !== "setup" && tab !== "keys" && tab !== "settings" && tab !== "changes") || selectedUser) &&
+          !selectedProvider && (
+            <ProviderFilterBar
+              options={availableAgents}
+              selected={selectedAgents}
+              onChange={(nextAgents) => navigate({ agents: nextAgents }, { replace: true })}
+            />
+          )}
+
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className="mx-auto w-full max-w-7xl flex-1 p-4 focus:outline-none sm:p-6"
+          key={workspace}
+        >
           {selectedUser ? (
             <UserDetail
               userIdentifier={selectedUser}
               days={days}
-              agent={agent}
+              startDate={startDate}
+              endDate={endDate}
+              agent={agentParam}
               teams={teams}
               backLabel={NAV_ITEMS.find((n) => n.id === tab)?.label ?? "Dashboard"}
-              onBack={() => setSelectedUser(null)}
+              onBack={() => navigate({ selectedUser: null })}
               onTeamsChanged={loadTeams}
+            />
+          ) : selectedProvider ? (
+            <ProviderDetail
+              providerId={selectedProvider}
+              setup={setupData}
+              onBack={() => navigate({ selectedProvider: null })}
+              onOpenView={(nextTab, nextAgent) =>
+                navigate({
+                  tab: nextTab,
+                  agents: nextAgent ? [nextAgent] : [],
+                  selectedProvider: null,
+                  selectedUser: null,
+                  selectedKeyId: null,
+                })
+              }
             />
           ) : (
             <>
               {tab === "home" && (
                 <HomePage
                   days={days}
-                  team={team}
-                  agent={agent}
+                  startDate={startDate}
+                  endDate={endDate}
+                  team={teamParam}
+                  selectedAgents={selectedAgents}
                   setup={setupData}
-                  onSelectAgent={setAgent}
-                  onNavigate={(nextTab) => setTab(nextTab)}
+                  onSelectAgents={(nextAgents) =>
+                    navigate({ agents: nextAgents }, { replace: true })
+                  }
+                  onNavigate={(nextTab) => navigateTab(nextTab)}
                   onRedoOnboarding={() => setShowOnboarding(true)}
+                />
+              )}
+              {tab === "changes" && (
+                <ChangesPage
+                  days={days}
+                  startDate={startDate}
+                  endDate={endDate}
+                  onSelectUser={(userId) => navigate({ selectedUser: userId })}
                 />
               )}
               {tab === "seats" && (
                 <SeatUtilization
                   days={days}
-                  team={team}
-                  agent={agent}
+                  startDate={startDate}
+                  endDate={endDate}
+                  team={teamParam}
+                  agent={agentParam}
                   onTeamsChanged={loadTeams}
-                  onSelectUser={setSelectedUser}
+                  onSelectUser={(userId) => navigate({ selectedUser: userId })}
                 />
               )}
               {tab === "spend" && (
                 <SpendTokenBurn
                   days={days}
-                  team={team}
-                  agent={agent}
-                  onSelectUser={setSelectedUser}
+                  startDate={startDate}
+                  endDate={endDate}
+                  team={teamParam}
+                  agent={agentParam}
+                  onSelectUser={(userId) => navigate({ selectedUser: userId })}
                 />
               )}
               {tab === "cache" && (
                 <CacheEfficiency
                   days={days}
-                  team={team}
-                  agent={agent}
-                  onSelectUser={setSelectedUser}
+                  startDate={startDate}
+                  endDate={endDate}
+                  team={teamParam}
+                  agent={agentParam}
+                  onSelectUser={(userId) => navigate({ selectedUser: userId })}
                 />
               )}
-              {tab === "adoption" && <WeeklyAdoption team={team} agent={agent} />}
+              {tab === "adoption" && (
+                <WeeklyAdoption
+                  startDate={startDate}
+                  endDate={endDate}
+                  team={teamParam}
+                  agent={agentParam}
+                />
+              )}
+              {tab === "insights" && (
+                <DeepInsights
+                  days={days}
+                  startDate={startDate}
+                  endDate={endDate}
+                  team={teamParam}
+                  agent={agentParam}
+                />
+              )}
               {tab === "keys" && (
                 <ApiKeysSettings
+                  selectedKeyId={selectedKeyId}
+                  onSelectKey={(keyId) => navigate({ selectedKeyId: keyId })}
                   onKeysChanged={() => loadSetup(workspace === "demo" || demoMode)}
                 />
               )}
@@ -405,7 +770,13 @@ export default function App() {
                 <SetupPage
                   onSetupChanged={setSetupData}
                   onRedoOnboarding={() => setShowOnboarding(true)}
-                  onOpenApiKeys={() => setTab("keys")}
+                  onOpenApiKeys={() => navigateTab("keys")}
+                  onInspectProvider={(providerId) => navigate({ selectedProvider: providerId })}
+                />
+              )}
+              {tab === "settings" && (
+                <AppSettingsPage
+                  onSettingsSaved={() => loadSetup(workspace === "demo" || demoMode)}
                 />
               )}
             </>

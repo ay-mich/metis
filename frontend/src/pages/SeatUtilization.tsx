@@ -1,34 +1,58 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
 import { ChevronRight, Download, Upload, UserCheck, UserMinus, Users, Wallet } from "lucide-react";
-import { DataTable, type Column } from "../components/DataTable";
-import { InfoTooltip } from "../components/InfoTooltip";
-import { KpiCard } from "../components/KpiCard";
+import { ChartCard, DataTable, InfoTooltip, InsightsPanel, KpiCard, type Column } from "../components/ui";
 import { api, formatUsd, type SeatRow, type SeatsResponse } from "../lib/api";
+import { useChartTheme } from "../lib/chartTheme";
 import { downloadCsv } from "../lib/csv";
+import { formatDate, useAppSettings } from "../lib/localization";
 
 interface Props {
   days: number;
+  startDate?: string;
+  endDate?: string;
   team: string;
   agent: string;
   onTeamsChanged: () => void;
   onSelectUser: (userIdentifier: string) => void;
 }
 
-export function SeatUtilization({ days, team, agent, onTeamsChanged, onSelectUser }: Props) {
+export function SeatUtilization({
+  days,
+  startDate,
+  endDate,
+  team,
+  agent,
+  onTeamsChanged,
+  onSelectUser,
+}: Props) {
+  const chartTheme = useChartTheme();
+  const appSettings = useAppSettings();
   const [data, setData] = useState<SeatsResponse | null>(null);
-  const [dormantDays, setDormantDays] = useState(14);
+  const [dormantDays, setDormantDays] = useState(() => appSettings.default_dormant_days || 14);
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "dormant">("all");
   const [importing, setImporting] = useState(false);
   const [importMsg, setImportMsg] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
 
   const load = () => {
-    api.seats(days, dormantDays, team, agent).then(setData).catch(console.error);
+    api
+      .seats(days, dormantDays, team, agent, startDate, endDate)
+      .then(setData)
+      .catch(console.error);
   };
 
   useEffect(() => {
     load();
-  }, [days, dormantDays, team, agent]);
+  }, [days, startDate, endDate, dormantDays, team, agent]);
 
   const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -53,6 +77,15 @@ export function SeatUtilization({ days, team, agent, onTeamsChanged, onSelectUse
       (data?.seats ?? []).filter((s) => statusFilter === "all" || s.status === statusFilter),
     [data?.seats, statusFilter]
   );
+
+  const medianActiveReqs = data?.insights?.metrics.median_active_requests ?? 0;
+
+  const getEngagementTier = (s: SeatRow): "Power" | "Regular" | "Light" | "Dormant" => {
+    if (s.status === "dormant") return "Dormant";
+    if (medianActiveReqs > 0 && s.requests >= medianActiveReqs * 1.75) return "Power";
+    if (medianActiveReqs > 0 && s.requests < Math.max(5, medianActiveReqs * 0.35)) return "Light";
+    return "Regular";
+  };
 
   const columns = useMemo<Column<SeatRow>[]>(
     () => [
@@ -91,31 +124,37 @@ export function SeatUtilization({ days, team, agent, onTeamsChanged, onSelectUse
         render: (s) => s.team_name,
       },
       {
-        key: "status",
-        label: "Status",
-        tooltipKey: "seat_status",
-        sortValue: (s) => s.status,
-        render: (s) => (
-          <span
-            className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${
-              s.status === "active"
-                ? "bg-emerald-50 text-emerald-700"
-                : "bg-amber-50 text-amber-700"
-            }`}
-          >
-            {s.status}
-          </span>
-        ),
+        key: "tier",
+        label: "Engagement",
+        tooltipKey: "seat_engagement_tier",
+        sortValue: (s) => {
+          const order = { Power: 3, Regular: 2, Light: 1, Dormant: 0 };
+          return order[getEngagementTier(s)];
+        },
+        searchValue: (s) => `${s.status} ${getEngagementTier(s)}`,
+        render: (s) => {
+          const tier = getEngagementTier(s);
+          const styles = {
+            Power: "bg-indigo-50 text-indigo-700",
+            Regular: "bg-emerald-50 text-emerald-700",
+            Light: "bg-slate-100 text-slate-600",
+            Dormant: "bg-amber-50 text-amber-700",
+          }[tier];
+          return (
+            <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${styles}`}>
+              {tier}
+            </span>
+          );
+        },
       },
       {
         key: "last_seen",
         label: "Last Seen",
         tooltipKey: "seat_last_seen",
         sortValue: (s) => (s.last_seen_at ? new Date(s.last_seen_at).getTime() : 0),
-        searchValue: (s) =>
-          s.last_seen_at ? new Date(s.last_seen_at).toLocaleDateString() : "Never",
+        searchValue: (s) => formatDate(s.last_seen_at),
         cellClassName: "tabular-nums text-slate-600",
-        render: (s) => (s.last_seen_at ? new Date(s.last_seen_at).toLocaleDateString() : "Never"),
+        render: (s) => formatDate(s.last_seen_at),
       },
       {
         key: "sessions",
@@ -142,21 +181,28 @@ export function SeatUtilization({ days, team, agent, onTeamsChanged, onSelectUse
         align: "right",
         sortValue: (s) => s.cost_usd,
         searchValue: (s) => formatUsd(s.cost_usd),
-        cellClassName: "font-medium tabular-nums text-slate-900",
+        cellClassName: "tabular-nums text-slate-700",
         render: (s) => formatUsd(s.cost_usd),
       },
       {
-        key: "monthly_seat_cost",
-        label: "Seat Cost/mo",
-        tooltipKey: "seat_cost_monthly",
+        key: "total_cost",
+        label: "Total Cost",
+        tooltipKey: "seat_total_cost",
         align: "right",
-        sortValue: (s) => s.monthly_seat_cost,
-        searchValue: (s) => formatUsd(s.monthly_seat_cost),
-        cellClassName: "tabular-nums text-slate-600",
-        render: (s) => formatUsd(s.monthly_seat_cost),
+        sortValue: (s) => s.cost_usd + s.monthly_seat_cost,
+        searchValue: (s) => formatUsd(s.cost_usd + s.monthly_seat_cost),
+        cellClassName: "font-medium tabular-nums text-slate-900",
+        render: (s) => (
+          <div>
+            <div>{formatUsd(s.cost_usd + s.monthly_seat_cost)}</div>
+            <div className="text-[10px] font-normal text-slate-400">
+              {formatUsd(s.monthly_seat_cost)} seat
+            </div>
+          </div>
+        ),
       },
     ],
-    [onSelectUser]
+    [onSelectUser, medianActiveReqs]
   );
 
   const exportCsv = () => {
@@ -240,6 +286,15 @@ export function SeatUtilization({ days, team, agent, onTeamsChanged, onSelectUse
         </div>
       )}
 
+      {data.insights && (
+        <InsightsPanel
+          storageKey="seats"
+          title="Seat Insights & Reclamation Opportunities"
+          headline={data.insights.headline}
+          highlights={data.insights.highlights}
+        />
+      )}
+
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
           label="Licensed Seats"
@@ -273,6 +328,107 @@ export function SeatUtilization({ days, team, agent, onTeamsChanged, onSelectUse
           icon={<Wallet className="h-4 w-4" />}
         />
       </div>
+
+      {data.insights && data.insights.metrics.by_team_utilization.length > 0 && (
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+          <ChartCard
+            title="Team Utilization & Dormancy"
+            tooltipKey="seat_team_utilization_chart"
+            className="lg:col-span-2"
+            headerRight={
+              <div className="flex items-center gap-3 text-[11px] text-slate-500">
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-full bg-emerald-500" /> Active
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="h-2 w-2 rounded-full bg-amber-400" /> Dormant
+                </span>
+              </div>
+            }
+          >
+            <div className="h-52">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart
+                  data={data.insights.metrics.by_team_utilization}
+                  layout="vertical"
+                  margin={{ left: 8 }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
+                  <XAxis
+                    type="number"
+                    tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                    stroke={chartTheme.axisStroke}
+                    allowDecimals={false}
+                  />
+                  <YAxis
+                    type="category"
+                    dataKey="team_name"
+                    width={110}
+                    tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                    stroke={chartTheme.axisStroke}
+                  />
+                  <Tooltip
+                    contentStyle={chartTheme.tooltipContentStyle}
+                    labelStyle={chartTheme.tooltipLabelStyle}
+                    itemStyle={chartTheme.tooltipItemStyle}
+                    cursor={{ fill: chartTheme.cursorFill }}
+                  />
+                  <Bar
+                    dataKey="active"
+                    stackId="seats"
+                    name="Active Seats"
+                    fill={chartTheme.series.emerald}
+                  />
+                  <Bar
+                    dataKey="dormant"
+                    stackId="seats"
+                    name="Dormant Seats"
+                    fill={chartTheme.series.amber}
+                    radius={[0, 4, 4, 0]}
+                  />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </ChartCard>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
+            <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+              <span>Engagement Distribution</span>
+              <InfoTooltip tooltipKey="seat_engagement_tier" />
+            </h2>
+            <p className="mt-1 text-xs text-slate-500">
+              Relative to median active volume ({data.insights.metrics.median_active_requests} reqs)
+            </p>
+            <div className="mt-4 space-y-3 text-xs">
+              {(
+                [
+                  { key: "power", label: "Power Users", color: "bg-indigo-600" },
+                  { key: "regular", label: "Regular Users", color: "bg-emerald-500" },
+                  { key: "light", label: "Light Users", color: "bg-slate-400" },
+                  { key: "dormant", label: "Dormant Seats", color: "bg-amber-400" },
+                ] as const
+              ).map(({ key, label, color }) => {
+                const count = data.insights!.metrics.tiers[key];
+                const total = Math.max(1, data.seats.length);
+                const pct = Math.round((count / total) * 100);
+                return (
+                  <div key={key} className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium text-slate-700">{label}</span>
+                      <span className="tabular-nums text-slate-600">
+                        {count} ({pct}%)
+                      </span>
+                    </div>
+                    <div className="h-2 overflow-hidden rounded-full bg-slate-100">
+                      <div className={`h-full rounded-full ${color}`} style={{ width: `${pct}%` }} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
 
       <DataTable
         rows={filteredSeats}

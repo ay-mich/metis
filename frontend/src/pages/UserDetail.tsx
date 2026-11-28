@@ -30,13 +30,16 @@ import {
   Zap,
 } from "lucide-react";
 import { api, formatNumber, formatUsd, type UserDetailResponse } from "../lib/api";
+import { useChartTheme } from "../lib/chartTheme";
 import { downloadCsv } from "../lib/csv";
-import { InfoTooltip } from "../components/InfoTooltip";
-import { KpiCard } from "../components/KpiCard";
+import { ChartCard, InfoTooltip, KpiCard } from "../components/ui";
+import { UserActivityTable } from "../components/UserActivityTable";
 
 interface Props {
   userIdentifier: string;
   days: number;
+  startDate?: string;
+  endDate?: string;
   agent: string;
   teams: string[];
   backLabel: string;
@@ -53,12 +56,15 @@ function formatPctDelta(pct: number | null, days: number): string {
 export function UserDetail({
   userIdentifier,
   days,
+  startDate,
+  endDate,
   agent,
   teams,
   backLabel,
   onBack,
   onTeamsChanged,
 }: Props) {
+  const chartTheme = useChartTheme();
   const [data, setData] = useState<UserDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -85,7 +91,7 @@ export function UserDetail({
     setLoading(true);
     setError(null);
     api
-      .userDetail(userIdentifier, days, agent)
+      .userDetail(userIdentifier, days, agent, startDate, endDate)
       .then((res) => {
         if (!cancelled) {
           setData(res);
@@ -101,7 +107,7 @@ export function UserDetail({
     return () => {
       cancelled = true;
     };
-  }, [userIdentifier, days, agent]);
+  }, [userIdentifier, days, startDate, endDate, agent]);
 
   useEffect(() => {
     if (data?.profile) {
@@ -542,221 +548,267 @@ export function UserDetail({
 
       {/* Daily Spend & Requests + Daily Cache Hit Ratio */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-          <h2 className="mb-4 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-            <span>Daily Spend (USD) &amp; Requests</span>
-            <InfoTooltip tooltipKey="user_daily_spend_requests" />
-          </h2>
-          {data.daily.length === 0 ? (
-            <div className="flex h-60 items-center justify-center text-xs text-slate-400">
-              No daily activity recorded in the last {days} days.
-            </div>
-          ) : (
-            <div className="h-60">
-              <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart data={data.daily}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                  <XAxis dataKey="day" tick={{ fontSize: 11 }} tickFormatter={(v) => v.slice(5)} />
-                  <YAxis yAxisId="left" tick={{ fontSize: 11 }} tickFormatter={(v) => `$${v}`} />
-                  <YAxis yAxisId="right" orientation="right" tick={{ fontSize: 11 }} />
-                  <Tooltip
-                    formatter={(val: number, name: string) =>
-                      name === "Spend" ? [formatUsd(val), name] : [val.toLocaleString(), name]
-                    }
-                  />
-                  <Area
-                    yAxisId="left"
-                    type="monotone"
-                    dataKey="cost_usd"
-                    name="Spend"
-                    stroke="#4f46e5"
-                    fill="#e0e7ff"
-                    strokeWidth={2}
-                  />
-                  <Line
-                    yAxisId="right"
-                    type="monotone"
-                    dataKey="requests"
-                    name="Requests"
-                    stroke="#0ea5e9"
-                    strokeWidth={2}
-                    dot={false}
-                  />
-                </ComposedChart>
-              </ResponsiveContainer>
-            </div>
-          )}
-        </div>
+        <ChartCard
+          title="Daily Spend (USD) & Requests"
+          tooltipKey="user_daily_spend_requests"
+          isEmpty={data.daily.length === 0}
+          emptyMessage={`No daily activity recorded in the last ${days} days.`}
+        >
+          <div className="h-60">
+            <ResponsiveContainer width="100%" height="100%">
+              <ComposedChart data={data.daily}>
+                <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
+                <XAxis
+                  dataKey="day"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(v) => v.slice(5)}
+                />
+                <YAxis
+                  yAxisId="left"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(v) => `$${v}`}
+                />
+                <YAxis
+                  yAxisId="right"
+                  orientation="right"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                />
+                <Tooltip
+                  contentStyle={chartTheme.tooltipContentStyle}
+                  labelStyle={chartTheme.tooltipLabelStyle}
+                  itemStyle={chartTheme.tooltipItemStyle}
+                  formatter={(val: number, name: string) =>
+                    name === "Spend" ? [formatUsd(val), name] : [val.toLocaleString(), name]
+                  }
+                />
+                <Area
+                  yAxisId="left"
+                  type="monotone"
+                  dataKey="cost_usd"
+                  name="Spend"
+                  stroke={chartTheme.series.indigo}
+                  fill={chartTheme.areaFill.indigo}
+                  strokeWidth={2}
+                />
+                <Line
+                  yAxisId="right"
+                  type="monotone"
+                  dataKey="requests"
+                  name="Requests"
+                  stroke={chartTheme.series.sky}
+                  strokeWidth={2}
+                  dot={false}
+                />
+              </ComposedChart>
+            </ResponsiveContainer>
+          </div>
+        </ChartCard>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-          <h2 className="mb-4 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-            <span>Daily Cache Hit Ratio (%)</span>
-            <InfoTooltip tooltipKey="daily_cache_hit_ratio" />
-          </h2>
-          {data.daily.length === 0 ? (
-            <div className="flex h-60 items-center justify-center text-xs text-slate-400">
-              No prompt cache telemetry in the last {days} days.
-            </div>
-          ) : (
-            <div className="h-60">
-              <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={data.daily}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                  <XAxis dataKey="day" tick={{ fontSize: 11 }} tickFormatter={(v) => v.slice(5)} />
-                  <YAxis domain={[0, 100]} tick={{ fontSize: 11 }} tickFormatter={(v) => `${v}%`} />
-                  <Tooltip formatter={(val: number) => [`${val}%`, "Cache Hit Ratio"]} />
-                  <Line
-                    type="monotone"
-                    dataKey="cache_hit_ratio_pct"
-                    stroke="#10b981"
-                    strokeWidth={2}
-                    dot={false}
-                  />
-                </LineChart>
-              </ResponsiveContainer>
-            </div>
-          )}
-        </div>
+        <ChartCard
+          title="Daily Cache Hit Ratio (%)"
+          tooltipKey="daily_cache_hit_ratio"
+          isEmpty={data.daily.length === 0}
+          emptyMessage={`No prompt cache telemetry in the last ${days} days.`}
+        >
+          <div className="h-60">
+            <ResponsiveContainer width="100%" height="100%">
+              <LineChart data={data.daily}>
+                <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
+                <XAxis
+                  dataKey="day"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(v) => v.slice(5)}
+                />
+                <YAxis
+                  domain={[0, 100]}
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(v) => `${v}%`}
+                />
+                <Tooltip
+                  contentStyle={chartTheme.tooltipContentStyle}
+                  labelStyle={chartTheme.tooltipLabelStyle}
+                  itemStyle={chartTheme.tooltipItemStyle}
+                  formatter={(val: number) => [`${val}%`, "Cache Hit Ratio"]}
+                />
+                <Line
+                  type="monotone"
+                  dataKey="cache_hit_ratio_pct"
+                  stroke={chartTheme.series.emerald}
+                  strokeWidth={2}
+                  dot={false}
+                />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+        </ChartCard>
       </div>
 
       {/* Weekly Activity Trend + Daily Token Mix */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-          <h2 className="mb-4 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-            <span>Weekly Activity Trend (Sessions &amp; Active Hours)</span>
-            <InfoTooltip tooltipKey="user_weekly_activity" />
-          </h2>
-          {data.weekly.length === 0 ? (
-            <div className="flex h-60 items-center justify-center text-xs text-slate-400">
-              No weekly activity recorded yet.
-            </div>
-          ) : (
-            <div className="h-60">
-              <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart data={data.weekly}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                  <XAxis
-                    dataKey="week_start"
-                    tick={{ fontSize: 11 }}
-                    tickFormatter={(v) => v.slice(5)}
-                  />
-                  <YAxis yAxisId="left" tick={{ fontSize: 11 }} />
-                  <YAxis
-                    yAxisId="right"
-                    orientation="right"
-                    tick={{ fontSize: 11 }}
-                    tickFormatter={(v) => `${v}h`}
-                  />
-                  <Tooltip />
-                  <Bar
-                    yAxisId="left"
-                    dataKey="sessions"
-                    name="Sessions"
-                    fill="#4f46e5"
-                    radius={[4, 4, 0, 0]}
-                  />
-                  <Line
-                    yAxisId="right"
-                    type="monotone"
-                    dataKey="active_hours"
-                    name="Active Hours"
-                    stroke="#10b981"
-                    strokeWidth={2}
-                  />
-                </ComposedChart>
-              </ResponsiveContainer>
-            </div>
-          )}
-        </div>
+        <ChartCard
+          title="Weekly Activity Trend (Sessions & Active Hours)"
+          tooltipKey="user_weekly_activity"
+          isEmpty={data.weekly.length === 0}
+          emptyMessage="No weekly activity recorded yet."
+        >
+          <div className="h-60">
+            <ResponsiveContainer width="100%" height="100%">
+              <ComposedChart data={data.weekly}>
+                <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
+                <XAxis
+                  dataKey="week_start"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(v) => v.slice(5)}
+                />
+                <YAxis
+                  yAxisId="left"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                />
+                <YAxis
+                  yAxisId="right"
+                  orientation="right"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(v) => `${v}h`}
+                />
+                <Tooltip
+                  contentStyle={chartTheme.tooltipContentStyle}
+                  labelStyle={chartTheme.tooltipLabelStyle}
+                  itemStyle={chartTheme.tooltipItemStyle}
+                  cursor={{ fill: chartTheme.cursorFill }}
+                />
+                <Bar
+                  yAxisId="left"
+                  dataKey="sessions"
+                  name="Sessions"
+                  fill={chartTheme.series.indigo}
+                  radius={[4, 4, 0, 0]}
+                />
+                <Line
+                  yAxisId="right"
+                  type="monotone"
+                  dataKey="active_hours"
+                  name="Active Hours"
+                  stroke={chartTheme.series.emerald}
+                  strokeWidth={2}
+                />
+              </ComposedChart>
+            </ResponsiveContainer>
+          </div>
+        </ChartCard>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-          <h2 className="mb-4 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-            <span>Daily Token Volume</span>
-            <InfoTooltip tooltipKey="user_daily_token_volume" />
-          </h2>
-          {data.daily.length === 0 ? (
-            <div className="flex h-60 items-center justify-center text-xs text-slate-400">
-              No token telemetry in the last {days} days.
-            </div>
-          ) : (
-            <div className="h-60">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={data.daily}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                  <XAxis dataKey="day" tick={{ fontSize: 11 }} tickFormatter={(v) => v.slice(5)} />
-                  <YAxis tick={{ fontSize: 11 }} tickFormatter={(v) => formatNumber(v)} />
-                  <Tooltip formatter={(val: number, name: string) => [formatNumber(val), name]} />
-                  <Area
-                    type="monotone"
-                    dataKey="cache_read_tokens"
-                    name="Cache Read"
-                    stackId="1"
-                    stroke="#10b981"
-                    fill="#d1fae5"
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="cache_creation_tokens"
-                    name="Cache Write"
-                    stackId="1"
-                    stroke="#6366f1"
-                    fill="#e0e7ff"
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="input_tokens"
-                    name="Input"
-                    stackId="1"
-                    stroke="#f59e0b"
-                    fill="#fef3c7"
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="output_tokens"
-                    name="Output"
-                    stackId="1"
-                    stroke="#0ea5e9"
-                    fill="#e0f2fe"
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
-          )}
-        </div>
+        <ChartCard
+          title="Daily Token Volume"
+          tooltipKey="user_daily_token_volume"
+          isEmpty={data.daily.length === 0}
+          emptyMessage={`No token telemetry in the last ${days} days.`}
+        >
+          <div className="h-60">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={data.daily}>
+                <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
+                <XAxis
+                  dataKey="day"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(v) => v.slice(5)}
+                />
+                <YAxis
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(v) => formatNumber(v)}
+                />
+                <Tooltip
+                  contentStyle={chartTheme.tooltipContentStyle}
+                  labelStyle={chartTheme.tooltipLabelStyle}
+                  itemStyle={chartTheme.tooltipItemStyle}
+                  formatter={(val: number, name: string) => [formatNumber(val), name]}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="cache_read_tokens"
+                  name="Cache Read"
+                  stackId="1"
+                  stroke={chartTheme.series.emerald}
+                  fill={chartTheme.areaFill.emerald}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="cache_creation_tokens"
+                  name="Cache Write"
+                  stackId="1"
+                  stroke={chartTheme.series.indigoSoft}
+                  fill={chartTheme.areaFill.indigo}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="input_tokens"
+                  name="Input"
+                  stackId="1"
+                  stroke={chartTheme.series.amber}
+                  fill={chartTheme.areaFill.amber}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="output_tokens"
+                  name="Output"
+                  stackId="1"
+                  stroke={chartTheme.series.sky}
+                  fill={chartTheme.areaFill.sky}
+                />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+        </ChartCard>
       </div>
 
       {/* Model Breakdown + Surfaces & Errors */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-2">
-          <h2 className="mb-4 flex items-center gap-2 text-sm font-semibold text-slate-900">
-            <Terminal className="h-4 w-4 text-slate-400" aria-hidden="true" />
-            <span>Spend by Model</span>
-            <InfoTooltip tooltipKey="spend_by_model" />
-          </h2>
-          {data.by_model.length === 0 ? (
-            <div className="flex h-52 items-center justify-center text-xs text-slate-400">
-              No model usage in the last {days} days.
-            </div>
-          ) : (
-            <div className="h-52">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={data.by_model} layout="vertical" margin={{ left: 12 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                  <XAxis type="number" tick={{ fontSize: 11 }} tickFormatter={(v) => `$${v}`} />
-                  <YAxis
-                    type="category"
-                    dataKey="model"
-                    width={130}
-                    tick={{ fontSize: 10 }}
-                    tickFormatter={(v: string) => v.replace("claude-", "").slice(0, 20)}
-                  />
-                  <Tooltip formatter={(val: number) => [formatUsd(val), "Spend"]} />
-                  <Bar dataKey="cost_usd" fill="#6366f1" radius={[0, 4, 4, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          )}
-        </div>
+        <ChartCard
+          title="Spend by Model"
+          tooltipKey="spend_by_model"
+          icon={<Terminal className="h-4 w-4 text-slate-400" aria-hidden="true" />}
+          className="lg:col-span-2"
+          isEmpty={data.by_model.length === 0}
+          emptyMessage={`No model usage in the last ${days} days.`}
+        >
+          <div className="h-52">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={data.by_model} layout="vertical" margin={{ left: 12 }}>
+                <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
+                <XAxis
+                  type="number"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(v) => `$${v}`}
+                />
+                <YAxis
+                  type="category"
+                  dataKey="model"
+                  width={130}
+                  tick={{ fontSize: 10, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(v: string) => v.replace("claude-", "").slice(0, 20)}
+                />
+                <Tooltip
+                  contentStyle={chartTheme.tooltipContentStyle}
+                  labelStyle={chartTheme.tooltipLabelStyle}
+                  itemStyle={chartTheme.tooltipItemStyle}
+                  cursor={{ fill: chartTheme.cursorFill }}
+                  formatter={(val: number) => [formatUsd(val), "Spend"]}
+                />
+                <Bar dataKey="cost_usd" fill={chartTheme.series.indigoSoft} radius={[0, 4, 4, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </ChartCard>
 
         <div className="space-y-6">
           <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
@@ -880,6 +932,15 @@ export function UserDetail({
           </table>
         </div>
       </div>
+
+      {/* Recent Activity Log (API Requests & Tool Calls) */}
+      <UserActivityTable
+        userIdentifier={userIdentifier}
+        days={days}
+        startDate={startDate}
+        endDate={endDate}
+        agent={agent}
+      />
     </div>
   );
 }

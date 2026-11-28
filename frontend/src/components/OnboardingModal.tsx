@@ -3,6 +3,7 @@ import { ArrowLeft, ArrowRight, Check, KeyRound, Shield, Sparkles, X } from "luc
 import { AGENT_BY_ID, AGENT_CATALOG, isAgentId, type AgentId } from "../lib/agents";
 import { api, type SetupResponse } from "../lib/api";
 import { AgentInstallCard } from "./AgentInstallCard";
+import { SelectableCard } from "./ui";
 
 interface Props {
   setup: SetupResponse;
@@ -141,39 +142,36 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
                 {AGENT_CATALOG.map((agent) => {
                   const isSelected = selected.includes(agent.id);
                   return (
-                    <button
-                      key={agent.id}
-                      type="button"
-                      onClick={() => toggleAgent(agent.id)}
-                      className={`flex flex-col rounded-xl border p-4 text-left transition ${
-                        isSelected
-                          ? "border-indigo-600 bg-indigo-50/50 ring-1 ring-indigo-600"
-                          : "border-slate-200 bg-white hover:border-slate-300"
-                      }`}
-                    >
-                      <div className="flex w-full items-start justify-between gap-2">
-                        <div>
-                          <span className="text-[11px] font-medium uppercase tracking-wide text-indigo-600">
-                            {agent.provider}
+                    <SelectableCard key={agent.id} selected={isSelected} className="p-4">
+                      <button
+                        type="button"
+                        onClick={() => toggleAgent(agent.id)}
+                        className="flex flex-1 flex-col text-left"
+                      >
+                        <div className="flex w-full items-start justify-between gap-2">
+                          <div>
+                            <span className="text-[11px] font-medium uppercase tracking-wide text-indigo-600">
+                              {agent.provider}
+                            </span>
+                            <div className="text-sm font-semibold text-slate-900">{agent.name}</div>
+                          </div>
+                          <span
+                            className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
+                              isSelected
+                                ? "border-indigo-600 bg-indigo-600 text-white"
+                                : "border-slate-300 bg-white"
+                            }`}
+                          >
+                            {isSelected && <Check className="h-3 w-3" />}
                           </span>
-                          <div className="text-sm font-semibold text-slate-900">{agent.name}</div>
                         </div>
-                        <span
-                          className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
-                            isSelected
-                              ? "border-indigo-600 bg-indigo-600 text-white"
-                              : "border-slate-300 bg-white"
-                          }`}
-                        >
-                          {isSelected && <Check className="h-3 w-3" />}
-                        </span>
-                      </div>
-                      <p className="mt-2 text-xs text-slate-600">{agent.tagline}</p>
-                      <div className="mt-3 flex flex-wrap gap-1.5 text-[10px] font-medium text-slate-500">
-                        <span className="rounded bg-slate-100 px-1.5 py-0.5">{agent.surfaces}</span>
-                        <span className="rounded bg-slate-100 px-1.5 py-0.5">{agent.protocol}</span>
-                      </div>
-                    </button>
+                        <p className="mt-2 text-xs text-slate-600">{agent.tagline}</p>
+                        <div className="mt-3 flex flex-wrap gap-1.5 text-[10px] font-medium text-slate-500">
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5">{agent.surfaces}</span>
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5">{agent.protocol}</span>
+                        </div>
+                      </button>
+                    </SelectableCard>
                   );
                 })}
               </div>

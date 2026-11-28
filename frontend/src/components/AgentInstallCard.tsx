@@ -11,6 +11,7 @@ import {
   Trash2,
 } from "lucide-react";
 import type { AgentDefinition } from "../lib/agents";
+import { AlertBanner } from "./ui";
 
 interface Props {
   agent: AgentDefinition;
@@ -314,9 +315,9 @@ export function AgentInstallCard({ agent, publicUrl, token }: Props) {
         </div>
 
         {showUninstall && (
-          <div className="rounded-lg border border-rose-200 bg-rose-50/50 p-3.5">
+          <AlertBanner variant="rose" className="p-3.5">
             <div className="mb-1.5 flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-rose-900">
+              <span className="text-xs font-semibold">
                 Run this to remove {agent.name} Metis telemetry{" "}
                 {mode === "mdm" ? "(MDM / system-wide)" : "(this machine)"}
               </span>
@@ -336,11 +337,11 @@ export function AgentInstallCard({ agent, publicUrl, token }: Props) {
             <pre className="overflow-x-auto rounded-lg bg-slate-900 p-3 text-[11px] leading-relaxed text-slate-100">
               {uninstallCmd}
             </pre>
-            <p className="mt-2 text-[11px] text-rose-800/80">
+            <p className="mt-2 text-[11px] opacity-85">
               Cleanly strips only Metis&apos;s telemetry keys/hooks and leaves your other settings
               untouched. No ingest key required.
             </p>
-          </div>
+          </AlertBanner>
         )}
 
         {showManual && (

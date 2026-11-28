@@ -27,9 +27,8 @@ import {
   Plus,
   Trash2,
 } from "lucide-react";
-import { DataTable, type Column } from "./DataTable";
-import { InfoTooltip } from "./InfoTooltip";
-import { KpiCard } from "./KpiCard";
+import { AlertBanner, ChartCard, DataTable, InfoTooltip, KpiCard, type Column } from "./ui";
+import { useChartTheme } from "../lib/chartTheme";
 import {
   api,
   formatBytes,
@@ -43,6 +42,8 @@ import { downloadCsv } from "../lib/csv";
 
 interface Props {
   days?: number;
+  selectedKeyId?: string | null;
+  onSelectKey?: (keyId: string | null) => void;
   onKeyCreated?: (rawKey: string) => void;
   onKeysChanged?: () => void;
 }
@@ -90,14 +91,29 @@ function attachLightDismissFallback(dialog: HTMLDialogElement | null): (() => vo
   };
 }
 
-export function ApiKeysSettings({ days: externalDays, onKeyCreated, onKeysChanged }: Props) {
+export function ApiKeysSettings({
+  days: externalDays,
+  selectedKeyId: controlledKeyId,
+  onSelectKey,
+  onKeyCreated,
+  onKeysChanged,
+}: Props) {
+  const chartTheme = useChartTheme();
   const [days, setDays] = useState(externalDays ?? 30);
   const [includeRevoked, setIncludeRevoked] = useState(true);
   const [overview, setOverview] = useState<IngestKeysOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [selectedKeyId, setSelectedKeyId] = useState<string | null>(null);
+  const [internalKeyId, setInternalKeyId] = useState<string | null>(null);
+  const selectedKeyId = controlledKeyId !== undefined ? controlledKeyId : internalKeyId;
+  const setSelectedKeyId = (next: string | null) => {
+    if (onSelectKey) {
+      onSelectKey(next);
+    } else {
+      setInternalKeyId(next);
+    }
+  };
   const [detail, setDetail] = useState<IngestKeyDetailResponse | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
 
@@ -559,74 +575,118 @@ export function ApiKeysSettings({ days: externalDays, onKeyCreated, onKeysChange
 
         {/* Charts */}
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-            <div className="mb-3 flex items-center justify-between">
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900">Daily Requests &amp; Errors</h3>
-                <p className="text-xs text-slate-500">OTLP HTTP requests authenticated with this key</p>
-              </div>
-            </div>
-            {detail.daily.length === 0 ? (
-              <div className="flex h-56 items-center justify-center text-xs text-slate-400">
-                No requests recorded in the last {days} days.
-              </div>
-            ) : (
-              <ResponsiveContainer width="100%" height={230}>
-                <ComposedChart data={detail.daily}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                  <XAxis dataKey="day" tick={{ fontSize: 11 }} tickFormatter={(d) => String(d).slice(5)} />
-                  <YAxis yAxisId="left" tick={{ fontSize: 11 }} />
-                  <YAxis yAxisId="right" orientation="right" tick={{ fontSize: 11 }} />
-                  <Tooltip />
-                  <Bar yAxisId="left" dataKey="logs_requests" stackId="sig" name="Logs" fill="#4f46e5" radius={[0, 0, 0, 0]} />
-                  <Bar yAxisId="left" dataKey="metrics_requests" stackId="sig" name="Metrics" fill="#0ea5e9" />
-                  <Bar yAxisId="left" dataKey="traces_requests" stackId="sig" name="Traces" fill="#10b981" radius={[3, 3, 0, 0]} />
-                  <Line yAxisId="right" type="monotone" dataKey="errors" name="Errors" stroke="#e11d48" strokeWidth={2} dot={false} />
-                </ComposedChart>
-              </ResponsiveContainer>
-            )}
-          </div>
+          <ChartCard
+            title="Daily Requests & Errors"
+            subtitle="OTLP HTTP requests authenticated with this key"
+            isEmpty={detail.daily.length === 0}
+            emptyMessage={`No requests recorded in the last ${days} days.`}
+          >
+            <ResponsiveContainer width="100%" height={230}>
+              <ComposedChart data={detail.daily}>
+                <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
+                <XAxis
+                  dataKey="day"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(d) => String(d).slice(5)}
+                />
+                <YAxis
+                  yAxisId="left"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                />
+                <YAxis
+                  yAxisId="right"
+                  orientation="right"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                />
+                <Tooltip
+                  contentStyle={chartTheme.tooltipContentStyle}
+                  labelStyle={chartTheme.tooltipLabelStyle}
+                  itemStyle={chartTheme.tooltipItemStyle}
+                  cursor={{ fill: chartTheme.cursorFill }}
+                />
+                <Bar
+                  yAxisId="left"
+                  dataKey="logs_requests"
+                  stackId="sig"
+                  name="Logs"
+                  fill={chartTheme.series.indigo}
+                  radius={[0, 0, 0, 0]}
+                />
+                <Bar
+                  yAxisId="left"
+                  dataKey="metrics_requests"
+                  stackId="sig"
+                  name="Metrics"
+                  fill={chartTheme.series.sky}
+                />
+                <Bar
+                  yAxisId="left"
+                  dataKey="traces_requests"
+                  stackId="sig"
+                  name="Traces"
+                  fill={chartTheme.series.emerald}
+                  radius={[3, 3, 0, 0]}
+                />
+                <Line
+                  yAxisId="right"
+                  type="monotone"
+                  dataKey="errors"
+                  name="Errors"
+                  stroke={chartTheme.series.rose}
+                  strokeWidth={2}
+                  dot={false}
+                />
+              </ComposedChart>
+            </ResponsiveContainer>
+          </ChartCard>
 
-          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-            <div className="mb-3 flex items-center justify-between">
-              <div>
-                <h3 className="text-sm font-semibold text-slate-900">Ingest Latency (ms)</h3>
-                <p className="text-xs text-slate-500">Daily average and peak server-side processing latency</p>
-              </div>
-            </div>
-            {detail.daily.length === 0 ? (
-              <div className="flex h-56 items-center justify-center text-xs text-slate-400">
-                No latency samples in the last {days} days.
-              </div>
-            ) : (
-              <ResponsiveContainer width="100%" height={230}>
-                <AreaChart data={detail.daily}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                  <XAxis dataKey="day" tick={{ fontSize: 11 }} tickFormatter={(d) => String(d).slice(5)} />
-                  <YAxis tick={{ fontSize: 11 }} unit="ms" />
-                  <Tooltip />
-                  <Area
-                    type="monotone"
-                    dataKey="max_latency_ms"
-                    name="Peak Latency (ms)"
-                    stroke="#f59e0b"
-                    fill="#fef3c7"
-                    fillOpacity={0.5}
-                    strokeWidth={1.5}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="avg_latency_ms"
-                    name="Avg Latency (ms)"
-                    stroke="#4f46e5"
-                    fill="#e0e7ff"
-                    fillOpacity={0.65}
-                    strokeWidth={2}
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            )}
-          </div>
+          <ChartCard
+            title="Ingest Latency (ms)"
+            subtitle="Daily average and peak server-side processing latency"
+            isEmpty={detail.daily.length === 0}
+            emptyMessage={`No latency samples in the last ${days} days.`}
+          >
+            <ResponsiveContainer width="100%" height={230}>
+              <AreaChart data={detail.daily}>
+                <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
+                <XAxis
+                  dataKey="day"
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  tickFormatter={(d) => String(d).slice(5)}
+                />
+                <YAxis
+                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                  stroke={chartTheme.axisStroke}
+                  unit="ms"
+                />
+                <Tooltip
+                  contentStyle={chartTheme.tooltipContentStyle}
+                  labelStyle={chartTheme.tooltipLabelStyle}
+                  itemStyle={chartTheme.tooltipItemStyle}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="max_latency_ms"
+                  name="Peak Latency (ms)"
+                  stroke={chartTheme.series.amber}
+                  fill={chartTheme.areaFill.amber}
+                  strokeWidth={1.5}
+                />
+                <Area
+                  type="monotone"
+                  dataKey="avg_latency_ms"
+                  name="Avg Latency (ms)"
+                  stroke={chartTheme.series.indigo}
+                  fill={chartTheme.areaFill.indigo}
+                  strokeWidth={2}
+                />
+              </AreaChart>
+            </ResponsiveContainer>
+          </ChartCard>
         </div>
 
         {/* Signal breakdown + Lifecycle metadata */}
@@ -981,8 +1041,8 @@ export function ApiKeysSettings({ days: externalDays, onKeyCreated, onKeysChange
         </form>
 
         {createdKey && (
-          <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs">
-            <div className="font-medium text-amber-900">
+          <AlertBanner variant="amber" className="p-3">
+            <div className="font-medium">
               Copy this key now—it will not be shown again:
             </div>
             <div className="mt-1.5 flex items-center justify-between gap-2 rounded bg-white px-2.5 py-1.5 font-mono text-slate-900">
@@ -996,14 +1056,14 @@ export function ApiKeysSettings({ days: externalDays, onKeyCreated, onKeysChange
                 {copiedId === "new-key" ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
               </button>
             </div>
-          </div>
+          </AlertBanner>
         )}
       </div>
 
       {error && (
-        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
+        <AlertBanner variant="rose" className="px-4 py-3">
           {error}
-        </div>
+        </AlertBanner>
       )}
 
       {/* Keys Performance Table */}

@@ -3,19 +3,22 @@ import {
   CartesianGrid,
   Line,
   LineChart,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from "recharts";
 import { ChevronRight, Database, Gauge, PiggyBank, Sparkles } from "lucide-react";
-import { DataTable, type Column } from "../components/DataTable";
-import { InfoTooltip } from "../components/InfoTooltip";
-import { KpiCard } from "../components/KpiCard";
+import { ChartCard, DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
 import { api, formatNumber, formatUsd, type CacheResponse } from "../lib/api";
+import { useChartTheme } from "../lib/chartTheme";
+import { useAppSettings } from "../lib/localization";
 
 interface Props {
   days: number;
+  startDate?: string;
+  endDate?: string;
   team: string;
   agent: string;
   onSelectUser: (userIdentifier: string) => void;
@@ -23,12 +26,25 @@ interface Props {
 
 type CacheUserRow = CacheResponse["by_user"][number];
 
-export function CacheEfficiency({ days, team, agent, onSelectUser }: Props) {
+export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelectUser }: Props) {
+  const chartTheme = useChartTheme();
+  const appSettings = useAppSettings();
   const [data, setData] = useState<CacheResponse | null>(null);
 
   useEffect(() => {
-    api.cache(days, team, agent).then(setData).catch(console.error);
-  }, [days, team, agent]);
+    api.cache(days, team, agent, startDate, endDate).then(setData).catch(console.error);
+  }, [days, startDate, endDate, team, agent]);
+
+  const orgHitRatio = data?.summary.cache_hit_ratio_pct ?? 0;
+  const savingsPerReadToken =
+    data?.insights?.metrics.avg_savings_per_read_token ?? 2.7 / 1_000_000;
+  const targetHitPct = appSettings.cache_hit_target_pct || data?.insights?.metrics.target_hit_ratio_pct || 70;
+
+  const userUpsideUsd = (u: CacheUserRow): number => {
+    if (u.cache_hit_ratio_pct >= targetHitPct || u.total_prompt_tokens <= 0) return 0;
+    const targetReads = u.total_prompt_tokens * (targetHitPct / 100);
+    return Math.max(0, (targetReads - u.cache_read_tokens) * savingsPerReadToken);
+  };
 
   const columns = useMemo<Column<CacheUserRow>[]>(
     () => [
@@ -86,6 +102,24 @@ export function CacheEfficiency({ days, team, agent, onSelectUser }: Props) {
         ),
       },
       {
+        key: "vs_org_avg",
+        label: "vs. Org Avg",
+        tooltipKey: "cache_vs_org_avg",
+        align: "right",
+        sortValue: (u) => u.cache_hit_ratio_pct - orgHitRatio,
+        cellClassName: "tabular-nums",
+        render: (u) => {
+          const diff = u.cache_hit_ratio_pct - orgHitRatio;
+          const sign = diff > 0 ? "+" : "";
+          return (
+            <span className={diff <= -15 ? "font-medium text-amber-700" : diff >= 5 ? "text-emerald-700" : "text-slate-600"}>
+              {sign}
+              {diff.toFixed(1)}pp
+            </span>
+          );
+        },
+      },
+      {
         key: "cache_read",
         label: "Cache Read",
         tooltipKey: "cache_read_tokens",
@@ -94,16 +128,6 @@ export function CacheEfficiency({ days, team, agent, onSelectUser }: Props) {
         searchValue: (u) => formatNumber(u.cache_read_tokens),
         cellClassName: "tabular-nums text-slate-700",
         render: (u) => formatNumber(u.cache_read_tokens),
-      },
-      {
-        key: "total_prompt",
-        label: "Total Prompt",
-        tooltipKey: "total_prompt_tokens",
-        align: "right",
-        sortValue: (u) => u.total_prompt_tokens,
-        searchValue: (u) => formatNumber(u.total_prompt_tokens),
-        cellClassName: "tabular-nums text-slate-600",
-        render: (u) => formatNumber(u.total_prompt_tokens),
       },
       {
         key: "saved",
@@ -115,9 +139,34 @@ export function CacheEfficiency({ days, team, agent, onSelectUser }: Props) {
         cellClassName: "font-medium tabular-nums text-emerald-700",
         render: (u) => formatUsd(u.estimated_savings_usd),
       },
+      {
+        key: "est_upside",
+        label: "Est. Upside",
+        tooltipKey: "cache_est_upside",
+        align: "right",
+        sortValue: (u) => userUpsideUsd(u),
+        cellClassName: "tabular-nums",
+        render: (u) => {
+          const up = userUpsideUsd(u);
+          return up >= 0.01 ? (
+            <span className="font-medium text-indigo-700">+{formatUsd(up)}</span>
+          ) : (
+            <span className="text-slate-400">—</span>
+          );
+        },
+      },
     ],
-    [onSelectUser]
+    [onSelectUser, orgHitRatio, savingsPerReadToken, targetHitPct]
   );
+
+  const dailySeries = useMemo(() => {
+    if (!data) return [];
+    const anomSet = new Set((data.insights?.anomalies ?? []).map((a) => a.day));
+    return data.daily.map((d) => ({
+      ...d,
+      anomaly_hit_ratio: anomSet.has(d.day) ? d.cache_hit_ratio_pct : null,
+    }));
+  }, [data]);
 
   if (!data) {
     return <div className="p-8 text-sm text-slate-500">Loading cache efficiency…</div>;
@@ -133,6 +182,15 @@ export function CacheEfficiency({ days, team, agent, onSelectUser }: Props) {
           Measure prompt cache hit ratios, dollars saved, and flag workflows with low cache reuse.
         </p>
       </div>
+
+      {data.insights && (
+        <InsightsPanel
+          storageKey="cache"
+          title="Cache Insights & Savings Upside"
+          headline={data.insights.headline}
+          highlights={data.insights.highlights}
+        />
+      )}
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
@@ -167,29 +225,76 @@ export function CacheEfficiency({ days, team, agent, onSelectUser }: Props) {
         />
       </div>
 
-      <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-        <h2 className="mb-4 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-          <span>Daily Cache Hit Ratio (%)</span>
-          <InfoTooltip tooltipKey="daily_cache_hit_ratio" />
-        </h2>
+      <ChartCard
+        title={`Daily Cache Hit Ratio (%) vs. ${targetHitPct}% Target`}
+        tooltipKey="daily_cache_hit_ratio"
+        headerRight={
+          <div className="flex items-center gap-3 text-[11px] text-slate-500">
+            <span className="inline-flex items-center gap-1">
+              <span className="h-0.5 w-3 border-t-2 border-dashed border-emerald-500" /> {targetHitPct}% Target
+            </span>
+            {(data.insights?.anomalies.length ?? 0) > 0 && (
+              <span className="inline-flex items-center gap-1 text-amber-700">
+                <span className="h-2 w-2 rounded-full bg-amber-500" /> Drop Anomaly
+              </span>
+            )}
+          </div>
+        }
+      >
         <div className="h-64">
           <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={data.daily}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-              <XAxis dataKey="day" tick={{ fontSize: 11 }} tickFormatter={(v) => v.slice(5)} />
-              <YAxis domain={[0, 100]} tick={{ fontSize: 11 }} tickFormatter={(v) => `${v}%`} />
-              <Tooltip formatter={(val: number) => [`${val}%`, "Cache Hit Ratio"]} />
+            <LineChart data={dailySeries}>
+              <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
+              <XAxis
+                dataKey="day"
+                tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                stroke={chartTheme.axisStroke}
+                tickFormatter={(v) => v.slice(5)}
+              />
+              <YAxis
+                domain={[0, 100]}
+                tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                stroke={chartTheme.axisStroke}
+                tickFormatter={(v) => `${v}%`}
+              />
+              <Tooltip
+                contentStyle={chartTheme.tooltipContentStyle}
+                labelStyle={chartTheme.tooltipLabelStyle}
+                itemStyle={chartTheme.tooltipItemStyle}
+                formatter={(val: number, name: string) => [
+                  `${val}%`,
+                  name === "anomaly_hit_ratio" ? "Drop Anomaly" : "Cache Hit Ratio",
+                ]}
+              />
+              <ReferenceLine
+                y={targetHitPct}
+                stroke={chartTheme.series.emerald}
+                strokeDasharray="4 4"
+                label={{
+                  value: `${targetHitPct}% target`,
+                  position: "insideTopRight",
+                  fontSize: 10,
+                  fill: chartTheme.series.emerald,
+                }}
+              />
               <Line
                 type="monotone"
                 dataKey="cache_hit_ratio_pct"
-                stroke="#10b981"
+                stroke={chartTheme.series.emerald}
                 strokeWidth={2}
                 dot={false}
+              />
+              <Line
+                type="monotone"
+                dataKey="anomaly_hit_ratio"
+                stroke="transparent"
+                dot={{ r: 5, fill: chartTheme.series.amber, stroke: "#b45309", strokeWidth: 2 }}
+                connectNulls={false}
               />
             </LineChart>
           </ResponsiveContainer>
         </div>
-      </div>
+      </ChartCard>
 
       <DataTable
         title="Per-User Cache Efficiency"

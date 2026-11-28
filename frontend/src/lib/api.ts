@@ -1,3 +1,119 @@
+export type InsightSeverity = "positive" | "info" | "warning" | "critical";
+export type InsightKind =
+  | "anomaly"
+  | "forecast"
+  | "opportunity"
+  | "outlier"
+  | "trend"
+  | "benchmark";
+
+export interface InsightCard {
+  id: string;
+  kind: InsightKind;
+  severity: InsightSeverity;
+  title: string;
+  metric: string;
+  detail: string;
+  action?: string | null;
+  action_target?: "seats" | "spend" | "cache" | "adoption" | "setup";
+}
+
+export interface SeatInsights {
+  headline: string;
+  highlights: InsightCard[];
+  metrics: {
+    stickiness_pct: number;
+    nominal_seat_cost_usd: number;
+    effective_seat_cost_usd: number;
+    annual_reclaimable_usd: number;
+    median_active_requests: number;
+    tiers: {
+      power: number;
+      regular: number;
+      light: number;
+      dormant: number;
+    };
+    by_team_utilization: Array<{
+      team_name: string;
+      total: number;
+      active: number;
+      dormant: number;
+      utilization_pct: number;
+      reclaimable_monthly_usd: number;
+    }>;
+  };
+  anomalies: Array<Record<string, unknown>>;
+}
+
+export interface SpendInsights {
+  headline: string;
+  highlights: InsightCard[];
+  metrics: {
+    avg_daily_cost_usd: number;
+    projected_30d_cost_usd: number;
+    annualized_cost_usd: number;
+    trend_pct: number | null;
+    median_user_cost_usd: number;
+    top_share_pct: number;
+    outlier_user_count: number;
+    anomaly_count: number;
+  };
+  forecast: Array<{
+    day: string;
+    projected_cost_usd: number;
+    low_usd: number;
+    high_usd: number;
+  }>;
+  anomalies: Array<{
+    day: string;
+    value: number;
+    baseline: number;
+    z_score: number;
+    direction: string;
+    delta_pct: number;
+  }>;
+}
+
+export interface CacheInsights {
+  headline: string;
+  highlights: InsightCard[];
+  metrics: {
+    reuse_multiplier: number;
+    target_hit_ratio_pct: number;
+    avg_daily_hit_ratio_pct: number;
+    potential_extra_savings_usd: number;
+    low_cache_user_count: number;
+    avg_savings_per_read_token: number;
+    anomaly_count: number;
+  };
+  anomalies: Array<{
+    day: string;
+    value: number;
+    baseline: number;
+    z_score: number;
+    direction: string;
+    delta_pp: number;
+  }>;
+}
+
+export interface AdoptionInsights {
+  headline: string;
+  highlights: InsightCard[];
+  metrics: {
+    projected_next_wau: number;
+    wau_4w_change_pct: number | null;
+    hours_per_active_user: number;
+    avg_error_rate_pct: number;
+    dominant_surface: { surface: string; share_pct: number } | null;
+    anomaly_count: number;
+  };
+  anomalies: Array<{
+    week_start: string;
+    error_rate_pct: number;
+    baseline: number;
+  }>;
+}
+
 export interface SeatSummary {
   licensed_seats: number;
   active_7d: number;
@@ -27,6 +143,7 @@ export interface SeatRow {
 export interface SeatsResponse {
   summary: SeatSummary;
   seats: SeatRow[];
+  insights?: SeatInsights;
 }
 
 export interface SpendResponse {
@@ -70,6 +187,7 @@ export interface SpendResponse {
     cache_read_tokens: number;
     cache_creation_tokens: number;
   }>;
+  insights?: SpendInsights;
 }
 
 export interface CacheResponse {
@@ -94,6 +212,7 @@ export interface CacheResponse {
     cache_read_tokens: number;
     total_prompt_tokens: number;
   }>;
+  insights?: CacheInsights;
 }
 
 export interface AdoptionResponse {
@@ -124,6 +243,7 @@ export interface AdoptionResponse {
     error_type: string;
     count: number;
   }>;
+  insights?: AdoptionInsights;
 }
 
 export interface UserDetailResponse {
@@ -209,6 +329,35 @@ export interface UserDetailResponse {
     error_type: string;
     count: number;
   }>;
+}
+
+export interface UserActivityEvent {
+  kind: "api" | "tool";
+  occurred_at: string;
+  session_id: string;
+  agent_type: string;
+  client_surface: string | null;
+  name: string;
+  event_type: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  total_tokens: number;
+  cache_hit_ratio_pct: number | null;
+  cost_usd: number;
+  duration_ms: number;
+  status_code: number | null;
+  error_type: string | null;
+  decision: string | null;
+  success: boolean | null;
+}
+
+export interface UserEventsResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  events: UserActivityEvent[];
 }
 
 export interface IngestKeyStats {
@@ -331,6 +480,266 @@ export interface SetupResponse {
   keys: IngestKeyStats[];
 }
 
+export type AuditCategory = "account" | "provider" | "api_key" | "budget" | "system";
+
+export interface AuditChangeEntry {
+  id: string;
+  occurred_at: string;
+  actor: string;
+  category: AuditCategory | string;
+  action: string;
+  entity_type: string;
+  entity_id: string;
+  summary: string;
+  changes: Record<string, unknown>;
+}
+
+export interface ChangesResponse {
+  days: number;
+  summary: {
+    total_changes: number;
+    by_category: Record<string, number>;
+    unique_actors: number;
+    latest_change_at: string | null;
+  };
+  actors: string[];
+  changes: AuditChangeEntry[];
+}
+
+export interface ProviderSignal {
+  signal_name: string;
+  endpoint: string;
+  signal_type: "log_event" | "metric" | "trace_span";
+  category: string;
+  support: "native" | "estimated" | "via_hooks" | "unsupported";
+  capture_key: string;
+  description: string;
+  metis_views: Array<{ tab: "seats" | "spend" | "cache" | "adoption"; label: string }>;
+  status: "capturing" | "not_seen" | "unsupported";
+  observed_count: number;
+  last_seen_at: string | null;
+}
+
+export interface ProviderDetailResponse {
+  id: string;
+  name: string;
+  vendor: string;
+  surfaces: string;
+  transport: string;
+  endpoints: string[];
+  summary: string;
+  capabilities: Record<string, string>;
+  enabled: boolean;
+  enabled_since: string | null;
+  first_seen_at: string | null;
+  last_seen_at: string | null;
+  stats: {
+    active_seats: number;
+    requests: number;
+    errors: number;
+    tool_calls: number;
+    total_tokens: number;
+    total_cost_usd: number;
+    models_seen: Array<{ model: string; requests: number }>;
+    surfaces_seen: string[];
+  };
+  signals: ProviderSignal[];
+}
+
+export interface ProviderTestResult {
+  provider_id: string;
+  provider_name: string;
+  mode: string;
+  endpoint: string;
+  scenario: string;
+  passed: boolean;
+  privacy_verified: boolean;
+  canary_stripped_fields: string[];
+  parsed_count: number;
+  parsed_items: Array<Record<string, unknown>>;
+}
+
+export interface McpServerRow {
+  server_name: string;
+  calls: number;
+  unique_users: number;
+  accepted: number;
+  rejected: number;
+  accept_rate_pct: number | null;
+  success_rate_pct: number | null;
+  avg_duration_ms: number;
+}
+
+export interface TeamProductivityRow {
+  team_name: string;
+  loc_added: number;
+  loc_removed: number;
+  net_loc: number;
+  commits: number;
+  prs: number;
+}
+
+export interface ReasoningModelRow {
+  model: string;
+  agent_type: string;
+  reasoning_tokens: number;
+  output_tokens: number;
+  reasoning_share_pct: number;
+  requests: number;
+}
+
+export interface ClientVersionRow {
+  agent_type: string;
+  client_surface: string;
+  client_version: string;
+  active_users: number;
+  requests: number;
+  last_seen_at: string | null;
+}
+
+export interface LatencyReliabilityRow {
+  model: string;
+  agent_type: string;
+  requests: number;
+  errors: number;
+  rate_limit_errors: number;
+  error_rate_pct: number;
+  p50_ms: number;
+  p95_ms: number;
+  p99_ms: number;
+}
+
+export interface RightSizingCandidateRow {
+  model: string;
+  agent_type: string;
+  total_sessions: number;
+  short_sessions: number;
+  short_cost_usd: number;
+  estimated_monthly_savings_usd: number;
+}
+
+export interface ToolHotspotRow {
+  tool_name: string;
+  calls: number;
+  failure_count: number;
+  failure_rate_pct: number;
+  reject_count: number;
+  reject_rate_pct: number;
+  avg_duration_ms: number;
+  p95_duration_ms: number;
+}
+
+export interface DeepInsightsResponse {
+  days: number;
+  productivity: {
+    summary: {
+      loc_added: number;
+      loc_removed: number;
+      net_loc: number;
+      commits: number;
+      prs: number;
+      loc_per_commit: number;
+    };
+    daily: Array<{
+      day: string;
+      loc_added: number;
+      loc_removed: number;
+      commits: number;
+      prs: number;
+    }>;
+    by_team: TeamProductivityRow[];
+  };
+  mcp: {
+    summary: {
+      total_mcp_calls: number;
+      total_tool_calls: number;
+      mcp_share_pct: number;
+      unique_servers: number;
+    };
+    servers: McpServerRow[];
+  };
+  session_depth: {
+    summary: {
+      total_sessions: number;
+      avg_turns: number;
+      median_turns: number;
+      p90_turns: number;
+      avg_cost_usd: number;
+      avg_tokens: number;
+      avg_duration_min: number;
+    };
+    buckets: Array<{
+      bucket: string;
+      sessions: number;
+      avg_cost_usd: number;
+    }>;
+  };
+  heatmap: {
+    timezone?: string;
+    cells: Array<{
+      dow: number;
+      hour: number;
+      requests: number;
+      active_users: number;
+    }>;
+    peak_dow: number | null;
+    peak_hour: number | null;
+    peak_requests: number;
+  };
+  cohorts: {
+    total_seats: number;
+    summary: Array<{
+      tier: string;
+      label: string;
+      users: number;
+      pct: number;
+      total_requests: number;
+      total_cost_usd: number;
+    }>;
+    by_team: Array<{
+      team_name: string;
+      power: number;
+      regular: number;
+      casual: number;
+      dormant: number;
+      total: number;
+    }>;
+  };
+  reasoning: {
+    summary: {
+      total_reasoning_tokens: number;
+      total_output_tokens: number;
+      reasoning_share_pct: number;
+      requests_with_reasoning: number;
+    };
+    by_model: ReasoningModelRow[];
+  };
+  client_versions: ClientVersionRow[];
+  latency_reliability: {
+    summary: {
+      total_requests: number;
+      total_errors: number;
+      rate_limit_errors: number;
+      error_rate_pct: number;
+      p50_ms: number;
+      p95_ms: number;
+      p99_ms: number;
+    };
+    by_model: LatencyReliabilityRow[];
+  };
+  right_sizing: {
+    summary: {
+      frontier_total_sessions: number;
+      frontier_short_sessions: number;
+      short_session_pct: number;
+      frontier_short_cost_usd: number;
+      estimated_monthly_savings_usd: number;
+    };
+    candidates: RightSizingCandidateRow[];
+  };
+  tool_hotspots: ToolHotspotRow[];
+}
+
 export type WorkspaceMode = "live" | "demo";
 
 let currentWorkspace: WorkspaceMode = "live";
@@ -367,7 +776,7 @@ function buildQuery(params: Record<string, string | number | undefined | null>):
 
 export const api = {
   authStatus: () =>
-    fetchJson<{ auth_mode: string; authenticated: boolean; demo_mode: boolean }>(
+    fetchJson<{ auth_mode: string; authenticated: boolean; demo_mode: boolean; version?: string }>(
       "/api/v1/auth/status"
     ),
   login: (password: string) =>
@@ -378,9 +787,23 @@ export const api = {
     }),
   logout: () => fetchJson<{ authenticated: boolean }>("/api/v1/auth/logout", { method: "POST" }),
   teams: () => fetchJson<{ teams: string[] }>("/api/v1/teams"),
-  seats: (days: number, dormantDays: number, team: string, agent?: string) =>
+  seats: (
+    days: number,
+    dormantDays: number,
+    team: string,
+    agent?: string,
+    startDate?: string,
+    endDate?: string
+  ) =>
     fetchJson<SeatsResponse>(
-      `/api/v1/seats${buildQuery({ days, dormant_days: dormantDays, team, agent })}`
+      `/api/v1/seats${buildQuery({
+        days,
+        dormant_days: dormantDays,
+        team,
+        agent,
+        start_date: startDate,
+        end_date: endDate,
+      })}`
     ),
   importSeats: async (file: File) => {
     const fd = new FormData();
@@ -390,15 +813,68 @@ export const api = {
       body: fd,
     });
   },
-  spend: (days: number, team: string, agent?: string) =>
-    fetchJson<SpendResponse>(`/api/v1/spend${buildQuery({ days, team, agent })}`),
-  cache: (days: number, team: string, agent?: string) =>
-    fetchJson<CacheResponse>(`/api/v1/cache${buildQuery({ days, team, agent })}`),
-  adoption: (weeks: number, team: string, agent?: string) =>
-    fetchJson<AdoptionResponse>(`/api/v1/adoption${buildQuery({ weeks, team, agent })}`),
-  userDetail: (userIdentifier: string, days: number, agent?: string) =>
+  spend: (
+    days: number,
+    team: string,
+    agent?: string,
+    startDate?: string,
+    endDate?: string
+  ) =>
+    fetchJson<SpendResponse>(
+      `/api/v1/spend${buildQuery({ days, team, agent, start_date: startDate, end_date: endDate })}`
+    ),
+  cache: (
+    days: number,
+    team: string,
+    agent?: string,
+    startDate?: string,
+    endDate?: string
+  ) =>
+    fetchJson<CacheResponse>(
+      `/api/v1/cache${buildQuery({ days, team, agent, start_date: startDate, end_date: endDate })}`
+    ),
+  adoption: (
+    weeks: number,
+    team: string,
+    agent?: string,
+    startDate?: string,
+    endDate?: string
+  ) =>
+    fetchJson<AdoptionResponse>(
+      `/api/v1/adoption${buildQuery({ weeks, team, agent, start_date: startDate, end_date: endDate })}`
+    ),
+  userDetail: (
+    userIdentifier: string,
+    days: number,
+    agent?: string,
+    startDate?: string,
+    endDate?: string
+  ) =>
     fetchJson<UserDetailResponse>(
-      `/api/v1/users/${encodeURIComponent(userIdentifier)}${buildQuery({ days, agent })}`
+      `/api/v1/users/${encodeURIComponent(userIdentifier)}${buildQuery({
+        days,
+        agent,
+        start_date: startDate,
+        end_date: endDate,
+      })}`
+    ),
+  userEvents: (
+    userIdentifier: string,
+    params: {
+      days: number;
+      agent?: string;
+      start_date?: string;
+      end_date?: string;
+      kind?: "all" | "api" | "tool";
+      search?: string;
+      sort_by?: "occurred_at" | "duration_ms" | "cost_usd" | "tokens" | "cache_hit_ratio_pct" | "name";
+      sort_dir?: "asc" | "desc";
+      limit?: number;
+      offset?: number;
+    }
+  ) =>
+    fetchJson<UserEventsResponse>(
+      `/api/v1/users/${encodeURIComponent(userIdentifier)}/events${buildQuery(params)}`
     ),
   updateUserProfile: (
     userIdentifier: string,
@@ -452,7 +928,87 @@ export const api = {
     }),
   revokeKey: (id: string) =>
     fetchJson<{ revoked: boolean }>(`/api/v1/keys/${id}`, { method: "DELETE" }),
+  changes: (
+    days = 30,
+    category?: string,
+    actor?: string,
+    search?: string,
+    startDate?: string,
+    endDate?: string
+  ) =>
+    fetchJson<ChangesResponse>(
+      `/api/v1/changes${buildQuery({
+        days,
+        category,
+        actor,
+        search,
+        start_date: startDate,
+        end_date: endDate,
+      })}`
+    ),
+  providerDetail: (agentId: string) =>
+    fetchJson<ProviderDetailResponse>(`/api/v1/providers/${encodeURIComponent(agentId)}`),
+  testProvider: (agentId: string) =>
+    fetchJson<ProviderTestResult>(`/api/v1/providers/${encodeURIComponent(agentId)}/test`, {
+      method: "POST",
+    }),
+  deepInsights: (
+    days: number,
+    team: string,
+    agent?: string,
+    startDate?: string,
+    endDate?: string
+  ) =>
+    fetchJson<DeepInsightsResponse>(
+      `/api/v1/deep-insights${buildQuery({
+        days,
+        team,
+        agent,
+        start_date: startDate,
+        end_date: endDate,
+      })}`
+    ),
+  getSettings: () => fetchJson<AppSettingsResponse>("/api/v1/settings"),
+  updateSettings: (payload: UpdateAppSettingsPayload) =>
+    fetchJson<AppSettingsResponse>("/api/v1/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
 };
+
+export type DateFormatOption = "iso" | "dmy" | "mdy" | "medium";
+export type TimeFormatOption = "24h" | "12h";
+export type WeekStartOption = "monday" | "sunday";
+
+export interface AppSettings {
+  timezone: string;
+  date_format: DateFormatOption;
+  time_format: TimeFormatOption;
+  week_starts_on: WeekStartOption;
+  default_date_range_days: 7 | 14 | 30 | 90;
+  default_dormant_days: number;
+  cache_hit_target_pct: number;
+  default_seat_cost_usd: number;
+}
+
+export interface AppSettingsResponse {
+  org_name: string;
+  storage_timezone: string;
+  settings: AppSettings;
+}
+
+export interface UpdateAppSettingsPayload {
+  org_name?: string;
+  timezone?: string;
+  date_format?: DateFormatOption;
+  time_format?: TimeFormatOption;
+  week_starts_on?: WeekStartOption;
+  default_date_range_days?: 7 | 14 | 30 | 90;
+  default_dormant_days?: number;
+  cache_hit_target_pct?: number;
+  default_seat_cost_usd?: number;
+}
 
 export function formatNumber(n: number): string {
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
