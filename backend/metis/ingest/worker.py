@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import json
 import logging
 from collections import defaultdict
 from datetime import date, datetime
@@ -351,6 +352,7 @@ class IngestWorker:
                         item.duration_ms,
                         item.status_code,
                         item.error_type,
+                        item.reasoning_tokens,
                     )
                 )
                 _touch_seat(
@@ -487,6 +489,7 @@ class IngestWorker:
                         "duration_ms",
                         "status_code",
                         "error_type",
+                        "reasoning_tokens",
                     ],
                 )
             if tool_rows:
@@ -523,6 +526,25 @@ class IngestWorker:
                 )
 
             if seat_updates:
+                # Identify genuinely new accounts before upserting so we can record them in audit_logs
+                org_users: dict[UUID, list[str]] = defaultdict(list)
+                for org_id, user_id in seat_updates:
+                    org_users[org_id].append(user_id)
+
+                existing_pairs: set[tuple[UUID, str]] = set()
+                for org_id, user_ids in org_users.items():
+                    existing_rows = await conn.fetch(
+                        """
+                        SELECT user_identifier
+                        FROM seats
+                        WHERE org_id = $1 AND user_identifier = ANY($2::text[])
+                        """,
+                        org_id,
+                        user_ids,
+                    )
+                    for r in existing_rows:
+                        existing_pairs.add((org_id, r["user_identifier"]))
+
                 seat_records = [
                     (org_id, user_id, vals[0], vals[1], vals[2], vals[3])
                     for (org_id, user_id), vals in seat_updates.items()
@@ -552,6 +574,33 @@ class IngestWorker:
                     """,
                     seat_records,
                 )
+
+                new_audit_records = [
+                    (
+                        org_id,
+                        vals[2],
+                        "system (telemetry)",
+                        "account",
+                        "account.discovered",
+                        "seat",
+                        user_id,
+                        f"New account discovered from telemetry: {user_id} ({vals[1]})",
+                        json.dumps({"team_name": {"from": None, "to": vals[1]}}),
+                    )
+                    for (org_id, user_id), vals in seat_updates.items()
+                    if (org_id, user_id) not in existing_pairs
+                ]
+                if new_audit_records:
+                    await conn.executemany(
+                        """
+                        INSERT INTO audit_logs (
+                            org_id, occurred_at, actor, category, action,
+                            entity_type, entity_id, summary, changes
+                        )
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+                        """,
+                        new_audit_records,
+                    )
 
             if daily_deltas:
                 daily_records = [

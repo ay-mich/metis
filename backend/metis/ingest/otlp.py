@@ -325,6 +325,14 @@ def parse_otlp_logs(
                             attrs.get("cache_creation_input_tokens"),
                         )
                     )
+                    reasoning_tok = _to_int(
+                        _first_non_none(
+                            attrs.get("reasoning_tokens"),
+                            attrs.get("reasoning_token_count"),
+                            attrs.get("thoughts_token_count"),
+                            attrs.get("gen_ai.usage.reasoning_tokens"),
+                        )
+                    )
                     items.append(
                         ApiEvent(
                             org_id=org_id,
@@ -344,6 +352,7 @@ def parse_otlp_logs(
                             cache_creation_tokens=cache_create,
                             cost_usd=_to_decimal(attrs.get("cost_usd")),
                             duration_ms=_to_int(attrs.get("duration_ms")),
+                            reasoning_tokens=reasoning_tok,
                         )
                     )
 
@@ -418,13 +427,23 @@ def parse_otlp_logs(
                             attrs.get("gen_ai.usage.input_tokens"),
                         )
                     )
-                    output_tok = _to_int(
+                    reasoning_tok = _to_int(
                         _first_non_none(
-                            attrs.get("output_token_count"),
-                            attrs.get("output_tokens"),
-                            attrs.get("gen_ai.usage.output_tokens"),
+                            attrs.get("reasoning_token_count"),
+                            attrs.get("reasoning_tokens"),
+                            attrs.get("gen_ai.usage.reasoning_tokens"),
                         )
-                    ) + _to_int(attrs.get("reasoning_token_count"))
+                    )
+                    output_tok = (
+                        _to_int(
+                            _first_non_none(
+                                attrs.get("output_token_count"),
+                                attrs.get("output_tokens"),
+                                attrs.get("gen_ai.usage.output_tokens"),
+                            )
+                        )
+                        + reasoning_tok
+                    )
                     cache_read = _to_int(
                         _first_non_none(
                             attrs.get("cached_token_count"),
@@ -485,6 +504,7 @@ def parse_otlp_logs(
                                     )
                                 ),
                                 duration_ms=_to_int(attrs.get("duration_ms")),
+                                reasoning_tokens=reasoning_tok,
                             )
                         )
 
@@ -533,13 +553,22 @@ def parse_otlp_logs(
                             attrs.get("gen_ai.usage.input_tokens"),
                         )
                     )
-                    output_tok = _to_int(
+                    thoughts_tok = _to_int(
                         _first_non_none(
-                            attrs.get("output_token_count"),
-                            attrs.get("output_tokens"),
-                            attrs.get("gen_ai.usage.output_tokens"),
+                            attrs.get("thoughts_token_count"),
+                            attrs.get("reasoning_tokens"),
                         )
-                    ) + _to_int(attrs.get("thoughts_token_count"))
+                    )
+                    output_tok = (
+                        _to_int(
+                            _first_non_none(
+                                attrs.get("output_token_count"),
+                                attrs.get("output_tokens"),
+                                attrs.get("gen_ai.usage.output_tokens"),
+                            )
+                        )
+                        + thoughts_tok
+                    )
                     cache_read = _to_int(
                         _first_non_none(
                             attrs.get("cached_content_token_count"),
@@ -578,6 +607,7 @@ def parse_otlp_logs(
                                 )
                             ),
                             duration_ms=_to_int(attrs.get("duration_ms")),
+                            reasoning_tokens=thoughts_tok,
                         )
                     )
 
@@ -692,6 +722,14 @@ def parse_otlp_logs(
                             attrs.get("gen_ai.usage.cache_creation_input_tokens"),
                         )
                     )
+                    reasoning_tok = _to_int(
+                        _first_non_none(
+                            attrs.get("reasoning_tokens"),
+                            attrs.get("reasoning_token_count"),
+                            attrs.get("thoughts_token_count"),
+                            attrs.get("gen_ai.usage.reasoning_tokens"),
+                        )
+                    )
                     items.append(
                         ApiEvent(
                             org_id=org_id,
@@ -720,6 +758,7 @@ def parse_otlp_logs(
                                 )
                             ),
                             duration_ms=_to_int(attrs.get("duration_ms")),
+                            reasoning_tokens=reasoning_tok,
                         )
                     )
 
@@ -1035,6 +1074,14 @@ def parse_otlp_traces(
                     attrs.get("cache_creation_tokens"),
                 )
             )
+            reasoning_tok = _to_int(
+                _first_non_none(
+                    attrs.get("gen_ai.usage.reasoning_tokens"),
+                    attrs.get("reasoning_tokens"),
+                    attrs.get("reasoning_token_count"),
+                    attrs.get("thoughts_token_count"),
+                )
+            )
             cost_usd = _to_decimal(
                 _first_non_none(
                     attrs.get("gen_ai.usage.cost"),
@@ -1112,6 +1159,7 @@ def parse_otlp_traces(
                         cache_creation_tokens=cache_create,
                         cost_usd=cost_usd,
                         duration_ms=duration_ms,
+                        reasoning_tokens=reasoning_tok,
                     )
                 )
 

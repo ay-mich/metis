@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import io
+import json
 import logging
 import random
 import uuid
@@ -459,6 +460,135 @@ async def seed_demo_ingest_keys(pool: asyncpg.Pool, org_id: UUID, days: int = 30
             )
 
 
+async def seed_demo_audit_logs(pool: asyncpg.Pool, org_id: UUID) -> None:
+    """Seed realistic in-app change history for the Demo Workspace."""
+    async with pool.acquire() as conn:
+        has_logs = await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM audit_logs WHERE org_id = $1 LIMIT 1)",
+            org_id,
+        )
+        if has_logs:
+            return
+
+        now = datetime.now(UTC)
+        entries = [
+            (
+                now - timedelta(hours=2),
+                "admin",
+                "account",
+                "account.updated",
+                "seat",
+                "dev004@acme.dev",
+                'Updated dev004@acme.dev: team "Mobile" → "Platform"',
+                {"team_name": {"from": "Mobile", "to": "Platform"}},
+            ),
+            (
+                now - timedelta(hours=7),
+                "admin",
+                "budget",
+                "account.updated",
+                "seat",
+                "dev001@acme.dev",
+                "Updated dev001@acme.dev: seat cost $30.00 → $50.00/mo",
+                {"monthly_seat_cost": {"from": 30.0, "to": 50.0}},
+            ),
+            (
+                now - timedelta(days=1, hours=4),
+                "admin",
+                "provider",
+                "provider.removed",
+                "provider",
+                "cursor",
+                'Removed provider "Cursor"',
+                {"provider": {"from": "Cursor", "to": None}},
+            ),
+            (
+                now - timedelta(days=2, hours=3),
+                "system (telemetry)",
+                "account",
+                "account.discovered",
+                "seat",
+                "dev098@acme.dev",
+                "New account discovered from telemetry: dev098@acme.dev (Core Product)",
+                {"team_name": {"from": None, "to": "Core Product"}},
+            ),
+            (
+                now - timedelta(days=3, hours=6),
+                "admin",
+                "api_key",
+                "api_key.updated",
+                "ingest_key",
+                "mt_live_demo02",
+                'Updated API key "Platform CI & Dev Containers": team label "None" → "Platform"',
+                {"default_team": {"from": None, "to": "Platform"}},
+            ),
+            (
+                now - timedelta(days=5, hours=2),
+                "admin",
+                "provider",
+                "provider.added",
+                "provider",
+                "codex",
+                'Added provider "OpenAI Codex"',
+                {"provider": {"from": None, "to": "OpenAI Codex"}},
+            ),
+            (
+                now - timedelta(days=8, hours=5),
+                "admin",
+                "provider",
+                "provider.added",
+                "provider",
+                "gemini_cli",
+                'Added provider "Gemini CLI"',
+                {"provider": {"from": None, "to": "Gemini CLI"}},
+            ),
+            (
+                now - timedelta(days=15, hours=1),
+                "admin",
+                "api_key",
+                "api_key.revoked",
+                "ingest_key",
+                "mt_live_demo05",
+                'Revoked API key "Legacy Staging Collector" (mt_live_demo05)',
+                {"status": {"from": "active", "to": "revoked"}},
+            ),
+            (
+                now - timedelta(days=22, hours=4),
+                "admin",
+                "api_key",
+                "api_key.created",
+                "ingest_key",
+                "mt_live_demo01",
+                'Created API key "MDM Fleet Rollout" (mt_live_demo01)',
+                {"name": {"from": None, "to": "MDM Fleet Rollout"}, "default_team": {"from": None, "to": None}},
+            ),
+            (
+                now - timedelta(days=28, hours=2),
+                "admin",
+                "account",
+                "account.imported",
+                "roster",
+                "acme_roster_2026.csv",
+                "Imported 120 seats from acme_roster_2026.csv",
+                {"imported_count": 120, "teams": TEAMS},
+            ),
+        ]
+
+        await conn.executemany(
+            """
+            INSERT INTO audit_logs (
+                org_id, occurred_at, actor, category, action,
+                entity_type, entity_id, summary, changes
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+            """,
+            [
+                (org_id, ts, actor, cat, act, etype, eid, summary, json.dumps(ch))
+                for ts, actor, cat, act, etype, eid, summary, ch in entries
+            ],
+        )
+
+
 async def seed_demo_data(
     pool: asyncpg.Pool,
     worker: IngestWorker,
@@ -471,6 +601,7 @@ async def seed_demo_data(
 ) -> bool:
     """Seed 30 days of synthetic 120-seat telemetry directly when DB is empty (METIS_DEMO_MODE=true)."""
     await seed_demo_ingest_keys(pool, org_id, days=days)
+    await seed_demo_audit_logs(pool, org_id)
 
     async with pool.acquire() as conn:
         has_data = await conn.fetchval(
@@ -549,6 +680,60 @@ async def seed_demo_data(
                         value=float(rng.randint(180, 1800)),
                     )
                 )
+                day_items.append(
+                    ActivityMetric(
+                        org_id=org_id,
+                        occurred_at=ts_dt,
+                        session_id=session_id,
+                        user_identifier=email,
+                        account_uuid=acct_uuid,
+                        team_name=team,
+                        client_surface=surface,
+                        metric_name="loc_added",
+                        value=float(rng.randint(15, 190)),
+                    )
+                )
+                day_items.append(
+                    ActivityMetric(
+                        org_id=org_id,
+                        occurred_at=ts_dt,
+                        session_id=session_id,
+                        user_identifier=email,
+                        account_uuid=acct_uuid,
+                        team_name=team,
+                        client_surface=surface,
+                        metric_name="loc_removed",
+                        value=float(rng.randint(4, 75)),
+                    )
+                )
+                if rng.random() < 0.45:
+                    day_items.append(
+                        ActivityMetric(
+                            org_id=org_id,
+                            occurred_at=ts_dt,
+                            session_id=session_id,
+                            user_identifier=email,
+                            account_uuid=acct_uuid,
+                            team_name=team,
+                            client_surface=surface,
+                            metric_name="commits",
+                            value=float(rng.randint(1, 3)),
+                        )
+                    )
+                if rng.random() < 0.16:
+                    day_items.append(
+                        ActivityMetric(
+                            org_id=org_id,
+                            occurred_at=ts_dt,
+                            session_id=session_id,
+                            user_identifier=email,
+                            account_uuid=acct_uuid,
+                            team_name=team,
+                            client_surface=surface,
+                            metric_name="prs",
+                            value=1.0,
+                        )
+                    )
 
                 for req_idx in range(rng.randint(3, 12)):
                     req_dt = ts_dt + timedelta(seconds=req_idx * 15)
@@ -564,6 +749,11 @@ async def seed_demo_data(
 
                     inp = rng.randint(400, 4500)
                     out = rng.randint(150, 2200)
+                    reasoning_tok = (
+                        int(out * rng.uniform(0.35, 0.65))
+                        if ("opus" in model_name or ("sonnet" in model_name and rng.random() < 0.35))
+                        else 0
+                    )
                     cache_create = (
                         rng.randint(1000, 18000) if req_idx == 0 else rng.randint(0, 2000)
                     )
@@ -581,6 +771,11 @@ async def seed_demo_data(
                             )
                         )
                     )
+                    client_ver = (
+                        "1.0.50"
+                        if (hash(email) % 10 < 6)
+                        else ("1.0.48" if hash(email) % 10 < 9 else "1.0.44")
+                    )
 
                     day_items.append(
                         ApiEvent(
@@ -592,7 +787,7 @@ async def seed_demo_data(
                             team_name=team,
                             agent_type="claude_code",
                             client_surface=surface,
-                            client_version="1.0.50",
+                            client_version=client_ver,
                             model=model_name,
                             event_type="api_request",
                             input_tokens=inp,
@@ -601,6 +796,7 @@ async def seed_demo_data(
                             cache_creation_tokens=cache_create,
                             cost_usd=cost,
                             duration_ms=rng.randint(600, 4500),
+                            reasoning_tokens=reasoning_tok,
                         )
                     )
 

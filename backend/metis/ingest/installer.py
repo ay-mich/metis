@@ -449,12 +449,12 @@ log_user_prompt = false
 [otel.exporter.otlp-http]
 endpoint = "{{url}}/v1/logs"
 protocol = "json"
-headers = {{ Authorization = "Bearer {{key}}" }}
+headers = {{{{ Authorization = "Bearer {{key}}" }}}}
 
 [otel.metrics_exporter.otlp-http]
 endpoint = "{{url}}/v1/metrics"
 protocol = "json"
-headers = {{ Authorization = "Bearer {{key}}" }}
+headers = {{{{ Authorization = "Bearer {{key}}" }}}}
 {{end_marker}}\"\"\"
     content = (content + "\\n\\n" + block + "\\n") if content else (block + "\\n")
 else:
@@ -599,7 +599,11 @@ else:
     keys = [
         "github.copilot.chat.otel.enabled",
         "github.copilot.chat.otel.exporterType",
+        "github.copilot.chat.otel.protocol",
         "github.copilot.chat.otel.otlpEndpoint",
+        "github.copilot.chat.otel.headers",
+        "github.copilot.chat.otel.serviceName",
+        "github.copilot.chat.otel.captureContent",
     ]
     if uninstall:
         for k in keys:
@@ -607,14 +611,28 @@ else:
     else:
         data["github.copilot.chat.otel.enabled"] = True
         data["github.copilot.chat.otel.exporterType"] = "otlp-http"
+        data["github.copilot.chat.otel.protocol"] = "http/protobuf"
         data["github.copilot.chat.otel.otlpEndpoint"] = url
+        data["github.copilot.chat.otel.headers"] = {{"authorization": f"Bearer {{key}}"}}
+        data["github.copilot.chat.otel.serviceName"] = "copilot-chat"
+        data["github.copilot.chat.otel.captureContent"] = False
 
 p.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
 PY
   if [[ "$MDM_MODE" != "1" ]]; then
-    configure_shell_env_block "metis-copilot" "export OTEL_EXPORTER_OTLP_HEADERS=\\"Authorization=Bearer $METIS_KEY\\""
+    local cp_email="$METIS_EMAIL"
+    if [[ -z "$cp_email" ]]; then
+      cp_email="$(git config --get user.email 2>/dev/null || whoami)"
+    fi
+    configure_shell_env_block "metis-copilot" "export COPILOT_OTEL_ENABLED=true
+export COPILOT_OTEL_EXPORTER_TYPE=otlp-http
+export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+export OTEL_EXPORTER_OTLP_ENDPOINT=$METIS_URL
+export OTEL_EXPORTER_OTLP_HEADERS=\\"Authorization=Bearer $METIS_KEY\\"
+export OTEL_SERVICE_NAME=github-copilot
+export OTEL_RESOURCE_ATTRIBUTES=\\"user.email=$cp_email\\""
   fi
-  echo "  [OK] VS Code (GitHub Copilot) -> $target"
+  echo "  [OK] VS Code (GitHub Copilot & Agent Host) -> $target (fully quit Cmd+Q and reopen VS Code)"
 }}
 
 run_opencode() {{
