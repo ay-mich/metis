@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import math
 import zlib
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -63,22 +65,23 @@ def _ns_to_datetime(time_unix_nano: int) -> datetime:
 
 
 def _to_int(val: Any, default: int = 0) -> int:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return default
     try:
-        return int(float(val))
-    except (TypeError, ValueError):
+        n = val if isinstance(val, int) else Decimal(str(val))
+        return int(n) if 0 <= n <= 2_147_483_647 else default
+    except (InvalidOperation, OverflowError, TypeError, ValueError):
         return default
 
 
-def _to_decimal(val: Any) -> Decimal:
+def _to_decimal(val: Any) -> Decimal | None:
     if val is None:
-        return Decimal(0)
+        return None
     try:
         d = Decimal(str(val))
-        return d if d >= 0 else Decimal(0)
+        return d if d.is_finite() and 0 <= d < Decimal("999999.9999995") else None
     except (InvalidOperation, ValueError):
-        return Decimal(0)
+        return None
 
 
 def _to_bool(val: Any) -> bool | None:
@@ -141,9 +144,9 @@ def _resolve_user(attrs: dict[str, Any], res_attrs: dict[str, Any]) -> tuple[str
         or res_attrs.get("installation.id")
     )
 
-    identifier = str(email or account_uuid or user_id or "unknown").strip().lower()
-    uuid_str = str(account_uuid).strip() if account_uuid else None
-    return identifier, uuid_str
+    identifier = str(email or account_uuid or user_id or "unknown").strip().lower()[:256]
+    uuid_str = str(account_uuid).strip()[:256] if account_uuid else None
+    return identifier or "unknown", uuid_str or None
 
 
 def _resolve_team(
@@ -158,7 +161,7 @@ def _resolve_team(
         or default_team
         or "Unassigned"
     )
-    return str(team).strip() or "Unassigned"
+    return (str(team).strip() or "Unassigned")[:120]
 
 
 def _resolve_session(attrs: dict[str, Any], fallback: str = "unknown") -> str:
@@ -169,7 +172,7 @@ def _resolve_session(attrs: dict[str, Any], fallback: str = "unknown") -> str:
         or attrs.get("conversation_id")
         or attrs.get("gen_ai.conversation.id")
     )
-    return str(sid).strip() if sid else fallback
+    return (str(sid).strip() if sid else fallback)[:256]
 
 
 def _normalize_decision(raw: Any) -> str | None:
@@ -189,7 +192,7 @@ def _resolve_client_version(res_attrs: dict[str, Any]) -> str | None:
         or res_attrs.get("app.version")
         or res_attrs.get("codex_version")
     )
-    return str(ver) if ver else None
+    return str(ver).strip()[:64] if ver else None
 
 
 def _resolve_model(attrs: dict[str, Any]) -> str:
@@ -198,7 +201,7 @@ def _resolve_model(attrs: dict[str, Any]) -> str:
         or attrs.get("gen_ai.response.model")
         or attrs.get("gen_ai.request.model")
     )
-    return str(model).strip() if model else "unknown"
+    return (str(model).strip() if model else "unknown")[:128]
 
 
 def _resolve_status_code(attrs: dict[str, Any]) -> int | None:
@@ -309,6 +312,8 @@ def parse_otlp_logs(
                 surface = _resolve_surface(attrs, res_attrs)
                 session_id = _resolve_session(attrs)
 
+                first_item = len(items)
+
                 # ── 1. Claude Code (CLI & Desktop) ────────────────────────────
                 if event_name == "claude_code.api_request":
                     input_tok = _to_int(attrs.get("input_tokens"))
@@ -375,7 +380,7 @@ def parse_otlp_logs(
                             output_tokens=0,
                             cache_read_tokens=0,
                             cache_creation_tokens=0,
-                            cost_usd=Decimal(0),
+                            cost_usd=None,
                             duration_ms=_to_int(attrs.get("duration_ms")),
                             status_code=status_code,
                             error_type=sanitize_error_type(_resolve_error_raw(attrs), status_code),
@@ -471,7 +476,7 @@ def parse_otlp_logs(
                                 output_tokens=0,
                                 cache_read_tokens=0,
                                 cache_creation_tokens=0,
-                                cost_usd=Decimal(0),
+                                cost_usd=None,
                                 duration_ms=_to_int(attrs.get("duration_ms")),
                                 status_code=status_code,
                                 error_type=sanitize_error_type(err_raw, status_code),
@@ -630,7 +635,7 @@ def parse_otlp_logs(
                             output_tokens=0,
                             cache_read_tokens=0,
                             cache_creation_tokens=0,
-                            cost_usd=Decimal(0),
+                            cost_usd=None,
                             duration_ms=_to_int(attrs.get("duration_ms")),
                             status_code=status_code,
                             error_type=sanitize_error_type(_resolve_error_raw(attrs), status_code),
@@ -800,7 +805,7 @@ def parse_otlp_logs(
                             output_tokens=0,
                             cache_read_tokens=0,
                             cache_creation_tokens=0,
-                            cost_usd=Decimal(0),
+                            cost_usd=None,
                             duration_ms=_to_int(attrs.get("duration_ms")),
                             status_code=status_code,
                             error_type=sanitize_error_type(_resolve_error_raw(attrs), status_code),
@@ -871,6 +876,13 @@ def parse_otlp_logs(
                             team_name=team_name,
                         )
                     )
+
+                uid = attrs.get("log.record.uid")
+                if isinstance(uid, str) and 0 < len(uid) <= 256:
+                    for item in items[first_item:]:
+                        item.event_id = hashlib.sha256(
+                            f"log:{type(item).__name__}:{uid}".encode()
+                        ).digest()
 
     return items
 
@@ -949,7 +961,7 @@ def parse_otlp_metrics(
                         val = float(dp.as_double)
                     else:
                         continue
-                    if val <= 0:
+                    if not math.isfinite(val) or val <= 0 or val > 1_000_000_000:
                         continue
 
                     if raw_name in LOC_METRIC_NAMES:
@@ -957,6 +969,9 @@ def parse_otlp_metrics(
                         mapped_name = "loc_removed" if loc_type == "removed" else "loc_added"
                     else:
                         mapped_name = METRIC_NAME_MAP[raw_name]
+
+                    if mapped_name in ("sessions", "commits", "prs") and val > 1_000_000:
+                        continue
 
                     occurred_at = _ns_to_datetime(dp.time_unix_nano)
                     user_identifier, account_uuid = _resolve_user(attrs, res_attrs)
@@ -1095,7 +1110,7 @@ def parse_otlp_traces(
                 span.status.code == Status.STATUS_CODE_ERROR
                 or (status_code is not None and status_code >= 400)
             )
-            has_usage = (input_tok + output_tok + cache_read + cache_create) > 0 or cost_usd > 0
+            has_usage = (input_tok + output_tok + cache_read + cache_create) > 0 or cost_usd is not None
 
             # Ignore non-GenAI spans cleanly
             if not has_usage and not (is_error and model != "unknown"):
@@ -1104,7 +1119,7 @@ def parse_otlp_traces(
             occurred_at = _ns_to_datetime(span.end_time_unix_nano or span.start_time_unix_nano)
             duration_ms = _to_int(attrs.get("duration_ms"))
             if duration_ms <= 0 and span.end_time_unix_nano > span.start_time_unix_nano > 0:
-                duration_ms = int((span.end_time_unix_nano - span.start_time_unix_nano) // 1_000_000)
+                duration_ms = _to_int((span.end_time_unix_nano - span.start_time_unix_nano) // 1_000_000)
 
             user_identifier, account_uuid = _resolve_user(attrs, res_attrs)
             team_name = _resolve_team(attrs, res_attrs, default_team)
@@ -1113,10 +1128,15 @@ def parse_otlp_traces(
             session_id = _resolve_session(attrs, fallback=trace_hex)
             agent_type = _resolve_trace_agent_type(attrs, res_attrs)
 
+            event_id = None
+            if len(span.trace_id) == 16 and len(span.span_id) == 8 and any(span.trace_id) and any(span.span_id):
+                event_id = hashlib.sha256(b"span:" + span.trace_id + span.span_id).digest()
+
             if is_error and not has_usage:
                 items.append(
                     ApiEvent(
                         org_id=org_id,
+                        event_id=event_id,
                         occurred_at=occurred_at,
                         session_id=session_id,
                         user_identifier=user_identifier,
@@ -1131,7 +1151,7 @@ def parse_otlp_traces(
                         output_tokens=0,
                         cache_read_tokens=0,
                         cache_creation_tokens=0,
-                        cost_usd=Decimal(0),
+                        cost_usd=None,
                         duration_ms=duration_ms,
                         status_code=status_code,
                         error_type=sanitize_error_type(
@@ -1143,6 +1163,7 @@ def parse_otlp_traces(
                 items.append(
                     ApiEvent(
                         org_id=org_id,
+                        event_id=event_id,
                         occurred_at=occurred_at,
                         session_id=session_id,
                         user_identifier=user_identifier,

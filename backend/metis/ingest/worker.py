@@ -4,8 +4,9 @@ import asyncio
 import fnmatch
 import json
 import logging
+import math
 from collections import defaultdict
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from uuid import UUID
 
@@ -23,6 +24,9 @@ from metis.models import (
 
 logger = logging.getLogger("metis.ingest.worker")
 
+_MAX_INT32 = 2_147_483_647
+_MAX_COST_USD = Decimal("999999.999998")
+
 
 class IngestWorker:
     """Bounded asyncio.Queue consumer that batches writes via asyncpg COPY."""
@@ -36,6 +40,7 @@ class IngestWorker:
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._pricing_cache: list[tuple[str, Decimal, Decimal, Decimal, Decimal]] = []
+        self._pricing_loaded = False
 
     def record_key_usage(self, event: KeyUsageEvent) -> None:
         """Non-blocking buffer for per-key ingest telemetry."""
@@ -61,7 +66,7 @@ class IngestWorker:
         return True
 
     async def start(self) -> None:
-        await self._refresh_pricing_cache()
+        await self.refresh_pricing_cache()
         self._stop_event.clear()
         self._task = asyncio.create_task(self._run(), name="metis-ingest-worker")
 
@@ -71,13 +76,14 @@ class IngestWorker:
             await self._task
             self._task = None
 
-    async def _refresh_pricing_cache(self) -> None:
+    async def refresh_pricing_cache(self) -> None:
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
                 """
                 SELECT model_pattern, input_per_1m, output_per_1m,
                        cache_write_per_1m, cache_read_per_1m
                 FROM model_pricing
+                ORDER BY length(replace(model_pattern, '%', '')) DESC, model_pattern
                 """
             )
         self._pricing_cache = [
@@ -90,22 +96,28 @@ class IngestWorker:
             )
             for r in rows
         ]
+        self._pricing_loaded = True
 
-    def _estimate_cost(self, ev: ApiEvent) -> Decimal:
-        if ev.cost_usd > 0 or ev.event_type != "api_request":
-            return ev.cost_usd
-        model_l = ev.model.lower()
-        for pattern, inp, out, cw, cr in self._pricing_cache:
-            if fnmatch.fnmatch(model_l, pattern.lower()):
-                per_m = Decimal(1000000)
-                cost = (
-                    Decimal(ev.input_tokens) * inp
-                    + Decimal(ev.output_tokens) * out
-                    + Decimal(ev.cache_creation_tokens) * cw
-                    + Decimal(ev.cache_read_tokens) * cr
-                ) / per_m
-                return cost.quantize(Decimal("0.000001"))
-        return Decimal(0)
+    async def _refresh_pricing_cache(self) -> None:
+        await self.refresh_pricing_cache()
+
+    def _resolve_cost(self, ev: ApiEvent) -> tuple[Decimal, str | None]:
+        if ev.event_type != "api_request":
+            return Decimal(0), None
+        if ev.cost_usd is not None:
+            return ev.cost_usd.quantize(Decimal("0.000001")), "reported"
+
+        usage = (ev.input_tokens, ev.output_tokens, ev.cache_creation_tokens, ev.cache_read_tokens)
+        if any(usage):
+            model = ev.model.lower()
+            for pattern, *rates in self._pricing_cache:
+                if fnmatch.fnmatchcase(model, pattern.lower()):
+                    cost = sum(tokens * rate for tokens, rate in zip(usage, rates, strict=True))
+                    estimate = (cost / 1_000_000).quantize(Decimal("0.000001"))
+                    if estimate < 1_000_000:
+                        return estimate, "estimated"
+                    break
+        return Decimal(0), "unavailable"
 
     async def _run(self) -> None:
         batch: list[IngestItem] = []
@@ -127,8 +139,10 @@ class IngestWorker:
             if batch:
                 try:
                     await self.flush_batch(batch)
-                except Exception:
-                    logger.exception("Failed to flush ingest batch of %d items", len(batch))
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(
+                        "Failed to flush ingest batch of %d items (%s)", len(batch), type(exc).__name__
+                    )
                 finally:
                     batch.clear()
 
@@ -190,7 +204,7 @@ class IngestWorker:
                 kt[8] += is_metrics
                 kt[9] += is_traces
 
-            dkey = (ev.key_id, ev.org_id, ev.occurred_at.date())
+            dkey = (ev.key_id, ev.org_id, ev.occurred_at.astimezone(UTC).date())
             dt = daily_totals.get(dkey)
             if dt is None:
                 daily_totals[dkey] = [
@@ -294,6 +308,39 @@ class IngestWorker:
             )
 
     async def flush_batch(self, batch: list[IngestItem]) -> None:
+        if not self._pricing_cache and not self._pricing_loaded:
+            await self.refresh_pricing_cache()
+        async with self.pool.acquire() as conn, conn.transaction():
+            identified = {(item.org_id, item.event_id) for item in batch if item.event_id is not None}
+
+            claimed_ids: set[tuple[UUID, bytes]] = set()
+            if identified:
+                orgs, event_ids = zip(*identified, strict=True)
+                claimed = await conn.fetch(
+                    """
+                    INSERT INTO ingest_event_identities (org_id, event_id)
+                    SELECT org_id, event_id
+                    FROM unnest($1::uuid[], $2::bytea[]) AS events(org_id, event_id)
+                    ORDER BY org_id, event_id
+                    ON CONFLICT DO NOTHING
+                    RETURNING org_id, event_id
+                    """,
+                    orgs,
+                    event_ids,
+                )
+                claimed_ids = {(row["org_id"], row["event_id"]) for row in claimed}
+
+            accepted = []
+            for item in batch:
+                if item.event_id is None:
+                    accepted.append(item)
+                elif (identity := (item.org_id, item.event_id)) in claimed_ids:
+                    accepted.append(item)
+                    claimed_ids.remove(identity)
+
+            await self._write_batch(conn, accepted)
+
+    async def _write_batch(self, conn: asyncpg.Connection, batch: list[IngestItem]) -> None:
         api_rows: list[tuple] = []
         tool_rows: list[tuple] = []
         metric_rows: list[tuple] = []
@@ -303,9 +350,9 @@ class IngestWorker:
 
         # Track daily_user_stats deltas:
         # key = (org_id, day, user_identifier, agent_type, model, client_surface)
-        # value = [team, req, err, sess, inp, out, cr, cc, cost, active_sec, tools]
+        # value = [team, req, err, sess, inp, out, cr, cc, cost, active_sec, tools, reported_cost, estimated_cost]
         daily_deltas: dict[tuple[UUID, date, str, str, str, str], list] = defaultdict(
-            lambda: ["Unassigned", 0, 0, 0, 0, 0, 0, 0, Decimal(0), 0.0, 0]
+            lambda: ["Unassigned", 0, 0, 0, 0, 0, 0, 0, Decimal(0), 0.0, 0, 0, 0]
         )
 
         def _touch_seat(
@@ -331,7 +378,7 @@ class IngestWorker:
 
         for item in batch:
             if isinstance(item, ApiEvent):
-                cost = self._estimate_cost(item)
+                cost, cost_source = self._resolve_cost(item)
                 api_rows.append(
                     (
                         item.org_id,
@@ -353,6 +400,7 @@ class IngestWorker:
                         item.status_code,
                         item.error_type,
                         item.reasoning_tokens,
+                        cost_source,
                     )
                 )
                 _touch_seat(
@@ -364,7 +412,7 @@ class IngestWorker:
                 )
                 dkey = (
                     item.org_id,
-                    item.occurred_at.date(),
+                    item.occurred_at.astimezone(UTC).date(),
                     item.user_identifier,
                     item.agent_type,
                     item.model,
@@ -379,7 +427,9 @@ class IngestWorker:
                     agg[5] += item.output_tokens
                     agg[6] += item.cache_read_tokens
                     agg[7] += item.cache_creation_tokens
-                    agg[8] += cost
+                    agg[8] = min(agg[8] + cost, _MAX_COST_USD)
+                    agg[11] += cost_source == "reported"
+                    agg[12] += cost_source == "estimated"
                 else:
                     agg[2] += 1
 
@@ -407,7 +457,7 @@ class IngestWorker:
                 )
                 dkey = (
                     item.org_id,
-                    item.occurred_at.date(),
+                    item.occurred_at.astimezone(UTC).date(),
                     item.user_identifier,
                     item.agent_type,
                     "",
@@ -442,7 +492,7 @@ class IngestWorker:
                 if item.metric_name in ("sessions", "active_time_sec"):
                     dkey = (
                         item.org_id,
-                        item.occurred_at.date(),
+                        item.occurred_at.astimezone(UTC).date(),
                         item.user_identifier,
                         item.agent_type,
                         "",
@@ -452,9 +502,16 @@ class IngestWorker:
                     if item.team_name != "Unassigned":
                         agg[0] = item.team_name
                     if item.metric_name == "sessions":
-                        agg[3] += round(item.value)
-                    elif item.metric_name == "active_time_sec":
-                        agg[9] += float(item.value)
+                        if math.isfinite(item.value) and item.value > 0:
+                            agg[3] = min(agg[3] + round(item.value), _MAX_INT32)
+                    elif (
+                        item.metric_name == "active_time_sec"
+                        and math.isfinite(item.value)
+                        and item.value > 0
+                    ):
+                        next_active = agg[9] + float(item.value)
+                        if math.isfinite(next_active):
+                            agg[9] = next_active
 
             elif isinstance(item, SeatPing):
                 _touch_seat(
@@ -465,197 +522,203 @@ class IngestWorker:
                     item.occurred_at,
                 )
 
-        async with self.pool.acquire() as conn, conn.transaction():
-            if api_rows:
-                await conn.copy_records_to_table(
-                    "api_events",
-                    records=api_rows,
-                    columns=[
-                        "org_id",
-                        "occurred_at",
-                        "session_id",
-                        "user_identifier",
-                        "team_name",
-                        "agent_type",
-                        "client_surface",
-                        "client_version",
-                        "model",
-                        "event_type",
-                        "input_tokens",
-                        "output_tokens",
-                        "cache_read_tokens",
-                        "cache_creation_tokens",
-                        "cost_usd",
-                        "duration_ms",
-                        "status_code",
-                        "error_type",
-                        "reasoning_tokens",
-                    ],
-                )
-            if tool_rows:
-                await conn.copy_records_to_table(
-                    "tool_events",
-                    records=tool_rows,
-                    columns=[
-                        "org_id",
-                        "occurred_at",
-                        "session_id",
-                        "user_identifier",
-                        "team_name",
-                        "agent_type",
-                        "tool_name",
-                        "decision",
-                        "success",
-                        "duration_ms",
-                    ],
-                )
-            if metric_rows:
-                await conn.copy_records_to_table(
-                    "activity_metrics",
-                    records=metric_rows,
-                    columns=[
-                        "org_id",
-                        "occurred_at",
-                        "session_id",
-                        "user_identifier",
-                        "team_name",
-                        "agent_type",
-                        "metric_name",
-                        "value",
-                    ],
-                )
+        if api_rows:
+            await conn.copy_records_to_table(
+                "api_events",
+                records=api_rows,
+                columns=[
+                    "org_id",
+                    "occurred_at",
+                    "session_id",
+                    "user_identifier",
+                    "team_name",
+                    "agent_type",
+                    "client_surface",
+                    "client_version",
+                    "model",
+                    "event_type",
+                    "input_tokens",
+                    "output_tokens",
+                    "cache_read_tokens",
+                    "cache_creation_tokens",
+                    "cost_usd",
+                    "duration_ms",
+                    "status_code",
+                    "error_type",
+                    "reasoning_tokens",
+                    "cost_source",
+                ],
+            )
+        if tool_rows:
+            await conn.copy_records_to_table(
+                "tool_events",
+                records=tool_rows,
+                columns=[
+                    "org_id",
+                    "occurred_at",
+                    "session_id",
+                    "user_identifier",
+                    "team_name",
+                    "agent_type",
+                    "tool_name",
+                    "decision",
+                    "success",
+                    "duration_ms",
+                ],
+            )
+        if metric_rows:
+            await conn.copy_records_to_table(
+                "activity_metrics",
+                records=metric_rows,
+                columns=[
+                    "org_id",
+                    "occurred_at",
+                    "session_id",
+                    "user_identifier",
+                    "team_name",
+                    "agent_type",
+                    "metric_name",
+                    "value",
+                ],
+            )
 
-            if seat_updates:
-                # Identify genuinely new accounts before upserting so we can record them in audit_logs
-                org_users: dict[UUID, list[str]] = defaultdict(list)
-                for org_id, user_id in seat_updates:
-                    org_users[org_id].append(user_id)
+        if seat_updates:
+            # Identify genuinely new accounts before upserting so we can record them in audit_logs
+            org_users: dict[UUID, list[str]] = defaultdict(list)
+            for org_id, user_id in seat_updates:
+                org_users[org_id].append(user_id)
 
-                existing_pairs: set[tuple[UUID, str]] = set()
-                for org_id, user_ids in org_users.items():
-                    existing_rows = await conn.fetch(
-                        """
-                        SELECT user_identifier
-                        FROM seats
-                        WHERE org_id = $1 AND user_identifier = ANY($2::text[])
-                        """,
-                        org_id,
-                        user_ids,
+            existing_pairs: set[tuple[UUID, str]] = set()
+            for org_id, user_ids in org_users.items():
+                existing_rows = await conn.fetch(
+                    """
+                    SELECT user_identifier
+                    FROM seats
+                    WHERE org_id = $1 AND user_identifier = ANY($2::text[])
+                    """,
+                    org_id,
+                    user_ids,
+                )
+                for r in existing_rows:
+                    existing_pairs.add((org_id, r["user_identifier"]))
+
+            seat_records = [
+                (org_id, user_id, vals[0], vals[1], vals[2], vals[3])
+                for (org_id, user_id), vals in sorted(seat_updates.items(), key=lambda kv: kv[0])
+            ]
+            await conn.executemany(
+                """
+                INSERT INTO seats (
+                    org_id, user_identifier, account_uuid, team_name,
+                    is_licensed, first_seen_at, last_seen_at
+                )
+                VALUES ($1, $2, $3, $4, TRUE, $5, $6)
+                ON CONFLICT (org_id, user_identifier) DO UPDATE SET
+                    account_uuid = COALESCE(seats.account_uuid, EXCLUDED.account_uuid),
+                    team_name = CASE
+                        WHEN seats.team_name = 'Unassigned' AND EXCLUDED.team_name <> 'Unassigned'
+                        THEN EXCLUDED.team_name
+                        ELSE seats.team_name
+                    END,
+                    first_seen_at = LEAST(
+                        COALESCE(seats.first_seen_at, EXCLUDED.first_seen_at),
+                        EXCLUDED.first_seen_at
+                    ),
+                    last_seen_at = GREATEST(
+                        COALESCE(seats.last_seen_at, EXCLUDED.last_seen_at),
+                        EXCLUDED.last_seen_at
                     )
-                    for r in existing_rows:
-                        existing_pairs.add((org_id, r["user_identifier"]))
+                """,
+                seat_records,
+            )
 
-                seat_records = [
-                    (org_id, user_id, vals[0], vals[1], vals[2], vals[3])
-                    for (org_id, user_id), vals in seat_updates.items()
-                ]
+            new_audit_records = [
+                (
+                    org_id,
+                    vals[2],
+                    "system (telemetry)",
+                    "account",
+                    "account.discovered",
+                    "seat",
+                    user_id,
+                    f"New account discovered from telemetry: {user_id} ({vals[1]})",
+                    json.dumps({"team_name": {"from": None, "to": vals[1]}}),
+                )
+                for (org_id, user_id), vals in seat_updates.items()
+                if (org_id, user_id) not in existing_pairs
+            ]
+            if new_audit_records:
                 await conn.executemany(
                     """
-                    INSERT INTO seats (
-                        org_id, user_identifier, account_uuid, team_name,
-                        is_licensed, first_seen_at, last_seen_at
+                    INSERT INTO audit_logs (
+                        org_id, occurred_at, actor, category, action,
+                        entity_type, entity_id, summary, changes
                     )
-                    VALUES ($1, $2, $3, $4, TRUE, $5, $6)
-                    ON CONFLICT (org_id, user_identifier) DO UPDATE SET
-                        account_uuid = COALESCE(seats.account_uuid, EXCLUDED.account_uuid),
-                        team_name = CASE
-                            WHEN seats.team_name = 'Unassigned' AND EXCLUDED.team_name <> 'Unassigned'
-                            THEN EXCLUDED.team_name
-                            ELSE seats.team_name
-                        END,
-                        first_seen_at = LEAST(
-                            COALESCE(seats.first_seen_at, EXCLUDED.first_seen_at),
-                            EXCLUDED.first_seen_at
-                        ),
-                        last_seen_at = GREATEST(
-                            COALESCE(seats.last_seen_at, EXCLUDED.last_seen_at),
-                            EXCLUDED.last_seen_at
-                        )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
                     """,
-                    seat_records,
+                    new_audit_records,
                 )
 
-                new_audit_records = [
-                    (
-                        org_id,
-                        vals[2],
-                        "system (telemetry)",
-                        "account",
-                        "account.discovered",
-                        "seat",
-                        user_id,
-                        f"New account discovered from telemetry: {user_id} ({vals[1]})",
-                        json.dumps({"team_name": {"from": None, "to": vals[1]}}),
-                    )
-                    for (org_id, user_id), vals in seat_updates.items()
-                    if (org_id, user_id) not in existing_pairs
-                ]
-                if new_audit_records:
-                    await conn.executemany(
-                        """
-                        INSERT INTO audit_logs (
-                            org_id, occurred_at, actor, category, action,
-                            entity_type, entity_id, summary, changes
-                        )
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
-                        """,
-                        new_audit_records,
-                    )
-
-            if daily_deltas:
-                daily_records = [
-                    (
-                        org_id,
-                        day,
-                        user_id,
-                        vals[0],
-                        agent_type,
-                        model,
-                        surface,
-                        vals[1],
-                        vals[2],
-                        vals[3],
-                        vals[4],
-                        vals[5],
-                        vals[6],
-                        vals[7],
-                        vals[8],
-                        vals[9],
-                        vals[10],
-                    )
-                    for (org_id, day, user_id, agent_type, model, surface), vals in daily_deltas.items()
-                ]
-                await conn.executemany(
-                    """
-                    INSERT INTO daily_user_stats (
-                        org_id, day, user_identifier, team_name, agent_type, model, client_surface,
-                        request_count, error_count, session_count,
-                        input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-                        cost_usd, active_time_seconds, tool_calls
-                    )
-                    VALUES (
-                        $1, $2, $3, $4, $5, $6, $7,
-                        $8, $9, $10,
-                        $11, $12, $13, $14,
-                        $15, $16, $17
-                    )
-                    ON CONFLICT (org_id, day, user_identifier, agent_type, model, client_surface)
-                    DO UPDATE SET
-                        team_name = CASE
-                            WHEN daily_user_stats.team_name = 'Unassigned' AND EXCLUDED.team_name <> 'Unassigned'
-                            THEN EXCLUDED.team_name
-                            ELSE daily_user_stats.team_name
-                        END,
-                        request_count = daily_user_stats.request_count + EXCLUDED.request_count,
-                        error_count = daily_user_stats.error_count + EXCLUDED.error_count,
-                        session_count = daily_user_stats.session_count + EXCLUDED.session_count,
-                        input_tokens = daily_user_stats.input_tokens + EXCLUDED.input_tokens,
-                        output_tokens = daily_user_stats.output_tokens + EXCLUDED.output_tokens,
-                        cache_read_tokens = daily_user_stats.cache_read_tokens + EXCLUDED.cache_read_tokens,
-                        cache_creation_tokens = daily_user_stats.cache_creation_tokens + EXCLUDED.cache_creation_tokens,
-                        cost_usd = daily_user_stats.cost_usd + EXCLUDED.cost_usd,
-                        active_time_seconds = daily_user_stats.active_time_seconds + EXCLUDED.active_time_seconds,
-                        tool_calls = daily_user_stats.tool_calls + EXCLUDED.tool_calls
-                    """,
-                    daily_records,
+        if daily_deltas:
+            daily_records = [
+                (
+                    org_id,
+                    day,
+                    user_id,
+                    vals[0],
+                    agent_type,
+                    model,
+                    surface,
+                    vals[1],
+                    vals[2],
+                    vals[3],
+                    vals[4],
+                    vals[5],
+                    vals[6],
+                    vals[7],
+                    vals[8],
+                    vals[9],
+                    vals[10],
+                    vals[11],
+                    vals[12],
                 )
+                for (org_id, day, user_id, agent_type, model, surface), vals in sorted(
+                    daily_deltas.items(), key=lambda kv: kv[0]
+                )
+            ]
+            await conn.executemany(
+                """
+                INSERT INTO daily_user_stats (
+                    org_id, day, user_identifier, team_name, agent_type, model, client_surface,
+                    request_count, error_count, session_count,
+                    input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
+                    cost_usd, active_time_seconds, tool_calls, reported_cost_count, estimated_cost_count
+                )
+                VALUES (
+                    $1, $2, $3, $4, $5, $6, $7,
+                    $8, $9, $10,
+                    $11, $12, $13, $14,
+                    $15, $16, $17, $18, $19
+                )
+                ON CONFLICT (org_id, day, user_identifier, agent_type, model, client_surface)
+                DO UPDATE SET
+                    team_name = CASE
+                        WHEN daily_user_stats.team_name = 'Unassigned' AND EXCLUDED.team_name <> 'Unassigned'
+                        THEN EXCLUDED.team_name
+                        ELSE daily_user_stats.team_name
+                    END,
+                    request_count = daily_user_stats.request_count + EXCLUDED.request_count,
+                    error_count = daily_user_stats.error_count + EXCLUDED.error_count,
+                    session_count = daily_user_stats.session_count + EXCLUDED.session_count,
+                    input_tokens = daily_user_stats.input_tokens + EXCLUDED.input_tokens,
+                    output_tokens = daily_user_stats.output_tokens + EXCLUDED.output_tokens,
+                    cache_read_tokens = daily_user_stats.cache_read_tokens + EXCLUDED.cache_read_tokens,
+                    cache_creation_tokens = daily_user_stats.cache_creation_tokens + EXCLUDED.cache_creation_tokens,
+                    cost_usd = daily_user_stats.cost_usd + EXCLUDED.cost_usd,
+                    active_time_seconds = daily_user_stats.active_time_seconds + EXCLUDED.active_time_seconds,
+                    tool_calls = daily_user_stats.tool_calls + EXCLUDED.tool_calls,
+                    reported_cost_count = daily_user_stats.reported_cost_count + EXCLUDED.reported_cost_count,
+                    estimated_cost_count = daily_user_stats.estimated_cost_count + EXCLUDED.estimated_cost_count
+                """,
+                daily_records,
+            )

@@ -50,6 +50,7 @@ ALLOWED_EVENT_ATTRS: frozenset[str] = frozenset(
     {
         # Event & session correlation
         "event.name",
+        "log.record.uid",
         "event.kind",
         "session.id",
         "sessionId",

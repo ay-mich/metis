@@ -718,7 +718,7 @@ def _serialize_item(item: Any) -> dict[str, Any]:
     raw = asdict(item)
     out: dict[str, Any] = {"item_type": type(item).__name__}
     for k, v in raw.items():
-        if k == "org_id":
+        if k in {"org_id", "event_id"}:
             continue
         if isinstance(v, Decimal):
             out[k] = float(v)

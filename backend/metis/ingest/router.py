@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import logging
 import time
 from collections import deque
@@ -54,13 +55,38 @@ class SlidingWindowRateLimiter:
         return True
 
 
+def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    return getattr(addr, "ipv4_mapped", None) or addr
+
+
+def _is_trusted_proxy(host: str) -> bool:
+    addr = _parse_ip(host)
+    return addr is not None and (addr.is_loopback or addr.is_private)
+
+
 def _client_ip(request: Request) -> str:
-    xff = request.headers.get("x-forwarded-for", "").strip()
-    if xff:
-        return xff.split(",")[0].strip()
-    if request.client and request.client.host:
-        return request.client.host
-    return "unknown"
+    peer = request.client.host if (request.client and request.client.host) else ""
+    peer_addr = _parse_ip(peer) if peer else None
+    if peer_addr is not None and (peer_addr.is_loopback or peer_addr.is_private):
+        xff = request.headers.get("x-forwarded-for", "").strip()
+        if xff:
+            hops = [h.strip() for h in xff.split(",") if h.strip()]
+            rightmost_valid: str | None = None
+            for hop in reversed(hops):
+                addr = _parse_ip(hop)
+                if addr is None:
+                    continue
+                if rightmost_valid is None:
+                    rightmost_valid = str(addr)
+                if not (addr.is_private or addr.is_loopback):
+                    return str(addr)
+            if rightmost_valid is not None:
+                return rightmost_valid
+    return str(peer_addr) if peer_addr is not None else (peer or "unknown")
 
 
 def _enforce_rate_limit(request: Request) -> None:
@@ -193,7 +219,7 @@ async def ingest_logs(request: Request) -> Response:
             detail=str(exc),
         ) from exc
     except Exception as exc:
-        logger.warning("Failed to parse OTLP logs payload: %s", exc)
+        logger.warning("Failed to parse OTLP logs payload: %s", type(exc).__name__)
         _record_key_usage(
             request,
             resolved,
@@ -276,7 +302,7 @@ async def ingest_metrics(request: Request) -> Response:
             detail=str(exc),
         ) from exc
     except Exception as exc:
-        logger.warning("Failed to parse OTLP metrics payload: %s", exc)
+        logger.warning("Failed to parse OTLP metrics payload: %s", type(exc).__name__)
         _record_key_usage(
             request,
             resolved,
@@ -364,7 +390,7 @@ async def ingest_traces(request: Request) -> Response:
                 detail=str(exc),
             ) from exc
         except Exception as exc:
-            logger.warning("Failed to parse OTLP traces payload: %s", exc)
+            logger.warning("Failed to parse OTLP traces payload: %s", type(exc).__name__)
             _record_key_usage(
                 request,
                 resolved,

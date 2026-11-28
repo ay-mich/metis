@@ -23,11 +23,12 @@ class ApiEvent:
     output_tokens: int
     cache_read_tokens: int
     cache_creation_tokens: int
-    cost_usd: Decimal
+    cost_usd: Decimal | None
     duration_ms: int
     status_code: int | None = None
     error_type: str | None = None
     reasoning_tokens: int = 0
+    event_id: bytes | None = None
 
 
 @dataclass(slots=True)
@@ -44,6 +45,7 @@ class ToolEvent:
     success: bool | None
     duration_ms: int
     agent_type: str = "claude_code"
+    event_id: bytes | None = None
 
 
 @dataclass(slots=True)
@@ -58,6 +60,7 @@ class ActivityMetric:
     metric_name: str  # sessions | active_time_sec | loc_added | loc_removed | commits | prs
     value: float
     agent_type: str = "claude_code"
+    event_id: bytes | None = None
 
 
 @dataclass(slots=True)
@@ -67,6 +70,7 @@ class SeatPing:
     user_identifier: str
     account_uuid: str | None
     team_name: str
+    event_id: bytes | None = None
 
 
 @dataclass(slots=True)

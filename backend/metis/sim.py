@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import hashlib
 import io
 import json
 import logging
@@ -50,6 +51,10 @@ MODELS = [
     ("claude-haiku-4-5-20251001", 0.15, 0.8, 4.0, 1.00, 0.08),
 ]
 TOOLS = ["Read", "Edit", "Bash", "Grep", "Glob", "Write", "MCP:github", "MCP:linear"]
+
+
+def _email_bucket(email: str) -> int:
+    return hashlib.sha256(email.encode()).digest()[0]
 
 
 def _kv(key: str, value: str | float | bool) -> KeyValue:
@@ -171,7 +176,7 @@ def simulate(
                         out = rng.randint(150, 2200)
                         cache_create = rng.randint(1000, 18000) if req_idx == 0 else rng.randint(0, 2000)
                         # Vary cache hit efficiency across users
-                        cache_read = rng.randint(8000, 65000) if (hash(email) % 5 != 0) else rng.randint(500, 4000)
+                        cache_read = rng.randint(8000, 65000) if (_email_bucket(email) % 5 != 0) else rng.randint(500, 4000)
                         cost = (
                             inp * inp_p + out * out_p + cache_create * cw_p + cache_read * cr_p
                         ) / 1_000_000.0
@@ -382,7 +387,7 @@ async def seed_demo_ingest_keys(pool: asyncpg.Pool, org_id: UUID, days: int = 30
                 lat_sum = reqs * avg_l
                 max_l = int(avg_l * rng.uniform(2.5, 5.5))
 
-                ts = day_dt.replace(hour=rng.randint(9, 18), minute=rng.randint(0, 59))
+                ts = min(day_dt.replace(hour=rng.randint(9, 18), minute=rng.randint(0, 59)), now)
                 if first_ts is None:
                     first_ts = ts
                 last_ts = ts
@@ -483,6 +488,23 @@ async def seed_demo_audit_logs(pool: asyncpg.Pool, org_id: UUID) -> None:
                 {"team_name": {"from": "Mobile", "to": "Platform"}},
             ),
             (
+                now - timedelta(hours=5),
+                "admin",
+                "account",
+                "account.bulk_updated",
+                "seat_group",
+                "developer_seats",
+                "Updated 3 developer seats in bulk",
+                {
+                    "team_name": {"from": ["Core Product", "Mobile"], "to": "Platform"},
+                    "monthly_seat_cost": {"from": 30.0, "to": 40.0},
+                    "affected_developers": {
+                        "from": None,
+                        "to": ["dev002@acme.dev", "dev005@acme.dev", "dev008@acme.dev"],
+                    },
+                },
+            ),
+            (
                 now - timedelta(hours=7),
                 "admin",
                 "budget",
@@ -491,6 +513,19 @@ async def seed_demo_audit_logs(pool: asyncpg.Pool, org_id: UUID) -> None:
                 "dev001@acme.dev",
                 "Updated dev001@acme.dev: seat cost $30.00 → $50.00/mo",
                 {"monthly_seat_cost": {"from": 30.0, "to": 50.0}},
+            ),
+            (
+                now - timedelta(hours=14),
+                "admin",
+                "system",
+                "settings.updated",
+                "organization",
+                str(org_id),
+                "Updated application settings (timezone, display_currency)",
+                {
+                    "timezone": {"from": "UTC", "to": "Australia/Sydney"},
+                    "display_currency": {"from": "auto", "to": "AUD"},
+                },
             ),
             (
                 now - timedelta(days=1, hours=4),
@@ -654,6 +689,8 @@ async def seed_demo_data(
                     minute=rng.randint(0, 59),
                     second=rng.randint(0, 59),
                 )
+                if day_offset == 0:
+                    ts_dt = min(ts_dt, now)
                 day_items.append(
                     ActivityMetric(
                         org_id=org_id,
@@ -736,7 +773,7 @@ async def seed_demo_data(
                     )
 
                 for req_idx in range(rng.randint(3, 12)):
-                    req_dt = ts_dt + timedelta(seconds=req_idx * 15)
+                    req_dt = min(ts_dt + timedelta(seconds=req_idx * 15), now)
                     r_pick = rng.random()
                     cum = 0.0
                     chosen = MODELS[0]
@@ -759,7 +796,7 @@ async def seed_demo_data(
                     )
                     cache_read = (
                         rng.randint(8000, 65000)
-                        if (hash(email) % 5 != 0)
+                        if (_email_bucket(email) % 5 != 0)
                         else rng.randint(500, 4000)
                     )
                     cost = Decimal(
@@ -773,10 +810,11 @@ async def seed_demo_data(
                     )
                     client_ver = (
                         "1.0.50"
-                        if (hash(email) % 10 < 6)
-                        else ("1.0.48" if hash(email) % 10 < 9 else "1.0.44")
+                        if (_email_bucket(email) % 10 < 6)
+                        else ("1.0.48" if _email_bucket(email) % 10 < 9 else "1.0.44")
                     )
 
+                    cost_val: Decimal | None = None if rng.random() < 0.10 else cost
                     day_items.append(
                         ApiEvent(
                             org_id=org_id,
@@ -794,7 +832,7 @@ async def seed_demo_data(
                             output_tokens=out,
                             cache_read_tokens=cache_read,
                             cache_creation_tokens=cache_create,
-                            cost_usd=cost,
+                            cost_usd=cost_val,
                             duration_ms=rng.randint(600, 4500),
                             reasoning_tokens=reasoning_tok,
                         )
@@ -808,7 +846,7 @@ async def seed_demo_data(
                         day_items.append(
                             ApiEvent(
                                 org_id=org_id,
-                                occurred_at=req_dt + timedelta(milliseconds=500),
+                                occurred_at=min(req_dt + timedelta(milliseconds=500), now),
                                 session_id=session_id,
                                 user_identifier=email,
                                 account_uuid=acct_uuid,
@@ -822,7 +860,7 @@ async def seed_demo_data(
                                 output_tokens=0,
                                 cache_read_tokens=0,
                                 cache_creation_tokens=0,
-                                cost_usd=Decimal(0),
+                                cost_usd=None,
                                 duration_ms=rng.randint(200, 1200),
                                 status_code=status_code,
                                 error_type=err_type,
@@ -834,7 +872,7 @@ async def seed_demo_data(
                         day_items.append(
                             ToolEvent(
                                 org_id=org_id,
-                                occurred_at=req_dt + timedelta(seconds=1),
+                                occurred_at=min(req_dt + timedelta(seconds=1), now),
                                 session_id=session_id,
                                 user_identifier=email,
                                 account_uuid=acct_uuid,
