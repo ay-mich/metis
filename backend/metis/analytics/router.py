@@ -3,8 +3,10 @@ from __future__ import annotations
 import csv
 import io
 import secrets
-from typing import Annotated
+from datetime import date
+from typing import Annotated, Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import (
     APIRouter,
@@ -16,17 +18,20 @@ from fastapi import (
     Response,
     UploadFile,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from metis import __version__
 from metis.analytics.repository import AnalyticsRepository
 from metis.auth import (
     IngestKeyCache,
+    get_current_actor,
     make_session_cookie,
     require_dashboard_auth,
     verify_session_cookie,
 )
 from metis.config import settings
 from metis.db import hash_api_key
+from metis.ingest.providers import PROVIDER_SPECS, run_provider_test_scenario
 
 router = APIRouter(prefix="/api/v1", tags=["analytics"])
 
@@ -52,18 +57,18 @@ class LoginRequest(BaseModel):
     password: str
 
 
-VALID_AGENTS = frozenset(
-    {
-        "claude_code",
-        "codex",
-        "gemini_cli",
-        "openrouter",
-        "github_copilot",
-        "opencode",
-        "cursor",
-        "cline",
-    }
-)
+AGENT_LABELS: dict[str, str] = {
+    "claude_code": "Claude Code",
+    "codex": "OpenAI Codex",
+    "gemini_cli": "Gemini CLI",
+    "openrouter": "OpenRouter",
+    "github_copilot": "GitHub Copilot",
+    "opencode": "OpenCode",
+    "cursor": "Cursor",
+    "cline": "Cline",
+}
+
+VALID_AGENTS = frozenset(AGENT_LABELS.keys())
 
 
 class CreateKeyRequest(BaseModel):
@@ -88,6 +93,18 @@ class UpdateUserRequest(BaseModel):
     is_licensed: bool | None = None
 
 
+class UpdateAppSettingsRequest(BaseModel):
+    org_name: str | None = Field(default=None, min_length=1, max_length=120)
+    timezone: str | None = None
+    date_format: Literal["iso", "dmy", "mdy", "medium"] | None = None
+    time_format: Literal["24h", "12h"] | None = None
+    week_starts_on: Literal["monday", "sunday"] | None = None
+    default_date_range_days: Literal[7, 14, 30, 90] | None = None
+    default_dormant_days: int | None = Field(default=None, ge=1, le=365)
+    cache_hit_target_pct: int | None = Field(default=None, ge=10, le=95)
+    default_seat_cost_usd: float | None = Field(default=None, ge=0.0, le=10000.0)
+
+
 @router.get("/health")
 async def health(request: Request) -> dict:
     pool = request.app.state.pool
@@ -95,6 +112,7 @@ async def health(request: Request) -> dict:
         await conn.fetchval("SELECT 1")
     return {
         "status": "ok",
+        "version": __version__,
         "queue_depth": request.app.state.ingest_worker.queue.qsize(),
     }
 
@@ -109,6 +127,7 @@ async def auth_status(request: Request) -> dict:
         "auth_mode": settings.auth_mode.lower(),
         "authenticated": authenticated,
         "demo_mode": settings.metis_demo_mode,
+        "version": __version__,
     }
 
 
@@ -148,6 +167,8 @@ async def get_seats(
     dormant_days: int = Query(14, ge=1, le=180),
     team: str | None = Query(None),
     agent: str | None = Query(None),
+    start_date: Annotated[date | None, Query()] = None,
+    end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
     repo = _get_repo(request)
     return await repo.get_seat_utilization(
@@ -156,6 +177,8 @@ async def get_seats(
         dormant_days=dormant_days,
         team=team or None,
         agent=agent or None,
+        start_date=start_date,
+        end_date=end_date,
     )
 
 
@@ -191,8 +214,25 @@ async def import_seats_csv(
             }
         )
 
+    org_id = _get_org_id(request)
     repo = _get_repo(request)
-    imported = await repo.import_roster(_get_org_id(request), rows)
+    imported = await repo.import_roster(org_id, rows)
+    if imported > 0:
+        filename = file.filename or "roster.csv"
+        teams_in_csv = sorted({r["team_name"] for r in rows})
+        await repo.record_audit_log(
+            org_id=org_id,
+            actor=get_current_actor(request),
+            category="account",
+            action="account.imported",
+            entity_type="roster",
+            entity_id=filename,
+            summary=f"Imported {imported} seat{'s' if imported != 1 else ''} from {filename}",
+            changes={
+                "imported_count": imported,
+                "teams": teams_in_csv[:10],
+            },
+        )
     return {"imported": imported}
 
 
@@ -202,10 +242,17 @@ async def get_spend(
     days: int = Query(30, ge=1, le=365),
     team: str | None = Query(None),
     agent: str | None = Query(None),
+    start_date: Annotated[date | None, Query()] = None,
+    end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
     repo = _get_repo(request)
     return await repo.get_spend_and_tokens(
-        _get_org_id(request), days=days, team=team or None, agent=agent or None
+        _get_org_id(request),
+        days=days,
+        team=team or None,
+        agent=agent or None,
+        start_date=start_date,
+        end_date=end_date,
     )
 
 
@@ -215,10 +262,17 @@ async def get_cache(
     days: int = Query(30, ge=1, le=365),
     team: str | None = Query(None),
     agent: str | None = Query(None),
+    start_date: Annotated[date | None, Query()] = None,
+    end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
     repo = _get_repo(request)
     return await repo.get_cache_efficiency(
-        _get_org_id(request), days=days, team=team or None, agent=agent or None
+        _get_org_id(request),
+        days=days,
+        team=team or None,
+        agent=agent or None,
+        start_date=start_date,
+        end_date=end_date,
     )
 
 
@@ -228,10 +282,76 @@ async def get_adoption(
     weeks: int = Query(8, ge=1, le=52),
     team: str | None = Query(None),
     agent: str | None = Query(None),
+    start_date: Annotated[date | None, Query()] = None,
+    end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
     repo = _get_repo(request)
     return await repo.get_weekly_adoption(
-        _get_org_id(request), weeks=weeks, team=team or None, agent=agent or None
+        _get_org_id(request),
+        weeks=weeks,
+        team=team or None,
+        agent=agent or None,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+
+@router.get("/deep-insights", dependencies=[Depends(require_dashboard_auth)])
+async def get_deep_insights(
+    request: Request,
+    days: int = Query(30, ge=1, le=365),
+    team: str | None = Query(None),
+    agent: str | None = Query(None),
+    start_date: Annotated[date | None, Query()] = None,
+    end_date: Annotated[date | None, Query()] = None,
+) -> dict:
+    repo = _get_repo(request)
+    org_id = _get_org_id(request)
+    app_cfg = await repo.get_app_settings(org_id)
+    tz_name = str(app_cfg["settings"].get("timezone") or "UTC")
+    return await repo.get_deep_insights(
+        org_id,
+        days=days,
+        team=team or None,
+        agent=agent or None,
+        start_date=start_date,
+        end_date=end_date,
+        timezone=tz_name,
+    )
+
+
+@router.get("/users/{user_identifier:path}/events", dependencies=[Depends(require_dashboard_auth)])
+async def get_user_events(
+    request: Request,
+    user_identifier: str,
+    days: int = Query(30, ge=1, le=365),
+    agent: str | None = Query(None),
+    start_date: Annotated[date | None, Query()] = None,
+    end_date: Annotated[date | None, Query()] = None,
+    kind: str = Query("all", pattern="^(all|api|tool)$"),
+    search: str | None = Query(None, max_length=120),
+    sort_by: str = Query(
+        "occurred_at",
+        pattern="^(occurred_at|duration_ms|cost_usd|tokens|cache_hit_ratio_pct|name)$",
+    ),
+    sort_dir: str = Query("desc", pattern="^(asc|desc)$"),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+) -> dict:
+    repo = _get_repo(request)
+    return await repo.get_user_events(
+        _get_org_id(request),
+        user_identifier=user_identifier,
+        days=days,
+        agent=agent or None,
+        start_date=start_date,
+        end_date=end_date,
+        kind=kind,
+        search=search,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
+        limit=limit,
+        offset=offset,
     )
 
 
@@ -242,6 +362,8 @@ async def get_user_detail(
     days: int = Query(30, ge=1, le=365),
     dormant_days: int = Query(14, ge=1, le=180),
     agent: str | None = Query(None),
+    start_date: Annotated[date | None, Query()] = None,
+    end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
     repo = _get_repo(request)
     detail = await repo.get_user_detail(
@@ -250,6 +372,8 @@ async def get_user_detail(
         days=days,
         dormant_days=dormant_days,
         agent=agent or None,
+        start_date=start_date,
+        end_date=end_date,
     )
     if detail is None:
         raise HTTPException(status_code=404, detail="User not found")
@@ -282,6 +406,7 @@ async def update_user_profile(
         monthly_seat_cost_set="monthly_seat_cost" in fields,
         is_licensed=payload.is_licensed,
         is_licensed_set="is_licensed" in fields,
+        actor=get_current_actor(request),
     )
     if profile is None:
         raise HTTPException(status_code=404, detail="User not found")
@@ -329,6 +454,17 @@ async def update_setup_preferences(
         )
 
     async with request.app.state.pool.acquire() as conn:
+        prev_org = await conn.fetchrow(
+            "SELECT enabled_agents, onboarding_completed FROM organizations WHERE id = $1",
+            org_id,
+        )
+        prev_agents = (
+            list(prev_org["enabled_agents"])
+            if prev_org and prev_org["enabled_agents"]
+            else ["claude_code"]
+        )
+        prev_onboarded = bool(prev_org["onboarding_completed"]) if prev_org else False
+
         if payload.onboarding_completed is None:
             row = await conn.fetchrow(
                 """
@@ -353,10 +489,315 @@ async def update_setup_preferences(
                 payload.onboarding_completed,
             )
 
+    new_agents = list(row["enabled_agents"]) if row else cleaned
+    new_onboarded = bool(row["onboarding_completed"]) if row else False
+    actor = get_current_actor(request)
+    repo = _get_repo(request)
+
+    added_agents = [a for a in new_agents if a not in prev_agents]
+    removed_agents = [a for a in prev_agents if a not in new_agents]
+
+    for agent_id in added_agents:
+        label = AGENT_LABELS.get(agent_id, agent_id)
+        await repo.record_audit_log(
+            org_id=org_id,
+            actor=actor,
+            category="provider",
+            action="provider.added",
+            entity_type="provider",
+            entity_id=agent_id,
+            summary=f'Added provider "{label}"',
+            changes={"provider": {"from": None, "to": label}},
+        )
+
+    for agent_id in removed_agents:
+        label = AGENT_LABELS.get(agent_id, agent_id)
+        await repo.record_audit_log(
+            org_id=org_id,
+            actor=actor,
+            category="provider",
+            action="provider.removed",
+            entity_type="provider",
+            entity_id=agent_id,
+            summary=f'Removed provider "{label}"',
+            changes={"provider": {"from": label, "to": None}},
+        )
+
+    if not prev_onboarded and new_onboarded:
+        await repo.record_audit_log(
+            org_id=org_id,
+            actor=actor,
+            category="system",
+            action="onboarding.completed",
+            entity_type="organization",
+            entity_id=str(org_id),
+            summary=f"Completed workspace onboarding ({len(new_agents)} provider{'s' if len(new_agents) != 1 else ''} enabled)",
+            changes={"enabled_agents": new_agents},
+        )
+
     return {
-        "enabled_agents": list(row["enabled_agents"]) if row else cleaned,
-        "onboarding_completed": bool(row["onboarding_completed"]) if row else False,
+        "enabled_agents": new_agents,
+        "onboarding_completed": new_onboarded,
     }
+
+
+@router.get("/settings", dependencies=[Depends(require_dashboard_auth)])
+async def get_app_settings(request: Request) -> dict:
+    repo = _get_repo(request)
+    return await repo.get_app_settings(_get_org_id(request))
+
+
+@router.put("/settings", dependencies=[Depends(require_dashboard_auth)])
+async def update_app_settings(
+    request: Request, payload: UpdateAppSettingsRequest
+) -> dict:
+    if payload.timezone is not None:
+        tz_candidate = payload.timezone.strip()
+        try:
+            ZoneInfo(tz_candidate)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid IANA timezone: {tz_candidate}",
+            ) from exc
+    else:
+        tz_candidate = None
+
+    updates: dict[str, object] = {}
+    if tz_candidate is not None:
+        updates["timezone"] = tz_candidate
+    for field_name in (
+        "date_format",
+        "time_format",
+        "week_starts_on",
+        "default_date_range_days",
+        "default_dormant_days",
+        "cache_hit_target_pct",
+        "default_seat_cost_usd",
+    ):
+        val = getattr(payload, field_name)
+        if val is not None:
+            updates[field_name] = val
+
+    org_id = _get_org_id(request)
+    repo = _get_repo(request)
+    before, after = await repo.update_app_settings(
+        org_id,
+        updates=updates,
+        org_name=payload.org_name,
+    )
+
+    changes: dict[str, dict[str, object]] = {}
+    if before["org_name"] != after["org_name"]:
+        changes["org_name"] = {"from": before["org_name"], "to": after["org_name"]}
+    for key, new_val in after["settings"].items():
+        old_val = before["settings"].get(key)
+        if old_val != new_val:
+            changes[key] = {"from": old_val, "to": new_val}
+
+    if changes:
+        changed_keys = ", ".join(changes.keys())
+        await repo.record_audit_log(
+            org_id=org_id,
+            actor=get_current_actor(request),
+            category="system",
+            action="settings.updated",
+            entity_type="organization",
+            entity_id=str(org_id),
+            summary=f"Updated application settings ({changed_keys})",
+            changes=changes,
+        )
+
+    return after
+
+
+@router.get("/providers/{agent_id}", dependencies=[Depends(require_dashboard_auth)])
+async def get_provider_detail(request: Request, agent_id: str) -> dict:
+    if agent_id not in PROVIDER_SPECS:
+        raise HTTPException(status_code=404, detail=f"Unknown provider: {agent_id}")
+
+    org_id = _get_org_id(request)
+    spec = PROVIDER_SPECS[agent_id]
+
+    async with request.app.state.pool.acquire() as conn:
+        org = await conn.fetchrow(
+            "SELECT enabled_agents, created_at FROM organizations WHERE id = $1",
+            org_id,
+        )
+        audit_added = await conn.fetchrow(
+            """
+            SELECT MAX(occurred_at) AS enabled_at
+            FROM audit_logs
+            WHERE org_id = $1 AND category = 'provider' AND action = 'provider.added' AND entity_id = $2
+            """,
+            org_id,
+            agent_id,
+        )
+        api_stats = await conn.fetchrow(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE event_type = 'api_request') AS api_requests,
+                COUNT(*) FILTER (WHERE event_type = 'api_error') AS api_errors,
+                COUNT(*) FILTER (WHERE cache_read_tokens > 0) AS cache_events,
+                COUNT(*) FILTER (WHERE cost_usd > 0) AS cost_events,
+                COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0) AS total_tokens,
+                COALESCE(SUM(cost_usd), 0) AS total_cost_usd,
+                COUNT(DISTINCT user_identifier) AS active_seats,
+                COUNT(DISTINCT session_id) AS distinct_sessions,
+                MIN(occurred_at) AS first_seen_at,
+                MAX(occurred_at) AS last_seen_at,
+                MAX(occurred_at) FILTER (WHERE event_type = 'api_request') AS last_request_at,
+                MAX(occurred_at) FILTER (WHERE event_type = 'api_error') AS last_error_at,
+                MAX(occurred_at) FILTER (WHERE cache_read_tokens > 0) AS last_cache_at,
+                MAX(occurred_at) FILTER (WHERE cost_usd > 0) AS last_cost_at
+            FROM api_events
+            WHERE org_id = $1 AND agent_type = $2
+            """,
+            org_id,
+            agent_id,
+        )
+        tool_stats = await conn.fetchrow(
+            """
+            SELECT COUNT(*) AS tool_calls, MAX(occurred_at) AS last_tool_at
+            FROM tool_events
+            WHERE org_id = $1 AND agent_type = $2
+            """,
+            org_id,
+            agent_id,
+        )
+        metric_rows = await conn.fetch(
+            """
+            SELECT metric_name, COUNT(*) AS cnt, COALESCE(SUM(value), 0) AS total_val, MAX(occurred_at) AS last_at
+            FROM activity_metrics
+            WHERE org_id = $1 AND agent_type = $2
+            GROUP BY metric_name
+            """,
+            org_id,
+            agent_id,
+        )
+        model_rows = await conn.fetch(
+            """
+            SELECT model, COUNT(*) AS requests
+            FROM api_events
+            WHERE org_id = $1 AND agent_type = $2 AND event_type = 'api_request'
+            GROUP BY model
+            ORDER BY requests DESC
+            LIMIT 10
+            """,
+            org_id,
+            agent_id,
+        )
+        surface_rows = await conn.fetch(
+            """
+            SELECT DISTINCT client_surface
+            FROM api_events
+            WHERE org_id = $1 AND agent_type = $2
+            ORDER BY client_surface
+            """,
+            org_id,
+            agent_id,
+        )
+
+    enabled_agents = (
+        list(org["enabled_agents"]) if org and org["enabled_agents"] else ["claude_code"]
+    )
+    is_enabled = agent_id in enabled_agents
+    first_seen = api_stats["first_seen_at"] if api_stats else None
+    last_seen = api_stats["last_seen_at"] if api_stats else None
+    enabled_since = (
+        (audit_added["enabled_at"] if audit_added and audit_added["enabled_at"] else None)
+        or first_seen
+        or (org["created_at"] if org and is_enabled else None)
+    )
+
+    metrics_by_name = {r["metric_name"]: r for r in metric_rows}
+
+    def _signal_live(capture_key: str, support: str) -> tuple[str, int, str | None]:
+        if support == "unsupported":
+            return "unsupported", 0, None
+        if capture_key == "api_requests":
+            cnt = int(api_stats["api_requests"] or 0)
+            ts = api_stats["last_request_at"]
+        elif capture_key == "api_errors":
+            cnt = int(api_stats["api_errors"] or 0)
+            ts = api_stats["last_error_at"]
+        elif capture_key == "cache_read":
+            cnt = int(api_stats["cache_events"] or 0)
+            ts = api_stats["last_cache_at"]
+        elif capture_key == "cost":
+            cnt = int(api_stats["cost_events"] or 0)
+            ts = api_stats["last_cost_at"]
+        elif capture_key == "tool_calls":
+            cnt = int(tool_stats["tool_calls"] or 0)
+            ts = tool_stats["last_tool_at"]
+        elif capture_key == "sessions":
+            m = metrics_by_name.get("sessions")
+            cnt = int(m["cnt"]) if m else int(api_stats["distinct_sessions"] or 0)
+            ts = m["last_at"] if m else last_seen
+        elif capture_key == "active_time":
+            m = metrics_by_name.get("active_time_sec")
+            cnt = int(m["cnt"]) if m else 0
+            ts = m["last_at"] if m else None
+        elif capture_key == "loc":
+            m_add = metrics_by_name.get("loc_added")
+            m_rem = metrics_by_name.get("loc_removed")
+            cnt = int(m_add["cnt"] if m_add else 0) + int(m_rem["cnt"] if m_rem else 0)
+            ts = (m_add["last_at"] if m_add else None) or (m_rem["last_at"] if m_rem else None)
+        elif capture_key == "commits":
+            m_c = metrics_by_name.get("commits")
+            m_p = metrics_by_name.get("prs")
+            cnt = int(m_c["cnt"] if m_c else 0) + int(m_p["cnt"] if m_p else 0)
+            ts = (m_c["last_at"] if m_c else None) or (m_p["last_at"] if m_p else None)
+        else:
+            cnt, ts = 0, None
+        return ("capturing" if cnt > 0 else "not_seen"), cnt, (ts.isoformat() if ts else None)
+
+    enriched_signals = []
+    for sig in spec["signals"]:
+        status_label, obs_count, obs_last = _signal_live(sig["capture_key"], sig["support"])
+        enriched_signals.append(
+            {
+                **sig,
+                "status": status_label,
+                "observed_count": obs_count,
+                "last_seen_at": obs_last,
+            }
+        )
+
+    return {
+        "id": spec["id"],
+        "name": spec["name"],
+        "vendor": spec["vendor"],
+        "surfaces": spec["surfaces"],
+        "transport": spec["transport"],
+        "endpoints": spec["endpoints"],
+        "summary": spec["summary"],
+        "capabilities": spec["capabilities"],
+        "enabled": is_enabled,
+        "enabled_since": enabled_since.isoformat() if enabled_since else None,
+        "first_seen_at": first_seen.isoformat() if first_seen else None,
+        "last_seen_at": last_seen.isoformat() if last_seen else None,
+        "stats": {
+            "active_seats": int(api_stats["active_seats"] or 0),
+            "requests": int(api_stats["api_requests"] or 0),
+            "errors": int(api_stats["api_errors"] or 0),
+            "tool_calls": int(tool_stats["tool_calls"] or 0),
+            "total_tokens": int(api_stats["total_tokens"] or 0),
+            "total_cost_usd": float(api_stats["total_cost_usd"] or 0),
+            "models_seen": [
+                {"model": r["model"], "requests": int(r["requests"])} for r in model_rows
+            ],
+            "surfaces_seen": [r["client_surface"] for r in surface_rows],
+        },
+        "signals": enriched_signals,
+    }
+
+
+@router.post("/providers/{agent_id}/test", dependencies=[Depends(require_dashboard_auth)])
+async def test_provider_scenario(agent_id: str) -> dict:
+    if agent_id not in PROVIDER_SPECS:
+        raise HTTPException(status_code=404, detail=f"Unknown provider: {agent_id}")
+    return run_provider_test_scenario(agent_id)
 
 
 @router.get("/keys", dependencies=[Depends(require_dashboard_auth)])
@@ -391,6 +832,9 @@ async def create_ingest_key(request: Request, payload: CreateKeyRequest) -> dict
     key_prefix = raw_key[:14]
     key_hash = hash_api_key(raw_key)
 
+    key_name = payload.name.strip() or "Ingest Key"
+    key_team = payload.default_team.strip() if payload.default_team else None
+
     async with request.app.state.pool.acquire() as conn:
         row = await conn.fetchrow(
             """
@@ -399,18 +843,34 @@ async def create_ingest_key(request: Request, payload: CreateKeyRequest) -> dict
             RETURNING id, created_at
             """,
             org_id,
-            payload.name.strip() or "Ingest Key",
+            key_name,
             key_prefix,
             key_hash,
-            payload.default_team.strip() if payload.default_team else None,
+            key_team,
         )
 
     key_cache: IngestKeyCache = request.app.state.key_cache
     key_cache.invalidate()
 
+    repo = _get_repo(request)
+    team_note = f' (default team: "{key_team}")' if key_team else ""
+    await repo.record_audit_log(
+        org_id=org_id,
+        actor=get_current_actor(request),
+        category="api_key",
+        action="api_key.created",
+        entity_type="ingest_key",
+        entity_id=key_prefix,
+        summary=f'Created API key "{key_name}" ({key_prefix}){team_note}',
+        changes={
+            "name": {"from": None, "to": key_name},
+            "default_team": {"from": None, "to": key_team},
+        },
+    )
+
     return {
         "id": str(row["id"]),
-        "name": payload.name.strip() or "Ingest Key",
+        "name": key_name,
         "key_prefix": key_prefix,
         "key": raw_key,  # Shown once on creation
         "created_at": row["created_at"].isoformat(),
@@ -434,12 +894,24 @@ async def update_ingest_key(
     async with request.app.state.pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            UPDATE ingest_keys
+            WITH prev AS (
+                SELECT name, default_team, key_prefix
+                FROM ingest_keys
+                WHERE id = $1 AND org_id = $2 AND revoked_at IS NULL
+            )
+            UPDATE ingest_keys k
             SET
-                name = COALESCE($3, name),
-                default_team = CASE WHEN $4::boolean THEN $5 ELSE default_team END
-            WHERE id = $1 AND org_id = $2 AND revoked_at IS NULL
-            RETURNING id, name, default_team
+                name = COALESCE($3, k.name),
+                default_team = CASE WHEN $4::boolean THEN $5 ELSE k.default_team END
+            FROM prev
+            WHERE k.id = $1 AND k.org_id = $2 AND k.revoked_at IS NULL
+            RETURNING
+                k.id,
+                k.name,
+                k.default_team,
+                k.key_prefix,
+                prev.name AS prev_name,
+                prev.default_team AS prev_default_team
             """,
             key_id,
             org_id,
@@ -452,6 +924,32 @@ async def update_ingest_key(
 
     key_cache: IngestKeyCache = request.app.state.key_cache
     key_cache.invalidate()
+
+    row_keys = set(row.keys())
+    if "prev_name" in row_keys:
+        diff: dict[str, dict[str, str | None]] = {}
+        parts: list[str] = []
+        if row["name"] != row["prev_name"]:
+            diff["name"] = {"from": row["prev_name"], "to": row["name"]}
+            parts.append(f'renamed "{row["prev_name"]}" → "{row["name"]}"')
+        if row["default_team"] != row["prev_default_team"]:
+            diff["default_team"] = {"from": row["prev_default_team"], "to": row["default_team"]}
+            parts.append(
+                f'team label "{row["prev_default_team"] or "None"}" → "{row["default_team"] or "None"}"'
+            )
+        if diff:
+            repo = _get_repo(request)
+            await repo.record_audit_log(
+                org_id=org_id,
+                actor=get_current_actor(request),
+                category="api_key",
+                action="api_key.updated",
+                entity_type="ingest_key",
+                entity_id=row["key_prefix"],
+                summary=f'Updated API key "{row["name"]}": {", ".join(parts)}',
+                changes=diff,
+            )
+
     return {
         "id": str(row["id"]),
         "name": row["name"],
@@ -463,11 +961,53 @@ async def update_ingest_key(
 async def revoke_ingest_key(request: Request, key_id: UUID) -> dict:
     org_id = _get_org_id(request)
     async with request.app.state.pool.acquire() as conn:
-        await conn.execute(
-            "UPDATE ingest_keys SET revoked_at = now() WHERE id = $1 AND org_id = $2",
+        row = await conn.fetchrow(
+            """
+            UPDATE ingest_keys
+            SET revoked_at = now()
+            WHERE id = $1 AND org_id = $2 AND revoked_at IS NULL
+            RETURNING name, key_prefix
+            """,
             key_id,
             org_id,
         )
     key_cache: IngestKeyCache = request.app.state.key_cache
     key_cache.invalidate()
+
+    if row is not None:
+        repo = _get_repo(request)
+        await repo.record_audit_log(
+            org_id=org_id,
+            actor=get_current_actor(request),
+            category="api_key",
+            action="api_key.revoked",
+            entity_type="ingest_key",
+            entity_id=row["key_prefix"],
+            summary=f'Revoked API key "{row["name"]}" ({row["key_prefix"]})',
+            changes={"status": {"from": "active", "to": "revoked"}},
+        )
     return {"revoked": True}
+
+
+@router.get("/changes", dependencies=[Depends(require_dashboard_auth)])
+async def get_changes(
+    request: Request,
+    days: int = Query(30, ge=1, le=365),
+    start_date: Annotated[date | None, Query()] = None,
+    end_date: Annotated[date | None, Query()] = None,
+    category: str | None = Query(None),
+    actor: str | None = Query(None),
+    search: str | None = Query(None),
+    limit: int = Query(200, ge=1, le=500),
+) -> dict:
+    repo = _get_repo(request)
+    return await repo.get_audit_logs(
+        _get_org_id(request),
+        days=days,
+        start_date=start_date,
+        end_date=end_date,
+        category=category or None,
+        actor=actor or None,
+        search=search or None,
+        limit=limit,
+    )

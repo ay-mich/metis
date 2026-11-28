@@ -89,6 +89,19 @@ def verify_session_cookie(cookie_value: str | None) -> bool:
     return hmac.compare_digest(sig, expected)
 
 
+def get_current_actor(request: Request) -> str:
+    """Resolve the human actor name for audit logging."""
+    cookie = request.cookies.get("metis_session")
+    if verify_session_cookie(cookie) and cookie:
+        username = cookie.split(".", 1)[0].strip()
+        if username:
+            return username
+    header_actor = request.headers.get("x-metis-actor", "").strip()
+    if header_actor:
+        return header_actor[:120]
+    return "admin"
+
+
 def require_dashboard_auth(request: Request) -> None:
     """Enforce optional password auth when AUTH_MODE=password."""
     if settings.auth_mode.lower() != "password":
