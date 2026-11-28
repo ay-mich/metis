@@ -247,3 +247,75 @@ async def test_update_user_profile_rejects_negative_cost_and_missing_user() -> N
             json={"team_name": "Platform"},
         )
         assert missing.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_user_events_endpoint_returns_paginated_activity_log() -> None:
+    now = datetime(2026, 11, 28, 12, 30, tzinfo=UTC)
+    pool = _FakePool(
+        fetchrow_results=[],
+        fetch_results=[
+            [
+                {
+                    "kind": "api",
+                    "occurred_at": now,
+                    "session_id": "sess-abc12345",
+                    "agent_type": "claude_code",
+                    "client_surface": "cli",
+                    "name": "claude-sonnet-4-20250514",
+                    "event_type": "api_request",
+                    "input_tokens": 1200,
+                    "output_tokens": 450,
+                    "cache_read_tokens": 8800,
+                    "cache_creation_tokens": 0,
+                    "total_tokens": 10450,
+                    "cache_hit_ratio_pct": 88.0,
+                    "cost_usd": 0.01299,
+                    "duration_ms": 1420,
+                    "status_code": None,
+                    "error_type": None,
+                    "decision": None,
+                    "success": None,
+                    "total_count": 2,
+                },
+                {
+                    "kind": "tool",
+                    "occurred_at": now,
+                    "session_id": "sess-abc12345",
+                    "agent_type": "claude_code",
+                    "client_surface": None,
+                    "name": "Edit",
+                    "event_type": "tool_call",
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "cache_creation_tokens": 0,
+                    "total_tokens": 0,
+                    "cache_hit_ratio_pct": None,
+                    "cost_usd": 0.0,
+                    "duration_ms": 185,
+                    "status_code": None,
+                    "error_type": None,
+                    "decision": "accept",
+                    "success": True,
+                    "total_count": 2,
+                },
+            ]
+        ],
+    )
+    app.state.analytics_repo = AnalyticsRepository(pool)  # type: ignore[arg-type]
+    app.state.default_org_id = uuid4()
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get(
+            "/api/v1/users/dev001@acme.dev/events?days=30&kind=all&sort_by=occurred_at&sort_dir=desc&limit=50&offset=0"
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["total"] == 2
+        assert len(body["events"]) == 2
+        assert body["events"][0]["kind"] == "api"
+        assert body["events"][0]["cache_hit_ratio_pct"] == 88.0
+        assert body["events"][1]["kind"] == "tool"
+        assert body["events"][1]["decision"] == "accept"

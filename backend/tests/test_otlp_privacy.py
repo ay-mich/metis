@@ -24,7 +24,12 @@ from opentelemetry.proto.metrics.v1.metrics_pb2 import (
     Sum,
 )
 from opentelemetry.proto.resource.v1.resource_pb2 import Resource
-from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span, Status
+from opentelemetry.proto.trace.v1.trace_pb2 import (
+    ResourceSpans,
+    ScopeSpans,
+    Span,
+    Status,
+)
 
 from metis.ingest.otlp import (
     decompress_body,
@@ -533,6 +538,7 @@ def test_openrouter_broadcast_otlp_traces_dedup_and_privacy() -> None:
 
 def test_render_install_script_is_valid_bash() -> None:
     import subprocess
+
     from metis.ingest.installer import render_install_script
 
     script = render_install_script("https://metis.example.com/")
@@ -544,7 +550,7 @@ def test_render_install_script_is_valid_bash() -> None:
     assert "--mdm" in script
     assert "--uninstall" in script
     # Verify bash syntax cleanly parses with `bash -n`
-    proc = subprocess.run(["bash", "-n"], input=script, text=True, capture_output=True)
+    proc = subprocess.run(["bash", "-n"], check=False, input=script, text=True, capture_output=True)
     assert proc.returncode == 0, proc.stderr
 
 

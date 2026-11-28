@@ -166,23 +166,23 @@ async def test_analytics_endpoints_forward_agent_query_param() -> None:
     captured: dict[str, str | None] = {}
 
     class _StubRepo:
-        async def get_seat_utilization(self, org_id, *, days, dormant_days, team, agent):
+        async def get_seat_utilization(self, org_id, *, days, dormant_days, team, agent, **_):
             captured["seats"] = agent
             return {"summary": {}, "seats": []}
 
-        async def get_spend_and_tokens(self, org_id, *, days, team, agent):
+        async def get_spend_and_tokens(self, org_id, *, days, team, agent, **_):
             captured["spend"] = agent
             return {"summary": {}, "daily": [], "by_model": [], "by_team": [], "top_users": []}
 
-        async def get_cache_efficiency(self, org_id, *, days, team, agent):
+        async def get_cache_efficiency(self, org_id, *, days, team, agent, **_):
             captured["cache"] = agent
             return {"summary": {}, "daily": [], "by_user": []}
 
-        async def get_weekly_adoption(self, org_id, *, weeks, team, agent):
+        async def get_weekly_adoption(self, org_id, *, weeks, team, agent, **_):
             captured["adoption"] = agent
             return {"weekly": [], "surfaces": [], "top_tools": [], "errors": []}
 
-        async def get_user_detail(self, org_id, *, user_identifier, days, dormant_days, agent):
+        async def get_user_detail(self, org_id, *, user_identifier, days, dormant_days, agent, **_):
             captured["user"] = agent
             return {"profile": {"user_identifier": user_identifier}}
 
@@ -208,3 +208,42 @@ async def test_analytics_endpoints_forward_agent_query_param() -> None:
         "adoption": "opencode",
         "user": "gemini_cli",
     }
+
+
+@pytest.mark.asyncio
+async def test_multi_select_agents_teams_and_custom_date_range() -> None:
+    from datetime import date
+
+    conn = _RecordingConn(
+        fetchrow_results=[
+            {
+                "total_cost_usd": 88.0,
+                "total_requests": 25,
+                "input_tokens": 5000,
+                "output_tokens": 2000,
+                "cache_read_tokens": 10000,
+                "cache_creation_tokens": 1000,
+            }
+        ],
+        fetch_results=[[], [], [], []],
+    )
+    repo = AnalyticsRepository(_RecordingPool(conn))  # type: ignore[arg-type]
+
+    res = await repo.get_spend_and_tokens(
+        uuid4(),
+        days=30,
+        team="Platform,Mobile",
+        agent="gemini_cli,opencode",
+        start_date=date(2026, 11, 1),
+        end_date=date(2026, 11, 15),
+    )
+    assert res["summary"]["total_cost_usd"] == 88.0
+    assert len(conn.queries) == 5
+    for sql, args in conn.queries:
+        assert "ANY($3::text[])" in sql
+        assert "ANY($4::text[])" in sql
+        assert "d.day <= $5" in sql
+        assert args[1] == date(2026, 11, 1)
+        assert args[2] == ["Platform", "Mobile"]
+        assert args[3] == ["gemini_cli", "opencode"]
+        assert args[4] == date(2026, 11, 15)
