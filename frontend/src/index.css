@@ -9,3 +9,46 @@
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgb(15 23 42 / 0.45);
+  backdrop-filter: blur(2px);
+}
+
+/* Native interestfor + popover="hint" toggletips (with polyfill & @supports fallbacks) */
+.metis-tooltip-trigger[interestfor] {
+  --interest-delay-start: 0.18s;
+  interest-delay-start: var(--interest-delay-start);
+  --interest-delay-end: 0.12s;
+  interest-delay-end: var(--interest-delay-end);
+}
+
+.metis-tooltip-trigger:is(:interest-source, .interest-source) {
+  color: #4f46e5;
+}
+
+@supports not selector(:popover-open) {
+  [popover]:not(.\:popover-open) {
+    display: none;
+  }
+}
+
+.metis-tooltip[popover]:is(:popover-open, .\:popover-open) {
+  display: block;
+}
+
+/* Progressive enhancement: only override UA popover centering when CSS Anchor Positioning is supported */
+@supports (position-area: block-start) {
+  .metis-tooltip[popover] {
+    inset: auto;
+    margin: 0.4rem 0;
+    position-area: block-start;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
