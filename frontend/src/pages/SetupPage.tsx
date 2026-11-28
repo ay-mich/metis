@@ -1,21 +1,79 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, KeyRound, Plus, ShieldCheck, Trash2 } from "lucide-react";
-import { api, type SetupResponse } from "../lib/api";
+import {
+  ArrowRight,
+  Check,
+  Copy,
+  KeyRound,
+  Plus,
+  RotateCcw,
+  Save,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
+import { AgentInstallCard } from "../components/AgentInstallCard";
+import { AGENT_CATALOG, isAgentId, type AgentId } from "../lib/agents";
+import { api, formatNumber, formatRelativeTime, type SetupResponse } from "../lib/api";
 
-export function SetupPage() {
+interface Props {
+  onSetupChanged?: (setup: SetupResponse) => void;
+  onRedoOnboarding?: () => void;
+  onOpenApiKeys?: () => void;
+}
+
+export function SetupPage({ onSetupChanged, onRedoOnboarding, onOpenApiKeys }: Props) {
   const [data, setData] = useState<SetupResponse | null>(null);
+  const [selectedAgents, setSelectedAgents] = useState<AgentId[]>(["claude_code"]);
+  const [activeAgentTab, setActiveAgentTab] = useState<AgentId>("claude_code");
+  const [showAllAdapters, setShowAllAdapters] = useState(false);
+  const [savingAgents, setSavingAgents] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
+
   const [newKeyName, setNewKeyName] = useState("");
   const [newKeyTeam, setNewKeyTeam] = useState("");
   const [createdKey, setCreatedKey] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const load = () => {
-    api.setup().then(setData).catch(console.error);
+    api
+      .setup()
+      .then((res) => {
+        setData(res);
+        const valid = res.enabled_agents.filter(isAgentId);
+        const nextAgents: AgentId[] = valid.length > 0 ? valid : ["claude_code"];
+        setSelectedAgents(nextAgents);
+        setActiveAgentTab((prev) => (nextAgents.includes(prev) ? prev : nextAgents[0]));
+        onSetupChanged?.(res);
+      })
+      .catch(console.error);
   };
 
   useEffect(() => {
     load();
   }, []);
+
+  const toggleAgent = (id: AgentId) => {
+    setSavedNotice(false);
+    setSelectedAgents((prev) => {
+      if (prev.includes(id)) {
+        if (prev.length === 1) return prev;
+        return prev.filter((a) => a !== id);
+      }
+      return [...prev, id];
+    });
+  };
+
+  const handleSaveAgents = async () => {
+    setSavingAgents(true);
+    setSavedNotice(false);
+    try {
+      await api.updatePreferences(selectedAgents);
+      setSavedNotice(true);
+      load();
+      setTimeout(() => setSavedNotice(false), 2000);
+    } finally {
+      setSavingAgents(false);
+    }
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -38,58 +96,133 @@ export function SetupPage() {
   };
 
   if (!data) {
-    return <div className="p-8 text-sm text-slate-500">Loading setup…</div>;
+    return <div className="p-8 text-sm text-slate-500">Loading settings…</div>;
   }
 
   const tokenPlaceholder = createdKey || "<YOUR_METIS_INGEST_KEY>";
-  const cliSnippet = `export CLAUDE_CODE_ENABLE_TELEMETRY=1
-export OTEL_METRICS_EXPORTER=otlp
-export OTEL_LOGS_EXPORTER=otlp
-export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
-export OTEL_EXPORTER_OTLP_ENDPOINT=${data.public_url}
-export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${tokenPlaceholder}"
-export OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`;
-
-  const managedJson = JSON.stringify(
-    {
-      env: {
-        CLAUDE_CODE_ENABLE_TELEMETRY: "1",
-        OTEL_METRICS_EXPORTER: "otlp",
-        OTEL_LOGS_EXPORTER: "otlp",
-        OTEL_EXPORTER_OTLP_PROTOCOL: "http/protobuf",
-        OTEL_EXPORTER_OTLP_ENDPOINT: data.public_url,
-        OTEL_EXPORTER_OTLP_HEADERS: `Authorization=Bearer ${tokenPlaceholder}`,
-        OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: "delta",
-      },
-    },
-    null,
-    2
-  );
+  const observedSet = new Set(data.observed_agents || []);
+  const visibleAgents = showAllAdapters
+    ? AGENT_CATALOG
+    : AGENT_CATALOG.filter((a) => selectedAgents.includes(a.id));
+  const currentTabAgent =
+    visibleAgents.find((a) => a.id === activeAgentTab) || visibleAgents[0] || AGENT_CATALOG[0];
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold text-slate-900">Setup &amp; Ingest Keys</h1>
-        <p className="text-sm text-slate-500">
-          Connect Claude Code (Terminal CLI &amp; Desktop) via native OpenTelemetry—zero proxy required.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-semibold text-slate-900">Settings &amp; Agent Setup</h1>
+          <p className="text-sm text-slate-500">
+            Choose your coding agents, manage ingest keys, and deploy via 1-line install or MDM.
+          </p>
+        </div>
+        {onRedoOnboarding && (
+          <button
+            type="button"
+            onClick={onRedoOnboarding}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            Redo Onboarding
+          </button>
+        )}
       </div>
 
       <div className="flex items-start gap-3 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs text-emerald-900">
         <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
         <div>
           <span className="font-semibold">Privacy-first guarantee:</span> Metis enforces a strict
-          server-side attribute allowlist. Raw prompts, assistant responses, code snippets, and tool
-          arguments are stripped in memory before anything touches PostgreSQL.
+          server-side attribute allowlist across every adapter. Raw prompts, assistant responses,
+          code snippets, and tool arguments are stripped in memory before anything touches
+          PostgreSQL.
         </div>
       </div>
 
+      {/* Admin Coding Agent Selector */}
       <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-900">Coding Agents &amp; Providers</h2>
+            <p className="text-xs text-slate-500">
+              Select the agents your organization uses. All charts stay unified across every
+              adapter.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleSaveAgents}
+            disabled={savingAgents}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-60"
+          >
+            {savedNotice ? <Check className="h-3.5 w-3.5" /> : <Save className="h-3.5 w-3.5" />}
+            {savingAgents ? "Saving…" : savedNotice ? "Saved" : "Save Selection"}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {AGENT_CATALOG.map((agent) => {
+            const isSelected = selectedAgents.includes(agent.id);
+            const live = observedSet.has(agent.id);
+            return (
+              <button
+                key={agent.id}
+                type="button"
+                onClick={() => toggleAgent(agent.id)}
+                className={`flex flex-col rounded-xl border p-3.5 text-left transition ${
+                  isSelected
+                    ? "border-indigo-600 bg-indigo-50/40 ring-1 ring-indigo-600"
+                    : "border-slate-200 bg-white hover:border-slate-300"
+                }`}
+              >
+                <div className="flex w-full items-start justify-between gap-2">
+                  <div>
+                    <div className="text-[10px] font-semibold uppercase tracking-wide text-indigo-600">
+                      {agent.provider}
+                    </div>
+                    <div className="text-xs font-semibold text-slate-900">{agent.name}</div>
+                  </div>
+                  <span
+                    className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+                      isSelected
+                        ? "border-indigo-600 bg-indigo-600 text-white"
+                        : "border-slate-300 bg-white"
+                    }`}
+                  >
+                    {isSelected && <Check className="h-2.5 w-2.5" />}
+                  </span>
+                </div>
+                <p className="mt-1.5 text-[11px] text-slate-600">{agent.surfaces}</p>
+                <div className="mt-2.5 flex items-center gap-1.5 text-[10px] text-slate-500">
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      live ? "bg-emerald-500" : "bg-slate-300"
+                    }`}
+                  />
+                  {live ? "Receiving telemetry" : agent.protocol}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Ingest API Keys */}
+      <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-900">
             <KeyRound className="h-4 w-4 text-indigo-600" />
             Ingest API Keys
           </h2>
+          {onOpenApiKeys && (
+            <button
+              type="button"
+              onClick={onOpenApiKeys}
+              className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-800"
+            >
+              Performance &amp; Key Analytics
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          )}
         </div>
 
         <form onSubmit={handleCreate} className="flex flex-wrap items-center gap-2">
@@ -119,7 +252,8 @@ export OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`;
         {createdKey && (
           <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs">
             <div className="font-medium text-amber-900">
-              Copy this key now—it will not be shown again:
+              Copy this key now—it will not be shown again (also pre-filled in installer commands
+              below):
             </div>
             <div className="mt-1.5 flex items-center justify-between gap-2 rounded bg-white px-2.5 py-1.5 font-mono text-slate-900">
               <span className="truncate">{createdKey}</span>
@@ -128,7 +262,11 @@ export OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`;
                 onClick={() => copyText("new-key", createdKey)}
                 className="text-indigo-600 hover:text-indigo-800"
               >
-                {copiedId === "new-key" ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+                {copiedId === "new-key" ? (
+                  <Check className="h-4 w-4" />
+                ) : (
+                  <Copy className="h-4 w-4" />
+                )}
               </button>
             </div>
           </div>
@@ -136,12 +274,33 @@ export OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`;
 
         <div className="divide-y divide-slate-100 text-xs">
           {data.keys.map((k) => (
-            <div key={k.id} className="flex items-center justify-between py-2.5">
-              <div>
-                <div className="font-medium text-slate-900">{k.name}</div>
-                <div className="font-mono text-[11px] text-slate-500">
-                  {k.key_prefix}… {k.default_team ? `· team=${k.default_team}` : ""} · last used{" "}
-                  {k.last_used_at ? new Date(k.last_used_at).toLocaleString() : "never"}
+            <div key={k.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2">
+                  <span className="font-medium text-slate-900">{k.name}</span>
+                  {k.default_team && (
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                      {k.default_team}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-slate-500">
+                  <span>{k.key_prefix}…</span>
+                  <span className="font-sans">
+                    · first used{" "}
+                    {k.first_used_at ? new Date(k.first_used_at).toLocaleDateString() : "never"}
+                  </span>
+                  <span className="font-sans">
+                    · last used {formatRelativeTime(k.last_used_at)}
+                  </span>
+                  <span className="font-sans tabular-nums">
+                    · {formatNumber(k.request_count)} reqs ({k.avg_daily_requests}/day)
+                  </span>
+                  {k.request_count > 0 && (
+                    <span className="font-sans tabular-nums">
+                      · {k.avg_latency_ms}ms avg · {k.error_rate_pct}% err
+                    </span>
+                  )}
                 </div>
               </div>
               <button
@@ -157,50 +316,44 @@ export OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta`;
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-slate-900">1. Terminal CLI (Shell Profile)</h2>
+      {/* Adapter Installer & MDM Rollout */}
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap gap-1.5">
+            {visibleAgents.map((agent) => {
+              const active = currentTabAgent.id === agent.id;
+              return (
+                <button
+                  key={agent.id}
+                  type="button"
+                  onClick={() => setActiveAgentTab(agent.id)}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                    active
+                      ? "bg-slate-900 text-white"
+                      : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  {agent.name}
+                </button>
+              );
+            })}
+          </div>
+          {selectedAgents.length < AGENT_CATALOG.length && (
             <button
               type="button"
-              onClick={() => copyText("cli", cliSnippet)}
-              className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-800"
+              onClick={() => setShowAllAdapters((v) => !v)}
+              className="text-xs font-medium text-indigo-600 hover:text-indigo-800"
             >
-              {copiedId === "cli" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              {copiedId === "cli" ? "Copied" : "Copy"}
+              {showAllAdapters ? "Show selected only" : "Show all adapters"}
             </button>
-          </div>
-          <pre className="overflow-x-auto rounded-lg bg-slate-900 p-3.5 text-[11px] leading-relaxed text-slate-100">
-            {cliSnippet}
-          </pre>
+          )}
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-slate-900">
-              2. CLI + Desktop (settings.json / MDM)
-            </h2>
-            <button
-              type="button"
-              onClick={() => copyText("mdm", managedJson)}
-              className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-800"
-            >
-              {copiedId === "mdm" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-              {copiedId === "mdm" ? "Copied" : "Copy"}
-            </button>
-          </div>
-          <pre className="overflow-x-auto rounded-lg bg-slate-900 p-3.5 text-[11px] leading-relaxed text-slate-100">
-            {managedJson}
-          </pre>
-          <p className="mt-2.5 text-[11px] text-slate-500">
-            Place in <code className="rounded bg-slate-100 px-1">~/.claude/settings.json</code> or
-            deploy org-wide via MDM to{" "}
-            <code className="rounded bg-slate-100 px-1">
-              /Library/Application Support/ClaudeCode/managed-settings.json
-            </code>{" "}
-            (macOS).
-          </p>
-        </div>
+        <AgentInstallCard
+          agent={currentTabAgent}
+          publicUrl={data.public_url}
+          token={tokenPlaceholder}
+        />
       </div>
     </div>
   );

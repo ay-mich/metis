@@ -1,0 +1,1029 @@
+import { useEffect, useId, useRef, useState } from "react";
+import {
+  Area,
+  AreaChart,
+  Bar,
+  CartesianGrid,
+  ComposedChart,
+  Line,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import {
+  Activity,
+  AlertTriangle,
+  ArrowLeft,
+  Calendar,
+  Check,
+  Clock,
+  Copy,
+  Database,
+  Download,
+  Gauge,
+  KeyRound,
+  Pencil,
+  Plus,
+  Trash2,
+} from "lucide-react";
+import { DataTable, type Column } from "./DataTable";
+import { InfoTooltip } from "./InfoTooltip";
+import { KpiCard } from "./KpiCard";
+import {
+  api,
+  formatBytes,
+  formatNumber,
+  formatRelativeTime,
+  type IngestKeyDetailResponse,
+  type IngestKeysOverviewResponse,
+  type IngestKeyStats,
+} from "../lib/api";
+import { downloadCsv } from "../lib/csv";
+
+interface Props {
+  days?: number;
+  onKeyCreated?: (rawKey: string) => void;
+  onKeysChanged?: () => void;
+}
+
+const STATUS_BADGE: Record<IngestKeyStats["status"], { label: string; className: string }> = {
+  active: {
+    label: "Active",
+    className: "border-emerald-200 bg-emerald-50 text-emerald-700",
+  },
+  unused: {
+    label: "Never used",
+    className: "border-slate-200 bg-slate-100 text-slate-600",
+  },
+  stale: {
+    label: "Stale (14d+)",
+    className: "border-amber-200 bg-amber-50 text-amber-700",
+  },
+  revoked: {
+    label: "Revoked",
+    className: "border-rose-200 bg-rose-50 text-rose-700",
+  },
+};
+
+function attachLightDismissFallback(dialog: HTMLDialogElement | null): (() => void) | undefined {
+  if (!dialog || "closedBy" in HTMLDialogElement.prototype) return undefined;
+  const isOutside = (e: PointerEvent) => {
+    const r = dialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  let pressedOutside = false;
+  const onDown = (e: PointerEvent) => {
+    pressedOutside = isOutside(e);
+  };
+  const onUp = (e: PointerEvent) => {
+    if (pressedOutside && isOutside(e)) {
+      dialog.close("");
+    }
+    pressedOutside = false;
+  };
+  dialog.addEventListener("pointerdown", onDown);
+  dialog.addEventListener("pointerup", onUp);
+  return () => {
+    dialog.removeEventListener("pointerdown", onDown);
+    dialog.removeEventListener("pointerup", onUp);
+  };
+}
+
+export function ApiKeysSettings({ days: externalDays, onKeyCreated, onKeysChanged }: Props) {
+  const [days, setDays] = useState(externalDays ?? 30);
+  const [includeRevoked, setIncludeRevoked] = useState(true);
+  const [overview, setOverview] = useState<IngestKeysOverviewResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [selectedKeyId, setSelectedKeyId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<IngestKeyDetailResponse | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+
+  const [newKeyName, setNewKeyName] = useState("");
+  const [newKeyTeam, setNewKeyTeam] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [createdKey, setCreatedKey] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // Native <dialog> state for Revoke Confirmation
+  const [revokeTarget, setRevokeTarget] = useState<{ id: string; name: string; prefix: string } | null>(null);
+  const revokeDialogRef = useRef<HTMLDialogElement | null>(null);
+  const revokeTitleId = useId();
+
+  // Native <dialog> state for Edit Key
+  const [editTarget, setEditTarget] = useState<{ id: string; name: string; default_team: string | null } | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editTeam, setEditTeam] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
+  const editDialogRef = useRef<HTMLDialogElement | null>(null);
+  const editTitleId = useId();
+
+  useEffect(() => {
+    if (externalDays !== undefined) {
+      setDays(externalDays);
+    }
+  }, [externalDays]);
+
+  const loadOverview = () => {
+    setLoading(true);
+    setError(null);
+    api
+      .keys(days, includeRevoked)
+      .then((res) => {
+        setOverview(res);
+        setLoading(false);
+      })
+      .catch((err) => {
+        setError((err as Error).message || "Failed to load ingest API keys.");
+        setLoading(false);
+      });
+  };
+
+  const loadDetail = (keyId: string) => {
+    setDetailLoading(true);
+    api
+      .keyDetail(keyId, days)
+      .then((res) => {
+        setDetail(res);
+        setDetailLoading(false);
+      })
+      .catch((err) => {
+        setError((err as Error).message || "Failed to load key details.");
+        setDetailLoading(false);
+      });
+  };
+
+  useEffect(() => {
+    loadOverview();
+  }, [days, includeRevoked]);
+
+  useEffect(() => {
+    if (selectedKeyId) {
+      loadDetail(selectedKeyId);
+    } else {
+      setDetail(null);
+    }
+  }, [selectedKeyId, days]);
+
+  // Open/close native revoke <dialog>
+  useEffect(() => {
+    const dialog = revokeDialogRef.current;
+    if (!dialog) return;
+    const cleanupFallback = attachLightDismissFallback(dialog);
+    if (revokeTarget && !dialog.open) {
+      dialog.returnValue = "";
+      dialog.showModal();
+    } else if (!revokeTarget && dialog.open) {
+      dialog.close("");
+    }
+    return cleanupFallback;
+  }, [revokeTarget]);
+
+  // Open/close native edit <dialog>
+  useEffect(() => {
+    const dialog = editDialogRef.current;
+    if (!dialog) return;
+    const cleanupFallback = attachLightDismissFallback(dialog);
+    if (editTarget && !dialog.open) {
+      dialog.returnValue = "";
+      dialog.showModal();
+    } else if (!editTarget && dialog.open) {
+      dialog.close("");
+    }
+    return cleanupFallback;
+  }, [editTarget]);
+
+  const handleRevokeDialogClose = async () => {
+    const dialog = revokeDialogRef.current;
+    const result = dialog?.returnValue ?? "";
+    if (dialog) dialog.returnValue = "";
+    const target = revokeTarget;
+    setRevokeTarget(null);
+    if (result === "revoke" && target) {
+      await api.revokeKey(target.id);
+      loadOverview();
+      if (selectedKeyId === target.id) {
+        loadDetail(target.id);
+      }
+      onKeysChanged?.();
+    }
+  };
+
+  const openEditDialog = (key: { id: string; name: string; default_team: string | null }) => {
+    setEditName(key.name);
+    setEditTeam(key.default_team ?? "");
+    setEditTarget(key);
+  };
+
+  const handleEditDialogClose = () => {
+    const dialog = editDialogRef.current;
+    if (dialog) dialog.returnValue = "";
+    setEditTarget(null);
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editTarget || !editName.trim()) return;
+    setSavingEdit(true);
+    try {
+      await api.updateKey(editTarget.id, {
+        name: editName.trim(),
+        default_team: editTeam.trim() || null,
+      });
+      editDialogRef.current?.close("save");
+      setEditTarget(null);
+      loadOverview();
+      if (selectedKeyId === editTarget.id) {
+        loadDetail(editTarget.id);
+      }
+      onKeysChanged?.();
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreating(true);
+    try {
+      const res = await api.createKey(newKeyName || "Team Key", newKeyTeam || undefined);
+      setCreatedKey(res.key);
+      setNewKeyName("");
+      setNewKeyTeam("");
+      onKeyCreated?.(res.key);
+      onKeysChanged?.();
+      loadOverview();
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const copyText = (id: string, text: string) => {
+    navigator.clipboard.writeText(text);
+    setCopiedId(id);
+    setTimeout(() => setCopiedId(null), 1500);
+  };
+
+  const renderDialogs = () => (
+    <>
+      {/* Native modal <dialog> for destructive Revoke confirmation */}
+      <dialog
+        ref={revokeDialogRef}
+        aria-labelledby={revokeTitleId}
+        onClose={handleRevokeDialogClose}
+        {...({ closedby: "any" } as Record<string, string>)}
+        className="m-auto w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 text-slate-900 shadow-2xl"
+      >
+        <h1 id={revokeTitleId} className="text-base font-semibold text-slate-900">
+          Revoke ingest API key?
+        </h1>
+        {revokeTarget && (
+          <p className="mt-2 text-xs leading-relaxed text-slate-600">
+            Revoking <span className="font-semibold text-slate-900">{revokeTarget.name}</span> (
+            <code className="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px]">
+              {revokeTarget.prefix}…
+            </code>
+            ) immediately blocks all future OTLP telemetry using this key. Historical metrics and
+            usage statistics remain preserved.
+          </p>
+        )}
+        <form method="dialog" className="mt-5 flex items-center justify-end gap-2">
+          <button
+            type="submit"
+            value="cancel"
+            autoFocus
+            className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            value="revoke"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-rose-700"
+          >
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+            Revoke Key
+          </button>
+        </form>
+      </dialog>
+
+      {/* Native modal <dialog> for editing Key metadata */}
+      <dialog
+        ref={editDialogRef}
+        aria-labelledby={editTitleId}
+        onClose={handleEditDialogClose}
+        {...({ closedby: "any" } as Record<string, string>)}
+        className="m-auto w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 text-slate-900 shadow-2xl"
+      >
+        <h1 id={editTitleId} className="text-base font-semibold text-slate-900">
+          Edit API Key Settings
+        </h1>
+        <p className="mt-1 text-xs text-slate-500">
+          Update the display name or default team attribution for incoming OTLP telemetry.
+        </p>
+        <form onSubmit={handleSaveEdit} className="mt-4 space-y-3">
+          <div>
+            <label htmlFor="edit-key-name" className="block text-xs font-medium text-slate-700">
+              Key Name
+            </label>
+            <input
+              id="edit-key-name"
+              type="text"
+              required
+              autoFocus
+              value={editName}
+              onChange={(e) => setEditName(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label htmlFor="edit-key-team" className="block text-xs font-medium text-slate-700">
+              Default Team (optional)
+            </label>
+            <input
+              id="edit-key-team"
+              type="text"
+              placeholder="e.g. Platform"
+              value={editTeam}
+              onChange={(e) => setEditTeam(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+            />
+          </div>
+          <div className="flex items-center justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => editDialogRef.current?.close("cancel")}
+              className="rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={savingEdit || !editName.trim()}
+              className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-60"
+            >
+              {savingEdit ? "Saving…" : "Save Changes"}
+            </button>
+          </div>
+        </form>
+      </dialog>
+    </>
+  );
+
+  // ── Per-Key Deep-Dive View ──────────────────────────────────────────────
+  if (selectedKeyId) {
+    if (detailLoading && !detail) {
+      return (
+        <div className="space-y-4">
+          <button
+            type="button"
+            onClick={() => setSelectedKeyId(null)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            Back to API Keys
+          </button>
+          <div className="p-8 text-sm text-slate-500">Loading key performance telemetry…</div>
+          {renderDialogs()}
+        </div>
+      );
+    }
+
+    if (!detail) {
+      return (
+        <div className="space-y-4">
+          <button
+            type="button"
+            onClick={() => setSelectedKeyId(null)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            Back to API Keys
+          </button>
+          <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-800">
+            {error ?? "Ingest key not found."}
+          </div>
+          {renderDialogs()}
+        </div>
+      );
+    }
+
+    const { key: k, window_summary: ws } = detail;
+    const badge = STATUS_BADGE[k.status];
+
+    const exportKeyCsv = () => {
+      const safe = k.name.replace(/[^a-zA-Z0-9._-]/g, "_").toLowerCase();
+      downloadCsv(
+        `metis-key-${safe}-${days}d.csv`,
+        [
+          "day",
+          "requests",
+          "errors",
+          "error_rate_pct",
+          "events_ingested",
+          "bytes_ingested",
+          "avg_latency_ms",
+          "max_latency_ms",
+          "logs_requests",
+          "metrics_requests",
+          "traces_requests",
+        ],
+        detail.daily.map((d) => [
+          d.day,
+          d.requests,
+          d.errors,
+          d.error_rate_pct,
+          d.events_ingested,
+          d.bytes_ingested,
+          d.avg_latency_ms,
+          d.max_latency_ms,
+          d.logs_requests,
+          d.metrics_requests,
+          d.traces_requests,
+        ])
+      );
+    };
+
+    return (
+      <div className="space-y-6">
+        {/* Header */}
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={() => setSelectedKeyId(null)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              Back to API Keys
+            </button>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2 className="text-lg font-semibold text-slate-900">{k.name}</h2>
+              <span
+                className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${badge.className}`}
+              >
+                {badge.label}
+              </span>
+              {k.default_team && (
+                <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
+                  Team: {k.default_team}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
+              <span className="font-mono text-slate-700">{k.key_prefix}…</span>
+              <span>First used: {k.first_used_at ? new Date(k.first_used_at).toLocaleString() : "Never"}</span>
+              <span>Last used: {k.last_used_at ? new Date(k.last_used_at).toLocaleString() : "Never"}</span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Key telemetry date range"
+              value={days}
+              onChange={(e) => setDays(Number(e.target.value))}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+            >
+              <option value={7}>Last 7 days</option>
+              <option value={14}>Last 14 days</option>
+              <option value={30}>Last 30 days</option>
+              <option value={90}>Last 90 days</option>
+            </select>
+            <button
+              type="button"
+              onClick={exportKeyCsv}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              Export CSV
+            </button>
+            {k.status !== "revoked" && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => openEditDialog({ id: k.id, name: k.name, default_team: k.default_team })}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRevokeTarget({ id: k.id, name: k.name, prefix: k.key_prefix })}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Revoke
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* KPI Cards */}
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <KpiCard
+            label={`Requests (${days}d)`}
+            tooltipKey="key_requests"
+            value={formatNumber(ws.requests)}
+            subtext={`${formatNumber(k.request_count)} lifetime total`}
+            accent="indigo"
+            icon={<Activity className="h-4 w-4" />}
+          />
+          <KpiCard
+            label="Usage Frequency"
+            tooltipKey="key_frequency"
+            value={`${ws.avg_daily_requests} / day`}
+            subtext={`Active on ${ws.active_days} of ${days} days`}
+            accent="emerald"
+            icon={<Calendar className="h-4 w-4" />}
+          />
+          <KpiCard
+            label={`Events & Payload (${days}d)`}
+            tooltipKey="key_events_payload"
+            value={formatNumber(ws.events_ingested)}
+            subtext={`${formatBytes(ws.bytes_ingested)} · ${ws.events_per_request} events/req`}
+            icon={<Database className="h-4 w-4" />}
+          />
+          <KpiCard
+            label="Ingest Performance"
+            tooltipKey="key_ingest_performance"
+            value={`${ws.avg_latency_ms} ms`}
+            subtext={`Peak ${ws.max_latency_ms} ms · ${ws.error_rate_pct}% errors (${ws.errors})`}
+            accent={ws.error_rate_pct >= 5 ? "amber" : "default"}
+            icon={<Gauge className="h-4 w-4" />}
+          />
+        </div>
+
+        {/* Charts */}
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
+            <div className="mb-3 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">Daily Requests &amp; Errors</h3>
+                <p className="text-xs text-slate-500">OTLP HTTP requests authenticated with this key</p>
+              </div>
+            </div>
+            {detail.daily.length === 0 ? (
+              <div className="flex h-56 items-center justify-center text-xs text-slate-400">
+                No requests recorded in the last {days} days.
+              </div>
+            ) : (
+              <ResponsiveContainer width="100%" height={230}>
+                <ComposedChart data={detail.daily}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                  <XAxis dataKey="day" tick={{ fontSize: 11 }} tickFormatter={(d) => String(d).slice(5)} />
+                  <YAxis yAxisId="left" tick={{ fontSize: 11 }} />
+                  <YAxis yAxisId="right" orientation="right" tick={{ fontSize: 11 }} />
+                  <Tooltip />
+                  <Bar yAxisId="left" dataKey="logs_requests" stackId="sig" name="Logs" fill="#4f46e5" radius={[0, 0, 0, 0]} />
+                  <Bar yAxisId="left" dataKey="metrics_requests" stackId="sig" name="Metrics" fill="#0ea5e9" />
+                  <Bar yAxisId="left" dataKey="traces_requests" stackId="sig" name="Traces" fill="#10b981" radius={[3, 3, 0, 0]} />
+                  <Line yAxisId="right" type="monotone" dataKey="errors" name="Errors" stroke="#e11d48" strokeWidth={2} dot={false} />
+                </ComposedChart>
+              </ResponsiveContainer>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
+            <div className="mb-3 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">Ingest Latency (ms)</h3>
+                <p className="text-xs text-slate-500">Daily average and peak server-side processing latency</p>
+              </div>
+            </div>
+            {detail.daily.length === 0 ? (
+              <div className="flex h-56 items-center justify-center text-xs text-slate-400">
+                No latency samples in the last {days} days.
+              </div>
+            ) : (
+              <ResponsiveContainer width="100%" height={230}>
+                <AreaChart data={detail.daily}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                  <XAxis dataKey="day" tick={{ fontSize: 11 }} tickFormatter={(d) => String(d).slice(5)} />
+                  <YAxis tick={{ fontSize: 11 }} unit="ms" />
+                  <Tooltip />
+                  <Area
+                    type="monotone"
+                    dataKey="max_latency_ms"
+                    name="Peak Latency (ms)"
+                    stroke="#f59e0b"
+                    fill="#fef3c7"
+                    fillOpacity={0.5}
+                    strokeWidth={1.5}
+                  />
+                  <Area
+                    type="monotone"
+                    dataKey="avg_latency_ms"
+                    name="Avg Latency (ms)"
+                    stroke="#4f46e5"
+                    fill="#e0e7ff"
+                    fillOpacity={0.65}
+                    strokeWidth={2}
+                  />
+                </AreaChart>
+              </ResponsiveContainer>
+            )}
+          </div>
+        </div>
+
+        {/* Signal breakdown + Lifecycle metadata */}
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4">
+            <div>
+              <h3 className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                <span>Signal Breakdown ({days}d)</span>
+                <InfoTooltip tooltipKey="key_signal_breakdown" />
+              </h3>
+              <p className="text-xs text-slate-500">Distribution across OTLP endpoints</p>
+            </div>
+            <div className="space-y-3 text-xs">
+              {detail.signals.map((sig) => {
+                const color =
+                  sig.signal === "logs"
+                    ? "bg-indigo-600"
+                    : sig.signal === "metrics"
+                      ? "bg-sky-500"
+                      : "bg-emerald-500";
+                return (
+                  <div key={sig.signal} className="space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium capitalize text-slate-800">/v1/{sig.signal}</span>
+                      <span className="tabular-nums text-slate-600">
+                        {formatNumber(sig.requests)} reqs ({sig.share_pct}%)
+                      </span>
+                    </div>
+                    <div className="h-2 overflow-hidden rounded-full bg-slate-100">
+                      <div
+                        className={`h-full rounded-full ${color}`}
+                        style={{ width: `${Math.min(100, sig.share_pct)}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
+            <h3 className="text-sm font-semibold text-slate-900">Key Details &amp; Lifecycle</h3>
+            <dl className="mt-3 divide-y divide-slate-100 text-xs">
+              <div className="flex items-center justify-between py-2">
+                <dt className="text-slate-500">Key Prefix</dt>
+                <dd className="font-mono text-slate-900">{k.key_prefix}…</dd>
+              </div>
+              <div className="flex items-center justify-between py-2">
+                <dt className="text-slate-500">Default Team</dt>
+                <dd className="text-slate-900">{k.default_team || "Unassigned"}</dd>
+              </div>
+              <div className="flex items-center justify-between py-2">
+                <dt className="text-slate-500">Created</dt>
+                <dd className="tabular-nums text-slate-900">{new Date(k.created_at).toLocaleString()}</dd>
+              </div>
+              <div className="flex items-center justify-between py-2">
+                <dt className="text-slate-500">First Used</dt>
+                <dd className="tabular-nums text-slate-900">
+                  {k.first_used_at ? new Date(k.first_used_at).toLocaleString() : "Never"}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between py-2">
+                <dt className="text-slate-500">Last Used</dt>
+                <dd className="tabular-nums text-slate-900">
+                  {k.last_used_at
+                    ? `${formatRelativeTime(k.last_used_at)} (${new Date(k.last_used_at).toLocaleString()})`
+                    : "Never"}
+                </dd>
+              </div>
+              {k.revoked_at && (
+                <div className="flex items-center justify-between py-2">
+                  <dt className="text-slate-500">Revoked At</dt>
+                  <dd className="tabular-nums text-rose-700">{new Date(k.revoked_at).toLocaleString()}</dd>
+                </div>
+              )}
+              <div className="flex items-center justify-between py-2">
+                <dt className="text-slate-500">Last Signal / HTTP Status</dt>
+                <dd className="font-mono text-slate-900">
+                  {k.last_signal ? `/v1/${k.last_signal}` : "—"} · {k.last_status_code ?? "—"}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between py-2">
+                <dt className="text-slate-500">Lifetime Volume</dt>
+                <dd className="tabular-nums text-slate-900">
+                  {formatNumber(k.request_count)} reqs · {formatNumber(k.events_ingested)} events ·{" "}
+                  {formatBytes(k.bytes_ingested)}
+                </dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+
+        {renderDialogs()}
+      </div>
+    );
+  }
+
+  // ── Overview & Management Table View ────────────────────────────────────
+  const columns: Column<IngestKeyStats>[] = [
+    {
+      key: "name",
+      label: "API Key",
+      sortValue: (k) => k.name,
+      searchValue: (k) => `${k.name} ${k.key_prefix} ${k.default_team ?? ""} ${k.status}`,
+      render: (k) => {
+        const badge = STATUS_BADGE[k.status];
+        return (
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-medium text-slate-900 group-hover:text-indigo-700">
+                {k.name}
+              </span>
+              <span
+                className={`inline-flex items-center rounded-full border px-1.5 py-0.25 text-[10px] font-medium ${badge.className}`}
+              >
+                {badge.label}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 font-mono text-[11px] text-slate-500">
+              <span>{k.key_prefix}…</span>
+              {k.default_team && (
+                <span className="font-sans text-slate-600">· {k.default_team}</span>
+              )}
+            </div>
+          </div>
+        );
+      },
+    },
+    {
+      key: "first_used_at",
+      label: "First Used",
+      sortValue: (k) => k.first_used_at ?? "",
+      render: (k) => (
+        <span
+          title={k.first_used_at ? new Date(k.first_used_at).toLocaleString() : "Never used"}
+          className="whitespace-nowrap text-slate-700"
+        >
+          {k.first_used_at ? new Date(k.first_used_at).toLocaleDateString() : "Never"}
+        </span>
+      ),
+    },
+    {
+      key: "last_used_at",
+      label: "Last Used",
+      sortValue: (k) => k.last_used_at ?? "",
+      render: (k) => (
+        <div
+          title={k.last_used_at ? new Date(k.last_used_at).toLocaleString() : "Never used"}
+          className="whitespace-nowrap"
+        >
+          <div className="text-slate-900">{formatRelativeTime(k.last_used_at)}</div>
+          {k.last_signal && (
+            <div className="font-mono text-[10px] text-slate-400">
+              /v1/{k.last_signal} · {k.last_status_code ?? "—"}
+            </div>
+          )}
+        </div>
+      ),
+    },
+    {
+      key: "avg_daily_requests",
+      label: "Frequency",
+      tooltipKey: "key_frequency",
+      align: "right",
+      sortValue: (k) => k.avg_daily_requests,
+      render: (k) => (
+        <div className="tabular-nums whitespace-nowrap">
+          <div className="font-medium text-slate-900">{k.avg_daily_requests} / day</div>
+          <div className="text-[10px] text-slate-400">
+            24h: {formatNumber(k.requests_24h)} · 7d: {formatNumber(k.requests_7d)}
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: "window_requests",
+      label: `Requests (${days}d)`,
+      tooltipKey: "key_requests",
+      align: "right",
+      sortValue: (k) => k.window_requests,
+      render: (k) => (
+        <div className="tabular-nums whitespace-nowrap">
+          <div className="font-medium text-slate-900">{formatNumber(k.window_requests)}</div>
+          <div className="text-[10px] text-slate-400">
+            {formatNumber(k.window_events)} events · {formatBytes(k.window_bytes)}
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: "window_avg_latency_ms",
+      label: "Performance",
+      align: "right",
+      sortValue: (k) => k.window_avg_latency_ms,
+      render: (k) => (
+        <div className="tabular-nums whitespace-nowrap">
+          <div className="font-medium text-slate-900">
+            {k.request_count > 0 ? `${k.window_avg_latency_ms} ms` : "—"}
+          </div>
+          <div
+            className={`text-[10px] ${
+              k.window_error_rate_pct >= 5 ? "font-medium text-rose-600" : "text-slate-400"
+            }`}
+          >
+            {k.window_error_rate_pct}% err ({k.window_errors})
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: "actions",
+      label: "Actions",
+      align: "right",
+      render: (k) => (
+        <div
+          className="inline-flex items-center justify-end gap-1"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {k.status !== "revoked" && (
+            <>
+              <button
+                type="button"
+                onClick={() => openEditDialog({ id: k.id, name: k.name, default_team: k.default_team })}
+                title="Edit key settings"
+                aria-label={`Edit ${k.name}`}
+                className="rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+              >
+                <Pencil className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setRevokeTarget({ id: k.id, name: k.name, prefix: k.key_prefix })}
+                title="Revoke key"
+                aria-label={`Revoke ${k.name}`}
+                className="rounded-md p-1.5 text-rose-600 hover:bg-rose-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </>
+          )}
+        </div>
+      ),
+    },
+  ];
+
+  const summary = overview?.summary;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="flex items-center gap-2 text-xl font-semibold text-slate-900">
+            <KeyRound className="h-5 w-5 text-indigo-600" aria-hidden="true" />
+            Ingest API Keys &amp; Telemetry
+          </h1>
+          <p className="text-sm text-slate-500">
+            Monitor key usage frequency, ingest latency, error rates, and lifecycle across all
+            write-only OTLP keys. Click any key for daily performance charts.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+            <input
+              type="checkbox"
+              checked={includeRevoked}
+              onChange={(e) => setIncludeRevoked(e.target.checked)}
+              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+            />
+            Show revoked
+          </label>
+          <select
+            aria-label="API keys date range"
+            value={days}
+            onChange={(e) => setDays(Number(e.target.value))}
+            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+          >
+            <option value={7}>Last 7 days</option>
+            <option value={14}>Last 14 days</option>
+            <option value={30}>Last 30 days</option>
+            <option value={90}>Last 90 days</option>
+          </select>
+        </div>
+      </div>
+
+      {/* Summary KPIs */}
+      {summary && (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <KpiCard
+            label="Active Keys"
+            value={String(summary.active_keys)}
+            subtext={`${summary.total_keys} total · ${summary.unused_keys} unused · ${summary.revoked_keys} revoked`}
+            accent="emerald"
+            icon={<KeyRound className="h-4 w-4" />}
+          />
+          <KpiCard
+            label={`Ingest Requests (${days}d)`}
+            value={formatNumber(summary.window_requests)}
+            subtext={`${formatNumber(summary.total_requests)} lifetime across all keys`}
+            accent="indigo"
+            icon={<Activity className="h-4 w-4" />}
+          />
+          <KpiCard
+            label={`Events Ingested (${days}d)`}
+            value={formatNumber(summary.window_events)}
+            subtext={`${formatBytes(summary.window_bytes)} total OTLP payload`}
+            icon={<Database className="h-4 w-4" />}
+          />
+          <KpiCard
+            label="Avg Ingest Latency"
+            value={`${summary.avg_latency_ms} ms`}
+            subtext={`${summary.error_rate_pct}% error rate (${summary.window_errors} errors)`}
+            accent={summary.error_rate_pct >= 5 ? "amber" : "default"}
+            icon={summary.error_rate_pct >= 5 ? <AlertTriangle className="h-4 w-4" /> : <Clock className="h-4 w-4" />}
+          />
+        </div>
+      )}
+
+      {/* Create Key Form */}
+      <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-slate-900">Create New Ingest Key</h2>
+          <span className="text-[11px] text-slate-400">
+            Write-only · valid strictly on /v1/logs, /v1/metrics, /v1/traces
+          </span>
+        </div>
+        <form onSubmit={handleCreate} className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            placeholder="Key name (e.g. MDM Rollout)"
+            aria-label="New key name"
+            value={newKeyName}
+            onChange={(e) => setNewKeyName(e.target.value)}
+            className="min-w-52 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+          />
+          <input
+            type="text"
+            placeholder="Default team (optional)"
+            aria-label="Default team"
+            value={newKeyTeam}
+            onChange={(e) => setNewKeyTeam(e.target.value)}
+            className="min-w-44 rounded-lg border border-slate-300 px-3 py-1.5 text-xs focus:border-indigo-500 focus:outline-none"
+          />
+          <button
+            type="submit"
+            disabled={creating}
+            className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-60"
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            {creating ? "Creating…" : "Create Key"}
+          </button>
+        </form>
+
+        {createdKey && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs">
+            <div className="font-medium text-amber-900">
+              Copy this key now—it will not be shown again:
+            </div>
+            <div className="mt-1.5 flex items-center justify-between gap-2 rounded bg-white px-2.5 py-1.5 font-mono text-slate-900">
+              <span className="truncate">{createdKey}</span>
+              <button
+                type="button"
+                onClick={() => copyText("new-key", createdKey)}
+                aria-label="Copy new API key"
+                className="text-indigo-600 hover:text-indigo-800"
+              >
+                {copiedId === "new-key" ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {error && (
+        <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
+          {error}
+        </div>
+      )}
+
+      {/* Keys Performance Table */}
+      {loading && !overview ? (
+        <div className="p-8 text-sm text-slate-500">Loading ingest API keys…</div>
+      ) : (
+        <DataTable
+          title="Ingest API Keys"
+          rows={overview?.keys ?? []}
+          columns={columns}
+          rowKey={(k) => k.id}
+          defaultSortKey="window_requests"
+          defaultSortDir="desc"
+          searchPlaceholder="Filter by name, prefix, team, status…"
+          emptyMessage="No ingest API keys found."
+          onRowClick={(k) => setSelectedKeyId(k.id)}
+        />
+      )}
+
+      {renderDialogs()}
+    </div>
+  );
+}

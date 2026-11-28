@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Bar,
   CartesianGrid,
@@ -10,19 +10,84 @@ import {
   YAxis,
 } from "recharts";
 import { AlertTriangle, Clock, Monitor, Terminal, TrendingUp } from "lucide-react";
-import { api, type AdoptionResponse } from "../lib/api";
+import { DataTable, type Column } from "../components/DataTable";
+import { InfoTooltip } from "../components/InfoTooltip";
 import { KpiCard } from "../components/KpiCard";
+import { api, type AdoptionResponse } from "../lib/api";
 
 interface Props {
   team: string;
+  agent: string;
 }
 
-export function WeeklyAdoption({ team }: Props) {
+type ToolRow = AdoptionResponse["top_tools"][number];
+
+export function WeeklyAdoption({ team, agent }: Props) {
   const [data, setData] = useState<AdoptionResponse | null>(null);
 
   useEffect(() => {
-    api.adoption(8, team).then(setData).catch(console.error);
-  }, [team]);
+    api.adoption(8, team, agent).then(setData).catch(console.error);
+  }, [team, agent]);
+
+  const toolColumns = useMemo<Column<ToolRow>[]>(
+    () => [
+      {
+        key: "tool_name",
+        label: "Tool",
+        sortValue: (t) => t.tool_name,
+        cellClassName: "font-mono font-medium text-slate-900",
+        render: (t) => t.tool_name,
+      },
+      {
+        key: "calls",
+        label: "Calls",
+        tooltipKey: "tool_calls_count",
+        align: "right",
+        sortValue: (t) => t.calls,
+        cellClassName: "tabular-nums",
+        render: (t) => t.calls.toLocaleString(),
+      },
+      {
+        key: "accepted",
+        label: "Accepted",
+        tooltipKey: "tool_accepted",
+        align: "right",
+        sortValue: (t) => t.accepted,
+        cellClassName: "tabular-nums text-emerald-700",
+        render: (t) => t.accepted.toLocaleString(),
+      },
+      {
+        key: "rejected",
+        label: "Rejected",
+        tooltipKey: "tool_rejected",
+        align: "right",
+        sortValue: (t) => t.rejected,
+        cellClassName: "tabular-nums text-amber-700",
+        render: (t) => t.rejected.toLocaleString(),
+      },
+      {
+        key: "accept_rate",
+        label: "Accept Rate",
+        tooltipKey: "tool_accept_rate",
+        align: "right",
+        sortValue: (t) => t.accept_rate_pct,
+        searchValue: (t) => (t.accept_rate_pct !== null ? `${t.accept_rate_pct}%` : "—"),
+        cellClassName: "tabular-nums",
+        render: (t) => (t.accept_rate_pct !== null ? `${t.accept_rate_pct}%` : "—"),
+      },
+      {
+        key: "avg_duration_ms",
+        label: "Avg Duration",
+        tooltipKey: "tool_avg_duration",
+        align: "right",
+        sortValue: (t) => t.avg_duration_ms,
+        searchValue: (t) => `${t.avg_duration_ms} ms`,
+        cellClassName: "tabular-nums text-slate-600",
+        render: (t) => `${t.avg_duration_ms} ms`,
+      },
+    ],
+    []
+  );
 
   if (!data) {
     return <div className="p-8 text-sm text-slate-500">Loading weekly adoption trends…</div>;
@@ -44,6 +109,7 @@ export function WeeklyAdoption({ team }: Props) {
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
           label="Latest WAU"
+          tooltipKey="latest_wau"
           value={latest ? latest.wau.toLocaleString() : "0"}
           subtext={
             wauDelta !== null
@@ -55,12 +121,14 @@ export function WeeklyAdoption({ team }: Props) {
         />
         <KpiCard
           label="Sessions / Active User"
+          tooltipKey="sessions_per_user"
           value={latest ? String(latest.sessions_per_user) : "0"}
           subtext={latest ? `${latest.sessions.toLocaleString()} distinct sessions` : undefined}
           icon={<Terminal className="h-4 w-4" />}
         />
         <KpiCard
           label="Active Coding Hours"
+          tooltipKey="active_coding_hours"
           value={latest ? `${latest.active_hours}h` : "0h"}
           subtext="Latest week total"
           accent="emerald"
@@ -68,6 +136,7 @@ export function WeeklyAdoption({ team }: Props) {
         />
         <KpiCard
           label="API Error Rate"
+          tooltipKey="api_error_rate"
           value={latest ? `${latest.error_rate_pct}%` : "0%"}
           subtext={latest ? `${latest.errors} errors` : undefined}
           accent={latest && latest.error_rate_pct > 5 ? "amber" : "default"}
@@ -77,8 +146,9 @@ export function WeeklyAdoption({ team }: Props) {
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs lg:col-span-2">
-          <h2 className="mb-4 text-sm font-semibold text-slate-900">
-            Weekly Active Users &amp; Sessions
+          <h2 className="mb-4 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+            <span>Weekly Active Users &amp; Sessions</span>
+            <InfoTooltip tooltipKey="wau_and_sessions_chart" />
           </h2>
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
@@ -106,7 +176,8 @@ export function WeeklyAdoption({ team }: Props) {
           <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
             <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900">
               <Monitor className="h-4 w-4 text-slate-400" />
-              Client Surfaces
+              <span>Client Surfaces</span>
+              <InfoTooltip tooltipKey="client_surfaces" />
             </h2>
             <div className="space-y-3">
               {data.surfaces.map((s) => (
@@ -124,7 +195,10 @@ export function WeeklyAdoption({ team }: Props) {
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-            <h2 className="mb-3 text-sm font-semibold text-slate-900">API Errors by Category</h2>
+            <h2 className="mb-3 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+              <span>API Errors by Category</span>
+              <InfoTooltip tooltipKey="api_errors_by_category" />
+            </h2>
             <div className="space-y-2">
               {data.errors.map((e) => (
                 <div key={e.error_type} className="flex items-center justify-between text-xs">
@@ -142,52 +216,17 @@ export function WeeklyAdoption({ team }: Props) {
         </div>
       </div>
 
-      <div className="rounded-xl border border-slate-200 bg-white shadow-xs">
-        <div className="border-b border-slate-200 px-5 py-3.5">
-          <h2 className="text-sm font-semibold text-slate-900">Top Tool Calls &amp; Accept Rates</h2>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 bg-slate-50 text-slate-500">
-              <tr>
-                <th className="px-5 py-2.5 font-medium">Tool</th>
-                <th className="px-4 py-2.5 text-right font-medium">Calls</th>
-                <th className="px-4 py-2.5 text-right font-medium">Accepted</th>
-                <th className="px-4 py-2.5 text-right font-medium">Rejected</th>
-                <th className="px-4 py-2.5 text-right font-medium">Accept Rate</th>
-                <th className="px-5 py-2.5 text-right font-medium">Avg Duration</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {data.top_tools.map((t) => (
-                <tr key={t.tool_name} className="hover:bg-slate-50/70">
-                  <td className="px-5 py-2.5 font-mono font-medium text-slate-900">{t.tool_name}</td>
-                  <td className="px-4 py-2.5 text-right tabular-nums">{t.calls.toLocaleString()}</td>
-                  <td className="px-4 py-2.5 text-right tabular-nums text-emerald-700">
-                    {t.accepted.toLocaleString()}
-                  </td>
-                  <td className="px-4 py-2.5 text-right tabular-nums text-amber-700">
-                    {t.rejected.toLocaleString()}
-                  </td>
-                  <td className="px-4 py-2.5 text-right tabular-nums">
-                    {t.accept_rate_pct !== null ? `${t.accept_rate_pct}%` : "—"}
-                  </td>
-                  <td className="px-5 py-2.5 text-right tabular-nums text-slate-600">
-                    {t.avg_duration_ms} ms
-                  </td>
-                </tr>
-              ))}
-              {data.top_tools.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="px-5 py-6 text-center text-slate-400">
-                    No tool calls recorded yet.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      <DataTable
+        title="Top Tool Calls & Accept Rates"
+        titleTooltipKey="top_tool_calls"
+        rows={data.top_tools}
+        columns={toolColumns}
+        rowKey={(t) => t.tool_name}
+        defaultSortKey="calls"
+        defaultSortDir="desc"
+        searchPlaceholder="Search tools…"
+        emptyMessage="No tool calls recorded yet."
+      />
     </div>
   );
 }
