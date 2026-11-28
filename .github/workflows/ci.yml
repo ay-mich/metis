@@ -9,6 +9,22 @@ jobs:
   backend:
     name: Backend (ruff + pytest)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: metis
+          POSTGRES_PASSWORD: metis-test
+          POSTGRES_DB: metis_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U metis -d metis_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      METIS_TEST_DATABASE_URL: postgresql://metis:metis-test@127.0.0.1:5432/metis_test
     defaults:
       run:
         working-directory: backend
@@ -20,8 +36,8 @@ jobs:
       - name: Install Python 3.12 and dependencies
         run: uv sync --python 3.12 --frozen --extra dev
       - name: Lint with ruff
-        run: uv run ruff check metis tests
-      - name: Run unit tests
+        run: uv run ruff check metis tests migrations
+      - name: Run backend tests
         run: uv run pytest -v
 
   frontend:
@@ -39,6 +55,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: Install dependencies
         run: npm ci
+      - name: Test report dates
+        run: npm test
       - name: Typecheck and build
         run: npm run build
 

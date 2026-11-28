@@ -422,7 +422,7 @@ wheels = [
 
 [[package]]
 name = "metis"
-version = "0.3.0"
+version = "0.14.0"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },

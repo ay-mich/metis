@@ -346,7 +346,7 @@ Why Metis beats a DIY Grafana setup for engineering leaders:
 
 ### Self-Hosted (`docker compose up`)
 - **Services**: `metis` (Python 3.12 + Uvicorn serving UI, `/api/v1/*`, and OTLP `/v1/logs` + `/v1/metrics` on port `8000`) + `postgres:16-alpine` with a named volume.
-- **Zero-config startup**: Automatically runs `alembic upgrade head`, runs `PartitionManager` (creating monthly partitions +2 months ahead), seeds the default org + model pricing, and logs a ready-to-paste `export` snippet + `managed-settings.json` with the generated `mt_live_...` ingest key on first boot.
+- **Zero-config startup**: Automatically runs `alembic upgrade head`, runs `PartitionManager` (creating monthly partitions +2 months ahead), and seeds the default org and model pricing. Operators create ingest keys in the dashboard or supply an initial key through configuration.
 - **Auth**: `AUTH_MODE=none` (local/VPN pilot) or `AUTH_MODE=password` (single admin login via `ADMIN_PASSWORD` env var + signed session cookie).
 
 ### Future Multi-Tenant Cloud SaaS (Clean Extension Path)

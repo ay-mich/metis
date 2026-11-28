@@ -15,6 +15,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.14.0] - 2026-11-29
+
+### Added
+
+- Adoption reports support daily, weekly, and monthly views using the active workspace filters.
+- Select developers in Spend or Seat Utilization to edit their team and monthly seat fee together, with an audit entry for each batch.
+- Application Settings offers a single download for any combination of CSV reports. Export links preselect the report and carry over workspace filters.
+- Display Currency supports automatic AUD for Australian timezones and a USD or AUD override. Converted amounts use a dated ECB reference rate.
+
+### Changed
+
+- Findings show their first three rows in the page with a control for additional rows. Insights navigation is always visible in the sidebar.
+- Home offers setup actions in its empty state when no provider is configured.
+- Spend by Team and Developer Spend use separate full-width tables with compact mobile layouts.
+- Settings uses stacked sections and shared form rows, buttons, and headings.
+- Event timestamps display daylight-saving-aware timezone abbreviations. The activity heatmap honors the workspace clock format.
+
+---
+
+## [0.13.0] - 2026-11-28
+
+### Added
+
+- Spend reports distinguish reported, estimated, historical, and unavailable request prices in USD. Pricing coverage is visible by model.
+- PostgreSQL enforces tenant references and valid telemetry counts, costs, and durations. Retries with stable log or span IDs are counted once, including in rollups.
+- Added retry controls for failed analytics loads, plus PostgreSQL integration tests and frontend UTC date-boundary tests in CI.
+
+### Fixed
+
+- Relative and custom reports use the same UTC calendar boundaries. Weekly reporting respects workspace week start and marks partial weeks.
+- Suppressed spend comparisons with missing prices and adoption forecasts without enough complete weeks. Aligned cache findings with the configured target and corrected several seat, session, and tool denominators.
+- Home shows KPIs before findings. Seat Utilization displays license fees separately from known API costs.
+- Creating a monthly partition moves any matching default-partition rows atomically.
+
+### Security
+
+- Startup and OTLP parser errors omit raw ingest keys and payload details. Create keys in the dashboard or supply an initial key through configuration.
+
+---
+
+## [0.12.0] - 2026-11-28
+
+### Added
+- Dedicated Productivity, MCP, and Reliability pages are available under the collapsible Insights navigation.
+- Seat Utilization links directly to the searchable developer roster. Profile links in the roster, Spend, and Cache Efficiency carry workspace and date/provider filters.
+
+### Changed
+- Spend includes model reasoning tokens and right-sizing estimates. Weekly Adoption includes engagement cohorts and the hourly activity heatmap, and Cache Efficiency surfaces savings opportunities.
+- Findings show explanations and suggested next steps inline. Review status is saved per workspace in the browser.
+- Insights pages request only the relevant analytics from the existing API. Saved links to the former combined page open Productivity.
+
+### Fixed
+- Weekly Adoption respects the selected date range, including relative presets.
+- MCP, reasoning token, and right-sizing totals include all matching telemetry, even when the detail tables show the highest-ranked rows.
+
+---
+
 ## [0.11.0] - 2026-11-28
 
 ### Added

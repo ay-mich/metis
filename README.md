@@ -4,7 +4,7 @@
 
 - **Zero Proxy**: Native OpenTelemetry (OTLP/HTTP) receiver (`http/protobuf`, `http/json`, `gzip`). Developers keep their normal Anthropic Team login and workflow.
 - **Privacy-First**: Strict server-side attribute allowlist strips raw prompts, assistant responses, code, and tool arguments in memory before anything hits PostgreSQL.
-- **Opinionated Views**: Seat Utilization (active vs. dormant), Spend & Token Burn, Prompt Cache Efficiency, and Weekly Adoption Trends.
+- **Insights**: Seat Utilization with developer profiles, Spend, Cache Efficiency, Adoption, Productivity, MCP, and Reliability.
 - **Single-Command Deploy**: 2-container `docker compose up` (Python/FastAPI + PostgreSQL 16).
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system design, database schema, and roadmap, and [CHANGELOG.md](./CHANGELOG.md) for release history.
@@ -18,7 +18,7 @@ cp .env.example .env
 docker compose up --build
 ```
 
-On first boot, Metis runs Alembic migrations, creates monthly PostgreSQL partitions (+2 months ahead + `DEFAULT` partitions), seeds your default organization, and prints your initial `mt_live_...` OTLP ingest key in the logs.
+On first boot, Metis runs Alembic migrations, creates monthly PostgreSQL partitions (+2 months ahead + `DEFAULT` partitions), and seeds your default organization. Create an ingest key in the dashboard under **API Keys**, or supply your own through `INITIAL_INGEST_KEY` before startup.
 
 Open the dashboard at **http://localhost:8000**.
 
@@ -47,6 +47,18 @@ cd frontend
 npm install
 npm run dev
 ```
+
+## Reporting conventions
+
+Daily and weekly reports use UTC calendar dates. Relative ranges include the current UTC day. Custom ranges include both dates. The workspace time zone controls displayed event timestamps and the hourly activity heatmap. Adoption can be grouped by UTC day, week, or calendar month. Week starts are configurable.
+
+Costs are stored and exported in USD. Automatic display uses AUD for Australian timezones, with an optional USD override. AUD amounts are indicative conversions using the quoted date’s [ECB reference rates](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html) throughout the selected report. USD totals include provider-reported amounts, model-catalog estimates, and known historical amounts. Requests with unavailable pricing are counted separately. Older telemetry may have a known amount without a recorded pricing source. Retries are deduplicated for spans with valid trace and span IDs and for logs with a stable `log.record.uid`.
+
+Use **Export data** on a report to open **Application Settings → Data Exports** with the current workspace and filters selected. Pick more reports to download their CSV files in the same ZIP.
+
+Select rows in **Developer Spend** or the **Developer Roster** and choose **Edit selected** to update their team or USD monthly seat fee. Bulk edits apply to seats in the active workspace and are recorded in **Changes**.
+
+Run `npm test` from `frontend` for report-date regression tests. Set `METIS_TEST_DATABASE_URL` to a PostgreSQL test database and run `python -m pytest` in `backend` to include migration and ingestion tests.
 
 ## License
 
