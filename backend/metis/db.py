@@ -191,3 +191,17 @@ async def bootstrap_default_org(pool: asyncpg.Pool) -> tuple[UUID, str | None]:
             key_hash,
         )
         return org_id, raw_key
+
+
+async def bootstrap_demo_org(pool: asyncpg.Pool) -> UUID:
+    """Ensure the isolated Demo Workspace organization exists (slug='demo')."""
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO organizations (name, slug, plan_tier, onboarding_completed)
+            VALUES ('Acme Corp (Demo)', 'demo', 'demo', TRUE)
+            ON CONFLICT (slug) DO UPDATE SET name = organizations.name
+            RETURNING id
+            """
+        )
+        return row["id"]

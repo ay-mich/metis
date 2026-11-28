@@ -42,6 +42,7 @@ class ToolEvent:
     decision: str | None
     success: bool | None
     duration_ms: int
+    agent_type: str = "claude_code"
 
 
 @dataclass(slots=True)
@@ -55,6 +56,7 @@ class ActivityMetric:
     client_surface: str
     metric_name: str  # sessions | active_time_sec | loc_added | loc_removed | commits | prs
     value: float
+    agent_type: str = "claude_code"
 
 
 @dataclass(slots=True)
@@ -64,6 +66,19 @@ class SeatPing:
     user_identifier: str
     account_uuid: str | None
     team_name: str
+
+
+@dataclass(slots=True)
+class KeyUsageEvent:
+    key_id: UUID
+    org_id: UUID
+    occurred_at: datetime
+    signal: str  # 'logs' | 'metrics' | 'traces'
+    status_code: int
+    duration_ms: int
+    bytes_received: int
+    events_count: int
+    is_error: bool
 
 
 IngestItem = ApiEvent | ToolEvent | ActivityMetric | SeatPing
