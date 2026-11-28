@@ -15,7 +15,13 @@ from metis.analytics.repository import AnalyticsRepository
 from metis.analytics.router import router as analytics_router
 from metis.auth import IngestKeyCache, extract_bearer_token
 from metis.config import settings
-from metis.db import PartitionManager, bootstrap_default_org, run_alembic_migrations
+from metis.db import (
+    PartitionManager,
+    bootstrap_default_org,
+    bootstrap_demo_org,
+    run_alembic_migrations,
+)
+from metis.ingest.installer import router as installer_router
 from metis.ingest.router import SlidingWindowRateLimiter
 from metis.ingest.router import router as otlp_router
 from metis.ingest.worker import IngestWorker
@@ -43,9 +49,11 @@ async def lifespan(app: FastAPI):
     partition_mgr.start_daily_loop()
     app.state.partition_manager = partition_mgr
 
-    # 4. Seed default org + initial ingest key
+    # 4. Seed default (Live) org + initial ingest key, and isolated Demo org
     org_id, initial_key = await bootstrap_default_org(pool)
+    demo_org_id = await bootstrap_demo_org(pool)
     app.state.default_org_id = org_id
+    app.state.demo_org_id = demo_org_id
     if initial_key:
         pub = settings.public_url.rstrip("/")
         logger.info(
@@ -78,9 +86,9 @@ async def lifespan(app: FastAPI):
     await worker.start()
     app.state.ingest_worker = worker
 
-    # 6. Optional Demo Mode auto-seeding when database has no telemetry yet
+    # 6. Optional Demo Mode auto-seeding into the isolated Demo Workspace
     if settings.metis_demo_mode:
-        await seed_demo_data(pool, worker, app.state.analytics_repo, org_id)
+        await seed_demo_data(pool, worker, app.state.analytics_repo, demo_org_id)
 
     try:
         yield
@@ -144,8 +152,9 @@ async def healthz(request: Request) -> JSONResponse:
     return JSONResponse(status_code=200, content={"status": "ok"})
 
 
-# Mount OTLP/HTTP receiver and Dashboard API
+# Mount OTLP/HTTP receiver, 1-line installer script, and Dashboard API
 app.include_router(otlp_router)
+app.include_router(installer_router)
 app.include_router(analytics_router)
 
 # Serve built React SPA when STATIC_DIR is present (Docker / production)

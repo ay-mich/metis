@@ -4,9 +4,11 @@ Metis follows a strict default-deny policy at the ingestion boundary:
 - ONLY attribute keys explicitly listed in ALLOWED_RESOURCE_ATTRS and
   ALLOWED_EVENT_ATTRS are extracted from incoming OTLP payloads.
 - Raw log record bodies, user prompts (`prompt`), assistant responses
-  (`assistant_response`), tool arguments (`tool_parameters`, `input`, `output`),
+  (`assistant_response`), tool arguments (`tool_parameters`, `function_args`,
+  `arguments`, `input`, `output`), GenAI message bodies (`gen_ai.prompt`,
+  `gen_ai.completion`, `gen_ai.input.messages`, `gen_ai.output.messages`),
   source code snippets, and raw API bodies are NEVER extracted, logged, or stored.
-- Error strings on `claude_code.api_error` are mapped to a fixed enum
+- Error strings on api_error events are mapped to a fixed enum
   (`SAFE_ERROR_TYPES`) so free-text error messages cannot leak prompt/code fragments.
 """
 from __future__ import annotations
@@ -20,60 +22,159 @@ ALLOWED_RESOURCE_ATTRS: frozenset[str] = frozenset(
     {
         "service.name",
         "service.version",
+        "app.version",
+        "codex_version",
         "team.name",
         "team",
         "department",
         "organization.id",
         "user.email",
         "user.account_uuid",
+        "user.account_id",
+        "account_id",
         "user.id",
+        "enduser.id",
+        "installation.id",
         "terminal.type",
         "client.surface",
+        "gen_ai.system",
+        "gen_ai.provider.name",
     }
 )
 
-# Log-record and metric-datapoint attributes permitted for cost/usage analytics.
-# Explicitly excludes: prompt, assistant_response, tool_parameters, raw_body,
-# command, file_content, input, output, etc.
+# Log-record, metric-datapoint, and trace-span attributes permitted for cost/usage analytics.
+# Explicitly excludes: prompt, assistant_response, tool_parameters, function_args,
+# arguments, raw_body, command, file_content, input, output, gen_ai.prompt,
+# gen_ai.completion, gen_ai.input.messages, gen_ai.output.messages, etc.
 ALLOWED_EVENT_ATTRS: frozenset[str] = frozenset(
     {
+        # Event & session correlation
         "event.name",
+        "event.kind",
         "session.id",
+        "sessionId",
+        "conversation.id",
+        "conversation_id",
+        "gen_ai.conversation.id",
+        # User & org attribution
         "user.email",
         "user.account_uuid",
+        "user.account_id",
+        "account_id",
         "user.id",
+        "enduser.id",
+        "openrouter.user_id",
+        "installation.id",
         "organization.id",
         "team.name",
         "team",
         "terminal.type",
         "client.surface",
+        # Model & provider identifiers
         "model",
+        "gen_ai.request.model",
+        "gen_ai.response.model",
+        "gen_ai.system",
+        "gen_ai.provider.name",
+        "gen_ai.operation.name",
+        # Token counts (Claude Code, Codex CLI, Gemini CLI, OTel GenAI / OpenRouter)
         "input_tokens",
         "output_tokens",
         "cache_read_tokens",
         "cache_read_input_tokens",
         "cache_creation_tokens",
         "cache_creation_input_tokens",
+        "input_token_count",
+        "output_token_count",
+        "cached_token_count",
+        "cached_content_token_count",
+        "reasoning_token_count",
+        "thoughts_token_count",
+        "tool_token_count",
+        "gen_ai.usage.input_tokens",
+        "gen_ai.usage.output_tokens",
+        "gen_ai.usage.prompt_tokens",
+        "gen_ai.usage.completion_tokens",
+        "gen_ai.usage.cache_read_input_tokens",
+        "gen_ai.usage.cached_tokens",
+        "gen_ai.usage.cache_creation_input_tokens",
+        # Cost & latency
         "cost_usd",
+        "gen_ai.usage.cost",
+        "openrouter.cost",
         "duration_ms",
+        # HTTP / error categorization (error strings are bucketed via sanitize_error_type)
         "status_code",
+        "http.response.status_code",
         "error",
         "error_type",
+        "error.type",
+        "error.message",
+        # Tool metadata (names & outcomes only — never arguments or output)
         "tool_name",
+        "function_name",
         "decision",
         "success",
         "type",
     }
 )
 
-# Only these Claude Code structured log events are accepted; all others are ignored.
+# Only these structured log events are accepted; all others are ignored.
 KNOWN_LOG_EVENTS: frozenset[str] = frozenset(
     {
+        # Claude Code (CLI & Desktop)
         "claude_code.api_request",
         "claude_code.api_error",
         "claude_code.tool_result",
         "claude_code.tool_decision",
         "claude_code.user_prompt",
+        # OpenAI Codex (CLI & Desktop local runs)
+        "codex.api_request",
+        "codex.sse_event",
+        "codex.tool_decision",
+        "codex.tool_result",
+        "codex.user_prompt",
+        "codex.conversation_starts",
+        # Gemini / Antigravity (AGY)
+        "gemini_cli.api_response",
+        "gemini_cli.api_request",
+        "gemini_cli.api_error",
+        "gemini_cli.tool_call",
+        "gemini_cli.user_prompt",
+        "gemini_cli.config",
+        "agy.api_invocation",
+        "agy.tool_call",
+        "agy.session_start",
+        # VS Code (GitHub Copilot)
+        "github.copilot.api_request",
+        "github.copilot.api_error",
+        "github.copilot.tool_call",
+        "github.copilot.user_feedback",
+        # OpenCode (supports both prefixed and @devtheops/opencode-plugin-otel bare names)
+        "opencode.api_request",
+        "opencode.api_error",
+        "opencode.tool_call",
+        "opencode.tool_result",
+        "opencode.user_prompt",
+        "api_request",
+        "api_error",
+        "tool_result",
+        "tool_decision",
+        "user_prompt",
+        "session.created",
+        "session.idle",
+        # Cursor
+        "cursor.api_request",
+        "cursor.api_error",
+        "cursor.tool_call",
+        "cursor.tool_result",
+        "cursor.agent_session",
+        # Cline
+        "cline.api_request",
+        "cline.api_error",
+        "cline.tool_call",
+        "cline.tool_result",
+        "cline.task_started",
     }
 )
 
@@ -130,13 +231,13 @@ def sanitize_error_type(raw_error: Any, status_code: int | None) -> str:
         return "server_error"
 
     text = str(raw_error or "").lower()
-    if "rate" in text or "429" in text:
+    if "rate" in text or "429" in text or "quota" in text or "resource_exhausted" in text:
         return "rate_limit"
     if "overload" in text or "529" in text:
         return "overloaded"
-    if "timeout" in text or "timed out" in text:
+    if "timeout" in text or "timed out" in text or "deadline" in text:
         return "timeout"
-    if "auth" in text or "401" in text or "403" in text:
+    if "auth" in text or "401" in text or "403" in text or "unauthenticated" in text:
         return "auth_error"
     if "network" in text or "connect" in text or "econn" in text:
         return "network_error"

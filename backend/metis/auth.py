@@ -52,11 +52,6 @@ class IngestKeyCache:
                 self._cache.pop(key_hash, None)
                 return None
 
-            await conn.execute(
-                "UPDATE ingest_keys SET last_used_at = now() WHERE id = $1",
-                row["id"],
-            )
-
         resolved = ResolvedKey(
             key_id=row["id"],
             org_id=row["org_id"],

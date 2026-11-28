@@ -11,7 +11,14 @@ from uuid import UUID
 import asyncpg
 
 from metis.config import settings
-from metis.models import ActivityMetric, ApiEvent, IngestItem, SeatPing, ToolEvent
+from metis.models import (
+    ActivityMetric,
+    ApiEvent,
+    IngestItem,
+    KeyUsageEvent,
+    SeatPing,
+    ToolEvent,
+)
 
 logger = logging.getLogger("metis.ingest.worker")
 
@@ -24,9 +31,22 @@ class IngestWorker:
         self.queue: asyncio.Queue[IngestItem] = asyncio.Queue(
             maxsize=settings.ingest_queue_size
         )
+        self._key_usage_buffer: list[KeyUsageEvent] = []
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._pricing_cache: list[tuple[str, Decimal, Decimal, Decimal, Decimal]] = []
+
+    def record_key_usage(self, event: KeyUsageEvent) -> None:
+        """Non-blocking buffer for per-key ingest telemetry."""
+        if len(self._key_usage_buffer) < 50_000:
+            self._key_usage_buffer.append(event)
+
+    def _drain_key_usage(self) -> list[KeyUsageEvent]:
+        if not self._key_usage_buffer:
+            return []
+        drained = self._key_usage_buffer
+        self._key_usage_buffer = []
+        return drained
 
     def enqueue_many(self, items: list[IngestItem]) -> bool:
         """Non-blocking enqueue. Returns False if queue is full."""
@@ -91,7 +111,7 @@ class IngestWorker:
         batch_size = settings.ingest_batch_size
         flush_interval = settings.ingest_flush_interval_sec
 
-        while not self._stop_event.is_set() or not self.queue.empty():
+        while not self._stop_event.is_set() or not self.queue.empty() or self._key_usage_buffer:
             try:
                 item = await asyncio.wait_for(self.queue.get(), timeout=flush_interval)
                 batch.append(item)
@@ -111,6 +131,167 @@ class IngestWorker:
                 finally:
                     batch.clear()
 
+            key_events = self._drain_key_usage()
+            if key_events:
+                try:
+                    await self.flush_key_usage(key_events)
+                except Exception:
+                    logger.exception(
+                        "Failed to flush %d key usage telemetry events", len(key_events)
+                    )
+
+    async def flush_key_usage(self, events: list[KeyUsageEvent]) -> None:
+        """Aggregate and persist per-key usage statistics and daily rollups."""
+        if not events:
+            return
+
+        # Per-key lifetime deltas:
+        # key_id -> [min_ts, max_ts, req, err, ev_cnt, bytes, lat_ms, logs, metrics, traces, last_status, last_signal]
+        key_totals: dict[UUID, list] = {}
+        # Per-key daily deltas:
+        # (key_id, org_id, day) -> [req, err, ev_cnt, bytes, lat_ms, max_lat, logs, metrics, traces]
+        daily_totals: dict[tuple[UUID, UUID, date], list] = {}
+
+        for ev in events:
+            is_logs = 1 if ev.signal == "logs" else 0
+            is_metrics = 1 if ev.signal == "metrics" else 0
+            is_traces = 1 if ev.signal == "traces" else 0
+            err = 1 if ev.is_error else 0
+
+            kt = key_totals.get(ev.key_id)
+            if kt is None:
+                key_totals[ev.key_id] = [
+                    ev.occurred_at,
+                    ev.occurred_at,
+                    1,
+                    err,
+                    ev.events_count,
+                    ev.bytes_received,
+                    ev.duration_ms,
+                    is_logs,
+                    is_metrics,
+                    is_traces,
+                    ev.status_code,
+                    ev.signal,
+                ]
+            else:
+                kt[0] = min(kt[0], ev.occurred_at)
+                if ev.occurred_at >= kt[1]:
+                    kt[1] = ev.occurred_at
+                    kt[10] = ev.status_code
+                    kt[11] = ev.signal
+                kt[2] += 1
+                kt[3] += err
+                kt[4] += ev.events_count
+                kt[5] += ev.bytes_received
+                kt[6] += ev.duration_ms
+                kt[7] += is_logs
+                kt[8] += is_metrics
+                kt[9] += is_traces
+
+            dkey = (ev.key_id, ev.org_id, ev.occurred_at.date())
+            dt = daily_totals.get(dkey)
+            if dt is None:
+                daily_totals[dkey] = [
+                    1,
+                    err,
+                    ev.events_count,
+                    ev.bytes_received,
+                    ev.duration_ms,
+                    ev.duration_ms,
+                    is_logs,
+                    is_metrics,
+                    is_traces,
+                ]
+            else:
+                dt[0] += 1
+                dt[1] += err
+                dt[2] += ev.events_count
+                dt[3] += ev.bytes_received
+                dt[4] += ev.duration_ms
+                dt[5] = max(dt[5], ev.duration_ms)
+                dt[6] += is_logs
+                dt[7] += is_metrics
+                dt[8] += is_traces
+
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.executemany(
+                """
+                UPDATE ingest_keys
+                SET
+                    first_used_at    = LEAST(COALESCE(first_used_at, $2), $2),
+                    last_used_at     = GREATEST(COALESCE(last_used_at, $3), $3),
+                    request_count    = request_count + $4,
+                    error_count      = error_count + $5,
+                    events_ingested  = events_ingested + $6,
+                    bytes_ingested   = bytes_ingested + $7,
+                    total_latency_ms = total_latency_ms + $8,
+                    logs_requests    = logs_requests + $9,
+                    metrics_requests = metrics_requests + $10,
+                    traces_requests  = traces_requests + $11,
+                    last_status_code = $12,
+                    last_signal      = $13
+                WHERE id = $1
+                """,
+                [
+                    (
+                        key_id,
+                        vals[0],
+                        vals[1],
+                        vals[2],
+                        vals[3],
+                        vals[4],
+                        vals[5],
+                        vals[6],
+                        vals[7],
+                        vals[8],
+                        vals[9],
+                        vals[10],
+                        vals[11],
+                    )
+                    for key_id, vals in key_totals.items()
+                ],
+            )
+
+            await conn.executemany(
+                """
+                INSERT INTO ingest_key_daily_stats (
+                    key_id, org_id, day,
+                    request_count, error_count, events_ingested, bytes_ingested,
+                    total_latency_ms, max_latency_ms,
+                    logs_requests, metrics_requests, traces_requests
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                ON CONFLICT (key_id, day) DO UPDATE SET
+                    request_count    = ingest_key_daily_stats.request_count + EXCLUDED.request_count,
+                    error_count      = ingest_key_daily_stats.error_count + EXCLUDED.error_count,
+                    events_ingested  = ingest_key_daily_stats.events_ingested + EXCLUDED.events_ingested,
+                    bytes_ingested   = ingest_key_daily_stats.bytes_ingested + EXCLUDED.bytes_ingested,
+                    total_latency_ms = ingest_key_daily_stats.total_latency_ms + EXCLUDED.total_latency_ms,
+                    max_latency_ms   = GREATEST(ingest_key_daily_stats.max_latency_ms, EXCLUDED.max_latency_ms),
+                    logs_requests    = ingest_key_daily_stats.logs_requests + EXCLUDED.logs_requests,
+                    metrics_requests = ingest_key_daily_stats.metrics_requests + EXCLUDED.metrics_requests,
+                    traces_requests  = ingest_key_daily_stats.traces_requests + EXCLUDED.traces_requests
+                """,
+                [
+                    (
+                        key_id,
+                        org_id,
+                        day,
+                        vals[0],
+                        vals[1],
+                        vals[2],
+                        vals[3],
+                        vals[4],
+                        vals[5],
+                        vals[6],
+                        vals[7],
+                        vals[8],
+                    )
+                    for (key_id, org_id, day), vals in daily_totals.items()
+                ],
+            )
+
     async def flush_batch(self, batch: list[IngestItem]) -> None:
         api_rows: list[tuple] = []
         tool_rows: list[tuple] = []
@@ -120,9 +301,9 @@ class IngestWorker:
         seat_updates: dict[tuple[UUID, str], list] = {}
 
         # Track daily_user_stats deltas:
-        # key = (org_id, day, user_identifier, model, client_surface)
+        # key = (org_id, day, user_identifier, agent_type, model, client_surface)
         # value = [team, req, err, sess, inp, out, cr, cc, cost, active_sec, tools]
-        daily_deltas: dict[tuple[UUID, date, str, str, str], list] = defaultdict(
+        daily_deltas: dict[tuple[UUID, date, str, str, str, str], list] = defaultdict(
             lambda: ["Unassigned", 0, 0, 0, 0, 0, 0, 0, Decimal(0), 0.0, 0]
         )
 
@@ -183,6 +364,7 @@ class IngestWorker:
                     item.org_id,
                     item.occurred_at.date(),
                     item.user_identifier,
+                    item.agent_type,
                     item.model,
                     item.client_surface,
                 )
@@ -207,6 +389,7 @@ class IngestWorker:
                         item.session_id,
                         item.user_identifier,
                         item.team_name,
+                        item.agent_type,
                         item.tool_name,
                         item.decision,
                         item.success,
@@ -224,6 +407,7 @@ class IngestWorker:
                     item.org_id,
                     item.occurred_at.date(),
                     item.user_identifier,
+                    item.agent_type,
                     "",
                     item.client_surface,
                 )
@@ -240,6 +424,7 @@ class IngestWorker:
                         item.session_id,
                         item.user_identifier,
                         item.team_name,
+                        item.agent_type,
                         item.metric_name,
                         item.value,
                     )
@@ -257,6 +442,7 @@ class IngestWorker:
                         item.org_id,
                         item.occurred_at.date(),
                         item.user_identifier,
+                        item.agent_type,
                         "",
                         item.client_surface,
                     )
@@ -313,6 +499,7 @@ class IngestWorker:
                         "session_id",
                         "user_identifier",
                         "team_name",
+                        "agent_type",
                         "tool_name",
                         "decision",
                         "success",
@@ -329,6 +516,7 @@ class IngestWorker:
                         "session_id",
                         "user_identifier",
                         "team_name",
+                        "agent_type",
                         "metric_name",
                         "value",
                     ],
@@ -372,6 +560,7 @@ class IngestWorker:
                         day,
                         user_id,
                         vals[0],
+                        agent_type,
                         model,
                         surface,
                         vals[1],
@@ -385,23 +574,23 @@ class IngestWorker:
                         vals[9],
                         vals[10],
                     )
-                    for (org_id, day, user_id, model, surface), vals in daily_deltas.items()
+                    for (org_id, day, user_id, agent_type, model, surface), vals in daily_deltas.items()
                 ]
                 await conn.executemany(
                     """
                     INSERT INTO daily_user_stats (
-                        org_id, day, user_identifier, team_name, model, client_surface,
+                        org_id, day, user_identifier, team_name, agent_type, model, client_surface,
                         request_count, error_count, session_count,
                         input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
                         cost_usd, active_time_seconds, tool_calls
                     )
                     VALUES (
-                        $1, $2, $3, $4, $5, $6,
-                        $7, $8, $9,
-                        $10, $11, $12, $13,
-                        $14, $15, $16
+                        $1, $2, $3, $4, $5, $6, $7,
+                        $8, $9, $10,
+                        $11, $12, $13, $14,
+                        $15, $16, $17
                     )
-                    ON CONFLICT (org_id, day, user_identifier, model, client_surface)
+                    ON CONFLICT (org_id, day, user_identifier, agent_type, model, client_surface)
                     DO UPDATE SET
                         team_name = CASE
                             WHEN daily_user_stats.team_name = 'Unassigned' AND EXCLUDED.team_name <> 'Unassigned'

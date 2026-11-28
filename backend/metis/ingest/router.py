@@ -3,18 +3,21 @@ from __future__ import annotations
 import logging
 import time
 from collections import deque
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
 
-from metis.auth import IngestKeyCache, extract_bearer_token
+from metis.auth import IngestKeyCache, ResolvedKey, extract_bearer_token
 from metis.config import settings
 from metis.ingest.otlp import (
     PayloadTooLargeError,
     decompress_body,
     parse_otlp_logs,
     parse_otlp_metrics,
+    parse_otlp_traces,
 )
 from metis.ingest.worker import IngestWorker
+from metis.models import KeyUsageEvent
 
 logger = logging.getLogger("metis.ingest.router")
 
@@ -119,12 +122,56 @@ def _otlp_ok_response(content_type: str) -> Response:
     return Response(content=b"", media_type="application/x-protobuf", status_code=200)
 
 
+def _record_key_usage(
+    request: Request,
+    resolved: ResolvedKey,
+    *,
+    signal: str,
+    started_at: float,
+    status_code: int,
+    bytes_received: int,
+    events_count: int,
+) -> None:
+    worker = getattr(request.app.state, "ingest_worker", None)
+    if worker is not None and hasattr(worker, "record_key_usage"):
+        duration_ms = max(0, int((time.perf_counter() - started_at) * 1000))
+        worker.record_key_usage(
+            KeyUsageEvent(
+                key_id=resolved.key_id,
+                org_id=resolved.org_id,
+                occurred_at=datetime.now(UTC),
+                signal=signal,
+                status_code=status_code,
+                duration_ms=duration_ms,
+                bytes_received=bytes_received,
+                events_count=events_count,
+                is_error=status_code >= 400,
+            )
+        )
+
+
 @router.post("/v1/logs")
 async def ingest_logs(request: Request) -> Response:
     _enforce_rate_limit(request)
     resolved = await _authenticate_otlp(request)
+    t0 = time.perf_counter()
     max_bytes = settings.ingest_max_body_bytes
-    raw = await _read_bounded_body(request, max_bytes)
+    raw_len = 0
+    try:
+        raw = await _read_bounded_body(request, max_bytes)
+        raw_len = len(raw)
+    except HTTPException as exc:
+        _record_key_usage(
+            request,
+            resolved,
+            signal="logs",
+            started_at=t0,
+            status_code=exc.status_code,
+            bytes_received=raw_len,
+            events_count=0,
+        )
+        raise
+
     content_type = request.headers.get("content-type", "application/x-protobuf")
     try:
         body = decompress_body(raw, request.headers.get("content-encoding"), max_bytes=max_bytes)
@@ -132,21 +179,57 @@ async def ingest_logs(request: Request) -> Response:
             body, content_type, org_id=resolved.org_id, default_team=resolved.default_team
         )
     except PayloadTooLargeError as exc:
+        _record_key_usage(
+            request,
+            resolved,
+            signal="logs",
+            started_at=t0,
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            bytes_received=raw_len,
+            events_count=0,
+        )
         raise HTTPException(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=str(exc),
         ) from exc
     except Exception as exc:
         logger.warning("Failed to parse OTLP logs payload: %s", exc)
+        _record_key_usage(
+            request,
+            resolved,
+            signal="logs",
+            started_at=t0,
+            status_code=400,
+            bytes_received=raw_len,
+            events_count=0,
+        )
         raise HTTPException(status_code=400, detail="Invalid OTLP logs payload") from exc
 
     if items:
         worker: IngestWorker = request.app.state.ingest_worker
         if not worker.enqueue_many(items):
+            _record_key_usage(
+                request,
+                resolved,
+                signal="logs",
+                started_at=t0,
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                bytes_received=raw_len,
+                events_count=0,
+            )
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="Ingest queue full; retry shortly",
             )
+    _record_key_usage(
+        request,
+        resolved,
+        signal="logs",
+        started_at=t0,
+        status_code=200,
+        bytes_received=raw_len,
+        events_count=len(items),
+    )
     return _otlp_ok_response(content_type)
 
 
@@ -154,8 +237,24 @@ async def ingest_logs(request: Request) -> Response:
 async def ingest_metrics(request: Request) -> Response:
     _enforce_rate_limit(request)
     resolved = await _authenticate_otlp(request)
+    t0 = time.perf_counter()
     max_bytes = settings.ingest_max_body_bytes
-    raw = await _read_bounded_body(request, max_bytes)
+    raw_len = 0
+    try:
+        raw = await _read_bounded_body(request, max_bytes)
+        raw_len = len(raw)
+    except HTTPException as exc:
+        _record_key_usage(
+            request,
+            resolved,
+            signal="metrics",
+            started_at=t0,
+            status_code=exc.status_code,
+            bytes_received=raw_len,
+            events_count=0,
+        )
+        raise
+
     content_type = request.headers.get("content-type", "application/x-protobuf")
     try:
         body = decompress_body(raw, request.headers.get("content-encoding"), max_bytes=max_bytes)
@@ -163,29 +262,144 @@ async def ingest_metrics(request: Request) -> Response:
             body, content_type, org_id=resolved.org_id, default_team=resolved.default_team
         )
     except PayloadTooLargeError as exc:
+        _record_key_usage(
+            request,
+            resolved,
+            signal="metrics",
+            started_at=t0,
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            bytes_received=raw_len,
+            events_count=0,
+        )
         raise HTTPException(
             status_code=status.HTTP_413_CONTENT_TOO_LARGE,
             detail=str(exc),
         ) from exc
     except Exception as exc:
         logger.warning("Failed to parse OTLP metrics payload: %s", exc)
+        _record_key_usage(
+            request,
+            resolved,
+            signal="metrics",
+            started_at=t0,
+            status_code=400,
+            bytes_received=raw_len,
+            events_count=0,
+        )
         raise HTTPException(status_code=400, detail="Invalid OTLP metrics payload") from exc
 
     if items:
         worker: IngestWorker = request.app.state.ingest_worker
         if not worker.enqueue_many(items):
+            _record_key_usage(
+                request,
+                resolved,
+                signal="metrics",
+                started_at=t0,
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                bytes_received=raw_len,
+                events_count=0,
+            )
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail="Ingest queue full; retry shortly",
             )
+    _record_key_usage(
+        request,
+        resolved,
+        signal="metrics",
+        started_at=t0,
+        status_code=200,
+        bytes_received=raw_len,
+        events_count=len(items),
+    )
     return _otlp_ok_response(content_type)
 
 
 @router.post("/v1/traces")
 async def ingest_traces(request: Request) -> Response:
-    """Gracefully accept traces as a privacy-preserving no-op so clients never error."""
+    """Ingest privacy-filtered GenAI / OpenRouter OTLP trace spans; ignore non-GenAI spans."""
     _enforce_rate_limit(request)
-    await _authenticate_otlp(request)
-    await _read_bounded_body(request, settings.ingest_max_body_bytes)
+    resolved = await _authenticate_otlp(request)
+    t0 = time.perf_counter()
+    max_bytes = settings.ingest_max_body_bytes
+    raw_len = 0
+    try:
+        raw = await _read_bounded_body(request, max_bytes)
+        raw_len = len(raw)
+    except HTTPException as exc:
+        _record_key_usage(
+            request,
+            resolved,
+            signal="traces",
+            started_at=t0,
+            status_code=exc.status_code,
+            bytes_received=raw_len,
+            events_count=0,
+        )
+        raise
+
     content_type = request.headers.get("content-type", "application/x-protobuf")
+    events_count = 0
+    if raw:
+        try:
+            body = decompress_body(
+                raw, request.headers.get("content-encoding"), max_bytes=max_bytes
+            )
+            items = parse_otlp_traces(
+                body, content_type, org_id=resolved.org_id, default_team=resolved.default_team
+            )
+        except PayloadTooLargeError as exc:
+            _record_key_usage(
+                request,
+                resolved,
+                signal="traces",
+                started_at=t0,
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                bytes_received=raw_len,
+                events_count=0,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=str(exc),
+            ) from exc
+        except Exception as exc:
+            logger.warning("Failed to parse OTLP traces payload: %s", exc)
+            _record_key_usage(
+                request,
+                resolved,
+                signal="traces",
+                started_at=t0,
+                status_code=400,
+                bytes_received=raw_len,
+                events_count=0,
+            )
+            raise HTTPException(status_code=400, detail="Invalid OTLP traces payload") from exc
+
+        events_count = len(items)
+        if items:
+            worker: IngestWorker = request.app.state.ingest_worker
+            if not worker.enqueue_many(items):
+                _record_key_usage(
+                    request,
+                    resolved,
+                    signal="traces",
+                    started_at=t0,
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    bytes_received=raw_len,
+                    events_count=0,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Ingest queue full; retry shortly",
+                )
+    _record_key_usage(
+        request,
+        resolved,
+        signal="traces",
+        started_at=t0,
+        status_code=200,
+        bytes_received=raw_len,
+        events_count=events_count,
+    )
     return _otlp_ok_response(content_type)

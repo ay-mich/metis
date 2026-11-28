@@ -13,6 +13,10 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
 from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
     ExportMetricsServiceRequest,
 )
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+    ExportTraceServiceRequest,
+)
+from opentelemetry.proto.trace.v1.trace_pb2 import Status
 
 from metis.ingest.allowlist import (
     ALLOWED_EVENT_ATTRS,
@@ -91,6 +95,13 @@ def _to_bool(val: Any) -> bool | None:
     return None
 
 
+def _first_non_none(*values: Any) -> Any:
+    for v in values:
+        if v is not None:
+            return v
+    return None
+
+
 def _resolve_surface(attrs: dict[str, Any], res_attrs: dict[str, Any]) -> str:
     candidates = [
         str(attrs.get("client.surface") or ""),
@@ -100,18 +111,35 @@ def _resolve_surface(attrs: dict[str, Any], res_attrs: dict[str, Any]) -> str:
         str(res_attrs.get("service.name") or ""),
     ]
     joined = " ".join(candidates).lower()
-    if "desktop" in joined:
+    if "desktop" in joined or "chatgpt" in joined:
         return "desktop"
-    if any(ide in joined for ide in ("vscode", "jetbrains", "cursor", "ide")):
+    if any(ide in joined for ide in ("vscode", "jetbrains", "cursor", "copilot", "cline", "ide")):
         return "ide"
+    if "openrouter" in joined:
+        return "api"
     return "cli"
 
 
 def _resolve_user(attrs: dict[str, Any], res_attrs: dict[str, Any]) -> tuple[str, str | None]:
-    # Phase 1 uses raw user.email so we match directly against the 120-seat roster.
+    # Phase 1 uses raw user.email so we match directly against the seat roster.
     email = attrs.get("user.email") or res_attrs.get("user.email")
-    account_uuid = attrs.get("user.account_uuid") or res_attrs.get("user.account_uuid")
-    user_id = attrs.get("user.id") or res_attrs.get("user.id")
+    account_uuid = (
+        attrs.get("user.account_uuid")
+        or res_attrs.get("user.account_uuid")
+        or attrs.get("user.account_id")
+        or res_attrs.get("user.account_id")
+        or attrs.get("account_id")
+        or res_attrs.get("account_id")
+    )
+    user_id = (
+        attrs.get("user.id")
+        or res_attrs.get("user.id")
+        or attrs.get("enduser.id")
+        or res_attrs.get("enduser.id")
+        or attrs.get("openrouter.user_id")
+        or attrs.get("installation.id")
+        or res_attrs.get("installation.id")
+    )
 
     identifier = str(email or account_uuid or user_id or "unknown").strip().lower()
     uuid_str = str(account_uuid).strip() if account_uuid else None
@@ -133,6 +161,112 @@ def _resolve_team(
     return str(team).strip() or "Unassigned"
 
 
+def _resolve_session(attrs: dict[str, Any], fallback: str = "unknown") -> str:
+    sid = (
+        attrs.get("session.id")
+        or attrs.get("sessionId")
+        or attrs.get("conversation.id")
+        or attrs.get("conversation_id")
+        or attrs.get("gen_ai.conversation.id")
+    )
+    return str(sid).strip() if sid else fallback
+
+
+def _normalize_decision(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    val = str(raw).strip().lower()
+    if val in ("accept", "accepted", "approve", "approved", "approved_for_session", "modify"):
+        return "accept"
+    if val in ("reject", "rejected", "deny", "denied", "abort", "aborted"):
+        return "reject"
+    return None
+
+
+def _resolve_client_version(res_attrs: dict[str, Any]) -> str | None:
+    ver = (
+        res_attrs.get("service.version")
+        or res_attrs.get("app.version")
+        or res_attrs.get("codex_version")
+    )
+    return str(ver) if ver else None
+
+
+def _resolve_model(attrs: dict[str, Any]) -> str:
+    model = (
+        attrs.get("model")
+        or attrs.get("gen_ai.response.model")
+        or attrs.get("gen_ai.request.model")
+    )
+    return str(model).strip() if model else "unknown"
+
+
+def _resolve_status_code(attrs: dict[str, Any]) -> int | None:
+    raw = _first_non_none(attrs.get("status_code"), attrs.get("http.response.status_code"))
+    return _to_int(raw) if raw is not None else None
+
+
+def _resolve_error_raw(attrs: dict[str, Any]) -> Any:
+    return (
+        attrs.get("error_type")
+        or attrs.get("error.type")
+        or attrs.get("error")
+        or attrs.get("error.message")
+    )
+
+
+def _resolve_trace_agent_type(attrs: dict[str, Any], res_attrs: dict[str, Any]) -> str:
+    # Check explicit coding agent service.name first so an agent calling models via
+    # OpenRouter (e.g. OpenCode -> OpenRouter) is attributed to the coding agent.
+    svc = str(res_attrs.get("service.name") or "").lower()
+    if "opencode" in svc:
+        return "opencode"
+    if "copilot" in svc or "vscode" in svc:
+        return "github_copilot"
+    if "cursor" in svc:
+        return "cursor"
+    if "cline" in svc:
+        return "cline"
+    if "codex" in svc:
+        return "codex"
+    if "gemini" in svc or "antigravity" in svc:
+        return "gemini_cli"
+    if "claude" in svc:
+        return "claude_code"
+
+    hints = " ".join(
+        str(v or "")
+        for v in (
+            svc,
+            attrs.get("gen_ai.system"),
+            res_attrs.get("gen_ai.system"),
+            attrs.get("gen_ai.provider.name"),
+            res_attrs.get("gen_ai.provider.name"),
+        )
+    ).lower()
+    if "opencode" in hints:
+        return "opencode"
+    if "copilot" in hints or "vscode" in hints:
+        return "github_copilot"
+    if "cursor" in hints:
+        return "cursor"
+    if "cline" in hints:
+        return "cline"
+    if "codex" in hints:
+        return "codex"
+    if "gemini" in hints or "antigravity" in hints:
+        return "gemini_cli"
+    if "claude" in hints:
+        return "claude_code"
+    if (
+        "openrouter" in hints
+        or attrs.get("openrouter.cost") is not None
+        or attrs.get("openrouter.user_id") is not None
+    ):
+        return "openrouter"
+    return "openrouter"
+
+
 def parse_otlp_logs(
     payload: bytes,
     content_type: str,
@@ -151,9 +285,7 @@ def parse_otlp_logs(
         res_attrs = extract_allowed_attrs(
             list(resource_logs.resource.attributes), ALLOWED_RESOURCE_ATTRS
         )
-        client_version = (
-            str(res_attrs["service.version"]) if res_attrs.get("service.version") else None
-        )
+        client_version = _resolve_client_version(res_attrs)
 
         for scope_logs in resource_logs.scope_logs:
             for record in scope_logs.log_records:
@@ -175,20 +307,23 @@ def parse_otlp_logs(
                 user_identifier, account_uuid = _resolve_user(attrs, res_attrs)
                 team_name = _resolve_team(attrs, res_attrs, default_team)
                 surface = _resolve_surface(attrs, res_attrs)
-                session_id = str(attrs.get("session.id") or "unknown")
+                session_id = _resolve_session(attrs)
 
+                # ── 1. Claude Code (CLI & Desktop) ────────────────────────────
                 if event_name == "claude_code.api_request":
                     input_tok = _to_int(attrs.get("input_tokens"))
                     output_tok = _to_int(attrs.get("output_tokens"))
                     cache_read = _to_int(
-                        attrs.get("cache_read_tokens")
-                        if attrs.get("cache_read_tokens") is not None
-                        else attrs.get("cache_read_input_tokens")
+                        _first_non_none(
+                            attrs.get("cache_read_tokens"),
+                            attrs.get("cache_read_input_tokens"),
+                        )
                     )
                     cache_create = _to_int(
-                        attrs.get("cache_creation_tokens")
-                        if attrs.get("cache_creation_tokens") is not None
-                        else attrs.get("cache_creation_input_tokens")
+                        _first_non_none(
+                            attrs.get("cache_creation_tokens"),
+                            attrs.get("cache_creation_input_tokens"),
+                        )
                     )
                     items.append(
                         ApiEvent(
@@ -201,7 +336,7 @@ def parse_otlp_logs(
                             agent_type="claude_code",
                             client_surface=surface,
                             client_version=client_version,
-                            model=str(attrs.get("model") or "unknown"),
+                            model=_resolve_model(attrs),
                             event_type="api_request",
                             input_tokens=input_tok,
                             output_tokens=output_tok,
@@ -213,11 +348,7 @@ def parse_otlp_logs(
                     )
 
                 elif event_name == "claude_code.api_error":
-                    status_code = (
-                        _to_int(attrs.get("status_code"))
-                        if attrs.get("status_code") is not None
-                        else None
-                    )
+                    status_code = _resolve_status_code(attrs)
                     items.append(
                         ApiEvent(
                             org_id=org_id,
@@ -229,7 +360,7 @@ def parse_otlp_logs(
                             agent_type="claude_code",
                             client_surface=surface,
                             client_version=client_version,
-                            model=str(attrs.get("model") or "unknown"),
+                            model=_resolve_model(attrs),
                             event_type="api_error",
                             input_tokens=0,
                             output_tokens=0,
@@ -238,21 +369,11 @@ def parse_otlp_logs(
                             cost_usd=Decimal(0),
                             duration_ms=_to_int(attrs.get("duration_ms")),
                             status_code=status_code,
-                            error_type=sanitize_error_type(
-                                attrs.get("error_type") or attrs.get("error"), status_code
-                            ),
+                            error_type=sanitize_error_type(_resolve_error_raw(attrs), status_code),
                         )
                     )
 
                 elif event_name in ("claude_code.tool_result", "claude_code.tool_decision"):
-                    decision_raw = attrs.get("decision")
-                    decision = (
-                        str(decision_raw).strip().lower()
-                        if decision_raw is not None
-                        else None
-                    )
-                    if decision not in ("accept", "reject", None):
-                        decision = None
                     items.append(
                         ToolEvent(
                             org_id=org_id,
@@ -261,9 +382,10 @@ def parse_otlp_logs(
                             user_identifier=user_identifier,
                             account_uuid=account_uuid,
                             team_name=team_name,
+                            agent_type="claude_code",
                             client_surface=surface,
                             tool_name=str(attrs.get("tool_name") or "unknown")[:128],
-                            decision=decision,
+                            decision=_normalize_decision(attrs.get("decision")),
                             success=_to_bool(attrs.get("success")),
                             duration_ms=_to_int(attrs.get("duration_ms")),
                         )
@@ -281,15 +403,469 @@ def parse_otlp_logs(
                         )
                     )
 
+                # ── 2. OpenAI Codex (CLI & Desktop local runs) ────────────────
+                elif event_name in ("codex.sse_event", "codex.api_request"):
+                    status_code = _resolve_status_code(attrs)
+                    err_raw = _resolve_error_raw(attrs)
+                    is_error = (status_code is not None and status_code >= 400) or (
+                        err_raw is not None and str(err_raw).strip() != ""
+                    )
+
+                    input_tok = _to_int(
+                        _first_non_none(
+                            attrs.get("input_token_count"),
+                            attrs.get("input_tokens"),
+                            attrs.get("gen_ai.usage.input_tokens"),
+                        )
+                    )
+                    output_tok = _to_int(
+                        _first_non_none(
+                            attrs.get("output_token_count"),
+                            attrs.get("output_tokens"),
+                            attrs.get("gen_ai.usage.output_tokens"),
+                        )
+                    ) + _to_int(attrs.get("reasoning_token_count"))
+                    cache_read = _to_int(
+                        _first_non_none(
+                            attrs.get("cached_token_count"),
+                            attrs.get("cache_read_tokens"),
+                            attrs.get("gen_ai.usage.cache_read_input_tokens"),
+                        )
+                    )
+                    has_tokens = (input_tok + output_tok + cache_read) > 0
+
+                    if is_error:
+                        items.append(
+                            ApiEvent(
+                                org_id=org_id,
+                                occurred_at=occurred_at,
+                                session_id=session_id,
+                                user_identifier=user_identifier,
+                                account_uuid=account_uuid,
+                                team_name=team_name,
+                                agent_type="codex",
+                                client_surface=surface,
+                                client_version=client_version,
+                                model=_resolve_model(attrs),
+                                event_type="api_error",
+                                input_tokens=0,
+                                output_tokens=0,
+                                cache_read_tokens=0,
+                                cache_creation_tokens=0,
+                                cost_usd=Decimal(0),
+                                duration_ms=_to_int(attrs.get("duration_ms")),
+                                status_code=status_code,
+                                error_type=sanitize_error_type(err_raw, status_code),
+                            )
+                        )
+                    elif has_tokens:
+                        # Only record token-bearing completion events so codex.api_request +
+                        # codex.sse_event for the same turn are not double-counted.
+                        items.append(
+                            ApiEvent(
+                                org_id=org_id,
+                                occurred_at=occurred_at,
+                                session_id=session_id,
+                                user_identifier=user_identifier,
+                                account_uuid=account_uuid,
+                                team_name=team_name,
+                                agent_type="codex",
+                                client_surface=surface,
+                                client_version=client_version,
+                                model=_resolve_model(attrs),
+                                event_type="api_request",
+                                input_tokens=input_tok,
+                                output_tokens=output_tok,
+                                cache_read_tokens=cache_read,
+                                cache_creation_tokens=0,
+                                cost_usd=_to_decimal(
+                                    _first_non_none(
+                                        attrs.get("cost_usd"),
+                                        attrs.get("gen_ai.usage.cost"),
+                                    )
+                                ),
+                                duration_ms=_to_int(attrs.get("duration_ms")),
+                            )
+                        )
+
+                elif event_name in ("codex.tool_decision", "codex.tool_result"):
+                    tool_name = str(
+                        attrs.get("tool_name") or attrs.get("function_name") or "unknown"
+                    )[:128]
+                    items.append(
+                        ToolEvent(
+                            org_id=org_id,
+                            occurred_at=occurred_at,
+                            session_id=session_id,
+                            user_identifier=user_identifier,
+                            account_uuid=account_uuid,
+                            team_name=team_name,
+                            agent_type="codex",
+                            client_surface=surface,
+                            tool_name=tool_name,
+                            decision=_normalize_decision(attrs.get("decision")),
+                            success=_to_bool(attrs.get("success")),
+                            duration_ms=_to_int(attrs.get("duration_ms")),
+                        )
+                    )
+
+                elif event_name in ("codex.user_prompt", "codex.conversation_starts"):
+                    items.append(
+                        SeatPing(
+                            org_id=org_id,
+                            occurred_at=occurred_at,
+                            user_identifier=user_identifier,
+                            account_uuid=account_uuid,
+                            team_name=team_name,
+                        )
+                    )
+
+                # ── 3. Google Gemini CLI & Antigravity (AGY) ──────────────────
+                elif event_name in (
+                    "gemini_cli.api_response",
+                    "gemini_cli.api_request",
+                    "agy.api_invocation",
+                ):
+                    input_tok = _to_int(
+                        _first_non_none(
+                            attrs.get("input_token_count"),
+                            attrs.get("input_tokens"),
+                            attrs.get("gen_ai.usage.input_tokens"),
+                        )
+                    )
+                    output_tok = _to_int(
+                        _first_non_none(
+                            attrs.get("output_token_count"),
+                            attrs.get("output_tokens"),
+                            attrs.get("gen_ai.usage.output_tokens"),
+                        )
+                    ) + _to_int(attrs.get("thoughts_token_count"))
+                    cache_read = _to_int(
+                        _first_non_none(
+                            attrs.get("cached_content_token_count"),
+                            attrs.get("cached_token_count"),
+                            attrs.get("cache_read_tokens"),
+                        )
+                    )
+                    # Skip bare gemini_cli.api_request logs that carry no token counts
+                    # (gemini_cli.api_response carries the actual usage).
+                    if event_name == "gemini_cli.api_request" and (
+                        input_tok + output_tok + cache_read
+                    ) == 0:
+                        continue
+
+                    items.append(
+                        ApiEvent(
+                            org_id=org_id,
+                            occurred_at=occurred_at,
+                            session_id=session_id,
+                            user_identifier=user_identifier,
+                            account_uuid=account_uuid,
+                            team_name=team_name,
+                            agent_type="gemini_cli",
+                            client_surface=surface,
+                            client_version=client_version,
+                            model=_resolve_model(attrs),
+                            event_type="api_request",
+                            input_tokens=input_tok,
+                            output_tokens=output_tok,
+                            cache_read_tokens=cache_read,
+                            cache_creation_tokens=0,
+                            cost_usd=_to_decimal(
+                                _first_non_none(
+                                    attrs.get("cost_usd"),
+                                    attrs.get("gen_ai.usage.cost"),
+                                )
+                            ),
+                            duration_ms=_to_int(attrs.get("duration_ms")),
+                        )
+                    )
+
+                elif event_name == "gemini_cli.api_error":
+                    status_code = _resolve_status_code(attrs)
+                    items.append(
+                        ApiEvent(
+                            org_id=org_id,
+                            occurred_at=occurred_at,
+                            session_id=session_id,
+                            user_identifier=user_identifier,
+                            account_uuid=account_uuid,
+                            team_name=team_name,
+                            agent_type="gemini_cli",
+                            client_surface=surface,
+                            client_version=client_version,
+                            model=_resolve_model(attrs),
+                            event_type="api_error",
+                            input_tokens=0,
+                            output_tokens=0,
+                            cache_read_tokens=0,
+                            cache_creation_tokens=0,
+                            cost_usd=Decimal(0),
+                            duration_ms=_to_int(attrs.get("duration_ms")),
+                            status_code=status_code,
+                            error_type=sanitize_error_type(_resolve_error_raw(attrs), status_code),
+                        )
+                    )
+
+                elif event_name in ("gemini_cli.tool_call", "agy.tool_call"):
+                    tool_name = str(
+                        attrs.get("function_name") or attrs.get("tool_name") or "unknown"
+                    )[:128]
+                    items.append(
+                        ToolEvent(
+                            org_id=org_id,
+                            occurred_at=occurred_at,
+                            session_id=session_id,
+                            user_identifier=user_identifier,
+                            account_uuid=account_uuid,
+                            team_name=team_name,
+                            agent_type="gemini_cli",
+                            client_surface=surface,
+                            tool_name=tool_name,
+                            decision=_normalize_decision(attrs.get("decision")),
+                            success=_to_bool(attrs.get("success")),
+                            duration_ms=_to_int(attrs.get("duration_ms")),
+                        )
+                    )
+
+                elif event_name in (
+                    "gemini_cli.user_prompt",
+                    "gemini_cli.config",
+                    "agy.session_start",
+                ):
+                    items.append(
+                        SeatPing(
+                            org_id=org_id,
+                            occurred_at=occurred_at,
+                            user_identifier=user_identifier,
+                            account_uuid=account_uuid,
+                            team_name=team_name,
+                        )
+                    )
+
+                # ── 4. VS Code Copilot, OpenCode, Cursor & Cline ──────────────
+                elif event_name in (
+                    "github.copilot.api_request",
+                    "opencode.api_request",
+                    "api_request",
+                    "cursor.api_request",
+                    "cline.api_request",
+                ):
+                    agent_map = {
+                        "github.copilot.api_request": "github_copilot",
+                        "opencode.api_request": "opencode",
+                        "api_request": _resolve_trace_agent_type(attrs, res_attrs)
+                        if res_attrs.get("service.name")
+                        else "opencode",
+                        "cursor.api_request": "cursor",
+                        "cline.api_request": "cline",
+                    }
+                    input_tok = _to_int(
+                        _first_non_none(
+                            attrs.get("input_tokens"),
+                            attrs.get("input_token_count"),
+                            attrs.get("gen_ai.usage.input_tokens"),
+                            attrs.get("gen_ai.usage.prompt_tokens"),
+                        )
+                    )
+                    output_tok = _to_int(
+                        _first_non_none(
+                            attrs.get("output_tokens"),
+                            attrs.get("output_token_count"),
+                            attrs.get("gen_ai.usage.output_tokens"),
+                            attrs.get("gen_ai.usage.completion_tokens"),
+                        )
+                    )
+                    cache_read = _to_int(
+                        _first_non_none(
+                            attrs.get("cache_read_tokens"),
+                            attrs.get("cache_read_input_tokens"),
+                            attrs.get("cached_token_count"),
+                            attrs.get("gen_ai.usage.cache_read_input_tokens"),
+                            attrs.get("gen_ai.usage.cached_tokens"),
+                        )
+                    )
+                    cache_create = _to_int(
+                        _first_non_none(
+                            attrs.get("cache_creation_tokens"),
+                            attrs.get("cache_creation_input_tokens"),
+                            attrs.get("gen_ai.usage.cache_creation_input_tokens"),
+                        )
+                    )
+                    items.append(
+                        ApiEvent(
+                            org_id=org_id,
+                            occurred_at=occurred_at,
+                            session_id=session_id,
+                            user_identifier=user_identifier,
+                            account_uuid=account_uuid,
+                            team_name=team_name,
+                            agent_type=agent_map[event_name],
+                            client_surface=(
+                                "ide"
+                                if agent_map[event_name] in ("github_copilot", "cursor", "cline")
+                                else surface
+                            ),
+                            client_version=client_version,
+                            model=_resolve_model(attrs),
+                            event_type="api_request",
+                            input_tokens=input_tok,
+                            output_tokens=output_tok,
+                            cache_read_tokens=cache_read,
+                            cache_creation_tokens=cache_create,
+                            cost_usd=_to_decimal(
+                                _first_non_none(
+                                    attrs.get("cost_usd"),
+                                    attrs.get("gen_ai.usage.cost"),
+                                )
+                            ),
+                            duration_ms=_to_int(attrs.get("duration_ms")),
+                        )
+                    )
+
+                elif event_name in (
+                    "github.copilot.api_error",
+                    "opencode.api_error",
+                    "api_error",
+                    "cursor.api_error",
+                    "cline.api_error",
+                ):
+                    err_agent_map = {
+                        "github.copilot.api_error": "github_copilot",
+                        "opencode.api_error": "opencode",
+                        "api_error": _resolve_trace_agent_type(attrs, res_attrs)
+                        if res_attrs.get("service.name")
+                        else "opencode",
+                        "cursor.api_error": "cursor",
+                        "cline.api_error": "cline",
+                    }
+                    status_code = _resolve_status_code(attrs)
+                    items.append(
+                        ApiEvent(
+                            org_id=org_id,
+                            occurred_at=occurred_at,
+                            session_id=session_id,
+                            user_identifier=user_identifier,
+                            account_uuid=account_uuid,
+                            team_name=team_name,
+                            agent_type=err_agent_map[event_name],
+                            client_surface=(
+                                "ide"
+                                if err_agent_map[event_name] in ("github_copilot", "cursor", "cline")
+                                else surface
+                            ),
+                            client_version=client_version,
+                            model=_resolve_model(attrs),
+                            event_type="api_error",
+                            input_tokens=0,
+                            output_tokens=0,
+                            cache_read_tokens=0,
+                            cache_creation_tokens=0,
+                            cost_usd=Decimal(0),
+                            duration_ms=_to_int(attrs.get("duration_ms")),
+                            status_code=status_code,
+                            error_type=sanitize_error_type(_resolve_error_raw(attrs), status_code),
+                        )
+                    )
+
+                elif event_name in (
+                    "github.copilot.tool_call",
+                    "opencode.tool_call",
+                    "opencode.tool_result",
+                    "tool_result",
+                    "tool_decision",
+                    "cursor.tool_call",
+                    "cursor.tool_result",
+                    "cline.tool_call",
+                    "cline.tool_result",
+                ):
+                    tool_agent_map = {
+                        "github.copilot.tool_call": "github_copilot",
+                        "opencode.tool_call": "opencode",
+                        "opencode.tool_result": "opencode",
+                        "tool_result": _resolve_trace_agent_type(attrs, res_attrs)
+                        if res_attrs.get("service.name")
+                        else "opencode",
+                        "tool_decision": _resolve_trace_agent_type(attrs, res_attrs)
+                        if res_attrs.get("service.name")
+                        else "opencode",
+                        "cursor.tool_call": "cursor",
+                        "cursor.tool_result": "cursor",
+                        "cline.tool_call": "cline",
+                        "cline.tool_result": "cline",
+                    }
+                    tool_name = str(
+                        attrs.get("tool_name") or attrs.get("function_name") or "unknown"
+                    )[:128]
+                    items.append(
+                        ToolEvent(
+                            org_id=org_id,
+                            occurred_at=occurred_at,
+                            session_id=session_id,
+                            user_identifier=user_identifier,
+                            account_uuid=account_uuid,
+                            team_name=team_name,
+                            agent_type=tool_agent_map[event_name],
+                            client_surface=surface,
+                            tool_name=tool_name,
+                            decision=_normalize_decision(attrs.get("decision")),
+                            success=_to_bool(attrs.get("success")),
+                            duration_ms=_to_int(attrs.get("duration_ms")),
+                        )
+                    )
+
+                elif event_name in (
+                    "github.copilot.user_feedback",
+                    "opencode.user_prompt",
+                    "user_prompt",
+                    "session.created",
+                    "session.idle",
+                    "cursor.agent_session",
+                    "cline.task_started",
+                ):
+                    items.append(
+                        SeatPing(
+                            org_id=org_id,
+                            occurred_at=occurred_at,
+                            user_identifier=user_identifier,
+                            account_uuid=account_uuid,
+                            team_name=team_name,
+                        )
+                    )
+
     return items
 
 
 METRIC_NAME_MAP = {
+    # Claude Code
     "claude_code.session.count": "sessions",
     "claude_code.active_time.total": "active_time_sec",
     "claude_code.commit.count": "commits",
     "claude_code.pull_request.count": "prs",
+    # Gemini CLI
+    "gemini_cli.session.count": "sessions",
+    "gemini_cli.active_time": "active_time_sec",
+    "gemini_cli.active_time.total": "active_time_sec",
+    # Codex CLI
+    "codex.session.count": "sessions",
+    "codex.active_time.total": "active_time_sec",
+    # VS Code Copilot, OpenCode, Cursor, Cline
+    "github.copilot.session.count": "sessions",
+    "opencode.session.count": "sessions",
+    "opencode.active_time.total": "active_time_sec",
+    "cursor.session.count": "sessions",
+    "cursor.active_time.total": "active_time_sec",
+    "cline.session.count": "sessions",
+    "cline.active_time.total": "active_time_sec",
 }
+
+LOC_METRIC_NAMES = frozenset(
+    {
+        "claude_code.lines_of_code.count",
+        "gemini_cli.lines.changed",
+        "gemini_cli.lines_of_code.count",
+    }
+)
 
 
 def parse_otlp_metrics(
@@ -314,7 +890,7 @@ def parse_otlp_metrics(
         for scope_metrics in resource_metrics.scope_metrics:
             for metric in scope_metrics.metrics:
                 raw_name = metric.name
-                if raw_name not in METRIC_NAME_MAP and raw_name != "claude_code.lines_of_code.count":
+                if raw_name not in METRIC_NAME_MAP and raw_name not in LOC_METRIC_NAMES:
                     continue
 
                 data_kind = metric.WhichOneof("data")
@@ -337,7 +913,7 @@ def parse_otlp_metrics(
                     if val <= 0:
                         continue
 
-                    if raw_name == "claude_code.lines_of_code.count":
+                    if raw_name in LOC_METRIC_NAMES:
                         loc_type = str(attrs.get("type") or "added").lower()
                         mapped_name = "loc_removed" if loc_type == "removed" else "loc_added"
                     else:
@@ -347,7 +923,25 @@ def parse_otlp_metrics(
                     user_identifier, account_uuid = _resolve_user(attrs, res_attrs)
                     team_name = _resolve_team(attrs, res_attrs, default_team)
                     surface = _resolve_surface(attrs, res_attrs)
-                    session_id = str(attrs["session.id"]) if attrs.get("session.id") else None
+                    sid = _resolve_session(attrs, fallback="")
+                    session_id = sid or None
+
+                    if raw_name.startswith("claude_code."):
+                        metric_agent = "claude_code"
+                    elif raw_name.startswith("gemini_cli."):
+                        metric_agent = "gemini_cli"
+                    elif raw_name.startswith("codex."):
+                        metric_agent = "codex"
+                    elif raw_name.startswith("github.copilot."):
+                        metric_agent = "github_copilot"
+                    elif raw_name.startswith("opencode."):
+                        metric_agent = "opencode"
+                    elif raw_name.startswith("cursor."):
+                        metric_agent = "cursor"
+                    elif raw_name.startswith("cline."):
+                        metric_agent = "cline"
+                    else:
+                        metric_agent = _resolve_trace_agent_type(attrs, res_attrs)
 
                     items.append(
                         ActivityMetric(
@@ -357,10 +951,171 @@ def parse_otlp_metrics(
                             user_identifier=user_identifier,
                             account_uuid=account_uuid,
                             team_name=team_name,
+                            agent_type=metric_agent,
                             client_surface=surface,
                             metric_name=mapped_name,
                             value=val,
                         )
                     )
+
+    return items
+
+
+def parse_otlp_traces(
+    payload: bytes,
+    content_type: str,
+    org_id: UUID,
+    default_team: str | None = None,
+) -> list[IngestItem]:
+    """Extract privacy-filtered GenAI / OpenRouter usage from OTLP trace spans.
+
+    Supports OpenRouter Broadcast (`/v1/traces`) and standard OTel GenAI spans.
+    Prompt/completion bodies and non-allowlisted attributes are dropped in memory.
+    To prevent double-counting when OpenRouter emits a parent generation span plus
+    child provider-attempt spans in the same trace, root spans are prioritized and
+    child spans in a trace that already produced a root ApiEvent are skipped.
+    """
+    req = ExportTraceServiceRequest()
+    if "json" in content_type.lower():
+        json_format.Parse(payload.decode("utf-8"), req, ignore_unknown_fields=True)
+    else:
+        req.ParseFromString(payload)
+
+    items: list[IngestItem] = []
+
+    for resource_spans in req.resource_spans:
+        res_attrs = extract_allowed_attrs(
+            list(resource_spans.resource.attributes), ALLOWED_RESOURCE_ATTRS
+        )
+        client_version = _resolve_client_version(res_attrs)
+
+        # Collect spans first so root spans are processed before child spans
+        all_spans = [
+            span
+            for scope_spans in resource_spans.scope_spans
+            for span in scope_spans.spans
+        ]
+        all_spans.sort(key=lambda s: 0 if not s.parent_span_id else 1)
+
+        emitted_traces: set[bytes] = set()
+
+        for span in all_spans:
+            if span.parent_span_id and span.trace_id in emitted_traces:
+                continue
+
+            attrs = extract_allowed_attrs(list(span.attributes), ALLOWED_EVENT_ATTRS)
+
+            input_tok = _to_int(
+                _first_non_none(
+                    attrs.get("gen_ai.usage.input_tokens"),
+                    attrs.get("gen_ai.usage.prompt_tokens"),
+                    attrs.get("input_tokens"),
+                    attrs.get("input_token_count"),
+                )
+            )
+            output_tok = _to_int(
+                _first_non_none(
+                    attrs.get("gen_ai.usage.output_tokens"),
+                    attrs.get("gen_ai.usage.completion_tokens"),
+                    attrs.get("output_tokens"),
+                    attrs.get("output_token_count"),
+                )
+            )
+            cache_read = _to_int(
+                _first_non_none(
+                    attrs.get("gen_ai.usage.cache_read_input_tokens"),
+                    attrs.get("gen_ai.usage.cached_tokens"),
+                    attrs.get("cache_read_tokens"),
+                    attrs.get("cached_token_count"),
+                )
+            )
+            cache_create = _to_int(
+                _first_non_none(
+                    attrs.get("gen_ai.usage.cache_creation_input_tokens"),
+                    attrs.get("cache_creation_tokens"),
+                )
+            )
+            cost_usd = _to_decimal(
+                _first_non_none(
+                    attrs.get("gen_ai.usage.cost"),
+                    attrs.get("openrouter.cost"),
+                    attrs.get("cost_usd"),
+                )
+            )
+            model = _resolve_model(attrs)
+            status_code = _resolve_status_code(attrs)
+            is_error = (
+                span.status.code == Status.STATUS_CODE_ERROR
+                or (status_code is not None and status_code >= 400)
+            )
+            has_usage = (input_tok + output_tok + cache_read + cache_create) > 0 or cost_usd > 0
+
+            # Ignore non-GenAI spans cleanly
+            if not has_usage and not (is_error and model != "unknown"):
+                continue
+
+            occurred_at = _ns_to_datetime(span.end_time_unix_nano or span.start_time_unix_nano)
+            duration_ms = _to_int(attrs.get("duration_ms"))
+            if duration_ms <= 0 and span.end_time_unix_nano > span.start_time_unix_nano > 0:
+                duration_ms = int((span.end_time_unix_nano - span.start_time_unix_nano) // 1_000_000)
+
+            user_identifier, account_uuid = _resolve_user(attrs, res_attrs)
+            team_name = _resolve_team(attrs, res_attrs, default_team)
+            surface = _resolve_surface(attrs, res_attrs)
+            trace_hex = span.trace_id.hex() if span.trace_id else "unknown"
+            session_id = _resolve_session(attrs, fallback=trace_hex)
+            agent_type = _resolve_trace_agent_type(attrs, res_attrs)
+
+            if is_error and not has_usage:
+                items.append(
+                    ApiEvent(
+                        org_id=org_id,
+                        occurred_at=occurred_at,
+                        session_id=session_id,
+                        user_identifier=user_identifier,
+                        account_uuid=account_uuid,
+                        team_name=team_name,
+                        agent_type=agent_type,
+                        client_surface=surface,
+                        client_version=client_version,
+                        model=model,
+                        event_type="api_error",
+                        input_tokens=0,
+                        output_tokens=0,
+                        cache_read_tokens=0,
+                        cache_creation_tokens=0,
+                        cost_usd=Decimal(0),
+                        duration_ms=duration_ms,
+                        status_code=status_code,
+                        error_type=sanitize_error_type(
+                            _resolve_error_raw(attrs) or span.status.message, status_code
+                        ),
+                    )
+                )
+            else:
+                items.append(
+                    ApiEvent(
+                        org_id=org_id,
+                        occurred_at=occurred_at,
+                        session_id=session_id,
+                        user_identifier=user_identifier,
+                        account_uuid=account_uuid,
+                        team_name=team_name,
+                        agent_type=agent_type,
+                        client_surface=surface,
+                        client_version=client_version,
+                        model=model,
+                        event_type="api_request",
+                        input_tokens=input_tok,
+                        output_tokens=output_tok,
+                        cache_read_tokens=cache_read,
+                        cache_creation_tokens=cache_create,
+                        cost_usd=cost_usd,
+                        duration_ms=duration_ms,
+                    )
+                )
+
+            if span.trace_id:
+                emitted_traces.add(span.trace_id)
 
     return items

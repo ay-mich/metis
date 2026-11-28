@@ -29,6 +29,7 @@ from opentelemetry.proto.metrics.v1.metrics_pb2 import (
 )
 from opentelemetry.proto.resource.v1.resource_pb2 import Resource
 
+from metis.db import hash_api_key
 from metis.models import ActivityMetric, ApiEvent, IngestItem, ToolEvent
 
 if TYPE_CHECKING:
@@ -308,6 +309,156 @@ def simulate(
         )
 
 
+async def seed_demo_ingest_keys(pool: asyncpg.Pool, org_id: UUID, days: int = 30) -> None:
+    """Seed realistic synthetic ingest keys and daily key performance stats for Demo Workspace."""
+    async with pool.acquire() as conn:
+        has_keys = await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM ingest_keys WHERE org_id = $1 LIMIT 1)",
+            org_id,
+        )
+        if has_keys:
+            return
+
+        rng = random.Random(108)
+        now = datetime.now(UTC)
+        specs = [
+            # (name, team, prefix, active_start_offset, active_end_offset, revoked_offset, base_req, base_lat_ms, err_rate)
+            ("MDM Fleet Rollout", None, "mt_live_demo01", days - 1, 0, None, 420, 14, 0.004),
+            ("Platform CI & Dev Containers", "Platform", "mt_live_demo02", days - 1, 0, None, 165, 22, 0.012),
+            ("Data & ML Workstations", "Data & ML", "mt_live_demo03", 18, 0, None, 95, 19, 0.006),
+            ("Mobile Pilot Key", "Mobile", "mt_live_demo04", None, None, None, 0, 0, 0.0),
+            ("Legacy Staging Collector", "Infrastructure", "mt_live_demo05", days - 1, 16, 15, 70, 38, 0.035),
+        ]
+
+        for name, team, prefix, start_off, end_off, rev_off, base_req, base_lat, err_rate in specs:
+            created_at = now - timedelta(days=days + 3)
+            revoked_at = (now - timedelta(days=rev_off)) if rev_off is not None else None
+            key_hash = hash_api_key(f"{prefix}_synthetic_demo_token_{org_id}")
+
+            row = await conn.fetchrow(
+                """
+                INSERT INTO ingest_keys (org_id, name, key_prefix, key_hash, default_team, created_at, revoked_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT (key_hash) DO NOTHING
+                RETURNING id
+                """,
+                org_id,
+                name,
+                prefix,
+                key_hash,
+                team,
+                created_at,
+                revoked_at,
+            )
+            if row is None or start_off is None or end_off is None:
+                continue
+
+            key_id = row["id"]
+            daily_records = []
+            tot_req = 0
+            tot_err = 0
+            tot_ev = 0
+            tot_bytes = 0
+            tot_lat = 0
+            tot_logs = 0
+            tot_metrics = 0
+            tot_traces = 0
+            first_ts: datetime | None = None
+            last_ts: datetime | None = None
+
+            for day_off in range(start_off, end_off - 1, -1):
+                day_dt = now - timedelta(days=day_off)
+                is_weekend = day_dt.weekday() >= 5
+                scale = 0.25 if is_weekend else rng.uniform(0.8, 1.25)
+                reqs = max(1, int(base_req * scale))
+                errs = round(reqs * err_rate * rng.uniform(0.4, 1.8))
+                logs_r = int(reqs * 0.56)
+                metrics_r = int(reqs * 0.34)
+                traces_r = max(0, reqs - logs_r - metrics_r)
+                events = reqs * rng.randint(4, 11)
+                nbytes = reqs * rng.randint(1800, 6200)
+                avg_l = max(4, int(base_lat * rng.uniform(0.75, 1.35)))
+                lat_sum = reqs * avg_l
+                max_l = int(avg_l * rng.uniform(2.5, 5.5))
+
+                ts = day_dt.replace(hour=rng.randint(9, 18), minute=rng.randint(0, 59))
+                if first_ts is None:
+                    first_ts = ts
+                last_ts = ts
+
+                tot_req += reqs
+                tot_err += errs
+                tot_ev += events
+                tot_bytes += nbytes
+                tot_lat += lat_sum
+                tot_logs += logs_r
+                tot_metrics += metrics_r
+                tot_traces += traces_r
+
+                daily_records.append(
+                    (
+                        key_id,
+                        org_id,
+                        day_dt.date(),
+                        reqs,
+                        errs,
+                        events,
+                        nbytes,
+                        lat_sum,
+                        max_l,
+                        logs_r,
+                        metrics_r,
+                        traces_r,
+                    )
+                )
+
+            await conn.executemany(
+                """
+                INSERT INTO ingest_key_daily_stats (
+                    key_id, org_id, day,
+                    request_count, error_count, events_ingested, bytes_ingested,
+                    total_latency_ms, max_latency_ms,
+                    logs_requests, metrics_requests, traces_requests
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                ON CONFLICT (key_id, day) DO NOTHING
+                """,
+                daily_records,
+            )
+
+            await conn.execute(
+                """
+                UPDATE ingest_keys
+                SET
+                    first_used_at    = $2,
+                    last_used_at     = $3,
+                    request_count    = $4,
+                    error_count      = $5,
+                    events_ingested  = $6,
+                    bytes_ingested   = $7,
+                    total_latency_ms = $8,
+                    logs_requests    = $9,
+                    metrics_requests = $10,
+                    traces_requests  = $11,
+                    last_status_code = $12,
+                    last_signal      = 'logs'
+                WHERE id = $1
+                """,
+                key_id,
+                first_ts,
+                last_ts,
+                tot_req,
+                tot_err,
+                tot_ev,
+                tot_bytes,
+                tot_lat,
+                tot_logs,
+                tot_metrics,
+                tot_traces,
+                200 if rev_off is None else 400,
+            )
+
+
 async def seed_demo_data(
     pool: asyncpg.Pool,
     worker: IngestWorker,
@@ -319,6 +470,8 @@ async def seed_demo_data(
     seat_cost: float = 30.0,
 ) -> bool:
     """Seed 30 days of synthetic 120-seat telemetry directly when DB is empty (METIS_DEMO_MODE=true)."""
+    await seed_demo_ingest_keys(pool, org_id, days=days)
+
     async with pool.acquire() as conn:
         has_data = await conn.fetchval(
             "SELECT EXISTS (SELECT 1 FROM api_events WHERE org_id = $1 LIMIT 1)",
