@@ -113,6 +113,12 @@ def _build_test_client(initial_settings: dict | None = None):
         async def record_audit_log(self, **kwargs):
             audit_entries.append(kwargs)
 
+        async def get_seat_utilization(self, _org_id, **kwargs):
+            return {"summary": {"dormant_threshold_days": kwargs["dormant_days"]}, "seats": []}
+
+        async def get_user_detail(self, _org_id, user_identifier, **kwargs):
+            return {"profile": {"user_identifier": user_identifier}, "dormant_days": kwargs["dormant_days"]}
+
     app.state.analytics_repo = _FakeRepo()
     app.state.default_org_id = org_id
     app.state.demo_org_id = uuid4()
@@ -120,7 +126,11 @@ def _build_test_client(initial_settings: dict | None = None):
     return TestClient(app), audit_entries
 
 
-def test_settings_endpoints_validate_timezone_and_record_audit_log() -> None:
+def test_settings_endpoints_validate_timezone_and_record_audit_log(monkeypatch) -> None:
+    async def fake_rate():
+        return {"aud_per_usd": 1.5, "as_of": "2026-11-27"}
+
+    monkeypatch.setattr("metis.analytics.router.get_aud_exchange_rate", fake_rate)
     client, audit_entries = _build_test_client()
 
     get_res = client.get("/api/v1/settings")
@@ -147,6 +157,7 @@ def test_settings_endpoints_validate_timezone_and_record_audit_log() -> None:
     assert body["settings"]["timezone"] == "Australia/Sydney"
     assert body["settings"]["date_format"] == "dmy"
     assert body["settings"]["default_dormant_days"] == 21
+    assert body["display_exchange_rate"]["aud_per_usd"] == 1.5
     assert len(audit_entries) == 1
     assert audit_entries[0]["action"] == "settings.updated"
     assert audit_entries[0]["changes"]["timezone"] == {"from": "UTC", "to": "Australia/Sydney"}
@@ -155,3 +166,56 @@ def test_settings_endpoints_validate_timezone_and_record_audit_log() -> None:
     noop_res = client.put("/api/v1/settings", json={"timezone": "Australia/Sydney"})
     assert noop_res.status_code == 200
     assert len(audit_entries) == 1
+
+
+def test_currency_override_is_validated_and_audited(monkeypatch) -> None:
+    async def unavailable_rate():
+        return None
+
+    monkeypatch.setattr("metis.analytics.router.get_aud_exchange_rate", unavailable_rate)
+    client, audit_entries = _build_test_client({"timezone": "Australia/Sydney"})
+    result = client.get("/api/v1/settings").json()
+    assert result["settings"]["display_currency"] == "auto"
+    assert result["display_exchange_rate"] is None
+    assert client.put("/api/v1/settings", json={"display_currency": "JPY"}).status_code == 422
+    response = client.put("/api/v1/settings", json={"display_currency": "USD"})
+    assert response.json()["settings"]["display_currency"] == "USD"
+    assert audit_entries[0]["changes"] == {"display_currency": {"from": "auto", "to": "USD"}}
+
+
+def test_currency_fx_fetch_behavior_org_name_validation_and_dormant_days_365(monkeypatch) -> None:
+    fx_calls = 0
+
+    async def counting_rate():
+        nonlocal fx_calls
+        fx_calls += 1
+        return {"aud_per_usd": 1.52, "as_of": "2026-11-27"}
+
+    monkeypatch.setattr("metis.analytics.router.get_aud_exchange_rate", counting_rate)
+
+    # 1. display_currency="AUD" under UTC fetches FX
+    client_utc, _ = _build_test_client({"timezone": "UTC", "display_currency": "AUD"})
+    res_aud = client_utc.get("/api/v1/settings")
+    assert res_aud.status_code == 200
+    assert res_aud.json()["display_exchange_rate"] == {"aud_per_usd": 1.52, "as_of": "2026-11-27"}
+    assert fx_calls == 1
+
+    # 2. display_currency="USD" under Australia/Sydney skips FX
+    client_syd, _ = _build_test_client({"timezone": "Australia/Sydney", "display_currency": "USD"})
+    res_usd = client_syd.get("/api/v1/settings")
+    assert res_usd.status_code == 200
+    assert res_usd.json()["display_exchange_rate"] is None
+    assert fx_calls == 1
+
+    # 3. Whitespace-only org_name is rejected with 422
+    blank_org = client_utc.put("/api/v1/settings", json={"org_name": "   "})
+    assert blank_org.status_code == 422
+
+    # 4. dormant_days=365 is accepted on /seats and /users/{id}
+    seats_res = client_utc.get("/api/v1/seats?dormant_days=365")
+    assert seats_res.status_code == 200
+    assert seats_res.json()["summary"]["dormant_threshold_days"] == 365
+
+    user_res = client_utc.get("/api/v1/users/dev001@acme.dev?dormant_days=365")
+    assert user_res.status_code == 200
+    assert user_res.json()["dormant_days"] == 365

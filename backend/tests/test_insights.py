@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from metis.analytics.insights import (
     compute_adoption_insights,
@@ -8,6 +8,7 @@ from metis.analytics.insights import (
     compute_seat_insights,
     compute_spend_insights,
 )
+from metis.analytics.repository import _resolve_date_window, cost_coverage
 
 
 def test_spend_insights_forecast_anomaly_and_concentration() -> None:
@@ -170,7 +171,7 @@ def test_adoption_insights_momentum_errors_and_tool_friction() -> None:
 
     res = compute_adoption_insights(payload)
     assert res["metrics"]["projected_next_wau"] == 40
-    assert res["metrics"]["wau_4w_change_pct"] == 75.0
+    assert res["metrics"]["wau_4w_change_pct"] is None
     assert res["metrics"]["hours_per_active_user"] == 4.0
     assert res["metrics"]["anomaly_count"] == 1
     assert any(h["id"] == "tool_friction" for h in res["highlights"])
@@ -199,3 +200,177 @@ def test_insights_handle_empty_and_zero_denominators_cleanly() -> None:
 
     empty_adoption = compute_adoption_insights({"weekly": [], "surfaces": [], "top_tools": [], "errors": []})
     assert empty_adoption["metrics"]["projected_next_wau"] == 0
+
+
+def test_partial_weeks_do_not_drive_adoption_forecasts() -> None:
+    weeks = [
+        {"week_start": "2026-11-01", "wau": 40, "sessions_per_user": 2, "active_hours": 80,
+         "error_rate_pct": 0, "is_complete": True},
+        {"week_start": "2026-11-08", "wau": 42, "sessions_per_user": 2, "active_hours": 84,
+         "error_rate_pct": 0, "is_complete": True},
+        {"week_start": "2026-11-15", "wau": 9, "sessions_per_user": 1, "active_hours": 9,
+         "error_rate_pct": 0, "is_complete": False},
+    ]
+    result = compute_adoption_insights({"weekly": weeks})
+    assert result["metrics"]["projected_next_wau"] == 0
+    assert "partial week" in result["highlights"][0]["detail"]
+    assert "WoW" not in result["highlights"][0]["detail"]
+
+
+def test_cache_insights_respect_the_workspace_target() -> None:
+    result = compute_cache_insights(
+        {
+            "summary": {
+                "cache_hit_ratio_pct": 65, "cache_read_tokens": 650_000,
+                "uncached_input_tokens": 350_000, "estimated_savings_usd": 1.95,
+            },
+            "by_user": [{"cache_hit_ratio_pct": 65, "total_prompt_tokens": 1_000_000,
+                         "cache_read_tokens": 650_000}],
+        },
+        days=7,
+        target_ratio=60,
+    )
+    assert result["metrics"]["target_hit_ratio_pct"] == 60
+    assert result["metrics"]["potential_extra_savings_usd"] == 0
+
+
+def test_spend_insights_returns_early_when_cost_is_unavailable() -> None:
+    res = compute_spend_insights(
+        {
+            "summary": {
+                "total_cost_usd": 50.0,
+                "total_requests": 100,
+                "cost_coverage": {"reported": 70, "estimated": 10, "historical": 0, "unavailable": 20},
+            },
+            "daily": [
+                {"day": "2026-11-26", "cost_usd": 25.0},
+                {"day": "2026-11-27", "cost_usd": 25.0},
+            ],
+            "by_model": [],
+            "by_team": [],
+            "top_users": [],
+        },
+        days=7,
+    )
+    assert res["headline"] == "Cost unavailable for 20 of 100 requests."
+    assert res["forecast"] == []
+    assert res["anomalies"] == []
+    assert res["metrics"]["projected_30d_cost_usd"] == 0.0
+    assert res["metrics"]["trend_pct"] is None
+    assert len(res["highlights"]) == 1
+    assert res["highlights"][0]["id"] == "spend_cost_coverage"
+    assert res["highlights"][0]["metric"] == "80 of 100 priced"
+
+
+def test_cost_coverage_helper_calculates_and_clamps_unavailable() -> None:
+    assert cost_coverage({
+        "cost_requests": 10,
+        "reported_cost_count": 6,
+        "estimated_cost_count": 2,
+        "historical_cost_count": 1,
+    }) == {"reported": 6, "estimated": 2, "historical": 1, "unavailable": 1}
+
+    assert cost_coverage({}) == {"reported": 0, "estimated": 0, "historical": 0, "unavailable": 0}
+
+    # Clamps negative unavailable to 0 if priced counts exceed cost_requests
+    assert cost_coverage({
+        "cost_requests": 5,
+        "reported_cost_count": 4,
+        "estimated_cost_count": 3,
+        "historical_cost_count": 0,
+    })["unavailable"] == 0
+
+
+def test_resolve_date_window_handles_relative_custom_and_end_date_only(monkeypatch) -> None:
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 28, 15, 30, tzinfo=tz or UTC)
+
+    monkeypatch.setattr("metis.analytics.repository.datetime", _FixedDateTime)
+
+    # Default relative window (7 calendar days inclusive: Nov 22..Nov 28)
+    since_d, until_d, since_ts, until_ts, span = _resolve_date_window(7)
+    assert (since_d, until_d, span) == (date(2026, 11, 22), date(2026, 11, 28), 7)
+    assert since_ts == datetime(2026, 11, 22, 0, 0, tzinfo=UTC)
+    assert until_ts == datetime(2026, 11, 29, 0, 0, tzinfo=UTC)
+
+    # Defensive end_date without start_date
+    since_d, until_d, since_ts, until_ts, span = _resolve_date_window(10, end_date=date(2026, 11, 20))
+    assert (since_d, until_d, span) == (date(2026, 11, 11), date(2026, 11, 20), 10)
+    assert since_ts == datetime(2026, 11, 11, 0, 0, tzinfo=UTC)
+    assert until_ts == datetime(2026, 11, 21, 0, 0, tzinfo=UTC)
+
+    # Custom range
+    since_d, until_d, since_ts, until_ts, span = _resolve_date_window(
+        30, start_date=date(2026, 11, 1), end_date=date(2026, 11, 5)
+    )
+    assert (since_d, until_d, span) == (date(2026, 11, 1), date(2026, 11, 5), 5)
+    assert since_ts == datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+    assert until_ts == datetime(2026, 11, 6, 0, 0, tzinfo=UTC)
+
+    # start_date only uses today as until_day
+    since_d, until_d, _, _, span = _resolve_date_window(30, start_date=date(2026, 11, 25))
+    assert (since_d, until_d, span) == (date(2026, 11, 25), date(2026, 11, 28), 4)
+
+    # OverflowError guard for extreme dates
+    since_d, until_d, _, until_ts, _ = _resolve_date_window(
+        30, start_date=date(9999, 12, 31), end_date=date(9999, 12, 31)
+    )
+    assert since_d == date(9999, 12, 31) and until_d == date(9999, 12, 31)
+    assert until_ts == datetime.max.replace(tzinfo=UTC)
+
+
+def test_spend_insights_uses_calendar_window_average_and_top50_median_label() -> None:
+    # Weekday-only team: 20 active weekdays at $100/day in a 30-day calendar window ($2,000 total)
+    start = date(2026, 11, 1)
+    daily = [
+        {"day": (start + timedelta(days=i)).isoformat(), "cost_usd": 100.0}
+        for i in range(30)
+        if (start + timedelta(days=i)).weekday() < 5
+    ][:20]
+    top_users = [
+        {"user_identifier": f"u{i}@acme.dev", "cost_usd": 400.0 if i < 5 else 2.0}
+        for i in range(50)
+    ]
+    res = compute_spend_insights(
+        {
+            "summary": {"total_cost_usd": 2000.0, "total_requests": 1000},
+            "daily": daily,
+            "by_model": [],
+            "by_team": [],
+            "top_users": top_users,
+        },
+        days=30,
+    )
+    assert res["metrics"]["avg_daily_cost_usd"] == round(2000.0 / 30, 2)
+    assert res["metrics"]["projected_30d_cost_usd"] == 2000.0
+    assert res["metrics"]["annualized_cost_usd"] == 24000.0
+    conc = next(h for h in res["highlights"] if h["id"] == "spend_concentration")
+    assert "top-50 median" in conc["detail"]
+    assert "org median" not in conc["detail"]
+
+
+def test_adoption_insights_prefers_complete_week_for_depth_and_checks_date_gaps() -> None:
+    # Gap between 2026-10-12 and 2026-10-26 (14 days, missing a week), plus trailing partial week
+    weeks = [
+        {"week_start": "2026-10-05", "wau": 10, "sessions_per_user": 2.0, "active_hours": 20.0, "error_rate_pct": 0.0, "is_complete": True},
+        {"week_start": "2026-10-12", "wau": 12, "sessions_per_user": 2.5, "active_hours": 30.0, "error_rate_pct": 0.0, "is_complete": True},
+        {"week_start": "2026-10-26", "wau": 15, "sessions_per_user": 3.0, "active_hours": 45.0, "error_rate_pct": 0.0, "is_complete": True},
+        {"week_start": "2026-11-02", "wau": 18, "sessions_per_user": 3.5, "active_hours": 72.0, "error_rate_pct": 0.0, "is_complete": True},
+        {"week_start": "2026-11-09", "wau": 20, "sessions_per_user": 4.0, "active_hours": 100.0, "error_rate_pct": 0.0, "is_complete": True},
+        {"week_start": "2026-11-16", "wau": 5, "sessions_per_user": 1.0, "active_hours": 5.0, "error_rate_pct": 0.0, "is_complete": False},
+    ]
+    res = compute_adoption_insights({"weekly": weeks})
+    # Prefers complete_weeks[-1] (100h / 20 = 5.0h) instead of partial latest (5h / 5 = 1.0h)
+    assert res["metrics"]["hours_per_active_user"] == 5.0
+    # 2026-11-09 minus 2026-10-05 is 35 days (!= 28), so 4w change is None
+    assert res["metrics"]["wau_4w_change_pct"] is None
+
+    # Non-adjacent complete weeks (14-day gap) suppress WoW
+    gapped = [
+        {"week_start": "2026-11-02", "wau": 10, "sessions_per_user": 2.0, "active_hours": 20.0, "error_rate_pct": 0.0, "is_complete": True},
+        {"week_start": "2026-11-16", "wau": 20, "sessions_per_user": 3.0, "active_hours": 60.0, "error_rate_pct": 0.0, "is_complete": True},
+    ]
+    res_gapped = compute_adoption_insights({"weekly": gapped})
+    assert "WoW" not in res_gapped["highlights"][0]["detail"]

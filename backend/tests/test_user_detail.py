@@ -240,7 +240,7 @@ async def test_update_user_profile_rejects_negative_cost_and_missing_user() -> N
             "/api/v1/users/dev001@acme.dev",
             json={"monthly_seat_cost": -10},
         )
-        assert bad.status_code == 400
+        assert bad.status_code == 422
 
         missing = await client.patch(
             "/api/v1/users/missing@acme.dev",

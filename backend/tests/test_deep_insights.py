@@ -3,8 +3,12 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from uuid import uuid4
 
+import httpx
+import pytest
+
 from metis.analytics.repository import AnalyticsRepository
 from metis.ingest.otlp import parse_otlp_logs, parse_otlp_traces
+from metis.main import app
 from metis.models import ApiEvent
 
 
@@ -70,6 +74,8 @@ async def test_get_deep_insights_aggregates_productivity_mcp_sessions_heatmap_co
                 {
                     "server_name": "github",
                     "calls": 30,
+                    "total_mcp_calls": 60,
+                    "total_servers": 26,
                     "unique_users": 6,
                     "accepted": 27,
                     "rejected": 3,
@@ -84,12 +90,16 @@ async def test_get_deep_insights_aggregates_productivity_mcp_sessions_heatmap_co
                 "avg_turns": 7.5,
                 "median_turns": 6.0,
                 "p90_turns": 14.0,
+                "priced_sessions": 18,
                 "avg_cost_usd": 0.1234,
                 "avg_tokens": 25000.0,
                 "avg_duration_min": 8.4,
             },
             # 6. sess_bucket_rows
-            [{"bucket": "6-15 turns", "sort_order": 3, "sessions": 12, "avg_cost_usd": 0.15}],
+            [
+                {"bucket": "6-15 turns", "sort_order": 3, "sessions": 12, "priced_sessions": 12, "avg_cost_usd": 0.15},
+                {"bucket": "16-30 turns", "sort_order": 4, "sessions": 2, "priced_sessions": 0, "avg_cost_usd": 0.0},
+            ],
             # 7. heatmap_rows
             [{"dow": 2, "hour": 14, "requests": 42, "active_users": 8}],
             # 8. cohort_rows
@@ -106,6 +116,8 @@ async def test_get_deep_insights_aggregates_productivity_mcp_sessions_heatmap_co
                     "agent_type": "claude_code",
                     "reasoning_tokens": 6000,
                     "output_tokens": 12000,
+                    "total_reasoning_tokens": 8000,
+                    "total_output_tokens": 20000,
                     "requests": 10,
                     "reasoning_requests": 8,
                 }
@@ -150,7 +162,12 @@ async def test_get_deep_insights_aggregates_productivity_mcp_sessions_heatmap_co
                     "agent_type": "claude_code",
                     "total_sessions": 20,
                     "short_sessions": 8,
+                    "priced_short_sessions": 6,
                     "short_cost_usd": 100.0,
+                    "total_frontier_sessions": 25,
+                    "total_short_sessions": 10,
+                    "total_priced_short_sessions": 8,
+                    "total_short_cost_usd": 120.0,
                 }
             ],
             # 14. tool_hotspot_rows
@@ -174,22 +191,30 @@ async def test_get_deep_insights_aggregates_productivity_mcp_sessions_heatmap_co
 
     assert result["productivity"]["summary"]["net_loc"] == 330
     assert result["productivity"]["summary"]["loc_per_commit"] == 90.0
-    assert result["mcp"]["summary"]["mcp_share_pct"] == 30.0
+    assert result["mcp"]["summary"]["mcp_share_pct"] == 60.0
+    assert result["mcp"]["summary"]["unique_servers"] == 26
     assert result["mcp"]["servers"][0]["server_name"] == "github"
     assert result["mcp"]["servers"][0]["accept_rate_pct"] == 90.0
     assert result["session_depth"]["summary"]["median_turns"] == 6.0
+    assert result["session_depth"]["summary"]["priced_sessions"] == 18
+    assert result["session_depth"]["buckets"] == [
+        {"bucket": "6-15 turns", "sessions": 12, "priced_sessions": 12, "avg_cost_usd": 0.15},
+        {"bucket": "16-30 turns", "sessions": 2, "priced_sessions": 0, "avg_cost_usd": 0.0},
+    ]
     assert result["heatmap"]["peak_dow"] == 2
     assert result["heatmap"]["peak_hour"] == 14
     cohorts = {c["tier"]: c["users"] for c in result["cohorts"]["summary"]}
     assert cohorts == {"power": 1, "regular": 1, "casual": 1, "dormant": 1}
-    assert result["reasoning"]["summary"]["reasoning_share_pct"] == 50.0
+    assert result["reasoning"]["summary"]["reasoning_share_pct"] == 40.0
     assert result["reasoning"]["by_model"][0]["reasoning_tokens"] == 6000
     assert result["client_versions"][0]["client_version"] == "1.0.50"
     assert result["latency_reliability"]["summary"]["p95_ms"] == 3890.0
     assert result["latency_reliability"]["summary"]["rate_limit_errors"] == 1
     assert result["latency_reliability"]["summary"]["error_rate_pct"] == 2.0
-    assert result["right_sizing"]["summary"]["frontier_short_sessions"] == 8
-    assert result["right_sizing"]["summary"]["estimated_monthly_savings_usd"] == 70.0
+    assert result["right_sizing"]["summary"]["frontier_short_sessions"] == 10
+    assert result["right_sizing"]["summary"]["priced_short_sessions"] == 8
+    assert result["right_sizing"]["candidates"][0]["priced_short_sessions"] == 6
+    assert result["right_sizing"]["summary"]["estimated_monthly_savings_usd"] == 84.0
     assert result["tool_hotspots"][0]["tool_name"] == "Bash"
     assert result["tool_hotspots"][0]["failure_rate_pct"] == 10.0
     assert result["tool_hotspots"][0]["reject_rate_pct"] == 20.0
@@ -244,6 +269,97 @@ async def test_get_deep_insights_handles_empty_dataset() -> None:
     assert result["latency_reliability"]["summary"]["p95_ms"] == 0.0
     assert result["right_sizing"]["summary"]["estimated_monthly_savings_usd"] == 0.0
     assert result["tool_hotspots"] == []
+
+
+@pytest.mark.parametrize(
+    ("section", "fields", "responses"),
+    [
+        ("spend", {"reasoning", "right_sizing"}, [[], []]),
+        ("adoption", {"cohorts", "heatmap"}, [[], []]),
+        ("productivity", {"productivity", "session_depth"}, [[], [], None, []]),
+        ("mcp", {"mcp", "tool_hotspots"}, [None, [], []]),
+        ("reliability", {"client_versions", "latency_reliability"}, [[], None, []]),
+    ],
+)
+async def test_deep_insights_runs_only_section_queries(section, fields, responses) -> None:
+    conn = _FakeConn(responses)
+    repo = AnalyticsRepository(_FakePool(conn))  # type: ignore[arg-type]
+    org_id = uuid4()
+    start = date(2026, 11, 1)
+    end = date(2026, 11, 7)
+    result = await repo.get_deep_insights(
+        org_id,
+        section=section,
+        team="Platform,Core",
+        agent="claude_code,codex",
+        start_date=start,
+        end_date=end,
+    )
+
+    assert result.keys() == fields | {"days"}
+    assert result["days"] == 7
+    assert len(conn.queries) == len(responses)
+    for query, args in conn.queries:
+        assert args[0] == org_id
+        assert "$1" in query
+        assert "ANY($3::text[])" in query
+        assert "ANY($4::text[])" in query
+        assert args[2:4] == (["Platform", "Core"], ["claude_code", "codex"])
+        if "WITH user_activity" in query:
+            assert (args[1], args[4]) == (start, end)
+        else:
+            assert args[1] == datetime(2026, 11, 1, tzinfo=UTC)
+            assert args[4] == datetime(2026, 11, 8, tzinfo=UTC)
+            assert "LEFT JOIN seats s USING (org_id, user_identifier)" in query
+
+
+async def test_deep_insights_route_uses_demo_org_and_validates_section(monkeypatch) -> None:
+    live_org, demo_org = uuid4(), uuid4()
+    conn = _FakeConn([[], []])
+    repo = AnalyticsRepository(_FakePool(conn))  # type: ignore[arg-type]
+    monkeypatch.setattr(app.state, "analytics_repo", repo, raising=False)
+    monkeypatch.setattr(app.state, "default_org_id", live_org, raising=False)
+    monkeypatch.setattr(app.state, "demo_org_id", demo_org, raising=False)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        invalid = await client.get("/api/v1/deep-insights?section=unknown")
+        response = await client.get(
+            "/api/v1/deep-insights?section=spend&days=14",
+            headers={"X-Metis-Workspace": "demo"},
+        )
+
+    assert invalid.status_code == 422
+    assert response.status_code == 200
+    assert response.json().keys() == {"days", "reasoning", "right_sizing"}
+    assert response.json()["days"] == 14
+    assert [args[0] for _, args in conn.queries] == [demo_org, demo_org]
+
+
+@pytest.mark.parametrize(("params", "lookback"), [("days=14&weeks=8", 14), ("weeks=8", 56)])
+async def test_adoption_route_honors_relative_days_and_legacy_weeks(monkeypatch, params, lookback):
+    class _FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 28, 10, tzinfo=tz)
+
+    monkeypatch.setattr("metis.analytics.repository.datetime", _FixedDateTime)
+    conn = _FakeConn([[], [], [], []])
+    org_id = uuid4()
+    monkeypatch.setattr(app.state, "default_org_id", org_id, raising=False)
+    monkeypatch.setattr(app.state, "analytics_repo", AnalyticsRepository(_FakePool(conn)), raising=False)  # type: ignore[arg-type]
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get(f"/api/v1/adoption?{params}&team=Core&agent=codex")
+
+    assert response.status_code == 200
+    expected_date = date(2026, 11, 15) if lookback == 14 else date(2026, 10, 4)
+    assert [args[:1] + args[2:4] for _, args in conn.queries] == [(org_id, "Core", "codex")] * 4
+    assert conn.queries[0][1][4] == datetime(2026, 11, 29, tzinfo=UTC)
+    assert conn.queries[1][1][4] == date(2026, 11, 28)
+    assert conn.queries[0][1][1].date() == expected_date
+    assert conn.queries[1][1][1] == expected_date
 
 
 def test_otlp_parsers_capture_reasoning_tokens_without_leaking_prompts() -> None:
@@ -325,3 +441,22 @@ def test_otlp_parsers_capture_reasoning_tokens_without_leaking_prompts() -> None
     trace_events = [i for i in trace_items if isinstance(i, ApiEvent)]
     assert len(trace_events) == 1
     assert trace_events[0].reasoning_tokens == 520
+
+
+async def test_productivity_by_team_always_joins_seats_and_coalesces_unassigned() -> None:
+    conn = _FakeConn(
+        [
+            [],
+            [{"team_name": None, "loc_added": 100, "loc_removed": 20, "commits": 1, "prs": 0}],
+            None,
+            [],
+        ]
+    )
+    repo = AnalyticsRepository(_FakePool(conn))  # type: ignore[arg-type]
+
+    result = await repo.get_deep_insights(uuid4(), days=30, section="productivity")
+
+    team_sql = conn.queries[1][0]
+    assert "LEFT JOIN seats s USING (org_id, user_identifier)" in team_sql
+    assert "COALESCE(NULLIF(s.team_name, ''), NULLIF(e.team_name, ''), 'Unassigned')" in team_sql
+    assert result["productivity"]["by_team"][0]["team_name"] == "Unassigned"

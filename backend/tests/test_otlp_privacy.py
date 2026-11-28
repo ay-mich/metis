@@ -640,3 +640,174 @@ def test_copilot_opencode_cursor_and_cline_otlp_logs_and_privacy() -> None:
     assert isinstance(items[2], ApiEvent) and items[2].client_surface == "ide"
     assert isinstance(items[3], ApiEvent) and items[3].client_surface == "ide"
     assert isinstance(items[4], ToolEvent) and items[4].tool_name == "edit_file"
+
+
+def test_log_record_identity_and_unavailable_cost_are_preserved() -> None:
+    def make_record(cost=None):
+        attributes = [
+            {"key": "event.name", "value": {"stringValue": "claude_code.api_request"}},
+            {"key": "log.record.uid", "value": {"stringValue": "fixture-log-uid"}},
+            {"key": "input_tokens", "value": {"intValue": "-50"}},
+        ]
+        if cost is not None:
+            attributes.append({"key": "cost_usd", "value": {"stringValue": cost}})
+        return {"timeUnixNano": "1795843200000000000", "attributes": attributes}
+
+    def parse(record):
+        return parse_otlp_logs(
+            json.dumps({"resourceLogs": [{"scopeLogs": [{"logRecords": [record]}]}]}).encode(),
+            "application/json", uuid4(),
+        )[0]
+
+    missing = parse(make_record())
+    zero = parse(make_record("0"))
+    invalid = parse(make_record("Infinity"))
+    assert isinstance(missing, ApiEvent)
+    assert missing.cost_usd is None
+    assert zero.cost_usd == Decimal(0)
+    assert invalid.cost_usd is None
+    assert missing.input_tokens == 0
+    assert missing.event_id == zero.event_id == invalid.event_id
+    assert len(missing.event_id) == 32 and b"fixture-log-uid" not in missing.event_id
+
+
+def test_to_int_rejects_booleans() -> None:
+    from metis.ingest.otlp import _to_int
+
+    assert _to_int(True) == 0
+    assert _to_int(False) == 0
+    assert _to_int(True, default=7) == 7
+    assert _to_int(42) == 42
+    assert _to_int("123") == 123
+    assert _to_int(-5) == 0
+    assert _to_int(2_147_483_648) == 0
+
+
+def test_parse_otlp_metrics_rejects_unbounded_values() -> None:
+    org_id = uuid4()
+    req = ExportMetricsServiceRequest(
+        resource_metrics=[
+            ResourceMetrics(
+                resource=Resource(attributes=[_kv("service.name", "claude-code")]),
+                scope_metrics=[
+                    ScopeMetrics(
+                        metrics=[
+                            Metric(
+                                name="claude_code.session.count",
+                                sum=Sum(
+                                    data_points=[
+                                        NumberDataPoint(
+                                            attributes=[_kv("user.email", "dev@acme.dev")],
+                                            as_int=1_000_001,  # exceeds 1_000_000 cap
+                                        ),
+                                        NumberDataPoint(
+                                            attributes=[_kv("user.email", "dev@acme.dev")],
+                                            as_int=5,
+                                        ),
+                                    ]
+                                ),
+                            ),
+                            Metric(
+                                name="claude_code.commit.count",
+                                sum=Sum(
+                                    data_points=[
+                                        NumberDataPoint(
+                                            attributes=[_kv("user.email", "dev@acme.dev")],
+                                            as_int=2_000_000,  # exceeds 1_000_000 cap
+                                        ),
+                                    ]
+                                ),
+                            ),
+                            Metric(
+                                name="claude_code.pull_request.count",
+                                sum=Sum(
+                                    data_points=[
+                                        NumberDataPoint(
+                                            attributes=[_kv("user.email", "dev@acme.dev")],
+                                            as_int=1_500_000,  # exceeds 1_000_000 cap
+                                        ),
+                                    ]
+                                ),
+                            ),
+                            Metric(
+                                name="claude_code.active_time.total",
+                                sum=Sum(
+                                    data_points=[
+                                        NumberDataPoint(
+                                            attributes=[_kv("user.email", "dev@acme.dev")],
+                                            as_double=1e12,  # exceeds 1_000_000_000 cap
+                                        ),
+                                        NumberDataPoint(
+                                            attributes=[_kv("user.email", "dev@acme.dev")],
+                                            as_double=float("inf"),
+                                        ),
+                                        NumberDataPoint(
+                                            attributes=[_kv("user.email", "dev@acme.dev")],
+                                            as_double=360.0,
+                                        ),
+                                    ]
+                                ),
+                            ),
+                        ]
+                    )
+                ],
+            )
+        ]
+    )
+
+    items = parse_otlp_metrics(req.SerializeToString(), "application/x-protobuf", org_id=org_id)
+    assert len(items) == 2
+    assert isinstance(items[0], ActivityMetric)
+    assert items[0].metric_name == "sessions"
+    assert items[0].value == 5.0
+    assert isinstance(items[1], ActivityMetric)
+    assert items[1].metric_name == "active_time_sec"
+    assert items[1].value == 360.0
+
+
+def test_parse_otlp_logs_truncates_unbounded_strings_and_rejects_bool_tokens() -> None:
+    org_id = uuid4()
+    long_email = "a" * 400 + "@acme.dev"
+    long_team = "T" * 300
+    long_session = "s" * 500
+    long_model = "m" * 250
+
+    req = ExportLogsServiceRequest(
+        resource_logs=[
+            ResourceLogs(
+                resource=Resource(
+                    attributes=[
+                        _kv("service.name", "claude-code"),
+                        _kv("team.name", long_team),
+                    ]
+                ),
+                scope_logs=[
+                    ScopeLogs(
+                        log_records=[
+                            LogRecord(
+                                attributes=[
+                                    _kv("event.name", "claude_code.api_request"),
+                                    _kv("user.email", long_email),
+                                    _kv("session.id", long_session),
+                                    _kv("model", long_model),
+                                    _kv("input_tokens", True),
+                                    _kv("output_tokens", 100),
+                                ]
+                            )
+                        ]
+                    )
+                ],
+            )
+        ]
+    )
+
+    items = parse_otlp_logs(req.SerializeToString(), "application/x-protobuf", org_id=org_id)
+    assert len(items) == 1
+    ev = items[0]
+    assert isinstance(ev, ApiEvent)
+    assert len(ev.user_identifier) == 256
+    assert len(ev.team_name) == 120
+    assert len(ev.session_id) == 256
+    assert len(ev.model) == 128
+    assert ev.input_tokens == 0
+    assert ev.output_tokens == 100

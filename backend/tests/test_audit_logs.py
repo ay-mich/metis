@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from uuid import uuid4
 
 import httpx
@@ -62,6 +62,7 @@ class _DummyKeyCache:
 @pytest.mark.asyncio
 async def test_get_audit_logs_returns_summary_actors_and_entries() -> None:
     now = datetime(2026, 11, 28, 12, 30, tzinfo=UTC)
+    newer = datetime(2026, 11, 28, 14, 0, tzinfo=UTC)
     entry_id = uuid4()
     pool = _RecordingPool(
         fetch_results=[
@@ -79,10 +80,10 @@ async def test_get_audit_logs_returns_summary_actors_and_entries() -> None:
                     "changes": json.dumps({"team_name": {"from": "Core", "to": "Platform"}}),
                 }
             ],
-            # summary_rows
+            # summary_rows (unfiltered across categories)
             [
-                {"category": "account", "cnt": 3},
-                {"category": "provider", "cnt": 1},
+                {"category": "account", "cnt": 3, "latest_at": now},
+                {"category": "provider", "cnt": 1, "latest_at": newer},
             ],
             # actor_rows
             [
@@ -93,14 +94,20 @@ async def test_get_audit_logs_returns_summary_actors_and_entries() -> None:
     )
 
     repo = AnalyticsRepository(pool)  # type: ignore[arg-type]
-    result = await repo.get_audit_logs(uuid4(), days=30, category="account")
+    result = await repo.get_audit_logs(
+        uuid4(),
+        days=30,
+        start_date=date(2026, 11, 20),
+        end_date=date(2026, 11, 28),
+        category="account",
+    )
 
-    assert result["days"] == 30
+    assert result["days"] == 9
     assert result["summary"]["total_changes"] == 4
     assert result["summary"]["by_category"]["account"] == 3
     assert result["summary"]["by_category"]["provider"] == 1
     assert result["summary"]["unique_actors"] == 2
-    assert result["summary"]["latest_change_at"] == now.isoformat()
+    assert result["summary"]["latest_change_at"] == newer.isoformat()
     assert result["actors"] == ["admin", "system (telemetry)"]
     assert len(result["changes"]) == 1
     assert result["changes"][0]["id"] == str(entry_id)
