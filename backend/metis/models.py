@@ -27,6 +27,7 @@ class ApiEvent:
     duration_ms: int
     status_code: int | None = None
     error_type: str | None = None
+    reasoning_tokens: int = 0
 
 
 @dataclass(slots=True)
