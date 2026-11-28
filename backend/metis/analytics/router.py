@@ -36,6 +36,15 @@ def _get_repo(request: Request) -> AnalyticsRepository:
 
 
 def _get_org_id(request: Request) -> UUID:
+    ws = (
+        request.headers.get("x-metis-workspace")
+        or request.query_params.get("workspace")
+        or "live"
+    ).strip().lower()
+    if ws == "demo":
+        demo_id = getattr(request.app.state, "demo_org_id", None)
+        if demo_id is not None:
+            return demo_id
     return request.app.state.default_org_id
 
 
@@ -43,9 +52,40 @@ class LoginRequest(BaseModel):
     password: str
 
 
+VALID_AGENTS = frozenset(
+    {
+        "claude_code",
+        "codex",
+        "gemini_cli",
+        "openrouter",
+        "github_copilot",
+        "opencode",
+        "cursor",
+        "cline",
+    }
+)
+
+
 class CreateKeyRequest(BaseModel):
     name: str
     default_team: str | None = None
+
+
+class UpdateKeyRequest(BaseModel):
+    name: str | None = None
+    default_team: str | None = None
+
+
+class UpdatePreferencesRequest(BaseModel):
+    enabled_agents: list[str]
+    onboarding_completed: bool | None = None
+
+
+class UpdateUserRequest(BaseModel):
+    display_name: str | None = None
+    team_name: str | None = None
+    monthly_seat_cost: float | None = None
+    is_licensed: bool | None = None
 
 
 @router.get("/health")
@@ -107,10 +147,15 @@ async def get_seats(
     days: int = Query(30, ge=1, le=365),
     dormant_days: int = Query(14, ge=1, le=180),
     team: str | None = Query(None),
+    agent: str | None = Query(None),
 ) -> dict:
     repo = _get_repo(request)
     return await repo.get_seat_utilization(
-        _get_org_id(request), days=days, dormant_days=dormant_days, team=team or None
+        _get_org_id(request),
+        days=days,
+        dormant_days=dormant_days,
+        team=team or None,
+        agent=agent or None,
     )
 
 
@@ -156,9 +201,12 @@ async def get_spend(
     request: Request,
     days: int = Query(30, ge=1, le=365),
     team: str | None = Query(None),
+    agent: str | None = Query(None),
 ) -> dict:
     repo = _get_repo(request)
-    return await repo.get_spend_and_tokens(_get_org_id(request), days=days, team=team or None)
+    return await repo.get_spend_and_tokens(
+        _get_org_id(request), days=days, team=team or None, agent=agent or None
+    )
 
 
 @router.get("/cache", dependencies=[Depends(require_dashboard_auth)])
@@ -166,9 +214,12 @@ async def get_cache(
     request: Request,
     days: int = Query(30, ge=1, le=365),
     team: str | None = Query(None),
+    agent: str | None = Query(None),
 ) -> dict:
     repo = _get_repo(request)
-    return await repo.get_cache_efficiency(_get_org_id(request), days=days, team=team or None)
+    return await repo.get_cache_efficiency(
+        _get_org_id(request), days=days, team=team or None, agent=agent or None
+    )
 
 
 @router.get("/adoption", dependencies=[Depends(require_dashboard_auth)])
@@ -176,20 +227,161 @@ async def get_adoption(
     request: Request,
     weeks: int = Query(8, ge=1, le=52),
     team: str | None = Query(None),
+    agent: str | None = Query(None),
 ) -> dict:
     repo = _get_repo(request)
-    return await repo.get_weekly_adoption(_get_org_id(request), weeks=weeks, team=team or None)
+    return await repo.get_weekly_adoption(
+        _get_org_id(request), weeks=weeks, team=team or None, agent=agent or None
+    )
+
+
+@router.get("/users/{user_identifier:path}", dependencies=[Depends(require_dashboard_auth)])
+async def get_user_detail(
+    request: Request,
+    user_identifier: str,
+    days: int = Query(30, ge=1, le=365),
+    dormant_days: int = Query(14, ge=1, le=180),
+    agent: str | None = Query(None),
+) -> dict:
+    repo = _get_repo(request)
+    detail = await repo.get_user_detail(
+        _get_org_id(request),
+        user_identifier=user_identifier,
+        days=days,
+        dormant_days=dormant_days,
+        agent=agent or None,
+    )
+    if detail is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return detail
+
+
+@router.patch("/users/{user_identifier:path}", dependencies=[Depends(require_dashboard_auth)])
+async def update_user_profile(
+    request: Request,
+    user_identifier: str,
+    payload: UpdateUserRequest,
+) -> dict:
+    fields = payload.model_fields_set
+    if (
+        "monthly_seat_cost" in fields
+        and payload.monthly_seat_cost is not None
+        and payload.monthly_seat_cost < 0
+    ):
+        raise HTTPException(status_code=400, detail="Monthly seat cost cannot be negative")
+
+    repo = _get_repo(request)
+    profile = await repo.update_user_profile(
+        _get_org_id(request),
+        user_identifier=user_identifier,
+        display_name=payload.display_name,
+        display_name_set="display_name" in fields,
+        team_name=payload.team_name,
+        team_name_set="team_name" in fields,
+        monthly_seat_cost=payload.monthly_seat_cost,
+        monthly_seat_cost_set="monthly_seat_cost" in fields,
+        is_licensed=payload.is_licensed,
+        is_licensed_set="is_licensed" in fields,
+    )
+    if profile is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {"profile": profile}
 
 
 @router.get("/setup", dependencies=[Depends(require_dashboard_auth)])
 async def get_setup(request: Request) -> dict:
+    org_id = _get_org_id(request)
     repo = _get_repo(request)
-    keys = await repo.list_ingest_keys(_get_org_id(request))
+    keys = await repo.list_ingest_keys(org_id)
+    async with request.app.state.pool.acquire() as conn:
+        org = await conn.fetchrow(
+            "SELECT name, enabled_agents, onboarding_completed FROM organizations WHERE id = $1",
+            org_id,
+        )
+        observed_rows = await conn.fetch(
+            "SELECT DISTINCT agent_type FROM api_events WHERE org_id = $1 ORDER BY agent_type",
+            org_id,
+        )
+    enabled_agents = (
+        list(org["enabled_agents"]) if org and org["enabled_agents"] else ["claude_code"]
+    )
+    onboarding_completed = bool(org["onboarding_completed"]) if org else False
     return {
-        "org_name": settings.default_org_name,
+        "org_name": org["name"] if org else settings.default_org_name,
         "public_url": settings.public_url.rstrip("/"),
+        "enabled_agents": enabled_agents,
+        "onboarding_completed": onboarding_completed,
+        "observed_agents": [r["agent_type"] for r in observed_rows],
         "keys": keys,
     }
+
+
+@router.put("/setup/preferences", dependencies=[Depends(require_dashboard_auth)])
+async def update_setup_preferences(
+    request: Request, payload: UpdatePreferencesRequest
+) -> dict:
+    org_id = _get_org_id(request)
+    cleaned = [a for a in dict.fromkeys(payload.enabled_agents) if a in VALID_AGENTS]
+    if not cleaned:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Select at least one supported agent ({', '.join(sorted(VALID_AGENTS))})",
+        )
+
+    async with request.app.state.pool.acquire() as conn:
+        if payload.onboarding_completed is None:
+            row = await conn.fetchrow(
+                """
+                UPDATE organizations
+                SET enabled_agents = $2
+                WHERE id = $1
+                RETURNING enabled_agents, onboarding_completed
+                """,
+                org_id,
+                cleaned,
+            )
+        else:
+            row = await conn.fetchrow(
+                """
+                UPDATE organizations
+                SET enabled_agents = $2, onboarding_completed = $3
+                WHERE id = $1
+                RETURNING enabled_agents, onboarding_completed
+                """,
+                org_id,
+                cleaned,
+                payload.onboarding_completed,
+            )
+
+    return {
+        "enabled_agents": list(row["enabled_agents"]) if row else cleaned,
+        "onboarding_completed": bool(row["onboarding_completed"]) if row else False,
+    }
+
+
+@router.get("/keys", dependencies=[Depends(require_dashboard_auth)])
+async def list_keys(
+    request: Request,
+    include_revoked: bool = Query(True),
+    days: int = Query(30, ge=1, le=365),
+) -> dict:
+    repo = _get_repo(request)
+    return await repo.get_ingest_keys_overview(
+        _get_org_id(request), include_revoked=include_revoked, days=days
+    )
+
+
+@router.get("/keys/{key_id}", dependencies=[Depends(require_dashboard_auth)])
+async def get_key_detail(
+    request: Request,
+    key_id: UUID,
+    days: int = Query(30, ge=1, le=365),
+) -> dict:
+    repo = _get_repo(request)
+    detail = await repo.get_ingest_key_detail(_get_org_id(request), key_id, days=days)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Ingest key not found")
+    return detail
 
 
 @router.post("/keys", dependencies=[Depends(require_dashboard_auth)])
@@ -222,6 +414,48 @@ async def create_ingest_key(request: Request, payload: CreateKeyRequest) -> dict
         "key_prefix": key_prefix,
         "key": raw_key,  # Shown once on creation
         "created_at": row["created_at"].isoformat(),
+    }
+
+
+@router.patch("/keys/{key_id}", dependencies=[Depends(require_dashboard_auth)])
+async def update_ingest_key(
+    request: Request, key_id: UUID, payload: UpdateKeyRequest
+) -> dict:
+    org_id = _get_org_id(request)
+    cleaned_name = payload.name.strip() if payload.name is not None else None
+    if cleaned_name == "":
+        raise HTTPException(status_code=400, detail="Key name cannot be empty")
+    cleaned_team = (
+        payload.default_team.strip() or None
+        if payload.default_team is not None
+        else None
+    )
+
+    async with request.app.state.pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """
+            UPDATE ingest_keys
+            SET
+                name = COALESCE($3, name),
+                default_team = CASE WHEN $4::boolean THEN $5 ELSE default_team END
+            WHERE id = $1 AND org_id = $2 AND revoked_at IS NULL
+            RETURNING id, name, default_team
+            """,
+            key_id,
+            org_id,
+            cleaned_name,
+            "default_team" in payload.model_fields_set,
+            cleaned_team,
+        )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Active ingest key not found")
+
+    key_cache: IngestKeyCache = request.app.state.key_cache
+    key_cache.invalidate()
+    return {
+        "id": str(row["id"]),
+        "name": row["name"],
+        "default_team": row["default_team"],
     }
 
 
