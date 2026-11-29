@@ -15,6 +15,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.18.0] - 2026-11-29
+
+### Added
+- **Internationalization & Regional Spelling (`i18next` + `react-i18next`, `locale` setting)**:
+  - Installed `i18next` and `react-i18next` in the frontend with base `en-US` and regional `en-AU` / `en-GB` message catalogs (`frontend/src/i18n/`).
+  - Added a persisted `locale` setting (`"auto" | "en-US" | "en-AU" | "en-GB"`, defaulting to `"auto"`) to `organizations.app_settings` (`GET/PUT /api/v1/settings`) with Pydantic validation, structured audit logging (`settings.updated`), and unit tests in `backend/tests/test_app_settings.py`.
+  - Automatically derives `en-AU` from Australian/New Zealand timezones (e.g. `Australia/Sydney`) and `en-GB` from UK/Ireland timezones when set to **Automatic from timezone**, keeping time, currency, and UI text (navigation, headings, Settings, tooltips, and server-generated Insights findings) uniformly localized—with manual override support in **Application Settings** (`/settings`).
+
+---
+
+## [0.17.1] - 2026-11-29
+
+### Fixed
+- **Instance Health Layout (`frontend/src/pages/SystemHealth.tsx`)**: Expanded **Admin Login & Auth Activity** to full width and gave **Database Storage** a 2/3-width column alongside the **Runtime Configuration** card so long table names and row counts no longer squash.
+- **Standalone Worker Telemetry (`backend/metis/worker_main.py`)**: Wired `PlatformTelemetryCollector` into the standalone Redpanda worker so consumed messages, deduplications, and stream DLQ events are recorded in split edge/worker deployments.
+
+---
+
+## [0.17.0] - 2026-11-29
+
+### Added
+- **Instance Health (Metis Self-Observability)**: Added a dedicated **Instance Health** section (`/system`, under Admin) styled like Metis's Insight pages so administrators can monitor the Metis instance itself:
+  - **Database schema (`0010_platform_telemetry`)**: Added `platform_auth_events`, `platform_http_hourly`, `platform_pipeline_hourly`, `platform_dlq_events`, and `platform_instance_snapshots` tables, all scoped by `org_id` for Live/Demo isolation.
+  - **Background telemetry collector (`backend/metis/platform_telemetry.py`)**: Captures low-cardinality HTTP traffic, inbound/outbound bandwidth, latency, rate-limit hits, ingest pipeline throughput/deduplication/flush latency, privacy-safe DLQ metadata (without raw payloads), admin login/logout events (without passwords), and periodic process memory/CPU/PostgreSQL pool snapshots.
+  - **API & Insights (`GET /api/v1/system/health`, `PATCH /api/v1/system/dlq/{event_id}`)**: Aggregates platform metrics with automated insights (`compute_platform_health_insights`) detecting unresolved DLQ events, failed login spikes, bandwidth anomalies, HTTP/pipeline backpressure, and DB pool pressure. DLQ triage actions (`acknowledged`/`resolved`) record entries in `audit_logs`.
+  - **Frontend UI (`frontend/src/pages/SystemHealth.tsx`)**: Displays `InsightsPanel`, 6 KPI cards with tooltips, 4 Recharts charts (Daily Bandwidth In/Out, Message Pipeline & DLQ, HTTP Traffic & Latency, Instance Memory & DB Ping), Endpoint Group breakdown, interactive DLQ triage table, Admin Login audit table, and PostgreSQL table storage breakdown.
+  - **Demo Workspace parity (`backend/metis/sim.py`)**: Seeds 30 days of synthetic platform telemetry, DLQ events, admin login history, and runtime snapshots into the isolated Demo Workspace.
+
+---
+
 ## [0.16.3] - 2026-11-29
 
 ### Fixed

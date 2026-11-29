@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "metis"
-version = "0.16.3"
+version = "0.18.0"
 description = "Open-source, privacy-first analytics dashboard for AI coding agents via OpenTelemetry"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.12"

@@ -1,3 +1,3 @@
 """Metis backend package."""
 
-__version__ = "0.16.3"
+__version__ = "0.18.0"

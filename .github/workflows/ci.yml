@@ -37,6 +37,8 @@ jobs:
         run: uv sync --python 3.12 --frozen --extra dev
       - name: Lint with ruff
         run: uv run ruff check metis tests migrations
+      - name: Check generated API collections
+        run: uv run python ../api/collections/generate.py --check
       - name: Run backend tests
         run: uv run pytest -v
 
