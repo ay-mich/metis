@@ -15,6 +15,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.16.3] - 2026-11-29
+
+### Fixed
+- Kafka offset commits retain the membership that processed the batch, so pending commits cannot rewind offsets after a rebalance.
+- PostgreSQL binding and codec errors leave events available for retry instead of quarantining healthy records.
+
+---
+
+## [0.16.2] - 2026-11-29
+
+### Fixed
+- **Strict Quarantine Classification (`backend/metis/ingest/stream.py`)**: Removed generic `ValueError`/`TypeError` from `_RECORD_SPECIFIC_DB_ERRORS` so unexpected writer bugs preserve offsets and surface as worker errors instead of sending healthy records to the DLQ.
+- **Rebalance Generation Guard (`backend/metis/ingest/stream.py`)**: Tracked per-partition assignment generation in `_RebalanceTracker` so a consumer regaining a partition after a rebalance cannot seek or commit backward from a stale pre-rebalance batch.
+- **Single Shared Publish Deadline (`backend/metis/ingest/stream.py`)**: Wrapped semaphore acquisition, all `send()` calls, and broker acknowledgements in one `asyncio.timeout(...)` so multi-record batches never exceed `STREAM_PUBLISH_TIMEOUT_SEC`.
+- **Active Broker Readiness Probe (`backend/metis/ingest/stream.py`, `backend/metis/main.py`)**: Added `RedpandaProducer.check_ready()` via `force_metadata_update()` so `/readyz/ingest` and `/healthz` detect Redpanda outage and recovery even without ingest traffic.
+- **Unspecified Sum Temporality Rejection (`backend/metis/ingest/otlp.py`, `backend/metis/ingest/installer.py`)**: Rejected `AGGREGATION_TEMPORALITY_UNSPECIFIED` sums alongside `CUMULATIVE` sums via OTLP `partial_success` and set explicit `DELTA` temporality on the Antigravity metric hook.
+
+---
+
+## [0.16.1] - 2026-11-29
+
+### Changed
+- **Unified Insights Panel & Section Header Consistency**:
+  - Aligned `InsightsPanel` (`Cache Insights`, `Spend Insights`, `Adoption Insights`, `Seat Insights`, etc.) with `DataTable` and `ChartCard`: moved the title, headline, and action controls inside a single unified bordered card (`rounded-xl border border-slate-200 bg-white shadow-xs`) with matching `px-5 py-3.5` header spacing and an in-card footer bar for "Show more findings".
+  - Removed leading icons before section titles across `InsightsPanel`, `ChartCard`, `SettingsSection`, `Adoption`, `AdoptionPatterns`, `UserDetail`, `UserActivityTable`, `SetupPage`, `AppSettingsPage`, and `ReportExportPage` so every section header follows one consistent typography-first style.
+
+---
+
+## [0.16.0] - 2026-11-29
+
+### Added
+- **Transactional Stream Replay Tracking (`0009_stream_replay_tracking`)**:
+  - Added `ingest_stream_offsets` (`stream_id`, `topic`, `partition_id`, `record_offset`) claimed atomically inside the same PostgreSQL transaction as raw rows, seats, `audit_logs`, and `daily_user_stats` rollups, guaranteeing exact-once replay even for logs without provider IDs and delta metric points.
+  - Added retention pruning for `ingest_stream_offsets` (`STREAM_REPLAY_RETENTION_DAYS`, default `30`).
+- **OTLP Metric Temporality Enforcement**:
+  - Accepted `DELTA` counters and gauges while explicitly rejecting unsupported `CUMULATIVE` sum points via OTLP `ExportMetricsServiceResponse.partial_success` (continuing to accept valid points in mixed requests).
+- **Rebalance-Safe Consumer, Single-Record Quarantine & Worker Supervision**:
+  - Refactored `RedpandaConsumerWorker` to process partitions independently with a `ConsumerRebalanceListener`, explicit per-partition `OffsetAndMetadata` commits, safe revocation handling on seek/commit, binary-split single-record quarantine for deterministic DB constraint errors, and privacy-safe DLQ metadata envelopes omitting raw bytes for undecodable payloads.
+  - Supervised the consumer task in `worker_main.py` (non-zero exit on fatal error, bounded shutdown timeout) and exposed worker progress (`worker_state`, `oldest_unprocessed_event_age_sec`, `offset_commit_failures`, `dlq_count`) on `:8001/healthz` wired into Docker Compose and AWS ECS health checks.
+- **Bounded Ingest Edge & Split Health Probes**:
+  - Added bounded publish deadline (`STREAM_PUBLISH_TIMEOUT_SEC`) and in-flight semaphore (`STREAM_MAX_INFLIGHT_PUBLISHES`) on `RedpandaProducer`, retryable `503` + `Retry-After` on DB auth outages (keeping `401` for verified invalid keys), and split `/livez`, `/readyz/ingest`, `/readyz/dashboard`, and `/healthz` probes.
+- **CI Failure-Recovery Job**: Added a `failure-recovery` GitHub Actions job running real Redpanda + PostgreSQL replay and quarantine integration tests (`backend/tests/test_reliability_hardening.py`).
+
+---
+
+## [0.15.2] - 2026-11-29
+
+### Changed
+- **Dark Mode Surface Elevation, Borders & Table Legibility**:
+  - Established a clear 4-step dark-mode elevation hierarchy in `frontend/src/index.css` (deeper `#080c14` canvas, elevated `#121a29` cards with subtle top-edge specular highlight + depth shadow, `#172133` secondary/header strips, and recessed `#0b101b` form inputs) so KPI tiles, chart cards, and panels have crisp, understated boundaries.
+  - Raised dark-mode container borders (`#2b3952`), row dividers (`#222f45`), and control borders (`#3c4e6e`) for effortless visual separation without harsh contrast.
+  - Styled dark-mode table headers (`#182336` with `#324361` bottom border and brighter `#cbd5e1` labels), highlighted active sorted columns (`aria-sort`), and increased inactive sort icon visibility in `DataTable.tsx`.
+
+---
+
 ## [0.15.1] - 2026-11-29
 
 ### Fixed

@@ -24,6 +24,10 @@ On first boot, Metis runs Alembic migrations, creates monthly PostgreSQL partiti
 - **Metis Dashboard & OTLP Edge**: **http://localhost:8000**
 - **Redpanda Console (Topics, Lag & DLQ)**: **http://localhost:8080**
 
+### Try the API in Bruno or Postman
+
+Open the [Metis API collections](./api/collections/README.md) for ready-to-run requests covering health, authentication, dashboard reads, workspace changes, and telemetry ingestion.
+
 ### Deploy with Terraform
 See [infra/terraform/README.md](./infra/terraform/README.md) for both the local Docker Terraform environment (`infra/terraform/environments/local`) and the production AWS SaaS environment (`infra/terraform/environments/aws-saas`).
 

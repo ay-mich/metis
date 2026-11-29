@@ -93,7 +93,37 @@ flowchart LR
 3. **Privacy-First Allowlist (Before Queuing)**: Only explicitly allowlisted attribute keys are extracted into typed Python dataclasses. Log `body` text, `prompt`, `assistant_response`, `tool_parameters`, and raw payloads are **dropped in memory before anything is serialized or published to Redpanda**—so raw prompts never enter the broker, DLQ, database, or logs.
 4. **Durable Stream Publish (`RedpandaProducer`)**: Sanitized dataclasses are serialized to compact JSON envelopes and published over the **Kafka binary protocol** (`aiokafka`) to `metis.otlp.events` partitioned by `org_id` (`acks="all"`, idempotent, `gzip`). FastAPI returns `200 OK` only once Redpanda acknowledges the write—ensuring zero silent loss even if PostgreSQL is down for maintenance. (An `INGEST_BACKEND=memory` fallback remains available for unit tests and lightweight local dev.)
 5. **Consumer Workers, Retries & DLQ (`metis-worker`)**: One or more horizontally-scaled `metis-worker` containers (`python -m metis.worker_main`, consumer group `metis-ingest-workers`) poll batches (up to `500` records or `2s`), bulk-write into PostgreSQL via `asyncpg`'s `copy_records_to_table`, auto-discover unseen users into `seats`, and upsert `daily_user_stats` in the same transaction. Offsets are committed **only after the PostgreSQL transaction succeeds**. Transient DB errors retry with exponential backoff; malformed records or exhausted batches are routed to `metis.otlp.dlq` with diagnostic headers so one bad payload never stalls a partition.
-6. **Automatic Partition Management**: A `PartitionManager` runs on startup and once daily to pre-create monthly range partitions **2 months ahead** for `api_events`, `tool_events`, and `activity_metrics`, backed by `DEFAULT` partitions so month rollovers never fail.
+6. **Automatic Partition Management**: A `PartitionManager` runs on startup and once daily to pre-create monthly range partitions **2 months ahead** for `api_events`, `tool_events`, and `activity_metrics`, backed by `DEFAULT` partitions so month rollovers never fail, and prunes expired `ingest_event_identities` and `ingest_stream_offsets` rows.
+
+### Replay Guarantees, Metric Temporality & DLQ Operator Runbook
+
+- **Stream Replay Safety (`ingest_stream_offsets`)**:
+  - Every Kafka/Redpanda record's `(stream_id, topic, partition_id, record_offset)` is claimed inside the **same PostgreSQL transaction** as its raw rows (`api_events`, `tool_events`, `activity_metrics`), seat discoveries, `audit_logs`, and `daily_user_stats` rollups.
+  - Replaying the same Kafka offsets (for example, after a worker crash between DB commit and Kafka offset commit, or after a partition rebalance) is **exactly-once** for all event types—including logs without provider IDs and delta metric points—within the configured `STREAM_REPLAY_RETENTION_DAYS` window (default `30` days).
+  - **Limits**:
+    1. *Records applied before migration `0009_stream_replay_tracking`* do not have entries in `ingest_stream_offsets` (though records with 32-byte `event_id`s remain deduplicated via `ingest_event_identities`).
+    2. *Exporter retries at a new Kafka offset* (e.g., an OTLP client retrying after an ambiguous publish timeout): deduplicated automatically when the exporter provides a stable source ID (OTLP span `trace_id + span_id` or log `log.record.uid`, stored in `ingest_event_identities`). Exporters that retry logs or metrics *without* a stable source ID produce a new Kafka offset and cannot be distinguished from a new event.
+- **Metric Temporality**:
+  - `Sum` metrics with `AGGREGATION_TEMPORALITY_DELTA` and `Gauge` metrics are accepted.
+  - Unsupported `AGGREGATION_TEMPORALITY_CUMULATIVE` (or unspecified) `Sum` data points are explicitly rejected via OTLP `ExportMetricsServiceResponse.partial_success` (`rejected_data_points` + `error_message`) while valid delta/gauge points in the same mixed request are still accepted.
+- **Health & Readiness Endpoints**:
+  - `GET /livez`: Process liveness only (`200 OK`).
+  - `GET /readyz/ingest`: Ingest edge readiness (`200 OK` when Redpanda producer is connected, independent of PostgreSQL).
+  - `GET /readyz/dashboard`: Dashboard readiness (`200 OK` when PostgreSQL is reachable).
+  - `GET /healthz`: Combined ALB/Docker readiness (stays `200 OK` with `status: "degraded"` during a PostgreSQL-only outage in streaming mode so warm-key OTLP ingest continues flowing).
+  - Worker `GET :8001/healthz`: Exposes `worker_state` (`idle` | `catching_up` | `stalled` | `disconnected` | `unhealthy`), `oldest_unprocessed_event_age_sec`, `offset_commit_failures`, and `dlq_count`.
+- **DLQ Verification & Safe Replay Runbook (`metis.otlp.dlq`)**:
+  1. **Inspect** quarantined records in Redpanda Console (`:8080`) or via CLI:
+     ```bash
+     rpk topic consume metis.otlp.dlq -n 20 -f '%h %v\n'
+     ```
+     Each record carries `x-metis-error-type`, `x-metis-stream-id`, `x-metis-source-topic`, `x-metis-source-partition`, `x-metis-source-offset`, and `x-metis-payload-omitted`.
+  2. **Undecodable payloads (`x-metis-payload-omitted: true`)**: Raw bytes are never written to the DLQ or logs to preserve Metis's privacy boundary; investigate using the error type and exporter configuration.
+  3. **Recoverable constraint failures (`x-metis-payload-omitted: false`, e.g. missing org/FK)**: Fix the underlying condition (e.g., restore or provision the org), verify the sanitized JSON envelope matches the expected `org_id`, and republish to `metis.otlp.events` keyed by `org_id`:
+     ```bash
+     rpk topic produce metis.otlp.events -k "<org_id>" < verified_event.json
+     ```
+     Republishing writes at a new Kafka offset (so `ingest_stream_offsets` allows it to apply cleanly), while `ingest_event_identities` still prevents duplicates if the record has a 32-byte `event_id`.
 
 ---
 
