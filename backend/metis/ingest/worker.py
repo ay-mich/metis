@@ -6,7 +6,7 @@ import json
 import logging
 import math
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
@@ -151,22 +151,26 @@ class IngestWorker:
         source_partition: int,
         source_offset: int,
         payload_bytes: int,
-        payload_omitted: bool,
+        org_id: UUID | None,
     ) -> None:
         if self._telemetry is None:
             return
         self._telemetry.record_pipeline(
+            org_id=org_id,
             ingest_backend=self._backend,
             dlq_count=1,
         )
+        if org_id is None and settings.deployment_mode == "shared":
+            return
         self._telemetry.record_dlq_event(
+            org_id=org_id,
             error_type=error_type,
             signal="stream",
             source_topic=source_topic,
             source_partition=source_partition,
             source_offset=source_offset,
             payload_bytes=payload_bytes,
-            payload_omitted=payload_omitted,
+            payload_omitted=True,
         )
 
     async def start(self) -> None:
@@ -260,12 +264,13 @@ class IngestWorker:
                     await self.flush_batch(batch)
                 except Exception as exc:  # noqa: BLE001
                     if self._telemetry is not None:
-                        self._telemetry.record_pipeline(
-                            org_id=batch[0].org_id,
-                            ingest_backend=self._backend,
-                            flush_errors=1,
-                            queue_depth=self.queue.qsize(),
-                        )
+                        for org_id in {item.org_id for item in batch}:
+                            self._telemetry.record_pipeline(
+                                org_id=org_id,
+                                ingest_backend=self._backend,
+                                flush_errors=1,
+                                queue_depth=self.queue.qsize(),
+                            )
                     logger.error(
                         "Failed to flush ingest batch of %d items (%s)", len(batch), type(exc).__name__
                     )
@@ -276,9 +281,11 @@ class IngestWorker:
             if key_events:
                 try:
                     await self.flush_key_usage(key_events)
-                except Exception:
-                    logger.exception(
-                        "Failed to flush %d key usage telemetry events", len(key_events)
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(
+                        "Failed to flush %d key usage telemetry events (%s)",
+                        len(key_events),
+                        type(exc).__name__,
                     )
 
     async def flush_key_usage(self, events: list[KeyUsageEvent]) -> None:
@@ -287,8 +294,8 @@ class IngestWorker:
             return
 
         # Per-key lifetime deltas:
-        # key_id -> [min_ts, max_ts, req, err, ev_cnt, bytes, lat_ms, logs, metrics, traces, last_status, last_signal]
-        key_totals: dict[UUID, list] = {}
+        # (key_id, org_id) -> [min_ts, max_ts, req, err, events, bytes, latency, signal totals, last status/signal]
+        key_totals: dict[tuple[UUID, UUID], list] = {}
         # Per-key daily deltas:
         # (key_id, org_id, day) -> [req, err, ev_cnt, bytes, lat_ms, max_lat, logs, metrics, traces]
         daily_totals: dict[tuple[UUID, UUID, date], list] = {}
@@ -299,9 +306,10 @@ class IngestWorker:
             is_traces = 1 if ev.signal == "traces" else 0
             err = 1 if ev.is_error else 0
 
-            kt = key_totals.get(ev.key_id)
+            scoped_key = (ev.key_id, ev.org_id)
+            kt = key_totals.get(scoped_key)
             if kt is None:
-                key_totals[ev.key_id] = [
+                key_totals[scoped_key] = [
                     ev.occurred_at,
                     ev.occurred_at,
                     1,
@@ -372,7 +380,7 @@ class IngestWorker:
                     traces_requests  = traces_requests + $11,
                     last_status_code = $12,
                     last_signal      = $13
-                WHERE id = $1
+                WHERE id = $1 AND org_id = $14
                 """,
                 [
                     (
@@ -389,8 +397,9 @@ class IngestWorker:
                         vals[9],
                         vals[10],
                         vals[11],
+                        org_id,
                     )
-                    for key_id, vals in key_totals.items()
+                    for (key_id, org_id), vals in key_totals.items()
                 ],
             )
 
@@ -402,7 +411,10 @@ class IngestWorker:
                     total_latency_ms, max_latency_ms,
                     logs_requests, metrics_requests, traces_requests
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                SELECT id, org_id, $3::date, $4::bigint, $5::bigint, $6::bigint,
+                       $7::bigint, $8::bigint, $9::int, $10::bigint, $11::bigint, $12::bigint
+                FROM ingest_keys
+                WHERE id = $1 AND org_id = $2
                 ON CONFLICT (key_id, day) DO UPDATE SET
                     request_count    = ingest_key_daily_stats.request_count + EXCLUDED.request_count,
                     error_count      = ingest_key_daily_stats.error_count + EXCLUDED.error_count,
@@ -413,6 +425,7 @@ class IngestWorker:
                     logs_requests    = ingest_key_daily_stats.logs_requests + EXCLUDED.logs_requests,
                     metrics_requests = ingest_key_daily_stats.metrics_requests + EXCLUDED.metrics_requests,
                     traces_requests  = ingest_key_daily_stats.traces_requests + EXCLUDED.traces_requests
+                WHERE ingest_key_daily_stats.org_id = EXCLUDED.org_id
                 """,
                 [
                     (
@@ -446,9 +459,8 @@ class IngestWorker:
         if not self._pricing_cache and not self._pricing_loaded:
             await self.refresh_pricing_cache()
         t0 = time.perf_counter()
-        initial_count = len(batch)
-        first_org_id = batch[0].org_id
-        accepted_count = 0
+        initial_counts = Counter(item.org_id for item in batch) if self._telemetry is not None else None
+        accepted_counts: Counter[UUID] = Counter()
         async with self.pool.acquire() as conn, conn.transaction():
             # 1. Claim Kafka/Redpanda stream offsets atomically in the same DB transaction
             #    so replays after a pre-commit crash never double-apply logs, metrics, seats, or audits.
@@ -527,26 +539,28 @@ class IngestWorker:
 
             if accepted:
                 await self._write_batch(conn, accepted)
-                accepted_count = len(accepted)
+                if initial_counts is not None:
+                    accepted_counts.update(item.org_id for item in accepted)
 
-        if self._telemetry is not None:
+        if initial_counts is not None:
             flush_ms = max(0, int((time.perf_counter() - t0) * 1000))
-            deduped = max(0, initial_count - accepted_count)
             lag_sec = (
                 (self._consumer.oldest_unprocessed_event_age_sec or 0.0)
                 if self._consumer is not None
                 else 0.0
             )
-            self._telemetry.record_pipeline(
-                org_id=first_org_id,
-                ingest_backend=self._backend,
-                messages_consumed=accepted_count,
-                messages_deduplicated=deduped,
-                flush_batches=1,
-                flush_duration_ms=flush_ms,
-                queue_depth=self.queue.qsize(),
-                lag_sec=lag_sec,
-            )
+            for org_id, count in initial_counts.items():
+                accepted_count = accepted_counts[org_id]
+                self._telemetry.record_pipeline(
+                    org_id=org_id,
+                    ingest_backend=self._backend,
+                    messages_consumed=accepted_count,
+                    messages_deduplicated=count - accepted_count,
+                    flush_batches=1,
+                    flush_duration_ms=flush_ms,
+                    queue_depth=self.queue.qsize(),
+                    lag_sec=lag_sec,
+                )
 
     async def _write_batch(self, conn: asyncpg.Connection, batch: list[IngestItem]) -> None:
         api_rows: list[tuple] = []
@@ -915,18 +929,18 @@ class IngestWorker:
                         THEN EXCLUDED.team_name
                         ELSE daily_user_stats.team_name
                     END,
-                    request_count = daily_user_stats.request_count + EXCLUDED.request_count,
-                    error_count = daily_user_stats.error_count + EXCLUDED.error_count,
-                    session_count = daily_user_stats.session_count + EXCLUDED.session_count,
+                    request_count = LEAST(2147483647, daily_user_stats.request_count::bigint + EXCLUDED.request_count)::int,
+                    error_count = LEAST(2147483647, daily_user_stats.error_count::bigint + EXCLUDED.error_count)::int,
+                    session_count = LEAST(2147483647, daily_user_stats.session_count::bigint + EXCLUDED.session_count)::int,
                     input_tokens = daily_user_stats.input_tokens + EXCLUDED.input_tokens,
                     output_tokens = daily_user_stats.output_tokens + EXCLUDED.output_tokens,
                     cache_read_tokens = daily_user_stats.cache_read_tokens + EXCLUDED.cache_read_tokens,
                     cache_creation_tokens = daily_user_stats.cache_creation_tokens + EXCLUDED.cache_creation_tokens,
-                    cost_usd = daily_user_stats.cost_usd + EXCLUDED.cost_usd,
+                    cost_usd = LEAST(999999.999999::numeric(12, 6), daily_user_stats.cost_usd::numeric + EXCLUDED.cost_usd::numeric)::numeric(12, 6),
                     active_time_seconds = daily_user_stats.active_time_seconds + EXCLUDED.active_time_seconds,
-                    tool_calls = daily_user_stats.tool_calls + EXCLUDED.tool_calls,
-                    reported_cost_count = daily_user_stats.reported_cost_count + EXCLUDED.reported_cost_count,
-                    estimated_cost_count = daily_user_stats.estimated_cost_count + EXCLUDED.estimated_cost_count
+                    tool_calls = LEAST(2147483647, daily_user_stats.tool_calls::bigint + EXCLUDED.tool_calls)::int,
+                    reported_cost_count = LEAST(2147483647, daily_user_stats.reported_cost_count::bigint + EXCLUDED.reported_cost_count)::int,
+                    estimated_cost_count = LEAST(2147483647, daily_user_stats.estimated_cost_count::bigint + EXCLUDED.estimated_cost_count)::int
                 """,
                 daily_records,
             )

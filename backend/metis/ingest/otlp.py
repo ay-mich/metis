@@ -4,7 +4,7 @@ import hashlib
 import math
 import zlib
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
@@ -22,6 +22,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 from opentelemetry.proto.metrics.v1.metrics_pb2 import AggregationTemporality
 from opentelemetry.proto.trace.v1.trace_pb2 import Status
 
+from metis.config import settings
 from metis.ingest.allowlist import (
     ALLOWED_EVENT_ATTRS,
     ALLOWED_RESOURCE_ATTRS,
@@ -47,17 +48,32 @@ def decompress_body(
     if len(raw_body) > max_bytes:
         raise PayloadTooLargeError(f"Request body exceeds {max_bytes} bytes")
 
-    if not content_encoding or "gzip" not in content_encoding.lower():
+    encoding = (content_encoding or "identity").strip().lower()
+    if encoding == "identity":
         return raw_body
+    if encoding != "gzip":
+        raise ValueError("Unsupported OTLP content encoding")
 
     decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
     decompressed = decompressor.decompress(raw_body, max_length=max_bytes + 1)
     if len(decompressed) > max_bytes or decompressor.unconsumed_tail:
         raise PayloadTooLargeError(f"Decompressed gzip body exceeds {max_bytes} bytes")
-    tail = decompressor.flush()
-    if len(decompressed) + len(tail) > max_bytes:
-        raise PayloadTooLargeError(f"Decompressed gzip body exceeds {max_bytes} bytes")
-    return decompressed + tail
+    if not decompressor.eof or decompressor.unused_data:
+        raise ValueError("Incomplete or trailing data in OTLP gzip payload")
+    return decompressed
+
+
+def _consume_event_budget(remaining: int, count: int) -> int:
+    if count > remaining:
+        raise PayloadTooLargeError("OTLP batch exceeds the maximum number of records")
+    return remaining - count
+
+
+def event_time_window(now: datetime) -> tuple[datetime, datetime]:
+    return (
+        now - timedelta(days=settings.ingest_max_event_age_days),
+        now + timedelta(seconds=settings.ingest_max_event_future_seconds),
+    )
 
 
 def _ns_to_datetime(time_unix_nano: int) -> datetime:
@@ -66,12 +82,15 @@ def _ns_to_datetime(time_unix_nano: int) -> datetime:
     return datetime.fromtimestamp(time_unix_nano / 1_000_000_000, tz=UTC)
 
 
+_MAX_INT32 = 2_147_483_647
+
+
 def _to_int(val: Any, default: int = 0) -> int:
     if val is None or isinstance(val, bool):
         return default
     try:
         n = val if isinstance(val, int) else Decimal(str(val))
-        return int(n) if 0 <= n <= 2_147_483_647 else default
+        return int(n) if 0 <= n <= _MAX_INT32 else default
     except (InvalidOperation, OverflowError, TypeError, ValueError):
         return default
 
@@ -208,7 +227,10 @@ def _resolve_model(attrs: dict[str, Any]) -> str:
 
 def _resolve_status_code(attrs: dict[str, Any]) -> int | None:
     raw = _first_non_none(attrs.get("status_code"), attrs.get("http.response.status_code"))
-    return _to_int(raw) if raw is not None else None
+    if raw is None:
+        return None
+    code = _to_int(raw)
+    return code if 100 <= code <= 599 else None
 
 
 def _resolve_error_raw(attrs: dict[str, Any]) -> Any:
@@ -285,6 +307,7 @@ def parse_otlp_logs(
         req.ParseFromString(payload)
 
     items: list[IngestItem] = []
+    remaining = _consume_event_budget(settings.ingest_max_events_per_request, len(req.resource_logs))
 
     for resource_logs in req.resource_logs:
         res_attrs = extract_allowed_attrs(
@@ -292,7 +315,9 @@ def parse_otlp_logs(
         )
         client_version = _resolve_client_version(res_attrs)
 
+        remaining = _consume_event_budget(remaining, len(resource_logs.scope_logs))
         for scope_logs in resource_logs.scope_logs:
+            remaining = _consume_event_budget(remaining, len(scope_logs.log_records))
             for record in scope_logs.log_records:
                 attrs = extract_allowed_attrs(list(record.attributes), ALLOWED_EVENT_ATTRS)
 
@@ -441,7 +466,8 @@ def parse_otlp_logs(
                             attrs.get("gen_ai.usage.reasoning_tokens"),
                         )
                     )
-                    output_tok = (
+                    output_tok = min(
+                        _MAX_INT32,
                         _to_int(
                             _first_non_none(
                                 attrs.get("output_token_count"),
@@ -449,7 +475,7 @@ def parse_otlp_logs(
                                 attrs.get("gen_ai.usage.output_tokens"),
                             )
                         )
-                        + reasoning_tok
+                        + reasoning_tok,
                     )
                     cache_read = _to_int(
                         _first_non_none(
@@ -566,7 +592,8 @@ def parse_otlp_logs(
                             attrs.get("reasoning_tokens"),
                         )
                     )
-                    output_tok = (
+                    output_tok = min(
+                        _MAX_INT32,
                         _to_int(
                             _first_non_none(
                                 attrs.get("output_token_count"),
@@ -574,7 +601,7 @@ def parse_otlp_logs(
                                 attrs.get("gen_ai.usage.output_tokens"),
                             )
                         )
-                        + thoughts_tok
+                        + thoughts_tok,
                     )
                     cache_read = _to_int(
                         _first_non_none(
@@ -879,6 +906,8 @@ def parse_otlp_logs(
                         )
                     )
 
+                if len(items) > settings.ingest_max_events_per_request:
+                    raise PayloadTooLargeError("OTLP batch exceeds the maximum number of items")
                 uid = attrs.get("log.record.uid")
                 if isinstance(uid, str) and 0 < len(uid) <= 256:
                     for item in items[first_item:]:
@@ -950,19 +979,28 @@ def parse_otlp_metrics_with_status(
     items: list[IngestItem] = []
     rejected_data_points = 0
     rejected_reasons: set[str] = set()
+    remaining = _consume_event_budget(
+        settings.ingest_max_events_per_request, len(req.resource_metrics)
+    )
 
     for resource_metrics in req.resource_metrics:
         res_attrs = extract_allowed_attrs(
             list(resource_metrics.resource.attributes), ALLOWED_RESOURCE_ATTRS
         )
 
+        remaining = _consume_event_budget(remaining, len(resource_metrics.scope_metrics))
         for scope_metrics in resource_metrics.scope_metrics:
+            remaining = _consume_event_budget(remaining, len(scope_metrics.metrics))
             for metric in scope_metrics.metrics:
+                data_kind = metric.WhichOneof("data")
+                if data_kind:
+                    remaining = _consume_event_budget(
+                        remaining, len(getattr(metric, data_kind).data_points)
+                    )
                 raw_name = metric.name
                 if raw_name not in METRIC_NAME_MAP and raw_name not in LOC_METRIC_NAMES:
                     continue
 
-                data_kind = metric.WhichOneof("data")
                 if data_kind == "sum":
                     if (
                         metric.sum.aggregation_temporality
@@ -1081,6 +1119,7 @@ def parse_otlp_traces(
         req.ParseFromString(payload)
 
     items: list[IngestItem] = []
+    remaining = _consume_event_budget(settings.ingest_max_events_per_request, len(req.resource_spans))
 
     for resource_spans in req.resource_spans:
         res_attrs = extract_allowed_attrs(
@@ -1089,6 +1128,10 @@ def parse_otlp_traces(
         client_version = _resolve_client_version(res_attrs)
 
         # Collect spans first so root spans are processed before child spans
+        remaining = _consume_event_budget(remaining, len(resource_spans.scope_spans))
+        remaining = _consume_event_budget(
+            remaining, sum(len(scope.spans) for scope in resource_spans.scope_spans)
+        )
         all_spans = [
             span
             for scope_spans in resource_spans.scope_spans

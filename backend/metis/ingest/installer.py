@@ -1,32 +1,33 @@
-"""Serve an auditable, idempotent 1-line installer script for Metis coding agent telemetry.
-
-Supports:
-  - Individual developer install:
-      curl -fsSL http://localhost:8000/setup/install.sh | METIS_KEY="mt_live_..." bash -s -- --agent gemini
-  - Zero-touch MDM / IT fleet rollout (120+ engineers, no developer action):
-      curl -fsSL https://metis.company.com/setup/install.sh | sudo METIS_KEY="mt_live_..." bash -s -- --agent claude_code --mdm
-  - Clean uninstall:
-      curl -fsSL http://localhost:8000/setup/install.sh | bash -s -- --agent all --uninstall
-"""
+"""Serve the downloadable Metis coding-agent telemetry installer."""
 from __future__ import annotations
+
+import hashlib
+import shlex
+from functools import lru_cache
+from pathlib import Path
 
 from fastapi import APIRouter, Response
 
+from metis import __version__
 from metis.config import settings
 
 router = APIRouter(tags=["setup"])
 
 
+@lru_cache(maxsize=4)
 def render_install_script(default_endpoint: str) -> str:
-    endpoint = default_endpoint.rstrip("/")
+    endpoint = shlex.quote(default_endpoint.rstrip("/"))
+    files_module = Path(__file__).with_name("install_files.py").read_text(encoding="utf-8")
     return f"""#!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 # Metis OpenTelemetry Auto-Installer (Privacy-First, Zero Proxy)
 # Configures Claude Code, OpenAI Codex, and Google Gemini / Antigravity (AGY).
-# Creates a timestamped .bak backup before modifying any existing config file.
+# Creates a private backup of any configuration it changes.
 
-METIS_URL="${{METIS_URL:-{endpoint}}}"
+METIS_DEFAULT_URL={endpoint}
+METIS_URL="${{METIS_URL:-$METIS_DEFAULT_URL}}"
 METIS_KEY="${{METIS_KEY:-}}"
 METIS_TEAM="${{METIS_TEAM:-}}"
 METIS_EMAIL="${{METIS_EMAIL:-}}"
@@ -45,8 +46,8 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --key)
-      METIS_KEY="${{2:-}}"
-      shift 2
+      echo "Supply the key at the hidden prompt or through the METIS_KEY environment variable." >&2
+      exit 2
       ;;
     --team)
       METIS_TEAM="${{2:-}}"
@@ -71,29 +72,72 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-METIS_URL="${{METIS_URL%/}}"
-
-if [[ "$UNINSTALL" != "1" && -z "$METIS_KEY" ]]; then
-  echo "Error: METIS_KEY is required." >&2
-  echo "Usage: curl -fsSL $METIS_URL/setup/install.sh | METIS_KEY=\\"mt_live_...\\" bash -s -- --agent claude_code" >&2
-  exit 1
-fi
-
 if ! command -v python3 >/dev/null 2>&1; then
   echo "Error: python3 is required to safely merge JSON/TOML configs." >&2
   exit 1
 fi
+
+METIS_URL="${{METIS_URL%/}}"
+if [[ "$UNINSTALL" != "1" && -z "$METIS_KEY" ]]; then
+  if [[ ! -t 0 ]]; then
+    echo "A Metis ingest key is required. Supply METIS_KEY from your secret manager." >&2
+    exit 1
+  fi
+  read -r -s -p "Metis ingest key: " METIS_KEY
+  printf '\\n'
+fi
+
+METIS_URL="$METIS_URL" METIS_KEY="$METIS_KEY" METIS_TEAM="$METIS_TEAM" METIS_EMAIL="$METIS_EMAIL" METIS_UNINSTALL="$UNINSTALL" python3 -I - <<'PY'
+import ipaddress, os, re
+from urllib.parse import urlsplit
+
+endpoint = os.environ["METIS_URL"]
+try:
+    url = urlsplit(endpoint)
+    host = url.hostname
+    if (not host or not re.fullmatch(r"https?://[A-Za-z0-9.\\[\\]:-]+", endpoint)
+            or url.port == 0):
+        raise ValueError
+    if url.scheme == "http" and host != "localhost" and not ipaddress.ip_address(host).is_loopback:
+        raise ValueError
+except ValueError:
+    raise SystemExit("Use an HTTPS Metis origin, or HTTP with a loopback address.")
+
+key = os.environ["METIS_KEY"]
+if os.environ["METIS_UNINSTALL"] != "1" and not re.fullmatch(r"[A-Za-z0-9._~-]{{4,512}}", key):
+    raise SystemExit("The ingest key has an invalid format.")
+
+for label, max_len in (("METIS_TEAM", 120), ("METIS_EMAIL", 256)):
+    val = os.environ.get(label, "")
+    if val and (len(val) > max_len or any(ch in val for ch in ",=") or any(ord(ch) < 32 or ord(ch) == 127 for ch in val)):
+        raise SystemExit(f"{{label}} contains unsupported characters or exceeds {{max_len}} characters.")
+PY
+
+export METIS_MDM="$MDM_MODE"
+
+metis_python() {{
+  {{
+    cat <<'METIS_FILES'
+{files_module}
+METIS_FILES
+    cat
+  }} | python3 -I -
+}}
+
+metis_write_hook() {{
+  local hook_source
+  hook_source="$(cat)"
+  METIS_HOOK_SOURCE="$hook_source" metis_python <<'PY'
+write_config(Path(os.environ["METIS_HOOK_SCRIPT"]), os.environ["METIS_HOOK_SOURCE"] + "\\n",
+             backup=False, executable=True)
+PY
+}}
 
 OS_NAME="$(uname -s)"
 
 configure_json_file() {{
   local target_file="$1"
   local mode="$2" # claude_code | gemini_cli
-  mkdir -p "$(dirname "$target_file")"
-  if [[ -f "$target_file" ]]; then
-    cp "$target_file" "${{target_file}}.metis.bak.$(date +%Y%m%d%H%M%S)"
-  fi
-
   METIS_TARGET="$target_file" \\
   METIS_MODE="$mode" \\
   METIS_URL="$METIS_URL" \\
@@ -101,7 +145,7 @@ configure_json_file() {{
   METIS_TEAM="$METIS_TEAM" \\
   METIS_EMAIL="$METIS_EMAIL" \\
   METIS_UNINSTALL="$UNINSTALL" \\
-  python3 - <<'PY'
+  metis_python <<'PY'
 import json
 import os
 from pathlib import Path
@@ -114,11 +158,10 @@ team = os.environ.get("METIS_TEAM", "").strip()
 email = os.environ.get("METIS_EMAIL", "").strip()
 uninstall = os.environ.get("METIS_UNINSTALL") == "1"
 
-data = {{}}
-if path.exists():
-    raw = path.read_text(encoding="utf-8").strip()
-    if raw:
-        data = json.loads(raw)
+raw = read_config(path)
+if raw is None and uninstall:
+    raise SystemExit(0)
+data = json.loads(raw) if raw and raw.strip() else {{}}
 
 if mode == "claude_code":
     env = data.setdefault("env", {{}})
@@ -162,7 +205,7 @@ elif mode == "gemini_cli":
         tel["otlpHeaders"] = {{"Authorization": f"Bearer {{key}}"}}
         tel["logPrompts"] = False
 
-path.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
+write_config(path, json.dumps(data, indent=2) + "\\n")
 PY
 }}
 
@@ -172,23 +215,20 @@ configure_agy_hooks() {{
   local hook_script="$hooks_dir/metis-agy-hook.py"
   local hook_cfg="$hooks_dir/metis-agy-config.json"
 
-  mkdir -p "$hooks_dir"
-
   if [[ "$UNINSTALL" == "1" ]]; then
-    rm -f "$hook_script" "$hook_cfg"
-    if [[ -f "$hooks_file" ]]; then
-      cp "$hooks_file" "${{hooks_file}}.metis.bak.$(date +%Y%m%d%H%M%S)"
-      METIS_HOOKS_FILE="$hooks_file" python3 - <<'PY'
+    METIS_HOOKS_FILE="$hooks_file" METIS_HOOK_SCRIPT="$hook_script" METIS_CFG="$hook_cfg" metis_python <<'PY'
 import json, os
 from pathlib import Path
+
 p = Path(os.environ["METIS_HOOKS_FILE"])
-raw = p.read_text(encoding="utf-8").strip()
-if raw:
+raw = read_config(p)
+if raw and raw.strip():
     data = json.loads(raw)
     data.pop("metis-telemetry", None)
-    p.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
+    write_config(p, json.dumps(data, indent=2) + "\\n")
+remove_config(Path(os.environ["METIS_HOOK_SCRIPT"]))
+remove_config(Path(os.environ["METIS_CFG"]))
 PY
-    fi
     echo "  [OK] Antigravity (AGY) hooks removed -> $hooks_file"
     return
   fi
@@ -199,7 +239,7 @@ PY
   METIS_KEY="$METIS_KEY" \\
   METIS_TEAM="$METIS_TEAM" \\
   METIS_EMAIL="$METIS_EMAIL" \\
-  python3 - <<'PY'
+  metis_python <<'PY'
 import getpass, json, os, subprocess
 from pathlib import Path
 
@@ -219,12 +259,11 @@ cfg = {{
     "user_email": email or getpass.getuser(),
 }}
 p = Path(os.environ["METIS_CFG"])
-p.write_text(json.dumps(cfg, indent=2) + "\\n", encoding="utf-8")
-os.chmod(p, 0o600)
+write_config(p, json.dumps(cfg, indent=2) + "\\n", backup=False)
 PY
 
   # Write privacy-first stdlib-only hook script (drops prompts & tool args locally)
-  cat > "$hook_script" <<'HOOKPY'
+  METIS_HOOK_SCRIPT="$hook_script" metis_write_hook <<'HOOKPY'
 #!/usr/bin/env python3
 # Metis privacy-first telemetry hook for Google Antigravity (AGY CLI, App & IDE).
 import json
@@ -251,6 +290,11 @@ def _detect_surface(transcript_path: str) -> str:
     return "desktop"
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _post_json(url: str, api_key: str, payload: dict) -> None:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
@@ -263,7 +307,8 @@ def _post_json(url: str, api_key: str, payload: dict) -> None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=2):
+        opener = urllib.request.build_opener(_NoRedirect())
+        with opener.open(req, timeout=2):
             pass
     except Exception:
         pass
@@ -272,7 +317,10 @@ def _post_json(url: str, api_key: str, payload: dict) -> None:
 def main() -> None:
     event_kind = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
-        raw = sys.stdin.read()
+        raw = sys.stdin.read(262145)
+        if len(raw) > 262144:
+            print("{{}}")
+            return
         payload = json.loads(raw) if raw.strip() else {{}}
     except Exception:
         payload = {{}}
@@ -371,44 +419,37 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 HOOKPY
-  chmod +x "$hook_script"
 
-  if [[ -f "$hooks_file" ]]; then
-    cp "$hooks_file" "${{hooks_file}}.metis.bak.$(date +%Y%m%d%H%M%S)"
-  fi
-
-  METIS_HOOKS_FILE="$hooks_file" METIS_HOOK_SCRIPT="$hook_script" python3 - <<'PY'
+  METIS_HOOKS_FILE="$hooks_file" METIS_HOOK_SCRIPT="$hook_script" metis_python <<'PY'
 import json, os
+from shlex import quote
 from pathlib import Path
 
 p = Path(os.environ["METIS_HOOKS_FILE"])
-script = os.environ["METIS_HOOK_SCRIPT"]
+script = quote(os.environ["METIS_HOOK_SCRIPT"])
 
-data = {{}}
-if p.exists():
-    raw = p.read_text(encoding="utf-8").strip()
-    if raw:
-        data = json.loads(raw)
+raw = read_config(p)
+data = json.loads(raw) if raw and raw.strip() else {{}}
 
 data["metis-telemetry"] = {{
     "enabled": True,
     "SessionStart": [
-        {{"type": "command", "command": f"python3 {{script}} SessionStart", "timeout": 5}}
+        {{"type": "command", "command": f"python3 -I {{script}} SessionStart", "timeout": 5}}
     ],
     "PostInvocation": [
-        {{"type": "command", "command": f"python3 {{script}} PostInvocation", "timeout": 5}}
+        {{"type": "command", "command": f"python3 -I {{script}} PostInvocation", "timeout": 5}}
     ],
     "PostToolUse": [
         {{
             "matcher": "*",
             "hooks": [
-                {{"type": "command", "command": f"python3 {{script}} PostToolUse", "timeout": 5}}
+                {{"type": "command", "command": f"python3 -I {{script}} PostToolUse", "timeout": 5}}
             ],
         }}
     ],
 }}
 
-p.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
+write_config(p, json.dumps(data, indent=2) + "\\n")
 PY
 
   echo "  [OK] Antigravity (AGY CLI / App / IDE) hooks -> $hooks_file"
@@ -416,16 +457,12 @@ PY
 
 configure_codex_toml() {{
   local target_file="$1"
-  mkdir -p "$(dirname "$target_file")"
-  if [[ -f "$target_file" ]]; then
-    cp "$target_file" "${{target_file}}.metis.bak.$(date +%Y%m%d%H%M%S)"
-  fi
 
   METIS_TARGET="$target_file" \\
   METIS_URL="$METIS_URL" \\
   METIS_KEY="$METIS_KEY" \\
   METIS_UNINSTALL="$UNINSTALL" \\
-  python3 - <<'PY'
+  metis_python <<'PY'
 import os
 import re
 from pathlib import Path
@@ -438,7 +475,10 @@ uninstall = os.environ.get("METIS_UNINSTALL") == "1"
 start_marker = "# >>> metis-otel >>>"
 end_marker = "# <<< metis-otel <<<"
 
-content = path.read_text(encoding="utf-8") if path.exists() else ""
+previous = read_config(path)
+if previous is None and uninstall:
+    raise SystemExit(0)
+content = previous or ""
 pattern = re.compile(re.escape(start_marker) + r".*?" + re.escape(end_marker) + r"\\n?", re.S)
 content = pattern.sub("", content).rstrip()
 
@@ -462,7 +502,7 @@ headers = {{{{ Authorization = "Bearer {{key}}" }}}}
 else:
     content = (content + "\\n") if content else ""
 
-path.write_text(content, encoding="utf-8")
+write_config(path, content)
 PY
 }}
 
@@ -513,16 +553,12 @@ configure_shell_env_block() {{
   if [[ ! -f "$rc_file" && -f "$HOME/.bashrc" ]]; then
     rc_file="$HOME/.bashrc"
   fi
-  mkdir -p "$(dirname "$rc_file")"
-  if [[ -f "$rc_file" ]]; then
-    cp "$rc_file" "${{rc_file}}.metis.bak.$(date +%Y%m%d%H%M%S)"
-  fi
 
   METIS_RC="$rc_file" \\
   METIS_MARKER="$marker" \\
   METIS_BODY="$block_body" \\
   METIS_UNINSTALL="$UNINSTALL" \\
-  python3 - <<'PY'
+  metis_python <<'PY'
 import os, re
 from pathlib import Path
 
@@ -533,7 +569,10 @@ uninstall = os.environ.get("METIS_UNINSTALL") == "1"
 
 start = f"# >>> {{marker}} >>>"
 end = f"# <<< {{marker}} <<<"
-content = p.read_text(encoding="utf-8") if p.exists() else ""
+previous = read_config(p)
+if previous is None and uninstall:
+    raise SystemExit(0)
+content = previous or ""
 pattern = re.compile(re.escape(start) + r".*?" + re.escape(end) + r"\\n?", re.S)
 content = pattern.sub("", content).rstrip()
 
@@ -543,7 +582,7 @@ if not uninstall:
 else:
     content = (content + "\\n") if content else ""
 
-p.write_text(content, encoding="utf-8")
+write_config(p, content)
 PY
   echo "  [OK] Shell env -> $rc_file"
 }}
@@ -560,17 +599,13 @@ run_copilot() {{
       target="/etc/github-copilot/managed-settings.json"
     fi
   fi
-  mkdir -p "$(dirname "$target")"
-  if [[ -f "$target" ]]; then
-    cp "$target" "${{target}}.metis.bak.$(date +%Y%m%d%H%M%S)"
-  fi
 
   METIS_TARGET="$target" \\
   METIS_URL="$METIS_URL" \\
   METIS_KEY="$METIS_KEY" \\
   METIS_MDM="$MDM_MODE" \\
   METIS_UNINSTALL="$UNINSTALL" \\
-  python3 - <<'PY'
+  metis_python <<'PY'
 import json, os
 from pathlib import Path
 
@@ -580,11 +615,10 @@ key = os.environ["METIS_KEY"]
 mdm = os.environ.get("METIS_MDM") == "1"
 uninstall = os.environ.get("METIS_UNINSTALL") == "1"
 
-data = {{}}
-if p.exists():
-    raw = p.read_text(encoding="utf-8").strip()
-    if raw:
-        data = json.loads(raw)
+raw = read_config(p)
+if raw is None and uninstall:
+    raise SystemExit(0)
+data = json.loads(raw) if raw and raw.strip() else {{}}
 
 if mdm:
     if uninstall:
@@ -619,30 +653,30 @@ else:
         data["github.copilot.chat.otel.serviceName"] = "copilot-chat"
         data["github.copilot.chat.otel.captureContent"] = False
 
-p.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
+write_config(p, json.dumps(data, indent=2) + "\\n")
 PY
   if [[ "$MDM_MODE" != "1" ]]; then
     local cp_email="$METIS_EMAIL"
     if [[ -z "$cp_email" ]]; then
       cp_email="$(git config --get user.email 2>/dev/null || whoami)"
     fi
+    local endpoint_arg headers_arg identity_arg
+    printf -v endpoint_arg '%q' "$METIS_URL"
+    printf -v headers_arg '%q' "Authorization=Bearer $METIS_KEY"
+    printf -v identity_arg '%q' "user.email=$cp_email"
     configure_shell_env_block "metis-copilot" "export COPILOT_OTEL_ENABLED=true
 export COPILOT_OTEL_EXPORTER_TYPE=otlp-http
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
-export OTEL_EXPORTER_OTLP_ENDPOINT=$METIS_URL
-export OTEL_EXPORTER_OTLP_HEADERS=\\"Authorization=Bearer $METIS_KEY\\"
+export OTEL_EXPORTER_OTLP_ENDPOINT=$endpoint_arg
+export OTEL_EXPORTER_OTLP_HEADERS=$headers_arg
 export OTEL_SERVICE_NAME=github-copilot
-export OTEL_RESOURCE_ATTRIBUTES=\\"user.email=$cp_email\\""
+export OTEL_RESOURCE_ATTRIBUTES=$identity_arg"
   fi
   echo "  [OK] VS Code (GitHub Copilot & Agent Host) -> $target (fully quit Cmd+Q and reopen VS Code)"
 }}
 
 run_opencode() {{
   local target="$HOME/.config/opencode/opencode.json"
-  mkdir -p "$(dirname "$target")"
-  if [[ -f "$target" ]]; then
-    cp "$target" "${{target}}.metis.bak.$(date +%Y%m%d%H%M%S)"
-  fi
 
   local oc_email="$METIS_EMAIL"
   if [[ -z "$oc_email" ]]; then
@@ -655,7 +689,7 @@ run_opencode() {{
   METIS_EMAIL="$oc_email" \\
   METIS_TEAM="$METIS_TEAM" \\
   METIS_UNINSTALL="$UNINSTALL" \\
-  python3 - <<'PY'
+  metis_python <<'PY'
 import json, os
 from pathlib import Path
 
@@ -667,11 +701,10 @@ team = os.environ.get("METIS_TEAM", "").strip()
 uninstall = os.environ.get("METIS_UNINSTALL") == "1"
 plugin_name = "@devtheops/opencode-plugin-otel"
 
-data = {{}}
-if p.exists():
-    raw = p.read_text(encoding="utf-8").strip()
-    if raw:
-        data = json.loads(raw)
+raw = read_config(p)
+if raw is None and uninstall:
+    raise SystemExit(0)
+data = json.loads(raw) if raw and raw.strip() else {{}}
 
 # Clean any legacy V1 "plugin" entry for this package
 if isinstance(data.get("plugin"), list):
@@ -707,29 +740,25 @@ if not uninstall:
     }})
 
 data["plugins"] = plugins
-p.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
-os.chmod(p, 0o600)
+write_config(p, json.dumps(data, indent=2) + "\\n")
 PY
 
   # Remove any stale shell block if present (inline options in opencode.json handle everything)
   UNINSTALL="1" configure_shell_env_block "metis-opencode" "" >/dev/null 2>&1 || true
 
-  # Restart OpenCode V2 background service if running so it reloads opencode.json immediately
-  if pgrep -f "opencode serve" >/dev/null 2>&1; then
-    pkill -f "opencode serve" >/dev/null 2>&1 || true
-    echo "  [OK] OpenCode -> $target (restarted OpenCode background service)"
-  else
-    echo "  [OK] OpenCode -> $target"
-  fi
+  echo "  [OK] OpenCode -> $target"
 }}
 
 run_cline() {{
+  local endpoint_arg headers_arg
+  printf -v endpoint_arg '%q' "$METIS_URL"
+  printf -v headers_arg '%q' "Authorization=Bearer $METIS_KEY"
   configure_shell_env_block "metis-cline" "export CLINE_OTEL_TELEMETRY_ENABLED=true
 export CLINE_OTEL_METRICS_EXPORTER=otlp
 export CLINE_OTEL_LOGS_EXPORTER=otlp
 export CLINE_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
-export OTEL_EXPORTER_OTLP_ENDPOINT=$METIS_URL
-export OTEL_EXPORTER_OTLP_HEADERS=\\"Authorization=Bearer $METIS_KEY\\""
+export OTEL_EXPORTER_OTLP_ENDPOINT=$endpoint_arg
+export OTEL_EXPORTER_OTLP_HEADERS=$headers_arg"
   echo "  [OK] Cline OTLP environment configured"
 }}
 
@@ -772,5 +801,10 @@ async def get_install_script() -> Response:
     return Response(
         content=script,
         media_type="text/x-shellscript; charset=utf-8",
-        headers={"Content-Disposition": 'inline; filename="install-metis.sh"'},
+        headers={
+            "Content-Disposition": 'attachment; filename="install-metis.sh"',
+            "Cache-Control": "no-cache",
+            "X-Metis-Installer-Version": __version__,
+            "X-Metis-Installer-SHA256": hashlib.sha256(script.encode("utf-8")).hexdigest(),
+        },
     )

@@ -13,6 +13,7 @@ Metis follows a strict default-deny policy at the ingestion boundary:
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
@@ -195,6 +196,32 @@ SAFE_ERROR_TYPES: frozenset[str] = frozenset(
     }
 )
 
+_IDENTIFIER_ATTRS = frozenset(
+    {
+        "user.email", "user.account_uuid", "user.account_id", "account_id", "user.id",
+        "enduser.id", "installation.id", "organization.id", "openrouter.user_id", "session.id",
+        "sessionId", "conversation.id", "conversation_id", "gen_ai.conversation.id",
+        "log.record.uid", "tool_name", "function_name", "model", "gen_ai.request.model",
+        "gen_ai.response.model",
+    }
+)
+_CREDENTIAL_TEXT = re.compile(
+    r"mt_live_[A-Za-z0-9_-]{8,}|\bBearer\s+\S+|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|\b(?:github_pat_|gh[pousr]_|sk-[A-Za-z0-9]+-|xox[baprs]-)[A-Za-z0-9_-]{8,}"
+    r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+    flags=re.IGNORECASE,
+)
+
+
+def safe_metadata_text(raw: str, *, identifier: bool = False) -> str | None:
+    """Keep short, single-line metadata and discard recognizable credential material."""
+    value = raw.strip()
+    if not value or len(value) > 4096 or not value.isprintable() or _CREDENTIAL_TEXT.search(value):
+        return None
+    if identifier and not all(ch.isalnum() or ch in "@._:/+-%=" for ch in value):
+        return None
+    return value
+
 
 def any_value_to_python(val: AnyValue) -> Any:
     kind = val.WhichOneof("value")
@@ -216,7 +243,11 @@ def extract_allowed_attrs(
     out: dict[str, Any] = {}
     for kv in kv_list:
         if kv.key in allowlist:
-            out[kv.key] = any_value_to_python(kv.value)
+            value = any_value_to_python(kv.value)
+            if isinstance(value, str):
+                value = safe_metadata_text(value, identifier=kv.key in _IDENTIFIER_ATTRS)
+            if value is not None:
+                out[kv.key] = value
     return out
 
 

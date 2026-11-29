@@ -14,10 +14,15 @@ import logging
 import signal
 import sys
 
-import asyncpg
-
 from metis.config import settings
-from metis.db import PartitionManager, bootstrap_default_org, run_alembic_migrations
+from metis.db import (
+    PartitionManager,
+    bootstrap_default_org,
+    create_runtime_pool,
+    get_default_org_id,
+    manage_schema_on_startup,
+    run_alembic_migrations,
+)
 from metis.ingest.worker import IngestWorker
 from metis.platform_telemetry import PlatformTelemetryCollector
 
@@ -70,28 +75,29 @@ async def _start_worker_health_server(worker: IngestWorker, port: int) -> asynci
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Worker health close error (%s)", type(exc).__name__)
 
-    server = await asyncio.start_server(_handle, host="0.0.0.0", port=port)
-    logger.info("Worker health server listening on :%d (/livez, /healthz)", port)
+    server = await asyncio.start_server(_handle, host="127.0.0.1", port=port, limit=1024)
+    logger.info("Worker health server listening on loopback port %d", port)
     return server
 
 
 async def _run_worker() -> int:
+    if settings.deployment_mode == "shared" and settings.metis_run_mode != "worker":
+        raise RuntimeError("Shared workers must set METIS_RUN_MODE=worker")
     settings.ingest_backend = (
         settings.ingest_backend if settings.ingest_backend in ("redpanda", "kafka") else "redpanda"
     )
     settings.metis_run_mode = "worker"
+    settings.validate_stream_security()
 
-    run_alembic_migrations()
-    pool = await asyncpg.create_pool(
-        dsn=settings.database_url,
-        min_size=2,
-        max_size=15,
-        server_settings={"timezone": "UTC"},
-    )
-    partition_mgr = PartitionManager(pool)
-    await partition_mgr.ensure_partitions()
-
-    default_org_id = await bootstrap_default_org(pool)
+    manage_schema = manage_schema_on_startup()
+    if manage_schema:
+        await asyncio.to_thread(run_alembic_migrations)
+    pool = await create_runtime_pool("worker")
+    if manage_schema:
+        await PartitionManager(pool).ensure_partitions()
+        default_org_id = await bootstrap_default_org(pool)
+    else:
+        default_org_id = await get_default_org_id(pool)
     platform_telemetry = PlatformTelemetryCollector(
         pool,
         default_org_id,

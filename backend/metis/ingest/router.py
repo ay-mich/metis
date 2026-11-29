@@ -1,43 +1,72 @@
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import time
-from collections import deque
+from collections import OrderedDict, deque
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
+from functools import lru_cache
 
 import asyncpg
-from fastapi import APIRouter, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from google.protobuf import json_format
 from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
     ExportMetricsPartialSuccess,
     ExportMetricsServiceResponse,
 )
+from starlette.concurrency import run_in_threadpool
 
-from metis.auth import IngestKeyCache, ResolvedKey, extract_bearer_token
+from metis.auth import (
+    IngestKeyCache,
+    IngestKeyLookupBusy,
+    ResolvedKey,
+    extract_bearer_token,
+)
 from metis.config import settings
+from metis.ingest.allowlist import safe_metadata_text
 from metis.ingest.otlp import (
+    MetricsParseResult,
     PayloadTooLargeError,
     decompress_body,
+    event_time_window,
     parse_otlp_logs,
     parse_otlp_metrics_with_status,
     parse_otlp_traces,
 )
 from metis.ingest.worker import IngestWorker
-from metis.models import KeyUsageEvent
+from metis.models import IngestItem, KeyUsageEvent
 
 logger = logging.getLogger("metis.ingest.router")
 
-router = APIRouter(tags=["otlp"])
-
-
 class SlidingWindowRateLimiter:
-    """Lightweight in-memory per-IP sliding-window rate limiter."""
+    """Bound the number of live buckets as well as the size of each bucket."""
 
-    def __init__(self, max_requests: int, window_seconds: float = 60.0) -> None:
+    def __init__(
+        self, max_requests: int, window_seconds: float = 60.0, max_buckets: int = 4096
+    ) -> None:
         self.max_requests = max_requests
         self.window_seconds = window_seconds
-        self._buckets: dict[str, deque[float]] = {}
+        self.max_buckets = max_buckets
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def can_allow(self, key: str) -> bool:
+        if self.max_requests <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        bucket = self._buckets.get(key)
+        if bucket is None:
+            while self._buckets:
+                oldest = next(iter(self._buckets.values()))
+                if oldest[-1] > cutoff:
+                    break
+                self._buckets.popitem(last=False)
+            return len(self._buckets) < self.max_buckets
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        return len(bucket) < self.max_requests
 
     def allow(self, key: str) -> bool:
         if self.max_requests <= 0:
@@ -46,6 +75,13 @@ class SlidingWindowRateLimiter:
         cutoff = now - self.window_seconds
         bucket = self._buckets.get(key)
         if bucket is None:
+            while self._buckets:
+                oldest = next(iter(self._buckets.values()))
+                if oldest[-1] > cutoff:
+                    break
+                self._buckets.popitem(last=False)
+            if len(self._buckets) >= self.max_buckets:
+                return False
             bucket = deque()
             self._buckets[key] = bucket
         while bucket and bucket[0] <= cutoff:
@@ -53,11 +89,7 @@ class SlidingWindowRateLimiter:
         if len(bucket) >= self.max_requests:
             return False
         bucket.append(now)
-        # Opportunistic cleanup to keep memory bounded
-        if len(self._buckets) > 10_000:
-            stale = [k for k, dq in self._buckets.items() if not dq or dq[-1] <= cutoff]
-            for k in stale:
-                self._buckets.pop(k, None)
+        self._buckets.move_to_end(key)
         return True
 
 
@@ -69,30 +101,81 @@ def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None
     return getattr(addr, "ipv4_mapped", None) or addr
 
 
-def _is_trusted_proxy(host: str) -> bool:
-    addr = _parse_ip(host)
-    return addr is not None and (addr.is_loopback or addr.is_private)
+@lru_cache(maxsize=4)
+def _trusted_proxy_networks(
+    value: str,
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    return tuple(
+        ipaddress.ip_network(cidr.strip(), strict=True)
+        for cidr in value.split(",")
+        if cidr.strip()
+    )
 
 
 def _client_ip(request: Request) -> str:
     peer = request.client.host if (request.client and request.client.host) else ""
     peer_addr = _parse_ip(peer) if peer else None
-    if peer_addr is not None and (peer_addr.is_loopback or peer_addr.is_private):
-        xff = request.headers.get("x-forwarded-for", "").strip()
-        if xff:
-            hops = [h.strip() for h in xff.split(",") if h.strip()]
-            rightmost_valid: str | None = None
-            for hop in reversed(hops):
-                addr = _parse_ip(hop)
-                if addr is None:
-                    continue
-                if rightmost_valid is None:
-                    rightmost_valid = str(addr)
-                if not (addr.is_private or addr.is_loopback):
-                    return str(addr)
-            if rightmost_valid is not None:
-                return rightmost_valid
-    return str(peer_addr) if peer_addr is not None else (peer or "unknown")
+    try:
+        networks = _trusted_proxy_networks(settings.trusted_proxy_cidrs)
+    except ValueError:
+        networks = ()
+    if peer_addr is None or not any(peer_addr in network for network in networks):
+        return str(peer_addr) if peer_addr is not None else "unknown"
+    forwarded = request.headers.getlist("x-forwarded-for")
+    if len(forwarded) != 1 or len(forwarded[0]) > 1024:
+        return str(peer_addr)
+    hops = forwarded[0].split(",")
+    if len(hops) > 16:
+        return str(peer_addr)
+    for hop in reversed(hops):
+        address = _parse_ip(hop.strip())
+        if address is None:
+            break
+        if not any(address in network for network in networks):
+            return str(address)
+    return str(peer_addr)
+
+
+class _IngestAdmission:
+    def __init__(self) -> None:
+        self.by_key = SlidingWindowRateLimiter(settings.ingest_key_rate_limit_per_min)
+        self.global_limit = SlidingWindowRateLimiter(settings.ingest_global_rate_limit_per_min)
+        self.concurrent = asyncio.Semaphore(settings.ingest_max_concurrent_requests)
+
+
+def _ingest_admission(request: Request) -> _IngestAdmission:
+    state = request.app.state
+    admission = getattr(state, "ingest_admission", None)
+    if admission is None:
+        admission = state.ingest_admission = _IngestAdmission()
+    return admission
+
+
+def _rate_limit_response() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail="Rate limit exceeded for OTLP ingestion",
+        headers={"Retry-After": "60"},
+    )
+
+
+async def _limit_concurrent_ingest(request: Request) -> AsyncIterator[None]:
+    _enforce_rate_limit(request)
+    request.state.resolved_ingest_key = await _authenticate_otlp(request)
+    admission = _ingest_admission(request)
+    if not admission.global_limit.allow("ingest"):
+        raise _rate_limit_response()
+    if admission.concurrent.locked():
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many concurrent OTLP requests",
+            headers={"Retry-After": "5"},
+        )
+    async with admission.concurrent:
+        yield
+
+
+router = APIRouter(tags=["otlp"], dependencies=[Depends(_limit_concurrent_ingest)])
 
 
 def _enforce_rate_limit(request: Request) -> None:
@@ -100,11 +183,7 @@ def _enforce_rate_limit(request: Request) -> None:
         request.app.state, "ingest_rate_limiter", None
     )
     if limiter is not None and not limiter.allow(_client_ip(request)):
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Rate limit exceeded for OTLP ingestion",
-            headers={"Retry-After": "60"},
-        )
+        raise _rate_limit_response()
 
 
 async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
@@ -121,17 +200,24 @@ async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
             pass
 
     chunks = bytearray()
-    async for chunk in request.stream():
-        chunks.extend(chunk)
-        if len(chunks) > max_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                detail=f"Payload exceeds maximum allowed size of {max_bytes} bytes",
-            )
+    try:
+        async with asyncio.timeout(settings.ingest_body_timeout_seconds):
+            async for chunk in request.stream():
+                if len(chunks) + len(chunk) > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        detail=f"Payload exceeds maximum allowed size of {max_bytes} bytes",
+                    )
+                chunks.extend(chunk)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=408, detail="OTLP request timed out") from exc
     return bytes(chunks)
 
 
 async def _authenticate_otlp(request: Request):
+    cached = getattr(request.state, "resolved_ingest_key", None)
+    if cached is not None:
+        return cached
     token = extract_bearer_token(request)
     if not token:
         raise HTTPException(
@@ -141,11 +227,12 @@ async def _authenticate_otlp(request: Request):
     key_cache: IngestKeyCache = request.app.state.key_cache
     try:
         resolved = await key_cache.resolve(token)
-    except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
-        logger.warning(
-            "Database unavailable during OTLP key verification (%s); returning 503",
-            type(exc).__name__,
-        )
+    except (IngestKeyLookupBusy, asyncpg.PostgresError, OSError, TimeoutError) as exc:
+        if not isinstance(exc, IngestKeyLookupBusy):
+            logger.warning(
+                "Database unavailable during OTLP key verification (%s); returning 503",
+                type(exc).__name__,
+            )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Authentication backend temporarily unavailable; retry shortly",
@@ -156,7 +243,39 @@ async def _authenticate_otlp(request: Request):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or revoked ingest key",
         )
+    if not _ingest_admission(request).by_key.allow(str(resolved.key_id)):
+        raise _rate_limit_response()
     return resolved
+
+
+def _content_type(request: Request) -> str:
+    media_type = request.headers.get("content-type", "application/x-protobuf")
+    mime = media_type.partition(";")[0].strip().lower()
+    if mime not in ("application/json", "application/x-protobuf", "application/protobuf",
+                    "application/octet-stream"):
+        raise HTTPException(status_code=415, detail="Unsupported OTLP content type")
+    return mime
+
+
+def _parse_payload[ParsedPayload: (list[IngestItem], MetricsParseResult)](
+    parser: Callable[..., ParsedPayload],
+    raw: bytes,
+    content_type: str,
+    encoding: str | None,
+    max_bytes: int,
+    resolved: ResolvedKey,
+) -> ParsedPayload:
+    body = decompress_body(raw, encoding, max_bytes=max_bytes)
+    team = safe_metadata_text(resolved.default_team or "")
+    parsed = parser(body, content_type, org_id=resolved.org_id, default_team=team)
+    items = parsed.items if isinstance(parsed, MetricsParseResult) else parsed
+    min_time, max_time = event_time_window(datetime.now(UTC))
+    for item in items:
+        if not min_time <= item.occurred_at <= max_time:
+            raise ValueError("Invalid OTLP event timestamp")
+        if settings.ingest_lock_key_team:
+            item.team_name = team or "Unassigned"
+    return parsed
 
 
 def _otlp_ok_response(content_type: str) -> Response:
@@ -256,8 +375,8 @@ def _record_key_usage(
 
 @router.post("/v1/logs")
 async def ingest_logs(request: Request) -> Response:
-    _enforce_rate_limit(request)
     resolved = await _authenticate_otlp(request)
+    content_type = _content_type(request)
     t0 = time.perf_counter()
     max_bytes = settings.ingest_max_body_bytes
     raw_len = 0
@@ -276,11 +395,10 @@ async def ingest_logs(request: Request) -> Response:
         )
         raise
 
-    content_type = request.headers.get("content-type", "application/x-protobuf")
     try:
-        body = decompress_body(raw, request.headers.get("content-encoding"), max_bytes=max_bytes)
-        items = parse_otlp_logs(
-            body, content_type, org_id=resolved.org_id, default_team=resolved.default_team
+        items = await run_in_threadpool(
+            _parse_payload, parse_otlp_logs, raw, content_type,
+            request.headers.get("content-encoding"), max_bytes, resolved,
         )
     except PayloadTooLargeError as exc:
         _record_otlp_dlq(
@@ -352,8 +470,8 @@ async def ingest_logs(request: Request) -> Response:
 
 @router.post("/v1/metrics")
 async def ingest_metrics(request: Request) -> Response:
-    _enforce_rate_limit(request)
     resolved = await _authenticate_otlp(request)
+    content_type = _content_type(request)
     t0 = time.perf_counter()
     max_bytes = settings.ingest_max_body_bytes
     raw_len = 0
@@ -372,11 +490,10 @@ async def ingest_metrics(request: Request) -> Response:
         )
         raise
 
-    content_type = request.headers.get("content-type", "application/x-protobuf")
     try:
-        body = decompress_body(raw, request.headers.get("content-encoding"), max_bytes=max_bytes)
-        parsed = parse_otlp_metrics_with_status(
-            body, content_type, org_id=resolved.org_id, default_team=resolved.default_team
+        parsed = await run_in_threadpool(
+            _parse_payload, parse_otlp_metrics_with_status, raw, content_type,
+            request.headers.get("content-encoding"), max_bytes, resolved,
         )
         items = parsed.items
     except PayloadTooLargeError as exc:
@@ -454,8 +571,8 @@ async def ingest_metrics(request: Request) -> Response:
 @router.post("/v1/traces")
 async def ingest_traces(request: Request) -> Response:
     """Ingest privacy-filtered GenAI / OpenRouter OTLP trace spans; ignore non-GenAI spans."""
-    _enforce_rate_limit(request)
     resolved = await _authenticate_otlp(request)
+    content_type = _content_type(request)
     t0 = time.perf_counter()
     max_bytes = settings.ingest_max_body_bytes
     raw_len = 0
@@ -474,15 +591,12 @@ async def ingest_traces(request: Request) -> Response:
         )
         raise
 
-    content_type = request.headers.get("content-type", "application/x-protobuf")
     events_count = 0
     if raw:
         try:
-            body = decompress_body(
-                raw, request.headers.get("content-encoding"), max_bytes=max_bytes
-            )
-            items = parse_otlp_traces(
-                body, content_type, org_id=resolved.org_id, default_team=resolved.default_team
+            items = await run_in_threadpool(
+                _parse_payload, parse_otlp_traces, raw, content_type,
+                request.headers.get("content-encoding"), max_bytes, resolved,
             )
         except PayloadTooLargeError as exc:
             _record_otlp_dlq(
