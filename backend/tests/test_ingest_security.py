@@ -9,6 +9,7 @@ from uuid import UUID
 import pytest
 from starlette.requests import Request
 
+from metis.config import settings
 from metis.db import safe_key_prefix
 from metis.ingest.router import _client_ip
 from metis.ingest.worker import IngestWorker
@@ -74,46 +75,20 @@ def test_safe_key_prefix_masks_short_initial_ingest_keys() -> None:
     assert safe_key_prefix(short_2) == "a"
 
 
-def test_client_ip_enforces_trusted_proxy_rules() -> None:
-    # External client cannot spoof X-Forwarded-For
-    req_ext = _make_request("93.184.216.34", "1.2.3.4")
-    assert _client_ip(req_ext) == "93.184.216.34"
-
-    # Trusted private proxy: uses rightmost non-private hop (prevents leftmost spoof)
-    req_priv = _make_request("10.0.0.5", "1.2.3.4, 8.8.4.4")
-    assert _client_ip(req_priv) == "8.8.4.4"
-
-    # Trusted loopback proxy with private hop at end: picks rightmost public hop
-    req_chain = _make_request("127.0.0.1", "1.1.1.1, 10.1.2.3")
-    assert _client_ip(req_chain) == "1.1.1.1"
-
-    # Trusted proxy with only private hops: uses rightmost valid hop (not attacker-controlled leftmost)
-    req_internal = _make_request("172.17.0.1", "10.0.0.42, 10.0.0.1")
-    assert _client_ip(req_internal) == "10.0.0.1"
-
-    # Trusted proxy with malformed leftmost token and private hop: ignores garbage token
-    req_garbage = _make_request("172.17.0.1", "random-token-123, 10.0.0.50")
-    assert _client_ip(req_garbage) == "10.0.0.50"
-
-    # Trusted proxy with only malformed XFF tokens: falls back to peer address
-    req_only_garbage = _make_request("172.17.0.1", "not-an-ip")
-    assert _client_ip(req_only_garbage) == "172.17.0.1"
-
-    # IPv4-mapped IPv6 public client on dual-stack socket must NOT be treated as trusted proxy
-    req_v4mapped_public = _make_request("::ffff:93.184.216.34", "1.2.3.4")
-    assert _client_ip(req_v4mapped_public) == "93.184.216.34"
-
-    # Trusted proxy with IPv4-mapped IPv6 public client in XFF unwraps to public IPv4
-    req_v4mapped_xff = _make_request("127.0.0.1", "::ffff:8.8.8.8, 10.0.0.1")
-    assert _client_ip(req_v4mapped_xff) == "8.8.8.8"
-
-    # Trusted proxy with no XFF header: uses peer address
-    req_no_xff = _make_request("127.0.0.1")
-    assert _client_ip(req_no_xff) == "127.0.0.1"
-
-    # Missing client info
-    req_none = _make_request(None, "1.2.3.4")
-    assert _client_ip(req_none) == "unknown"
+def test_client_ip_enforces_trusted_proxy_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    private_peer = _make_request("10.0.0.5", "1.2.3.4")
+    assert _client_ip(private_peer) == "10.0.0.5"
+    monkeypatch.setattr(settings, "trusted_proxy_cidrs", "10.0.0.0/24,127.0.0.1/32")
+    assert _client_ip(_make_request("93.184.216.34", "1.2.3.4")) == "93.184.216.34"
+    assert _client_ip(_make_request("10.0.0.5", "1.2.3.4, 8.8.4.4")) == "8.8.4.4"
+    assert _client_ip(_make_request("127.0.0.1", "1.1.1.1, 10.0.0.2")) == "1.1.1.1"
+    assert _client_ip(_make_request("10.0.0.5", "1.2.3.4, 10.1.0.1")) == "10.1.0.1"
+    assert _client_ip(_make_request("127.0.0.1", "1.2.3.4, junk")) == "127.0.0.1"
+    assert _client_ip(_make_request("172.17.0.1", "junk, nope")) == "172.17.0.1"
+    assert _client_ip(_make_request("::ffff:93.184.216.34", "8.8.8.8")) == "93.184.216.34"
+    assert _client_ip(_make_request("::ffff:127.0.0.1", "::ffff:8.8.8.8")) == "8.8.8.8"
+    assert _client_ip(_make_request("127.0.0.1")) == "127.0.0.1"
+    assert _client_ip(_make_request(None)) == "unknown"
 
 
 class _FakeConn:

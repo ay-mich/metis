@@ -6,9 +6,25 @@ from uuid import uuid4
 from zipfile import ZipFile
 
 import httpx
+import pytest
 from fastapi import FastAPI
 
+from metis.analytics import exports
 from metis.analytics.router import router
+
+
+def test_report_csv_enforces_budgets_and_protects_formula_prefixes(monkeypatch):
+    rows = [{"user_identifier": "＝formula", "team_name": "\tformula"}]
+    data = exports._encode_csv("seat-roster", rows, budget=4096)
+    exported = next(csv.DictReader(io.StringIO(data.decode("utf-8-sig"))))
+    assert exported["user_identifier"] == "'＝formula"
+    assert exported["team_name"] == "'\tformula"
+
+    with pytest.raises(exports.ReportExportTooLarge):
+        exports._encode_csv("seat-roster", rows, budget=len(data) - 1)
+    monkeypatch.setattr(exports, "MAX_REPORT_ROWS", 1)
+    with pytest.raises(exports.ReportExportTooLarge):
+        exports._encode_csv("seat-roster", rows * 2, budget=4096)
 
 
 async def test_report_bundle_is_scoped_and_uses_explicit_csv_columns():
@@ -41,7 +57,7 @@ async def test_report_bundle_is_scoped_and_uses_explicit_csv_columns():
     app.state.default_org_id = live
     app.state.demo_org_id = demo
     app.state.analytics_repo = Repo()
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
         invalid = await client.post("/api/v1/exports", json={"sections": ["keys"]})
         assert invalid.status_code == 422
         accepted = await client.post(
@@ -75,7 +91,7 @@ async def test_bulk_developer_patch_validates_fields_and_deduplicates_in_workspa
     app.state.default_org_id = uuid4()
     app.state.demo_org_id = demo
     app.state.analytics_repo = Repo()
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
         for fields in ({}, {"monthly_seat_cost": -1}, {"monthly_seat_cost": "Infinity"}):
             response = await client.patch("/api/v1/seats/bulk", json={"identifiers": ["fixture"], **fields})
             assert response.status_code == 422
@@ -101,7 +117,7 @@ async def test_bulk_developer_patch_rejects_unknown_and_missing_seats():
 
     app.state.default_org_id = uuid4()
     app.state.analytics_repo = Repo()
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
         for bad_ids in (["unknown"], [" unknown "], ["   "]):
             resp = await client.patch(
                 "/api/v1/seats/bulk",
@@ -229,7 +245,7 @@ async def test_report_exports_all_sections_user_limit_and_date_validation():
 
     app.state.default_org_id = org_id
     app.state.analytics_repo = Repo()
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
         # Date validation errors
         bad_order = await client.post(
             "/api/v1/exports",
@@ -302,8 +318,8 @@ async def test_report_exports_all_sections_user_limit_and_date_validation():
             )
             assert resp.status_code == 200
 
-    assert spend_user_limits == [None]
-    assert cache_user_limits == [None]
+    assert spend_user_limits == [50_001]
+    assert cache_user_limits == [50_001]
     assert adoption_intervals == ["week", "day", "month"]
 
 
@@ -379,7 +395,7 @@ async def test_exports_blank_unpriced_right_sizing_and_cache_savings():
 
     app.state.default_org_id = uuid4()
     app.state.analytics_repo = Repo()
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
         resp = await client.post("/api/v1/exports", json={"sections": ["spend", "cache"]})
     assert resp.status_code == 200
     with ZipFile(io.BytesIO(resp.content)) as archive:
@@ -402,12 +418,12 @@ async def test_validation_guards_date_bounds_csv_import_user_patch_and_offset():
     app.include_router(router)
 
     class Repo:
-        async def import_roster(self, org, rows):
+        async def import_roster(self, org, rows, *, actor=None):
             return len(rows)
 
     app.state.default_org_id = uuid4()
     app.state.analytics_repo = Repo()
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
         # Custom date range >365 days -> 422
         too_wide = await client.get("/api/v1/spend?start_date=2025-01-01&end_date=2026-01-02")
         assert too_wide.status_code == 422

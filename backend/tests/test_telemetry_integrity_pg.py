@@ -12,8 +12,15 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from psycopg import sql
+from starlette.requests import Request
 
 from metis.analytics.repository import AnalyticsRepository
+from metis.auth import (
+    create_dashboard_session,
+    resolve_dashboard_role,
+    revoke_dashboard_session,
+)
+from metis.config import settings
 from metis.db import PartitionManager, bootstrap_default_org
 from metis.ingest.worker import IngestWorker
 from metis.models import ApiEvent
@@ -66,6 +73,32 @@ def _request(org, timestamp, *, event_id=None, model="unmatched-model", cost=Non
         event_type="api_request", input_tokens=1_000, output_tokens=0, cache_read_tokens=0,
         cache_creation_tokens=0, cost_usd=cost, duration_ms=150, event_id=event_id,
     )
+
+
+async def test_partition_retention_skips_tables_from_other_schemas(pg):
+    pool, org = pg
+    other_schema = f"test_other_{uuid4().hex}"
+    async with pool.acquire() as conn:
+        await conn.execute("CREATE TABLE api_events_2000_01 (marker int)")
+        await conn.execute(f"CREATE SCHEMA {other_schema}")
+        try:
+            await conn.execute(f"""
+                CREATE TABLE {other_schema}.api_events (day date) PARTITION BY RANGE (day);
+                CREATE TABLE {other_schema}.api_events_2000_01 PARTITION OF {other_schema}.api_events
+                    FOR VALUES FROM ('2000-01-01') TO ('2000-02-01');
+            """)
+            await conn.execute(
+                """
+                INSERT INTO dashboard_sessions (org_id, token_hash, role, credential_generation, expires_at)
+                VALUES ($1, repeat('0', 64), 'admin', repeat('1', 64), NOW() - INTERVAL '1 hour')
+                """,
+                org,
+            )
+            await PartitionManager(pool).drop_expired_partitions()
+            assert await conn.fetchval("SELECT to_regclass('api_events_2000_01') IS NOT NULL")
+            assert await conn.fetchval("SELECT count(*) FROM dashboard_sessions") == 0
+        finally:
+            await conn.execute(f"DROP SCHEMA {other_schema} CASCADE")
 
 
 async def test_upgrade_rollups_and_utc_windows(pg):
@@ -138,11 +171,12 @@ async def test_bootstrap_persists_only_supplied_key_hash(pg, monkeypatch, caplog
     monkeypatch.setattr("metis.config.settings.initial_ingest_key", "")
     org = await bootstrap_default_org(pool)
     assert await pool.fetchval("SELECT COUNT(*) FROM ingest_keys WHERE org_id = $1", org) == 0
-    key = "mt_live_synthetic_bootstrap_fixture"
+    key = "mt_" + "live_" + "0123456789abcdefghijklmnopqrstuv"
     monkeypatch.setattr("metis.config.settings.initial_ingest_key", key)
     assert await bootstrap_default_org(pool) == org
-    row = await pool.fetchrow("SELECT key_hash, key_prefix FROM ingest_keys WHERE org_id = $1", org)
+    row = await pool.fetchrow("SELECT key_hash, key_prefix, expires_at > now() AS unexpired FROM ingest_keys WHERE org_id = $1", org)
     assert row["key_hash"] != key and row["key_prefix"] == key[:14]
+    assert row["unexpired"] is True
     assert key not in caplog.text
     audit = await pool.fetchrow("SELECT summary, changes FROM audit_logs WHERE org_id = $1", org)
     assert key[:14] in audit["summary"] and key not in audit["changes"]
@@ -206,3 +240,62 @@ async def test_bulk_seat_edits_are_atomic_scoped_and_audited(pg):
     )
     assert len(audit) == 1 and audit[0]["actor"] == "test"
     assert "second-developer" in audit[0]["changes"] and "monthly_seat_cost" in audit[0]["changes"]
+
+
+async def test_dashboard_session_sql_is_scoped_revocable_and_expiring(pg, monkeypatch):
+    from types import SimpleNamespace
+
+    pool, org = pg
+    other_org = await pool.fetchval(
+        "INSERT INTO organizations (name, slug) VALUES ('Other', 'other') RETURNING id"
+    )
+    monkeypatch.setattr(settings, "auth_mode", "password")
+
+    def request(deployment_org, cookie=None):
+        headers = [(b"cookie", f"metis_session={cookie}".encode())] if cookie else []
+        app = SimpleNamespace(state=SimpleNamespace(pool=pool, default_org_id=deployment_org))
+        return Request({"type": "http", "app": app, "headers": headers})
+
+    admin = await create_dashboard_session(request(org), "admin")
+    viewer = await create_dashboard_session(request(org), "viewer")
+    assert await resolve_dashboard_role(request(org, admin)) == "admin"
+    assert await resolve_dashboard_role(request(org, viewer)) == "viewer"
+    assert await resolve_dashboard_role(request(other_org, admin)) is None
+    await revoke_dashboard_session(request(other_org, admin))
+    assert await resolve_dashboard_role(request(org, admin)) == "admin"
+
+    await revoke_dashboard_session(request(org, admin))
+    assert await resolve_dashboard_role(request(org, admin)) is None
+    assert await resolve_dashboard_role(request(org, viewer)) == "viewer"
+    await pool.execute("UPDATE dashboard_sessions SET expires_at = now() WHERE org_id = $1", org)
+    assert await resolve_dashboard_role(request(org, viewer)) is None
+    await create_dashboard_session(request(org), "admin")
+    assert await pool.fetchval("SELECT count(*) FROM dashboard_sessions WHERE org_id = $1", org) == 1
+
+
+async def test_roster_import_rolls_back_if_audit_fails_and_audits_changes_only(pg, monkeypatch):
+    pool, org = pg
+    repo = AnalyticsRepository(pool)
+    rows = [
+        {"email": "member@example.test", "display_name": "Test Member", "team_name": "Example"},
+        {"email": "Member@example.test", "team_name": "Changed", "monthly_seat_cost": 42.50},
+    ]
+
+    async def audit_fails(**_event):
+        raise RuntimeError("audit write failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo, "record_audit_log", audit_fails)
+        with pytest.raises(RuntimeError, match="audit write failed"):
+            await repo.import_roster(org, rows, actor="admin")
+    assert await pool.fetchval("SELECT COUNT(*) FROM seats WHERE org_id = $1", org) == 0
+
+    assert await repo.import_roster(org, rows, actor="admin") == 1
+    assert await repo.import_roster(org, rows, actor="admin") == 0
+    seat = await pool.fetchrow(
+        "SELECT display_name, team_name, monthly_seat_cost FROM seats WHERE org_id = $1", org
+    )
+    assert tuple(seat) == ("Test Member", "Changed", Decimal("42.50"))
+    assert await pool.fetchval(
+        "SELECT COUNT(*) FROM audit_logs WHERE org_id = $1 AND action = 'account.imported'", org
+    ) == 1

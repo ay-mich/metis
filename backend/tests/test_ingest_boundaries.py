@@ -1,0 +1,302 @@
+from __future__ import annotations
+
+import asyncio
+import gzip
+import json
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from uuid import uuid4
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from metis.auth import IngestKeyCache, ResolvedKey
+from metis.config import settings
+from metis.db import hash_api_key
+from metis.ingest.otlp import PayloadTooLargeError, decompress_body, parse_otlp_logs
+from metis.ingest.router import SlidingWindowRateLimiter, _parse_payload, router
+from metis.ingest.stream import (
+    _event_signature,
+    _verify_record,
+    deserialize_item,
+    serialize_item,
+)
+from metis.ingest.worker import IngestWorker
+from metis.models import ApiEvent, SeatPing
+from metis.platform_telemetry import sanitize_client_network, sanitize_user_agent
+
+
+def _otlp_log(*attributes: tuple[str, str], timestamp: datetime | None = None):
+    values = [("event.name", "claude_code.api_request"), *attributes]
+    return {
+        "timeUnixNano": str(int((timestamp or datetime.now(UTC)).timestamp()) * 1_000_000_000),
+        "attributes": [{"key": key, "value": {"stringValue": val}} for key, val in values],
+    }
+
+
+def _otlp_logs(*records: dict) -> bytes:
+    return json.dumps({"resourceLogs": [{"scopeLogs": [{"logRecords": records}]}]}).encode()
+
+
+def test_rate_limiter_denies_beyond_bucket_capacity_and_reclaims_expired_buckets(monkeypatch):
+    clock = SimpleNamespace(value=0.0)
+    monkeypatch.setattr("metis.ingest.router.time", SimpleNamespace(monotonic=lambda: clock.value))
+    limit = SlidingWindowRateLimiter(max_requests=1, window_seconds=5, max_buckets=2)
+    assert limit.allow("first")
+    assert limit.allow("second")
+    assert not limit.allow("third")
+    assert not limit.allow("first")
+    clock.value = 5.0
+    assert limit.allow("third")
+    assert len(limit._buckets) == 1
+
+
+async def test_unexpired_key_cache_has_bounded_revocation_window_per_replica(monkeypatch):
+    clock = SimpleNamespace(value=0.0)
+    monkeypatch.setattr("metis.auth.time", SimpleNamespace(monotonic=lambda: clock.value))
+    key_id, org_id = uuid4(), uuid4()
+    row = {
+        "id": key_id,
+        "org_id": org_id,
+        "default_team": None,
+        "remaining_seconds": 3.0,
+    }
+
+    class _Pool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield self
+
+        async def fetchrow(self, query, _key_hash):
+            assert "expires_at > statement_timestamp()" in query
+            return row
+
+    replica_a, replica_b = IngestKeyCache(_Pool()), IngestKeyCache(_Pool())
+    assert await replica_a.resolve("synthetic-key") == ResolvedKey(key_id, org_id, None, 3.0)
+    assert await replica_b.resolve("synthetic-key") is not None
+    row = None
+    replica_a.invalidate()
+    assert await replica_a.resolve("synthetic-key") is None
+    assert await replica_b.resolve("synthetic-key") is not None
+    clock.value = 3.0
+    assert await replica_b.resolve("synthetic-key") is None
+
+
+def test_otlp_ignores_credential_material_in_approved_fields() -> None:
+    data = _otlp_logs(
+        _otlp_log(
+            ("session.id", "Bearer synthetic_header"),
+            ("model", "private content with spaces"),
+            ("user.email", "dev@example.test"),
+            ("team.name", "Platform"),
+        ),
+    )
+    [item] = parse_otlp_logs(data, "application/json", uuid4())
+    assert isinstance(item, ApiEvent)
+    assert item.user_identifier == "dev@example.test"
+    assert item.team_name == "Platform"
+    assert item.session_id == item.model == "unknown"
+
+
+def test_otlp_bounds_events_and_rejects_time_skew(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "ingest_max_events_per_request", 3)
+    org_id, key_id = uuid4(), uuid4()
+    resolved = ResolvedKey(key_id, org_id, "Scoped Team", 0.0)
+    with pytest.raises(PayloadTooLargeError, match="maximum number"):
+        parse_otlp_logs(_otlp_logs(_otlp_log(), _otlp_log()), "application/json", org_id)
+    future = datetime.now(UTC) + timedelta(days=30)
+    past = datetime.now(UTC) - timedelta(days=300)
+    for timestamp in (past, future):
+        data = _otlp_logs(_otlp_log(timestamp=timestamp))
+        with pytest.raises(ValueError, match="timestamp"):
+            _parse_payload(parse_otlp_logs, data, "application/json", None, 20_000, resolved)
+
+    monkeypatch.setattr(settings, "ingest_lock_key_team", True)
+    data = _otlp_logs(_otlp_log(("team.name", "Unverified Team")))
+    [item] = _parse_payload(parse_otlp_logs, data, "application/json", None, 20_000, resolved)
+    assert item.team_name == "Scoped Team"
+
+
+def test_gzip_requires_one_complete_member() -> None:
+    encoded = gzip.compress(b"{}")
+    assert decompress_body(encoded, "gzip") == b"{}"
+    with pytest.raises(ValueError, match="Incomplete or trailing"):
+        decompress_body(encoded[:-1], "gzip")
+    with pytest.raises(ValueError, match="Incomplete or trailing"):
+        decompress_body(encoded + encoded, "gzip")
+    with pytest.raises(ValueError, match="Unsupported"):
+        decompress_body(encoded, "gzip, br")
+
+
+def test_signed_records_bind_payload_and_org_and_support_rotation(monkeypatch) -> None:
+    active, previous = "test-active-signing-phrase", "test-previous-signing-phrase"
+    monkeypatch.setattr(settings, "metis_stream_signing_secret", active)
+    monkeypatch.setattr(settings, "metis_stream_previous_signing_secret", previous)
+    org_id = uuid4()
+    item = SeatPing(org_id, datetime.now(UTC), "dev@example.test", None, "Core")
+    payload = serialize_item(item)
+    header = "x-metis-event-signature"
+    record = SimpleNamespace(value=payload, key=str(org_id).encode(), headers=[])
+    with pytest.raises(ValueError, match="authentication"):
+        _verify_record(record)
+    for accepted in (active, previous):
+        record.headers = [(header, _event_signature(accepted, payload))]
+        assert _verify_record(record) == item
+    record.key = str(uuid4()).encode()
+    with pytest.raises(ValueError, match="routing"):
+        _verify_record(record)
+    record.value = payload + b" "
+    with pytest.raises(ValueError, match="authentication"):
+        _verify_record(record)
+
+
+def test_auth_telemetry_discards_full_ip_and_caller_user_agent() -> None:
+    assert sanitize_client_network("198.51.100.45") == "198.51.100.0/24"
+    assert sanitize_client_network("198.51.100.0/24") == "198.51.100.0/24"
+    assert sanitize_client_network("::ffff:198.51.100.45") == "198.51.100.0/24"
+    assert sanitize_client_network("2001:db8:abc:1234::45") == "2001:db8:abc:1200::/56"
+    assert sanitize_client_network("arbitrary unvalidated text") == "unknown"
+    assert sanitize_user_agent("Mozilla Chrome/140 Safari/537 secret") == "Chrome"
+    assert sanitize_user_agent("Chrome") == "Chrome"
+    assert sanitize_user_agent("arbitrary unvalidated text") == "Other"
+
+
+async def test_worker_attributes_mixed_flush_metrics_to_each_org(monkeypatch) -> None:
+    class _Pool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield self
+
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+    samples = []
+
+    def record(**sample):
+        samples.append(sample)
+
+    worker = IngestWorker(_Pool(), telemetry=SimpleNamespace(record_pipeline=record))
+
+    async def write_batch(_connection, _items):
+        return None
+
+    monkeypatch.setattr(worker, "_pricing_loaded", True)
+    monkeypatch.setattr(worker, "_write_batch", write_batch)
+    first, second = uuid4(), uuid4()
+    await worker.flush_batch(
+        [SeatPing(org, datetime.now(UTC), "dev@example.test", None, "Core")
+         for org in (first, second, first)]
+    )
+    assert {sample["org_id"]: sample["messages_consumed"] for sample in samples} == {
+        first: 2,
+        second: 1,
+    }
+
+
+async def test_ingest_key_cache_negatively_caches_invalid_tokens(monkeypatch) -> None:
+    clock = SimpleNamespace(value=0.0)
+    monkeypatch.setattr("metis.auth.time", SimpleNamespace(monotonic=lambda: clock.value))
+    queries = 0
+
+    class _Pool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield self
+
+        async def fetchrow(self, _query, _key_hash):
+            nonlocal queries
+            queries += 1
+
+    cache = IngestKeyCache(_Pool(), ttl_seconds=10.0)
+    assert await cache.resolve("invalid-token") is None
+    assert await cache.resolve("invalid-token") is None
+    assert queries == 1
+    clock.value = 5.0
+    assert await cache.resolve("invalid-token") is None
+    assert queries == 2
+
+
+async def test_otlp_rejects_extra_database_lookups_while_serving_cached_results() -> None:
+    active = 0
+    slots_full = asyncio.Event()
+    release_queries = asyncio.Event()
+    blocked_keys = [f"synthetic-lookup-{index}" for index in range(4)]
+    blocked_hashes = {hash_api_key(key) for key in blocked_keys}
+    known_hash = hash_api_key("known-fixture")
+    row = {"id": uuid4(), "org_id": uuid4(), "default_team": None, "remaining_seconds": None}
+    queries = []
+
+    class _Pool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield self
+
+        async def fetchrow(self, _query, key_hash):
+            nonlocal active
+            queries.append(key_hash)
+            if key_hash in blocked_hashes:
+                active += 1
+                if active == len(blocked_keys):
+                    slots_full.set()
+                await release_queries.wait()
+                active -= 1
+            return row if key_hash == known_hash else None
+
+    cache = IngestKeyCache(_Pool(), ttl_seconds=60)
+    assert await cache.resolve("known-fixture") is not None
+    assert await cache.resolve("negative-fixture") is None
+    app = FastAPI()
+    app.include_router(router)
+    app.state.key_cache = cache
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        async with asyncio.TaskGroup() as tasks:
+            for key in blocked_keys:
+                tasks.create_task(cache.resolve(key))
+            try:
+                await asyncio.wait_for(slots_full.wait(), timeout=1)
+                response = await client.post("/v1/logs", headers={"X-Metis-Key": "extra-fixture"})
+                assert response.status_code == 503
+                assert response.headers["Retry-After"] == "5"
+                assert await cache.resolve("known-fixture") is not None
+                assert await cache.resolve("negative-fixture") is None
+                assert len(queries) == 6
+            finally:
+                release_queries.set()
+
+        response = await client.post("/v1/logs", headers={"X-Metis-Key": "extra-fixture"})
+        assert response.status_code == 401
+        assert len(queries) == 7
+
+
+def test_ingest_lock_key_team_locks_unscoped_keys_to_unassigned(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "ingest_lock_key_team", True)
+    org_id, key_id = uuid4(), uuid4()
+    unscoped = ResolvedKey(key_id, org_id, None, 0.0)
+    data = _otlp_logs(_otlp_log(("team.name", "Spoofed Team")))
+    [item] = _parse_payload(parse_otlp_logs, data, "application/json", None, 20_000, unscoped)
+    assert item.team_name == "Unassigned"
+
+
+def test_otlp_status_code_and_output_token_sum_align_with_stream_bounds() -> None:
+    org_id = uuid4()
+    max_i32 = 2_147_483_647
+    codex_log = {
+        "timeUnixNano": str(int(datetime.now(UTC).timestamp()) * 1_000_000_000),
+        "attributes": [
+            {"key": "event.name", "value": {"stringValue": "codex.sse_event"}},
+            {"key": "event.kind", "value": {"stringValue": "response.completed"}},
+            {"key": "output_token_count", "value": {"intValue": str(max_i32)}},
+            {"key": "reasoning_token_count", "value": {"intValue": str(max_i32)}},
+            {"key": "http.response.status_code", "value": {"intValue": "0"}},
+        ],
+    }
+    [item] = parse_otlp_logs(_otlp_logs(codex_log), "application/json", org_id)
+    assert isinstance(item, ApiEvent)
+    assert item.output_tokens == max_i32
+    assert item.status_code is None
+    roundtripped = deserialize_item(serialize_item(item))
+    assert roundtripped.output_tokens == max_i32
+    assert roundtripped.status_code is None

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
 from uuid import uuid4
@@ -95,8 +96,9 @@ def test_classify_route_group_and_sanitizers() -> None:
 
     assert sanitize_user_agent(None) is None
     assert sanitize_user_agent("   ") is None
-    assert sanitize_user_agent("Mozilla/5.0\x00\x0aTest") == "Mozilla/5.0Test"
-    assert len(sanitize_user_agent("x" * 500) or "") == 200
+    assert sanitize_user_agent("Mozilla/5.0\x00\x0aTest") == "Other"
+    assert sanitize_user_agent("Mozilla/5.0 Chrome/fixture") == "Chrome"
+    assert sanitize_user_agent("x" * 500) == "Other"
 
     res = get_process_resource_usage()
     assert res["memory_rss_mb"] > 0
@@ -304,7 +306,16 @@ async def test_repository_get_platform_health_scopes_by_org_id() -> None:
             [],  # by_route
             [],  # dlq_by_error
             [],  # dlq_events
-            [],  # auth_events
+            [{
+                "id": 1,
+                "occurred_at": datetime(2026, 11, 29, tzinfo=UTC),
+                "event_type": "login_success",
+                "actor": "admin",
+                "client_ip": "198.51.100.45",
+                "user_agent": "Mozilla Chrome/140 Safari/537 private detail",
+                "auth_mode": "password",
+                "failure_reason": None,
+            }],
             [],  # snapshots
         ],
     )
@@ -318,6 +329,8 @@ async def test_repository_get_platform_health_scopes_by_org_id() -> None:
     assert result["summary"]["avg_flush_ms"] == 20.0
     assert result["summary"]["messages_consumed"] == 395
     assert result["summary"]["login_success_count"] == 3
+    assert result["auth_events"][0]["client_ip"] == "198.51.100.0/24"
+    assert result["auth_events"][0]["user_agent"] == "Chrome"
     # Every SQL query must be scoped to org_id as $1
     assert len(pool.conn.queries) == 10
     for _, args in pool.conn.queries:
@@ -349,7 +362,7 @@ async def test_patch_dlq_status_records_audit_log_and_handles_404(monkeypatch) -
     app.state.demo_org_id = uuid4()
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         resp = await client.patch(
             "/api/v1/system/dlq/42",
             json={"status": "resolved"},
@@ -363,7 +376,7 @@ async def test_patch_dlq_status_records_audit_log_and_handles_404(monkeypatch) -
         sql, args = pool.conn.executed[0]
         assert "INSERT INTO audit_logs" in sql
         assert args[0] == org_id
-        assert args[1] == "ops-admin"
+        assert args[1] == "admin"
         assert args[2] == "system"
         assert args[3] == "dlq.updated"
         assert args[5] == "dlq-42"
@@ -381,28 +394,53 @@ async def test_login_records_auth_event_without_exposing_password(monkeypatch) -
 
     monkeypatch.setattr(settings, "auth_mode", "password")
     monkeypatch.setattr(settings, "admin_password", "super-secret-pw")
+    monkeypatch.setattr(app.state, "dashboard_login_limits", None, raising=False)
 
     app.state.pool = pool
     app.state.platform_telemetry = collector
     app.state.default_org_id = org_id
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        bad = await client.post("/api/v1/auth/login", json={"password": "wrong-password-123"})
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        bad = await client.post("/api/v1/auth/login", json={"password": "wrong-password-123"}, headers={"X-Metis-CSRF": "1"})
         assert bad.status_code == 401
 
-        good = await client.post("/api/v1/auth/login", json={"password": "super-secret-pw"})
+        good = await client.post("/api/v1/auth/login", json={"password": "super-secret-pw"}, headers={"X-Metis-CSRF": "1"})
         assert good.status_code == 200
 
-    assert len(pool.conn.executed) == 2
-    fail_sql, fail_args = pool.conn.executed[0]
+    auth_inserts = [entry for entry in pool.conn.executed if "INSERT INTO platform_auth_events" in entry[0]]
+    assert len(auth_inserts) == 2
+    fail_sql, fail_args = auth_inserts[0]
     assert "INSERT INTO platform_auth_events" in fail_sql
     assert fail_args[1] == "login_failure"
     assert fail_args[6] == "invalid_password"
     # Verify raw password never appears in any stored argument
     assert all("wrong-password-123" not in str(a) for a in fail_args)
 
-    ok_sql, ok_args = pool.conn.executed[1]
+    ok_sql, ok_args = auth_inserts[1]
     assert "INSERT INTO platform_auth_events" in ok_sql
     assert ok_args[1] == "login_success"
     assert all("super-secret-pw" not in str(a) for a in ok_args)
+
+
+@pytest.mark.parametrize("stage", ["acquire", "insert"])
+async def test_auth_event_telemetry_cannot_wait_indefinitely(monkeypatch, stage: str) -> None:
+    waiting = asyncio.Event()
+    stalled = asyncio.Event()
+
+    class _StalledPool:
+        @asynccontextmanager
+        async def acquire(self):
+            if stage == "acquire":
+                waiting.set()
+                await stalled.wait()
+            yield self
+
+        async def execute(self, _query, *_args):
+            waiting.set()
+            await stalled.wait()
+
+    monkeypatch.setattr("metis.platform_telemetry._AUTH_EVENT_TIMEOUT_SECONDS", 0)
+    collector = PlatformTelemetryCollector(_StalledPool(), uuid4())  # type: ignore[arg-type]
+    await asyncio.wait_for(collector.record_auth_event(event_type="login_success"), timeout=1)
+    assert waiting.is_set()

@@ -171,7 +171,7 @@ async def test_user_detail_endpoint_returns_404_when_not_found() -> None:
     app.state.default_org_id = uuid4()
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         resp = await client.get("/api/v1/users/unknown@acme.dev?days=30")
         assert resp.status_code == 404
         assert resp.json()["detail"] == "User not found"
@@ -180,7 +180,7 @@ async def test_user_detail_endpoint_returns_404_when_not_found() -> None:
 @pytest.mark.asyncio
 async def test_user_detail_endpoint_rejects_write_only_ingest_key() -> None:
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         resp = await client.get(
             "/api/v1/users/dev001@acme.dev",
             headers={"Authorization": "Bearer mt_live_secret_token"},
@@ -210,7 +210,7 @@ async def test_update_user_profile_updates_team_and_settings() -> None:
     app.state.default_org_id = uuid4()
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         resp = await client.patch(
             "/api/v1/users/dev001@acme.dev",
             json={
@@ -235,7 +235,7 @@ async def test_update_user_profile_rejects_negative_cost_and_missing_user() -> N
     app.state.default_org_id = uuid4()
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         bad = await client.patch(
             "/api/v1/users/dev001@acme.dev",
             json={"monthly_seat_cost": -10},
@@ -307,7 +307,7 @@ async def test_user_events_endpoint_returns_paginated_activity_log() -> None:
     app.state.default_org_id = uuid4()
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         resp = await client.get(
             "/api/v1/users/dev001@acme.dev/events?days=30&kind=all&sort_by=occurred_at&sort_dir=desc&limit=50&offset=0"
         )

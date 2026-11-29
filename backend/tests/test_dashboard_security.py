@@ -1,0 +1,277 @@
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
+
+from metis.analytics.router import router
+from metis.config import Settings, settings
+from metis.dashboard_security import MAX_CSV_UPLOAD_BYTES, DashboardSecurityMiddleware
+from metis.db import hash_api_key
+from metis.main import invalid_request
+
+ADMIN_FIXTURE = "tést-admin-fixture-17"
+VIEWER_FIXTURE = "test-viewer-fixture-19"
+DASHBOARD = "https://metis.example.test"
+CSRF_HEADER = {"X-Metis-CSRF": "1"}
+
+
+class SessionPool:
+    def __init__(self) -> None:
+        self.rows: dict[tuple[UUID, str], dict] = {}
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield self
+
+    async def execute(self, sql, org, *args):
+        if "INSERT INTO dashboard_sessions" in sql:
+            previous, token_hash, role, generation, seconds = args
+            self.rows.pop((org, previous), None)
+            self.rows[org, token_hash] = {
+                "role": role,
+                "credential_generation": generation,
+                "expires_at": datetime.now(UTC) + timedelta(seconds=seconds),
+            }
+        else:
+            assert "DELETE FROM dashboard_sessions" in sql
+            self.rows.pop((org, args[0]), None)
+
+    async def fetchrow(self, sql, org, *args):
+        if "FROM dashboard_sessions" in sql:
+            row = self.rows.get((org, args[0]))
+            return row if row and row["expires_at"] > datetime.now(UTC) else None
+        assert "FROM organizations" in sql
+        return {"name": "Test workspace", "enabled_agents": [], "onboarding_completed": False}
+
+    async def fetch(self, sql, org):
+        assert "SELECT DISTINCT agent_type" in sql
+        return []
+
+
+class DashboardRepository:
+    def __init__(self) -> None:
+        self.teams_queries: list[UUID] = []
+
+    async def get_teams(self, org_id):
+        self.teams_queries.append(org_id)
+        return ["Team"]
+
+    async def list_ingest_keys(self, _org_id):
+        raise AssertionError("The viewer must not query the key list")
+
+
+def make_dashboard(pool: SessionPool, live: UUID, demo: UUID) -> FastAPI:
+    app = FastAPI()
+    app.add_middleware(DashboardSecurityMiddleware)
+    app.add_exception_handler(RequestValidationError, invalid_request)
+    app.include_router(router)
+    app.state.pool = pool
+    app.state.analytics_repo = DashboardRepository()
+    app.state.default_org_id = live
+    app.state.demo_org_id = demo
+    return app
+
+
+@pytest.fixture
+def shared_dashboard(monkeypatch):
+    monkeypatch.setattr(settings, "deployment_mode", "shared")
+    monkeypatch.setattr(settings, "auth_mode", "password")
+    monkeypatch.setattr(settings, "public_url", DASHBOARD)
+    monkeypatch.setattr(settings, "admin_password", ADMIN_FIXTURE)
+    monkeypatch.setattr(settings, "dashboard_viewer_password", VIEWER_FIXTURE)
+    monkeypatch.setattr(settings, "session_secret", "session-hmac-test-fixture-0123456789")
+    pool = SessionPool()
+    return make_dashboard(pool, uuid4(), uuid4()), pool
+
+
+def test_deployment_settings_reject_unsafe_configuration() -> None:
+    with pytest.raises(ValidationError, match="Shared deployment requires"):
+        Settings(_env_file=None, deployment_mode="shared")
+    with pytest.raises(ValidationError, match="valid live workspace slug"):
+        Settings(_env_file=None, default_org_slug=" Demo ")
+    with pytest.raises(ValidationError, match="PUBLIC_URL must be"):
+        Settings(_env_file=None, public_url="https://metis.example.test/path")
+    with pytest.raises(ValidationError, match="PUBLIC_URL must be") as err:
+        Settings(_env_file=None, public_url="https://metis.example.test:wrong")
+    assert "wrong" not in str(err.value)
+    with pytest.raises(ValidationError, match="Input should be 'none' or 'password'"):
+        Settings(_env_file=None, auth_mode="typo")
+    with pytest.raises(ValidationError, match="SESSION_SECRET must be random"):
+        Settings(
+            _env_file=None, deployment_mode="shared", auth_mode="password",
+            public_url=DASHBOARD, admin_password=ADMIN_FIXTURE,
+        )
+    valid = Settings(
+        _env_file=None, deployment_mode="shared", auth_mode="password",
+        public_url=f"{DASHBOARD}:443/", admin_password=ADMIN_FIXTURE,
+        session_secret="session-hmac-test-fixture-0123456789",
+    )
+    assert valid.public_url == DASHBOARD
+
+
+async def test_opaque_sessions_expire_rotate_and_revoke_across_instances(shared_dashboard, monkeypatch):
+    app, pool = shared_dashboard
+    second = make_dashboard(pool, app.state.default_org_id, app.state.demo_org_id)
+    async with (
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=DASHBOARD) as first,
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=second), base_url=DASHBOARD) as other,
+    ):
+        payload = {"password": ADMIN_FIXTURE}
+        assert (await first.get("/api/v1/teams")).status_code == 401
+        login = await first.post("/api/v1/auth/login", headers=CSRF_HEADER, json=payload)
+        assert login.json() == {"authenticated": True, "role": "admin"}
+        assert all(part in login.headers["Set-Cookie"] for part in ("HttpOnly", "Secure", "SameSite=lax"))
+        assert login.headers["Cache-Control"] == "no-store"
+        first_cookie = first.cookies["metis_session"]
+        assert len(first_cookie) == 43
+        assert (app.state.default_org_id, hash_api_key(first_cookie)) in pool.rows
+        assert first_cookie not in repr(pool.rows)
+
+        other.cookies.set("metis_session", first_cookie)
+        assert (await other.get("/api/v1/auth/status")).json()["role"] == "admin"
+        other.cookies.clear()
+        await other.post("/api/v1/auth/login", headers=CSRF_HEADER, json=payload)
+        second_cookie = other.cookies["metis_session"]
+        assert first_cookie != second_cookie
+
+        logout = await first.post("/api/v1/auth/logout", headers=CSRF_HEADER)
+        assert logout.json() == {"authenticated": False}
+        first.cookies.clear()
+        first.cookies.set("metis_session", first_cookie)
+        assert (await first.get("/api/v1/teams")).status_code == 401
+        assert (await other.get("/api/v1/teams")).status_code == 200
+
+        pool.rows[app.state.default_org_id, hash_api_key(second_cookie)]["expires_at"] = datetime(2000, 1, 1, tzinfo=UTC)
+        assert (await other.get("/api/v1/teams")).status_code == 401
+        await other.post("/api/v1/auth/login", headers=CSRF_HEADER, json=payload)
+        assert (await other.get("/api/v1/teams")).status_code == 200
+        monkeypatch.setattr(settings, "admin_password", "rotated-admin-test-fixture")
+        assert (await other.get("/api/v1/teams")).status_code == 401
+
+
+async def test_dashboard_role_workspace_request_origin_and_public_diagnostics(shared_dashboard):
+    app, _ = shared_dashboard
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=DASHBOARD) as client:
+        headers = {**CSRF_HEADER, "Origin": DASHBOARD}
+        payload = {"password": VIEWER_FIXTURE}
+        denied = await client.post("/api/v1/auth/login", headers={"Origin": DASHBOARD}, json=payload)
+        assert denied.status_code == 403
+        denied = await client.post(
+            "/api/v1/auth/login", headers={**headers, "Origin": "https://elsewhere.example.test"}, json=payload,
+        )
+        assert denied.status_code == 403
+        denied = await client.get("/api/v1/auth/status", headers={"Host": "other.example.test"})
+        assert denied.status_code == 400
+        for path in ("/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json", "/openapi.json/"):
+            assert (await client.get(path)).status_code == 404
+
+        login = await client.post("/api/v1/auth/login", headers=headers, json=payload)
+        assert login.json()["role"] == "viewer"
+        policy = login.headers["Content-Security-Policy"]
+        assert "script-src 'self'" in policy and "frame-ancestors 'none'" in policy
+        assert "max-age" in login.headers["Strict-Transport-Security"]
+        assert (await client.get("/api/v1/setup")).json()["keys"] == []
+        for path in ("/api/v1/keys", "/api/v1/system/health", "/api/v1/changes"):
+            assert (await client.get(path)).status_code == 403
+        for path, method in (("/api/v1/keys", "POST"), ("/api/v1/settings", "PUT")):
+            assert (await client.request(method, path, headers=headers, json={})).status_code == 403
+
+        assert (await client.get("/api/v1/teams?workspace=demo")).status_code == 200
+        assert app.state.analytics_repo.teams_queries == [app.state.demo_org_id]
+        assert (await client.get("/api/v1/teams?workspace=unknown")).status_code == 422
+        invalid = await client.get("/api/v1/teams?workspace=demo", headers={"X-Metis-Workspace": "live"})
+        assert invalid.status_code == 422
+        app.state.demo_org_id = app.state.default_org_id
+        assert (await client.get("/api/v1/teams?workspace=demo")).status_code == 404
+        assert (await client.get("/api/v1/health")).json() == {"status": "ok"}
+
+
+async def test_login_throttles_and_validation_does_not_echo_input(shared_dashboard):
+    app, _ = shared_dashboard
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=DASHBOARD) as client:
+        malformed = await client.post(
+            "/api/v1/auth/login", headers=CSRF_HEADER, json={"password": {"private": "sample-credential"}},
+        )
+        assert malformed.json() == {"detail": "Request validation failed"}
+        assert malformed.status_code == 422
+
+        for _ in range(10):
+            attempt = await client.post(
+                "/api/v1/auth/login", headers=CSRF_HEADER, json={"password": "invalid fixture"},
+            )
+            assert attempt.status_code == 401
+        blocked = await client.post("/api/v1/auth/login", headers=CSRF_HEADER, json={"password": ADMIN_FIXTURE})
+        assert blocked.status_code == 429
+        assert blocked.headers["Retry-After"] == "60"
+
+
+async def test_dashboard_pre_parser_body_limit_and_access_check(shared_dashboard):
+    app, _ = shared_dashboard
+    consumed = []
+
+    async def upload():
+        consumed.append(True)
+        chunk = b"x" * (1024 * 1024)
+        for _ in range(MAX_CSV_UPLOAD_BYTES // len(chunk) + 1):
+            yield chunk
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=DASHBOARD) as client:
+        endpoint = "/api/v1/seats/import"
+        response = await client.post(endpoint, headers=CSRF_HEADER, content=upload())
+        assert response.status_code == 401
+        assert not consumed
+
+        response = await client.post("/api/v1/auth/login", headers=CSRF_HEADER, content=b"x" * 16385)
+        assert response.status_code == 413
+        await client.post("/api/v1/auth/login", headers=CSRF_HEADER, json={"password": ADMIN_FIXTURE})
+        response = await client.post(endpoint, headers=CSRF_HEADER, content=upload())
+        assert response.status_code == 413
+        assert consumed
+
+
+def test_stream_signing_secret_cannot_match_viewer_password() -> None:
+    viewer_secret = "viewer-secret-matching-stream-0123456789"
+    with pytest.raises(ValidationError, match="Stream signing secrets must be random and distinct"):
+        Settings(
+            _env_file=None,
+            deployment_mode="shared",
+            auth_mode="password",
+            public_url=DASHBOARD,
+            admin_password=ADMIN_FIXTURE,
+            dashboard_viewer_password=viewer_secret,
+            session_secret="session-hmac-test-fixture-0123456789",
+            ingest_backend="redpanda",
+            kafka_security_protocol="SASL_SSL",
+            kafka_sasl_mechanism="SCRAM-SHA-256",
+            kafka_sasl_username="metis-edge",
+            kafka_sasl_password="kafka-sasl-password-fixture-012345",
+            kafka_auto_create_topics=False,
+            metis_stream_signing_secret=viewer_secret,
+        )
+
+
+async def test_login_and_logout_return_503_on_session_db_timeout(shared_dashboard) -> None:
+    app, _ = shared_dashboard
+
+    class _TimeoutPool:
+        @asynccontextmanager
+        async def acquire(self):
+            raise TimeoutError("pool timed out")
+            yield  # pragma: no cover
+
+    app.state.pool = _TimeoutPool()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=DASHBOARD) as client:
+        login = await client.post("/api/v1/auth/login", headers=CSRF_HEADER, json={"password": ADMIN_FIXTURE})
+        assert login.status_code == 503
+        assert login.headers["Retry-After"] == "5"
+        client.cookies.set("metis_session", "A" * 43)
+        logout = await client.post("/api/v1/auth/logout", headers=CSRF_HEADER)
+        assert logout.status_code == 503
+        assert logout.headers["Retry-After"] == "5"

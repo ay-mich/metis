@@ -5,7 +5,7 @@ import json
 import os
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
@@ -404,7 +404,7 @@ async def test_mixed_partition_quarantines_only_failing_record_and_persists_heal
             source_topic: str,
             source_partition: int,
             source_offset: int,
-            payload_omitted: bool = False,
+            org_id: UUID | None = None,
         ) -> bool:
             dlq_events.append(
                 {
@@ -412,7 +412,7 @@ async def test_mixed_partition_quarantines_only_failing_record_and_persists_heal
                     "error_type": error_type,
                     "source_partition": source_partition,
                     "source_offset": source_offset,
-                    "payload_omitted": payload_omitted,
+                    "org_id": org_id,
                 }
             )
             self.dlq_published += 1
@@ -449,9 +449,9 @@ async def test_mixed_partition_quarantines_only_failing_record_and_persists_heal
     assert persisted_orgs == [good_org, good_org]
     assert len(dlq_events) == 2
     assert dlq_events[0]["source_offset"] == 11
-    assert dlq_events[0]["payload_omitted"] is False
+    assert dlq_events[0]["org_id"] is None
     assert dlq_events[1]["source_offset"] == 12
-    assert dlq_events[1]["payload_omitted"] is True
+    assert dlq_events[1]["org_id"] is None
     assert committed_offsets == {tp0: 13, tp1: 4}
 
 
@@ -538,7 +538,6 @@ async def test_undecodable_dlq_payload_omits_raw_bytes() -> None:
         source_topic="metis.otlp.events",
         source_partition=0,
         source_offset=99,
-        payload_omitted=True,
     )
     assert ok is True
     assert b"TOP_SECRET_UNPARSED_CONTENT" not in sent_bodies[0]
@@ -556,7 +555,7 @@ async def test_producer_publish_times_out_within_deadline(
     monkeypatch.setattr(settings, "stream_publish_timeout_sec", 0.2)
 
     class _HangingAioProducer:
-        async def send(self, _topic: str, *, value: bytes, key: bytes | None = None):
+        async def send(self, _topic: str, *, value: bytes, key: bytes | None = None, headers=None):
             await asyncio.sleep(5.0)
 
     producer = RedpandaProducer()
@@ -583,7 +582,7 @@ async def test_producer_single_shared_deadline_across_multiple_slow_sends(
     monkeypatch.setattr(settings, "stream_publish_timeout_sec", 0.2)
 
     class _SlowBatchProducer:
-        async def send(self, _topic: str, *, value: bytes, key: bytes | None = None):
+        async def send(self, _topic: str, *, value: bytes, key: bytes | None = None, headers=None):
             await asyncio.sleep(0.08)
             fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             fut.set_result(None)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -86,9 +87,13 @@ async def test_get_aud_exchange_rate_caches_and_backs_off_on_error(monkeypatch):
     class _FakeResponse:
         def __init__(self, content: bytes) -> None:
             self.content = content
+            self.headers = {}
 
         def raise_for_status(self) -> None:
             return None
+
+        async def aiter_raw(self):
+            yield self.content
 
     class _FakeClient:
         def __init__(self, *args, **kwargs) -> None:
@@ -100,14 +105,17 @@ async def test_get_aud_exchange_rate_caches_and_backs_off_on_error(monkeypatch):
         async def __aexit__(self, *exc):
             return False
 
-        async def get(self, url: str):
+        @asynccontextmanager
+        async def stream(self, method: str, url: str, headers: dict):
             nonlocal calls
+            assert (method, url, headers) == ("GET", fx._ECB_URL, {"Accept-Encoding": "identity"})
             calls += 1
             if mode["behavior"] == "error":
                 raise httpx.ConnectError("network down")
-            if mode["behavior"] == "stale":
-                return _FakeResponse(stale_feed)
-            return _FakeResponse(fresh_feed)
+            if mode["behavior"] == "oversized":
+                yield _FakeResponse(b" " * 32_769)
+            else:
+                yield _FakeResponse(stale_feed if mode["behavior"] == "stale" else fresh_feed)
 
     monkeypatch.setattr(fx.httpx, "AsyncClient", _FakeClient)
 
@@ -140,3 +148,8 @@ async def test_get_aud_exchange_rate_caches_and_backs_off_on_error(monkeypatch):
     mode["behavior"] = "stale"
     assert await get_aud_exchange_rate() is None
     assert calls == 3
+
+    clock["now"] += 300.0
+    mode["behavior"] = "oversized"
+    assert await get_aud_exchange_rate() is None
+    assert calls == 4

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 from fastapi import FastAPI
@@ -19,6 +19,10 @@ class _FakeConn:
     def __init__(self, row: dict | None = None) -> None:
         self.row = row
         self.executed: list[tuple[str, tuple]] = []
+
+    @asynccontextmanager
+    async def transaction(self):
+        yield
 
     async def fetchrow(self, sql: str, *args):
         return self.row
@@ -94,7 +98,7 @@ def _build_test_client(initial_settings: dict | None = None):
                 "settings": dict(state["settings"]),
             }
 
-        async def update_app_settings(self, _org_id, updates, org_name=None):
+        async def update_app_settings(self, _org_id, updates, org_name=None, *, connection=None):
             before = {
                 "org_name": state["org_name"],
                 "storage_timezone": "UTC",
@@ -122,7 +126,7 @@ def _build_test_client(initial_settings: dict | None = None):
     app.state.analytics_repo = _FakeRepo()
     app.state.default_org_id = org_id
     app.state.demo_org_id = uuid4()
-    app.state.pool = SimpleNamespace()
+    app.state.pool = _FakePool(_FakeConn())
     return TestClient(app), audit_entries
 
 

@@ -192,7 +192,7 @@ async def test_analytics_endpoints_forward_agent_query_param() -> None:
     app.state.default_org_id = uuid4()
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         for path in (
             "/api/v1/seats?agent=gemini_cli",
             "/api/v1/spend?agent=opencode",

@@ -84,7 +84,7 @@ async def test_otlp_ingest_records_key_usage_for_success_and_error() -> None:
     app.state.ingest_rate_limiter = SlidingWindowRateLimiter(max_requests=100)
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         ok = await client.post(
             "/v1/logs",
             content=b"{}",
@@ -195,6 +195,7 @@ async def test_keys_overview_and_detail_endpoints() -> None:
                     "first_used_at": now - timedelta(days=19),
                     "last_used_at": now - timedelta(hours=1),
                     "revoked_at": None,
+                    "expires_at": now - timedelta(minutes=1),
                     "request_count": 500,
                     "error_count": 5,
                     "events_ingested": 2500,
@@ -223,16 +224,17 @@ async def test_keys_overview_and_detail_endpoints() -> None:
     app.state.default_org_id = org_id
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         resp = await client.get("/api/v1/keys?days=30&include_revoked=true")
         assert resp.status_code == 200
         body = resp.json()
-        assert body["summary"]["active_keys"] == 1
+        assert body["summary"]["active_keys"] == 0
+        assert body["summary"]["expired_keys"] == 1
         assert body["summary"]["window_requests"] == 200
         assert body["summary"]["avg_latency_ms"] == 18.0
         assert body["summary"]["error_rate_pct"] == 1.0
         k = body["keys"][0]
-        assert k["status"] == "active"
+        assert k["status"] == "expired"
         assert k["avg_daily_requests"] == 20.0
         assert k["first_used_at"] is not None
         assert k["last_used_at"] is not None
@@ -248,6 +250,7 @@ async def test_keys_overview_and_detail_endpoints() -> None:
                 "first_used_at": now - timedelta(days=19),
                 "last_used_at": now - timedelta(hours=1),
                 "revoked_at": None,
+                "expires_at": None,
                 "request_count": 500,
                 "error_count": 5,
                 "events_ingested": 2500,
@@ -279,10 +282,12 @@ async def test_keys_overview_and_detail_endpoints() -> None:
     )
     app.state.analytics_repo = AnalyticsRepository(detail_pool)  # type: ignore[arg-type]
 
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         resp = await client.get(f"/api/v1/keys/{key_id}?days=30")
         assert resp.status_code == 200
         d = resp.json()
+        assert d["key"]["status"] == "active"
+        assert d["key"]["expires_at"] is None
         assert d["window_summary"]["requests"] == 100
         assert d["window_summary"]["avg_latency_ms"] == 18.0
         assert d["window_summary"]["max_latency_ms"] == 84

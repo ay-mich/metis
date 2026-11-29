@@ -24,6 +24,10 @@ class _RecordingConn:
         self.executed: list[tuple[str, tuple]] = []
         self.executemany_calls: list[tuple[str, list]] = []
 
+    @asynccontextmanager
+    async def transaction(self):
+        yield
+
     async def fetchrow(self, query: str, *args):
         return next(self._fetchrow_iter)
 
@@ -117,7 +121,7 @@ async def test_get_audit_logs_returns_summary_actors_and_entries() -> None:
 @pytest.mark.asyncio
 async def test_changes_endpoint_rejects_write_only_ingest_key() -> None:
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         resp = await client.get(
             "/api/v1/changes",
             headers={"Authorization": "Bearer mt_live_secret_token"},
@@ -128,7 +132,7 @@ async def test_changes_endpoint_rejects_write_only_ingest_key() -> None:
 @pytest.mark.asyncio
 async def test_auth_status_exposes_app_version() -> None:
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         resp = await client.get("/api/v1/auth/status")
         assert resp.status_code == 200
         assert resp.json()["version"] == __version__
@@ -176,7 +180,7 @@ async def test_update_user_profile_records_team_and_budget_audit_logs() -> None:
     app.state.default_org_id = uuid4()
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         r1 = await client.patch(
             "/api/v1/users/dev001@acme.dev",
             json={"monthly_seat_cost": 50},
@@ -192,7 +196,7 @@ async def test_update_user_profile_records_team_and_budget_audit_logs() -> None:
 
     assert len(pool.conn.executed) == 2
     _, args1 = pool.conn.executed[0]
-    assert args1[1] == "alice"
+    assert args1[1] == "admin"
     assert args1[2] == "budget"
     assert args1[3] == "account.updated"
     assert "$30.00 → $50.00/mo" in args1[6]
@@ -218,7 +222,7 @@ async def test_setup_preferences_records_provider_add_and_remove() -> None:
     app.state.default_org_id = uuid4()
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         resp = await client.put(
             "/api/v1/setup/preferences",
             json={"enabled_agents": ["claude_code", "codex"]},
@@ -238,7 +242,7 @@ async def test_ingest_key_lifecycle_records_audit_logs() -> None:
     pool = _RecordingPool(
         fetchrow_results=[
             # POST /keys
-            {"id": key_id, "created_at": now},
+            {"id": key_id, "created_at": now, "expires_at": now},
             # PATCH /keys/{id}
             {
                 "id": key_id,
@@ -258,7 +262,7 @@ async def test_ingest_key_lifecycle_records_audit_logs() -> None:
     app.state.default_org_id = uuid4()
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         c = await client.post("/api/v1/keys", json={"name": "CI Key"})
         assert c.status_code == 200
 

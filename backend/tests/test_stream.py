@@ -109,7 +109,7 @@ async def test_redpanda_producer_partitions_by_org_id_and_publishes_dlq() -> Non
     dlq_sent: list[tuple[str, bytes, list[tuple[str, bytes]]]] = []
 
     class _FakeAioProducer:
-        async def send(self, topic: str, *, value: bytes, key: bytes | None = None):
+        async def send(self, topic: str, *, value: bytes, key: bytes | None = None, headers=None):
             sent.append((topic, value, key))
             fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             fut.set_result(None)
@@ -144,7 +144,8 @@ async def test_redpanda_producer_partitions_by_org_id_and_publishes_dlq() -> Non
         source_offset=42,
     )
     assert producer.dlq_published == 1
-    assert dlq_sent[0][1] == b"bad-payload"
+    assert b"bad-payload" not in dlq_sent[0][1]
+    assert json.loads(dlq_sent[0][1])["payload_omitted"] is True
 
 
 async def test_redpanda_consumer_routes_malformed_and_commits_valid() -> None:
@@ -468,7 +469,7 @@ async def test_redpanda_producer_connected_flag_flips_on_error_and_recovery() ->
     should_fail = True
 
     class _FlakyAioProducer:
-        async def send(self, _topic: str, *, value: bytes, key: bytes | None = None):
+        async def send(self, _topic: str, *, value: bytes, key: bytes | None = None, headers=None):
             if should_fail:
                 raise KafkaError("broker unavailable")
             fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()

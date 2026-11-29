@@ -96,7 +96,7 @@ async def test_write_only_ingest_keys_rejected_on_api_routes() -> None:
     app.state.ingest_rate_limiter = SlidingWindowRateLimiter(max_requests=100)
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         for path in ("/api/v1/seats", "/api/v1/spend", "/api/v1/setup", "/api/v1/auth/status"):
             r1 = await client.get(path, headers={"Authorization": f"Bearer {token}"})
             assert r1.status_code == 403, f"Expected 403 on {path} with Bearer token"
@@ -124,7 +124,7 @@ async def test_ingest_rejects_oversized_raw_and_gzip_bomb_with_413() -> None:
     app.state.ingest_rate_limiter = SlidingWindowRateLimiter(max_requests=100)
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         # 1. Raw body > 2 MB
         oversized = b"x" * (2 * 1024 * 1024 + 10)
         r_raw = await client.post(
@@ -159,7 +159,7 @@ async def test_ingest_per_ip_rate_limiting_returns_429() -> None:
     app.state.ingest_rate_limiter = SlidingWindowRateLimiter(max_requests=2, window_seconds=60.0)
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         headers = {
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
@@ -176,7 +176,7 @@ async def test_ingest_per_ip_rate_limiting_returns_429() -> None:
 @pytest.mark.asyncio
 async def test_healthz_returns_200_when_db_ok_and_503_when_unreachable() -> None:
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         app.state.pool = _FakePool(should_fail=False)
         r_ok = await client.get("/healthz")
         assert r_ok.status_code == 200

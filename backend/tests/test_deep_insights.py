@@ -322,7 +322,7 @@ async def test_deep_insights_route_uses_demo_org_and_validates_section(monkeypat
     monkeypatch.setattr(app.state, "demo_org_id", demo_org, raising=False)
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         invalid = await client.get("/api/v1/deep-insights?section=unknown")
         response = await client.get(
             "/api/v1/deep-insights?section=spend&days=14",
@@ -350,7 +350,7 @@ async def test_adoption_route_honors_relative_days_and_legacy_weeks(monkeypatch,
     monkeypatch.setattr(app.state, "analytics_repo", AnalyticsRepository(_FakePool(conn)), raising=False)  # type: ignore[arg-type]
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
         response = await client.get(f"/api/v1/adoption?{params}&team=Core&agent=codex")
 
     assert response.status_code == 200
