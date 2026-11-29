@@ -125,7 +125,7 @@ export default function App() {
   const [role, setRole] = useState<DashboardRole | null>(null);
   const isAdmin = role === "admin";
   const [demoMode, setDemoMode] = useState(false);
-  const [appVersion, setAppVersion] = useState("1.0.1");
+  const [appVersion, setAppVersion] = useState("0.5.0");
   const [password, setPassword] = useState("");
   const [loginError, setLoginError] = useState<string | null>(null);
   const [logoutFailed, setLogoutFailed] = useState(false);

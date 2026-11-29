@@ -10,7 +10,7 @@ Before considering any feature or change complete, verify:
 - [ ] **UI & tooltips**: New metrics, charts, columns, filters, and controls have tooltips in `frontend/src/lib/tooltips.ts` and reuse shared components.
 - [ ] **Audit log**: Any workspace state mutation records an entry via `repo.record_audit_log(...)`.
 - [ ] **Tests**: New backend features and bug fixes include unit/regression tests in `backend/tests/`.
-- [ ] **Version & changelog**: Meaningful code changes bump all 4 version files and update [CHANGELOG.md](./CHANGELOG.md).
+- [ ] **Changelog**: Record meaningful changes under `## [Unreleased]` in [CHANGELOG.md](./CHANGELOG.md). Do **not** bump the version numbers unless explicitly asked to cut a release (never bump to `1.0.0` or a new major version without user approval).
 - [ ] **Verification**: `pytest`, `ruff`, and `npm run build` all pass cleanly.
 
 ---
@@ -112,15 +112,20 @@ Guidelines:
 
 ## 7. Application Change Log & Semantic Versioning
 
-Every meaningful code change to Metis **must** update the application version and [CHANGELOG.md](./CHANGELOG.md). (Docs-only or `AGENTS.md`-only edits do not require a version bump.)
+Metis is in **pre-1.0 development (`0.x.y`)**. Keep version progression deliberate and slow — **do not cut a new version on every task, fix, or pull request**.
 
-### Versioning Rules ([SemVer 2.0.0](https://semver.org/))
-- **MAJOR (`X.0.0`)**: Breaking API, database schema, or deployment/configuration changes.
-- **MINOR (`0.X.0`)**: Significant new features, new UI pages, new API endpoints, or backwards-compatible schema additions.
-- **PATCH (`0.0.X`)**: Minor improvements, bug fixes, copy/UI tweaks, dependency updates, or refactors with no new features.
+### Default Workflow: Use `## [Unreleased]`
+- On every meaningful code change (feature, fix, security improvement, or refactor), add concise, user-facing bullet points under `## [Unreleased]` in [CHANGELOG.md](./CHANGELOG.md) (grouped under `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, or `Security`).
+- **Do NOT bump the version files** during normal day-to-day work unless the user explicitly asks to cut a release or bump the version. (Docs-only or `AGENTS.md`-only edits do not need a changelog entry either.)
 
-### Files to Keep in Sync on Every Version Bump
-Update the version string in **all** of these locations together:
+### Versioning Rules ([SemVer 2.0.0](https://semver.org/)) — When Cutting a Release
+Only bump the version when the user asks to cut a release or finalize a cohesive milestone:
+- **MAJOR (`1.0.0` / `X.0.0`)**: **Requires explicit user approval.** Never bump to `1.0.0` (or increment the major version) automatically — even for breaking changes while in `0.x.y`.
+- **MINOR (`0.X.0`)**: A substantial, cohesive milestone of new features or pre-1.0 breaking changes (batch related work together rather than bumping per feature or per prompt).
+- **PATCH (`0.x.Y`)**: A standalone bug-fix or polish release cut after the current version has already been released/tagged.
+
+### Files to Keep in Sync When Bumping a Version
+When a release **is** cut, update the version string in **all** of these locations together:
 1. `backend/metis/__init__.py` — `__version__ = "X.Y.Z"` (used by `FastAPI(version=...)`, `/api/v1/auth/status`, and `/api/v1/health`)
 2. `backend/pyproject.toml` — `version = "X.Y.Z"`
 3. `frontend/package.json` — `"version": "X.Y.Z"`
@@ -128,7 +133,8 @@ Update the version string in **all** of these locations together:
 
 ### Updating `CHANGELOG.md`
 Follow [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/):
-- Add a new section right below `## [Unreleased]`:
+- During normal work, append entries under `## [Unreleased]`.
+- When cutting a release, move the `## [Unreleased]` entries into a dated release section right below it:
   ```markdown
   ## [X.Y.Z] - YYYY-MM-DD
 
