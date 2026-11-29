@@ -1,0 +1,31 @@
+info:
+  name: Ingest Key Details
+  type: http
+  seq: 14
+http:
+  method: GET
+  url: '{{base_url}}/api/v1/keys/:key_id?days=30'
+  headers:
+    - name: Accept
+      value: application/json
+    - name: X-Metis-Workspace
+      value: '{{workspace}}'
+  params:
+    - name: days
+      value: '30'
+      type: query
+      disabled: false
+    - name: key_id
+      value: '{{key_id}}'
+      type: path
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: |-
+  Set key_id to the UUID returned by List Ingest Keys or Create Ingest Key.
+
+  - days: Range 1 through 365.

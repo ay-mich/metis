@@ -1,0 +1,27 @@
+info:
+  name: Import Roster CSV
+  type: http
+  seq: 1
+http:
+  method: POST
+  url: '{{base_url}}/api/v1/seats/import'
+  headers:
+    - name: Accept
+      value: application/json
+    - name: X-Metis-Workspace
+      value: '{{workspace}}'
+  body:
+    type: multipart-form
+    data:
+      - name: file
+        type: file
+        value:
+          - fixtures/roster.csv
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Upload the synthetic roster as the multipart file field. This imports a test developer.

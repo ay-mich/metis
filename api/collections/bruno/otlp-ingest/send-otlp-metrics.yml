@@ -1,0 +1,65 @@
+info:
+  name: Send OTLP Metrics
+  type: http
+  seq: 2
+http:
+  method: POST
+  url: '{{base_url}}/v1/metrics'
+  headers:
+    - name: Accept
+      value: application/json
+    - name: Authorization
+      value: Bearer {{ingest_key}}
+    - name: Content-Type
+      value: application/json
+  body:
+    type: json
+    data: |-
+      {
+        "resourceMetrics": [
+          {
+            "resource": {
+              "attributes": [
+                {
+                  "key": "service.name",
+                  "value": {
+                    "stringValue": "claude-code"
+                  }
+                },
+                {
+                  "key": "user.email",
+                  "value": {
+                    "stringValue": "api-collection@example.com"
+                  }
+                }
+              ]
+            },
+            "scopeMetrics": [
+              {
+                "metrics": [
+                  {
+                    "name": "claude_code.session.count",
+                    "sum": {
+                      "aggregationTemporality": "AGGREGATION_TEMPORALITY_DELTA",
+                      "isMonotonic": true,
+                      "dataPoints": [
+                        {
+                          "asInt": "1"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Send a synthetic Claude Code delta session counter using ingest_key.

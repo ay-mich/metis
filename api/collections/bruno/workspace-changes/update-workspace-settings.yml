@@ -1,0 +1,37 @@
+info:
+  name: Update Workspace Settings
+  type: http
+  seq: 5
+http:
+  method: PUT
+  url: '{{base_url}}/api/v1/settings'
+  headers:
+    - name: Accept
+      value: application/json
+    - name: X-Metis-Workspace
+      value: '{{workspace}}'
+    - name: Content-Type
+      value: application/json
+  body:
+    type: json
+    data: |-
+      {
+        "org_name": null,
+        "timezone": "UTC",
+        "date_format": "iso",
+        "time_format": "24h",
+        "display_currency": "USD",
+        "week_starts_on": "monday",
+        "default_date_range_days": 30,
+        "default_dormant_days": 14,
+        "cache_hit_target_pct": 75,
+        "default_seat_cost_usd": 25
+      }
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Update the provided settings. Use an IANA time zone name.

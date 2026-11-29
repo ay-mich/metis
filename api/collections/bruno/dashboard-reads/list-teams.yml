@@ -1,0 +1,20 @@
+info:
+  name: List Teams
+  type: http
+  seq: 1
+http:
+  method: GET
+  url: '{{base_url}}/api/v1/teams'
+  headers:
+    - name: Accept
+      value: application/json
+    - name: X-Metis-Workspace
+      value: '{{workspace}}'
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: List team labels available in the workspace.

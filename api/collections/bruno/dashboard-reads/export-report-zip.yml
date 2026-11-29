@@ -1,0 +1,44 @@
+info:
+  name: Export Report ZIP
+  type: http
+  seq: 16
+http:
+  method: POST
+  url: '{{base_url}}/api/v1/exports'
+  headers:
+    - name: Accept
+      value: application/zip
+    - name: X-Metis-Workspace
+      value: '{{workspace}}'
+    - name: Content-Type
+      value: application/json
+  body:
+    type: json
+    data: |-
+      {
+        "sections": [
+          "seats",
+          "spend",
+          "cache",
+          "adoption",
+          "productivity",
+          "mcp",
+          "reliability",
+          "changes"
+        ],
+        "days": 30,
+        "start_date": null,
+        "end_date": null,
+        "team": null,
+        "agent": null,
+        "adoption_interval": "week",
+        "developer_id": null
+      }
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Download the report archive. The developer section requires developer_id.

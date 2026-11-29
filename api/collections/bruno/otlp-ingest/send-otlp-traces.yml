@@ -1,0 +1,87 @@
+info:
+  name: Send OTLP Traces
+  type: http
+  seq: 3
+http:
+  method: POST
+  url: '{{base_url}}/v1/traces'
+  headers:
+    - name: Accept
+      value: application/json
+    - name: Authorization
+      value: Bearer {{ingest_key}}
+    - name: Content-Type
+      value: application/json
+  body:
+    type: json
+    data: |-
+      {
+        "resourceSpans": [
+          {
+            "resource": {
+              "attributes": [
+                {
+                  "key": "service.name",
+                  "value": {
+                    "stringValue": "openrouter"
+                  }
+                },
+                {
+                  "key": "user.email",
+                  "value": {
+                    "stringValue": "api-collection@example.com"
+                  }
+                }
+              ]
+            },
+            "scopeSpans": [
+              {
+                "spans": [
+                  {
+                    "traceId": "EjRWeJCrze8BI0VniavN7w==",
+                    "spanId": "EjRWeJCrze8=",
+                    "name": "openrouter.generation",
+                    "status": {
+                      "code": "STATUS_CODE_OK"
+                    },
+                    "attributes": [
+                      {
+                        "key": "gen_ai.response.model",
+                        "value": {
+                          "stringValue": "anthropic/claude-sonnet-4"
+                        }
+                      },
+                      {
+                        "key": "gen_ai.usage.input_tokens",
+                        "value": {
+                          "intValue": "120"
+                        }
+                      },
+                      {
+                        "key": "gen_ai.usage.output_tokens",
+                        "value": {
+                          "intValue": "35"
+                        }
+                      },
+                      {
+                        "key": "duration_ms",
+                        "value": {
+                          "intValue": "220"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Send a synthetic OpenRouter generation span using ingest_key. Replays can deduplicate.

@@ -1,0 +1,32 @@
+info:
+  name: Bulk Update Seats
+  type: http
+  seq: 2
+http:
+  method: PATCH
+  url: '{{base_url}}/api/v1/seats/bulk'
+  headers:
+    - name: Accept
+      value: application/json
+    - name: X-Metis-Workspace
+      value: '{{workspace}}'
+    - name: Content-Type
+      value: application/json
+  body:
+    type: json
+    data: |-
+      {
+        "identifiers": [
+          "{{user_identifier}}"
+        ],
+        "team_name": "API Collection",
+        "monthly_seat_cost": 25
+      }
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Import the test roster first. Supply at least one of team_name or monthly_seat_cost.

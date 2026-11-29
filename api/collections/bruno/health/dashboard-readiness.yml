@@ -1,0 +1,18 @@
+info:
+  name: Dashboard Readiness
+  type: http
+  seq: 3
+http:
+  method: GET
+  url: '{{base_url}}/readyz/dashboard'
+  headers:
+    - name: Accept
+      value: application/json
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Check dashboard database connectivity.

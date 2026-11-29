@@ -1,0 +1,32 @@
+info:
+  name: Update Setup Preferences
+  type: http
+  seq: 4
+http:
+  method: PUT
+  url: '{{base_url}}/api/v1/setup/preferences'
+  headers:
+    - name: Accept
+      value: application/json
+    - name: X-Metis-Workspace
+      value: '{{workspace}}'
+    - name: Content-Type
+      value: application/json
+  body:
+    type: json
+    data: |-
+      {
+        "enabled_agents": [
+          "claude_code",
+          "codex"
+        ],
+        "onboarding_completed": true
+      }
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Replace the list of enabled providers in the workspace. Supply at least one provider ID.

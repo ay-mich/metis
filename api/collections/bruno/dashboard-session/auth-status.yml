@@ -1,0 +1,18 @@
+info:
+  name: Auth Status
+  type: http
+  seq: 1
+http:
+  method: GET
+  url: '{{base_url}}/api/v1/auth/status'
+  headers:
+    - name: Accept
+      value: application/json
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Check whether dashboard login is required and whether this client has a session.

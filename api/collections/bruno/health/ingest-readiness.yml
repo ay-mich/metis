@@ -1,0 +1,18 @@
+info:
+  name: Ingest Readiness
+  type: http
+  seq: 2
+http:
+  method: GET
+  url: '{{base_url}}/readyz/ingest'
+  headers:
+    - name: Accept
+      value: application/json
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Check whether the ingest path is ready.

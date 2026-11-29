@@ -1,0 +1,18 @@
+info:
+  name: Combined Health
+  type: http
+  seq: 4
+http:
+  method: GET
+  url: '{{base_url}}/healthz'
+  headers:
+    - name: Accept
+      value: application/json
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Check the combined Docker and load balancer health probe.

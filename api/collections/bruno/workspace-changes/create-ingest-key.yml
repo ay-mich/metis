@@ -1,0 +1,29 @@
+info:
+  name: Create Ingest Key
+  type: http
+  seq: 6
+http:
+  method: POST
+  url: '{{base_url}}/api/v1/keys'
+  headers:
+    - name: Accept
+      value: application/json
+    - name: X-Metis-Workspace
+      value: '{{workspace}}'
+    - name: Content-Type
+      value: application/json
+  body:
+    type: json
+    data: |-
+      {
+        "name": "API Collection Test Key",
+        "default_team": "API Collection"
+      }
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Copy the returned id to key_id and the one-time key to your local ingest_key secret.

@@ -1,0 +1,33 @@
+info:
+  name: Update Ingest Key
+  type: http
+  seq: 7
+http:
+  method: PATCH
+  url: '{{base_url}}/api/v1/keys/:key_id'
+  headers:
+    - name: Accept
+      value: application/json
+    - name: X-Metis-Workspace
+      value: '{{workspace}}'
+    - name: Content-Type
+      value: application/json
+  params:
+    - name: key_id
+      value: '{{key_id}}'
+      type: path
+  body:
+    type: json
+    data: |-
+      {
+        "name": "API Collection Test Key Renamed",
+        "default_team": "API Collection"
+      }
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Set key_id to the UUID of a test key. Use null for default_team to clear it.

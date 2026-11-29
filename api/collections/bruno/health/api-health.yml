@@ -1,0 +1,18 @@
+info:
+  name: API Health
+  type: http
+  seq: 5
+http:
+  method: GET
+  url: '{{base_url}}/api/v1/health'
+  headers:
+    - name: Accept
+      value: application/json
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Read the API version and ingest queue status.

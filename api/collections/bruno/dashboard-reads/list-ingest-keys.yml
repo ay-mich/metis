@@ -1,0 +1,32 @@
+info:
+  name: List Ingest Keys
+  type: http
+  seq: 13
+http:
+  method: GET
+  url: '{{base_url}}/api/v1/keys?include_revoked=true&days=30'
+  headers:
+    - name: Accept
+      value: application/json
+    - name: X-Metis-Workspace
+      value: '{{workspace}}'
+  params:
+    - name: include_revoked
+      value: 'true'
+      type: query
+      disabled: false
+    - name: days
+      value: '30'
+      type: query
+      disabled: false
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: |-
+  Read key IDs, prefixes, and ingest statistics.
+
+  - days: Range 1 through 365.

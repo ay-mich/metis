@@ -1,0 +1,16 @@
+name: Local
+variables:
+  - name: base_url
+    value: http://localhost:8000
+  - name: workspace
+    value: live
+  - name: user_identifier
+    value: api-collection@example.com
+  - name: agent_id
+    value: claude_code
+  - name: key_id
+    value: 00000000-0000-0000-0000-000000000000
+  - name: admin_password
+    secret: true
+  - name: ingest_key
+    secret: true

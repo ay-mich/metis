@@ -1,0 +1,87 @@
+info:
+  name: Send OTLP Logs
+  type: http
+  seq: 1
+http:
+  method: POST
+  url: '{{base_url}}/v1/logs'
+  headers:
+    - name: Accept
+      value: application/json
+    - name: Authorization
+      value: Bearer {{ingest_key}}
+    - name: Content-Type
+      value: application/json
+  body:
+    type: json
+    data: |-
+      {
+        "resourceLogs": [
+          {
+            "resource": {
+              "attributes": [
+                {
+                  "key": "service.name",
+                  "value": {
+                    "stringValue": "claude-code"
+                  }
+                },
+                {
+                  "key": "user.email",
+                  "value": {
+                    "stringValue": "api-collection@example.com"
+                  }
+                }
+              ]
+            },
+            "scopeLogs": [
+              {
+                "logRecords": [
+                  {
+                    "attributes": [
+                      {
+                        "key": "event.name",
+                        "value": {
+                          "stringValue": "claude_code.api_request"
+                        }
+                      },
+                      {
+                        "key": "model",
+                        "value": {
+                          "stringValue": "claude-sonnet-4-20250514"
+                        }
+                      },
+                      {
+                        "key": "input_tokens",
+                        "value": {
+                          "intValue": "120"
+                        }
+                      },
+                      {
+                        "key": "output_tokens",
+                        "value": {
+                          "intValue": "35"
+                        }
+                      },
+                      {
+                        "key": "duration_ms",
+                        "value": {
+                          "intValue": "220"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Send a synthetic Claude Code request event using ingest_key.

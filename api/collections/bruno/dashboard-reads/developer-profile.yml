@@ -1,0 +1,50 @@
+info:
+  name: Developer Profile
+  type: http
+  seq: 7
+http:
+  method: GET
+  url: '{{base_url}}/api/v1/users/:user_identifier?days=30&dormant_days=14'
+  headers:
+    - name: Accept
+      value: application/json
+    - name: X-Metis-Workspace
+      value: '{{workspace}}'
+  params:
+    - name: days
+      value: '30'
+      type: query
+      disabled: false
+    - name: dormant_days
+      value: '14'
+      type: query
+      disabled: false
+    - name: agent
+      value: claude_code
+      type: query
+      disabled: true
+    - name: start_date
+      value: '2026-01-01'
+      type: query
+      disabled: true
+    - name: end_date
+      value: '2026-01-31'
+      type: query
+      disabled: true
+    - name: user_identifier
+      value: '{{user_identifier}}'
+      type: path
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: |-
+  Set user_identifier to a developer from Seat Utilization or import the example roster.
+
+  - days: Range 1 through 365.
+  - dormant_days: Range 1 through 365.
+  - start_date: Use YYYY-MM-DD.
+  - end_date: Use YYYY-MM-DD.

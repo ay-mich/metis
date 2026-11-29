@@ -1,0 +1,24 @@
+info:
+  name: Provider Details
+  type: http
+  seq: 11
+http:
+  method: GET
+  url: '{{base_url}}/api/v1/providers/:agent_id'
+  headers:
+    - name: Accept
+      value: application/json
+    - name: X-Metis-Workspace
+      value: '{{workspace}}'
+  params:
+    - name: agent_id
+      value: '{{agent_id}}'
+      type: path
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Set agent_id to a supported provider ID to see setup instructions and observed signals.

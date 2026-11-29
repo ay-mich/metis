@@ -1,0 +1,22 @@
+info:
+  name: Test Provider Parser
+  type: http
+  seq: 12
+http:
+  method: POST
+  url: '{{base_url}}/api/v1/providers/:agent_id/test'
+  headers:
+    - name: Accept
+      value: application/json
+  params:
+    - name: agent_id
+      value: '{{agent_id}}'
+      type: path
+runtime:
+  assertions:
+    - expression: res.status
+      operator: eq
+      value: '200'
+settings:
+  encodeUrl: true
+docs: Run the provider's synthetic parser check in memory.
