@@ -15,6 +15,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.0.1] - 2026-11-29
+
+### Fixed
+
+- Limit concurrent ingest-key database lookups to preserve capacity for the dashboard and keep cached checks available.
+- Bound the time spent recording authentication telemetry so it cannot stall sign-in or sign-out.
+
+---
+
+## [1.0.0] - 2026-11-29
+
+### Security
+
+- Bind local Compose to loopback. Shared deployments require HTTPS, authenticated sessions, separate database runtime roles, and authenticated, signed broker traffic.
+- Add revocable dashboard sessions, an optional read-only viewer role, sign-in throttling, CSRF protection, security headers, and tighter request and upload limits.
+- Expire newly issued ingest keys, constrain telemetry metadata, reduce stored login metadata, and enforce retention for operational data and audit records.
+- Add a verifiable installer download and protect credential-bearing configuration writes and backups.
+- Pin build inputs and add secret, static, dependency, image, infrastructure, and passive web checks to CI, with SBOMs and provenance for released images.
+
+### Changed
+
+- Authenticated dashboard API writes require `X-Metis-CSRF: 1`. Existing dashboard sessions must sign in again.
+- The shared Caddy topology uses separate runtime database credentials and an external TLS/SASL broker. Existing local broker volumes require a supported, stepwise upgrade before using the new image.
+
+---
+
 ## [0.18.0] - 2026-11-29
 
 ### Added

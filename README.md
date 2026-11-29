@@ -6,7 +6,7 @@
 - **Privacy-First**: Strict server-side attribute allowlist strips raw prompts, assistant responses, code, and tool arguments in memory **before** anything is published to Redpanda or persisted to PostgreSQL.
 - **Resilient Streaming Ingest**: Stateless FastAPI OTLP Edge publishes sanitized batches to **Redpanda** (Kafka protocol, partitioned by `org_id`) with dedicated consumer workers (`metis-worker`), exponential-backoff retries, manual offset commits, and a Dead-Letter Queue (`metis.otlp.dlq`).
 - **Insights**: Seat Utilization with developer profiles, Spend, Cache Efficiency, Adoption, Productivity & MCP, Reasoning Tokens, Model Right-Sizing, Latency Percentiles, and Client Version Drift.
-- **Single-Command Deploy & Terraform IaC**: 5-service `docker compose up` (`postgres`, `redpanda`, `redpanda-console`, `metis`, `metis-worker`) plus local Docker and AWS ECS Fargate SaaS Terraform stacks under [infra/terraform/](./infra/terraform/README.md).
+- **Local and shared deployment**: `docker compose up` for loopback development, a shared HTTPS overlay, and local Docker and AWS ECS Fargate configurations under [infra/terraform/](./infra/terraform/README.md).
 
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system design and streaming data flow, [SECURITY.md](./SECURITY.md) for privacy & security guarantees, and [CHANGELOG.md](./CHANGELOG.md) for release history.
 
@@ -19,10 +19,12 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-On first boot, Metis runs Alembic migrations, creates monthly PostgreSQL partitions (+2 months ahead + `DEFAULT` partitions), creates the Redpanda topics (`metis.otlp.events` and `metis.otlp.dlq`), and seeds your default organization. Create an ingest key in the dashboard under **API Keys**, or supply your own through `INITIAL_INGEST_KEY` before startup.
+On first boot, Metis runs migrations, maintains partitions, creates the Redpanda topics, and seeds the default organization. Create an ingest key under **API Keys**. New keys expire after 90 days by default. The first display is the only time the dashboard shows the credential.
 
-- **Metis Dashboard & OTLP Edge**: **http://localhost:8000**
-- **Redpanda Console (Topics, Lag & DLQ)**: **http://localhost:8080**
+- The dashboard and OTLP edge listen at **http://localhost:8000**.
+- Enable the optional local Redpanda Console with `docker compose --profile diagnostics up -d redpanda-console`.
+
+For an existing installation, review the database retention rules and supported Redpanda upgrade path before recreating services. Follow [Security and deployment](./SECURITY.md) for shared access, legacy key rotation, and maintenance.
 
 ### Try the API in Bruno or Postman
 
@@ -43,17 +45,18 @@ uv run metis-sim --endpoint http://localhost:8000 --key <YOUR_MT_LIVE_KEY> --sea
 ## Local Development
 
 ```bash
-# 1. Start PostgreSQL
-docker compose up -d postgres
+# 1. Start a disposable development PostgreSQL instance
+docker run --rm -d --name metis-dev-postgres -p 127.0.0.1:5432:5432 \
+  -e POSTGRES_USER=metis -e POSTGRES_PASSWORD=metis -e POSTGRES_DB=metis postgres:16-alpine
 
 # 2. Run FastAPI backend
 cd backend
 uv sync --extra dev
-uv run uvicorn metis.main:app --reload --port 8000
+INGEST_BACKEND=memory uv run uvicorn metis.main:app --reload --port 8000 --no-proxy-headers --no-access-log
 
 # 3. Run React frontend (in another terminal)
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
@@ -67,7 +70,7 @@ Use **Export data** on a report to open **Application Settings → Data Exports*
 
 Select rows in **Developer Spend** or the **Developer Roster** and choose **Edit selected** to update their team or USD monthly seat fee. Bulk edits apply to seats in the active workspace and are recorded in **Changes**.
 
-Run `npm test` from `frontend` for report-date regression tests. Set `METIS_TEST_DATABASE_URL` to a PostgreSQL test database and run `python -m pytest` in `backend` to include migration and ingestion tests.
+Run `npm test` from `frontend` for browser-client and reporting regression tests. Set `METIS_TEST_DATABASE_URL` to a disposable PostgreSQL instance and run `python -m pytest` in `backend` to include migration, database-role, and ingestion tests.
 
 ## License
 

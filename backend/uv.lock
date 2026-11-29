@@ -458,7 +458,7 @@ wheels = [
 
 [[package]]
 name = "metis"
-version = "0.16.3"
+version = "1.0.1"
 source = { editable = "." }
 dependencies = [
     { name = "aiokafka" },

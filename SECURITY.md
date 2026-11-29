@@ -1,60 +1,58 @@
-# Security & Privacy Architecture
+# Security and deployment
 
-Metis is designed to pass internal Platform and Security reviews with minimal operational footprint.
+Metis handles developer identity and usage metadata. Treat analytics, exports, service logs, backups, and administrative interfaces as private workspace data.
 
----
+## Local and shared deployments
 
-## 1. Privacy-First Server-Side Allowlist
+Local Compose publishes the dashboard and OTLP receiver on `127.0.0.1`. Authentication is optional in this mode. When running Uvicorn directly, bind it to loopback and use `--no-proxy-headers --no-access-log`. Metis interprets forwarding headers only from configured `TRUSTED_PROXY_CIDRS` and records grouped HTTP metrics without raw request URLs.
 
-Metis operates as a **zero-proxy** OpenTelemetry (OTLP/HTTP) receiver—it never sits in the LLM request path and never handles Anthropic API keys or user credentials.
+Use `DEPLOYMENT_MODE=shared` for network deployments. Set `AUTH_MODE=password`, an HTTPS `PUBLIC_URL`, a strong `ADMIN_PASSWORD`, and a unique random `SESSION_SECRET`. Supply secrets through the deployment environment or its secret manager. Set `DASHBOARD_VIEWER_PASSWORD` to a distinct strong password if viewers need interactive read-only analytics. Audit history, exports, key administration, diagnostics, and mutations require the administrator role. Passwords are shared role credentials. Where individual attribution or MFA is required, put an identity-aware proxy in front of the dashboard and retain the Metis access controls.
 
-By default, Claude Code does not export prompt or code content. As defense-in-depth, Metis enforces a **strict default-deny attribute allowlist** in a single auditable module:
+The Caddy overlay permits public OTLP endpoints and restricts dashboard and installer access to `METIS_DASHBOARD_CIDRS`. Set the upstream proxy to replace incoming forwarding headers with verified client information, and keep the application port private. Configure the same split for the AWS load balancer. See [Terraform and shared Compose](./infra/terraform/README.md).
 
-- **Source of truth:** [`backend/metis/ingest/allowlist.py`](backend/metis/ingest/allowlist.py)
-- **Unit tests:** [`backend/tests/test_otlp_privacy.py`](backend/tests/test_otlp_privacy.py) & [`backend/tests/test_security.py`](backend/tests/test_security.py)
+Shared dashboard sessions expire on the server after eight hours by default. Logout revokes the stored session, and credential or signing-secret changes invalidate sessions that depended on the old values. Change shared passwords after changes in team access. Clients performing authenticated dashboard writes must send `X-Metis-CSRF: 1` and retain the session cookie.
 
-Even if a developer misconfigures Claude Code with `OTEL_LOG_USER_PROMPTS=1`, `OTEL_LOG_ASSISTANT_RESPONSES=1`, `OTEL_LOG_TOOL_DETAILS=1`, or `OTEL_LOG_RAW_API_BODIES=1`:
-1. Raw log `body` text, `prompt`, `assistant_response`, `tool_parameters`, `raw_body`, `file_content`, and all unapproved attributes are **dropped in memory at the FastAPI edge before publishing to Redpanda**—so unapproved fields never enter `metis.otlp.events`, `metis.otlp.dlq`, PostgreSQL, or application logs.
-2. Free-text error messages on API errors are mapped to a fixed safe enum (`rate_limit`, `overloaded`, `auth_error`, `timeout`, `server_error`, `network_error`, `bad_request`, `unknown`).
-3. Raw OTLP JSON/protobuf payloads are never stored or forwarded to the message broker.
+Each installation supports one live workspace plus its own demo dataset. Keep separate customer installations and databases until application identity, tenant membership, and database-enforced tenant isolation are available.
 
----
+## Database privileges and maintenance
 
-## 2. Strict Write-Only Ingest Tokens
+Use a schema-owner connection for `MIGRATION_DATABASE_URL` and run migrations as a separate job before starting a shared edge or worker. The first runtime-role migration creates the `metis_edge_runtime` and `metis_worker_runtime` privileges, so its migration user needs database role-creation privileges for that step.
 
-Ingest keys (`mt_live_...`) are scoped strictly to **telemetry ingestion**:
-- Stored in PostgreSQL exclusively as **SHA-256 hashes** (`ingest_keys.key_hash`); plaintext keys are displayed once at creation time.
-- Valid **only** on `POST /v1/logs`, `POST /v1/metrics`, and `POST /v1/traces`.
-- Explicitly **rejected with `403 Forbidden`** on every `/api/*` dashboard, read, and admin endpoint via HTTP middleware (`enforce_write_only_ingest_keys` in [`backend/metis/main.py`](backend/metis/main.py)), even when `AUTH_MODE=none`.
-- Revocable immediately from the Setup UI (`DELETE /api/v1/keys/{id}`), which invalidates the in-memory key cache.
+```sh
+python -m metis.db_admin migrate
+```
 
----
+Create separate login users in the shared database and grant them the matching role. In `psql`, `\password` prompts for each password without putting it in shell history. Adapt database and login names to your deployment.
 
-## 3. Ingest Abuse Protection
+```sql
+CREATE ROLE metis_edge_app LOGIN;
+CREATE ROLE metis_worker_app LOGIN;
+GRANT metis_edge_runtime TO metis_edge_app;
+GRANT metis_worker_runtime TO metis_worker_app;
+\password metis_edge_app
+\password metis_worker_app
+```
 
-- **2 MB Request & Gzip-Bomb Limit:** Both raw `Content-Length`/streamed body size and decompressed `gzip` payload size are capped at `INGEST_MAX_BODY_BYTES` (default `2,097,152` bytes / 2 MB). Oversized payloads or gzip bombs are rejected with `413 Payload Too Large` before protobuf parsing.
-- **Per-IP Rate Limiting:** In-memory sliding-window rate limiter on `/v1/*` (`INGEST_RATE_LIMIT_PER_MIN`, default `300 req/min/IP`), returning `429 Too Many Requests` with `Retry-After: 60`.
-- **Durable Stream Buffering & Backpressure:** In streaming mode (`INGEST_BACKEND=redpanda`), sanitized events are durably buffered in Redpanda (`acks="all"`, partitioned by `org_id`) and drained at a controlled rate by `metis-worker` consumer groups, with failed/malformed records isolated to `metis.otlp.dlq`. In lightweight `memory` mode, a bounded `asyncio.Queue` (`INGEST_QUEUE_SIZE`, default `10,000`) returns `429 Too Many Requests` rather than growing memory unboundedly.
+Use the new login credentials in the two runtime `DATABASE_URL` values. Keep shared runtime logins separate from database and schema owners, and restrict `CONNECT` per login if installations share a PostgreSQL cluster. Dedicated worker logins cannot read dashboard sessions or ingest-key hashes. A single-process shared deployment using an embedded worker needs both runtime roles. Use hostname-verified TLS for off-host PostgreSQL.
 
----
+Set `MAINTENANCE_DATABASE_URL` for a dedicated daily job. The job needs ownership of the managed partitions and delete privileges on the retained tables. The normal shared edge and worker skip schema ownership operations.
 
-## 4. Container Hygiene & Health Checks
+```sh
+python -m metis.db_admin maintain
+```
 
-- **Non-Root Runtime:** The production container ([`Dockerfile`](Dockerfile)) runs Uvicorn/FastAPI as an unprivileged `appuser` (UID `10001`, GID `10001`, `/usr/sbin/nologin`).
-- **Strictly Pinned Dependencies:** All Python dependencies are locked in [`backend/uv.lock`](backend/uv.lock) and installed with `uv sync --frozen --no-dev`.
-- **Health Check:** `GET /healthz` executes a lightweight `SELECT 1` against PostgreSQL (2s timeout), returning `200 OK` when healthy or `503 Service Unavailable` when the database is unreachable—ready for AWS ALB, Kubernetes readiness/liveness probes, and Docker `HEALTHCHECK`.
+Review retention before deploying against existing data. Default retention is 90 days for usage and platform telemetry, 30 days for auth and dead-letter metadata, and 365 days for the Changes audit log. Configure `RETENTION_DAYS`, `PLATFORM_TELEMETRY_RETENTION_DAYS`, `SECURITY_EVENT_RETENTION_DAYS`, and `AUDIT_LOG_RETENTION_DAYS` for the maintenance job, and align broker and backup retention. The maintenance job removes expired data. Verify backup restore before upgrading an existing stack.
 
----
+## Ingest credentials and streaming
 
-## 5. Recommended Production Deployment
+- Create keys per exporter or team. Metis displays the credential once, stores its SHA-256 digest, and restricts it to OTLP ingestion. New keys expire after 90 days by default. Replace legacy keys without an expiry and rotate keys issued by versions that printed bootstrap credentials. Inspect retained logs through your approved incident and retention process.
+- Use an overlap window for rotation. Provision the new key, update exporters, confirm traffic, then revoke the previous key. The default cross-instance cache window is 10 seconds. Set `INGEST_KEY_CACHE_TTL_SECONDS=0` if each request must check PostgreSQL directly.
+- Telemetry identity fields are claims from the authorized exporter. Use per-source keys and `INGEST_LOCK_KEY_TEAM=true` where the key should determine team attribution. Logs, metrics, and traces pass through a default-deny attribute allowlist before records can reach storage.
+- Shared streaming requires a private broker, pre-provisioned topics, distinct producer and worker principals, SASL over TLS, and a separate `METIS_STREAM_SIGNING_SECRET`. Drain any unsigned stream backlog before enforcing signatures. For rotation, have consumers accept the retiring key as `METIS_STREAM_PREVIOUS_SIGNING_SECRET` while producers switch to the new key, then remove it after old records have drained. Broker dead-letter records contain failure metadata.
+- Download the installer from the trusted dashboard, review it, and compare its checksum using an authenticated source. Run it locally and enter the ingest key at the prompt. Automated rollout should provide the key through its secret manager. Keep the installer and the resulting configurations out of source control.
 
-1. **TLS / HTTPS Everywhere:** Terminate TLS in front of Metis using an internal ALB, Caddy, or Nginx so `Authorization: Bearer mt_live_...` headers and telemetry metadata are encrypted in transit.
-2. **Private Network / VPN:** Deploy Metis inside your corporate VPC or behind Tailscale/WireGuard/Zero-Trust proxy. Keep PostgreSQL on an internal Docker/VPC network with no public port exposure.
-3. **Dashboard Access Control:** Set `AUTH_MODE=password` with a strong `ADMIN_PASSWORD` and random 32+ byte `SESSION_SECRET` (or place `/api/*` and `/` behind your corporate SSO/OAuth2 proxy such as Okta/Cloudflare Access/ALB OIDC).
-4. **MDM Enforcement:** Distribute `managed-settings.json` via Jamf/Kandji/Intune so developers cannot accidentally point telemetry at an untrusted endpoint.
+## Verification and reporting
 
----
+CI checks source, dependencies, history or changes for secrets, container configuration, built images, and the disposable web deployment. Treat scanner reports as inputs to triage. Check the affected package, deployed version, reachability, and fix. Keep any suppression specific and time-limited. Use an SBOM and provenance to relate release artifacts to scanned commits.
 
-## 6. Reporting a Vulnerability
-
-If you discover a security issue in Metis, please do not open a public GitHub issue. Report it privately to the repository maintainers with reproduction steps so we can patch and coordinate disclosure.
+Report suspected vulnerabilities privately through the repository's security reporting feature if available, or contact the workspace or repository maintainers directly. Include the affected version and a brief impact description. Keep credentials, real telemetry, and private data out of reports.

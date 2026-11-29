@@ -91,9 +91,9 @@ flowchart LR
 1. **Non-Blocking Receive**: `POST /v1/logs`, `POST /v1/metrics`, and `POST /v1/traces` decompress `gzip` if present and decode either `application/x-protobuf` or `application/json` using `opentelemetry-proto`.
 2. **Auth & Tenant Scoping**: Validates `Authorization: Bearer mt_...` (or `X-Metis-Key`) against an in-memory TTL cache of SHA-256 hashed `ingest_keys`, resolving `org_id` (and optional `default_team`).
 3. **Privacy-First Allowlist (Before Queuing)**: Only explicitly allowlisted attribute keys are extracted into typed Python dataclasses. Log `body` text, `prompt`, `assistant_response`, `tool_parameters`, and raw payloads are **dropped in memory before anything is serialized or published to Redpanda**—so raw prompts never enter the broker, DLQ, database, or logs.
-4. **Durable Stream Publish (`RedpandaProducer`)**: Sanitized dataclasses are serialized to compact JSON envelopes and published over the **Kafka binary protocol** (`aiokafka`) to `metis.otlp.events` partitioned by `org_id` (`acks="all"`, idempotent, `gzip`). FastAPI returns `200 OK` only once Redpanda acknowledges the write—ensuring zero silent loss even if PostgreSQL is down for maintenance. (An `INGEST_BACKEND=memory` fallback remains available for unit tests and lightweight local dev.)
-5. **Consumer Workers, Retries & DLQ (`metis-worker`)**: One or more horizontally-scaled `metis-worker` containers (`python -m metis.worker_main`, consumer group `metis-ingest-workers`) poll batches (up to `500` records or `2s`), bulk-write into PostgreSQL via `asyncpg`'s `copy_records_to_table`, auto-discover unseen users into `seats`, and upsert `daily_user_stats` in the same transaction. Offsets are committed **only after the PostgreSQL transaction succeeds**. Transient DB errors retry with exponential backoff; malformed records or exhausted batches are routed to `metis.otlp.dlq` with diagnostic headers so one bad payload never stalls a partition.
-6. **Automatic Partition Management**: A `PartitionManager` runs on startup and once daily to pre-create monthly range partitions **2 months ahead** for `api_events`, `tool_events`, and `activity_metrics`, backed by `DEFAULT` partitions so month rollovers never fail, and prunes expired `ingest_event_identities` and `ingest_stream_offsets` rows.
+4. **Durable stream publish**. The edge publishes sanitized events to Kafka keyed by workspace and waits for broker acknowledgement. Shared deployments use authenticated TLS and sign envelopes so workers can verify the record and its workspace key. Local development can also use a bounded in-memory queue.
+5. **Consumer workers and retries**. Workers verify and decode broker records, bulk-write events, and update seats and rollups in one PostgreSQL transaction. They commit offsets after database writes succeed. Dead-letter records preserve failure metadata and source coordinates.
+6. **Partition management**. Monthly partitions are normally created two months ahead. Local mode runs maintenance at startup and daily. Shared mode schedules a separate database administration job for partition maintenance and retention.
 
 ### Replay Guarantees, Metric Temporality & DLQ Operator Runbook
 
@@ -111,19 +111,15 @@ flowchart LR
   - `GET /readyz/ingest`: Ingest edge readiness (`200 OK` when Redpanda producer is connected, independent of PostgreSQL).
   - `GET /readyz/dashboard`: Dashboard readiness (`200 OK` when PostgreSQL is reachable).
   - `GET /healthz`: Combined ALB/Docker readiness (stays `200 OK` with `status: "degraded"` during a PostgreSQL-only outage in streaming mode so warm-key OTLP ingest continues flowing).
-  - Worker `GET :8001/healthz`: Exposes `worker_state` (`idle` | `catching_up` | `stalled` | `disconnected` | `unhealthy`), `oldest_unprocessed_event_age_sec`, `offset_commit_failures`, and `dlq_count`.
+  - Worker `GET :8001/healthz` listens on loopback and supplies consumer status for container supervision.
 - **DLQ Verification & Safe Replay Runbook (`metis.otlp.dlq`)**:
   1. **Inspect** quarantined records in Redpanda Console (`:8080`) or via CLI:
      ```bash
      rpk topic consume metis.otlp.dlq -n 20 -f '%h %v\n'
      ```
      Each record carries `x-metis-error-type`, `x-metis-stream-id`, `x-metis-source-topic`, `x-metis-source-partition`, `x-metis-source-offset`, and `x-metis-payload-omitted`.
-  2. **Undecodable payloads (`x-metis-payload-omitted: true`)**: Raw bytes are never written to the DLQ or logs to preserve Metis's privacy boundary; investigate using the error type and exporter configuration.
-  3. **Recoverable constraint failures (`x-metis-payload-omitted: false`, e.g. missing org/FK)**: Fix the underlying condition (e.g., restore or provision the org), verify the sanitized JSON envelope matches the expected `org_id`, and republish to `metis.otlp.events` keyed by `org_id`:
-     ```bash
-     rpk topic produce metis.otlp.events -k "<org_id>" < verified_event.json
-     ```
-     Republishing writes at a new Kafka offset (so `ingest_stream_offsets` allows it to apply cleanly), while `ingest_event_identities` still prevents duplicates if the record has a 32-byte `event_id`.
+  2. Use the error type and source coordinates to investigate. Dead-letter records omit the telemetry payload.
+  3. After correcting the cause, use the authorized exporter or a controlled replay from the retained source topic to preserve the workspace, signature, and deduplication rules.
 
 ---
 
@@ -387,10 +383,9 @@ Why Metis beats a DIY Grafana setup for engineering leaders:
 
 ## 7. Deployment & Multi-Tenant Cloud Path
 
-### Self-Hosted (`docker compose up`)
-- **Services**: `metis` (Python 3.12 + Uvicorn serving UI, `/api/v1/*`, and OTLP `/v1/logs` + `/v1/metrics` on port `8000`) + `postgres:16-alpine` with a named volume.
-- **Zero-config startup**: Automatically runs `alembic upgrade head`, runs `PartitionManager` (creating monthly partitions +2 months ahead), and seeds the default org and model pricing. Operators create ingest keys in the dashboard or supply an initial key through configuration.
-- **Auth**: `AUTH_MODE=none` (local/VPN pilot) or `AUTH_MODE=password` (single admin login via `ADMIN_PASSWORD` env var + signed session cookie).
+### Self-hosted
+
+Local Compose publishes the dashboard and OTLP receiver on loopback and provisions local dependencies. Shared deployments require HTTPS and dashboard authentication. The dashboard uses expiring and revocable PostgreSQL sessions with administrator and optional viewer roles. Shared database migration and maintenance jobs use credentials separate from the runtime services. See [Security and deployment](./SECURITY.md).
 
 ### Future Multi-Tenant Cloud SaaS (Clean Extension Path)
 Because every query and table is already `org_id`-scoped:
