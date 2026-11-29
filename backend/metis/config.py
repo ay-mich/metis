@@ -16,7 +16,22 @@ class Settings(BaseSettings):
     admin_password: str = ""
     session_secret: str = "metis-local-dev-secret-change-me"
 
-    # Ingestion, abuse protection & retention
+    # Ingestion, streaming broker (Redpanda/Kafka), abuse protection & retention
+    ingest_backend: str = "memory"  # 'memory' | 'redpanda' | 'kafka'
+    metis_run_mode: str = "all"  # 'all' | 'edge' | 'worker'
+    kafka_bootstrap_servers: str = "redpanda:9092"
+    kafka_events_topic: str = "metis.otlp.events"
+    kafka_dlq_topic: str = "metis.otlp.dlq"
+    kafka_events_partitions: int = 6
+    kafka_dlq_partitions: int = 2
+    kafka_replication_factor: int = 1
+    kafka_auto_create_topics: bool = True
+    kafka_consumer_group: str = "metis-ingest-workers"
+    kafka_security_protocol: str = "PLAINTEXT"  # PLAINTEXT | SSL | SASL_PLAINTEXT | SASL_SSL
+    kafka_sasl_mechanism: str = ""  # SCRAM-SHA-256 | SCRAM-SHA-512 | PLAIN
+    kafka_sasl_username: str = ""
+    kafka_sasl_password: str = ""
+    stream_max_retries: int = 3
     ingest_queue_size: int = 10_000
     ingest_batch_size: int = 500
     ingest_flush_interval_sec: float = 2.0

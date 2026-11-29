@@ -148,6 +148,19 @@ def _otlp_ok_response(content_type: str) -> Response:
     return Response(content=b"", media_type="application/x-protobuf", status_code=200)
 
 
+def _ingest_rejection(worker: IngestWorker) -> tuple[int, str]:
+    """Return 503 when the streaming broker is unavailable, or 429 when in-memory queue is full."""
+    if getattr(worker, "uses_stream", False):
+        return (
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Telemetry stream temporarily unavailable; retry shortly",
+        )
+    return (
+        status.HTTP_429_TOO_MANY_REQUESTS,
+        "Ingest queue full; retry shortly",
+    )
+
+
 def _record_key_usage(
     request: Request,
     resolved: ResolvedKey,
@@ -233,19 +246,25 @@ async def ingest_logs(request: Request) -> Response:
 
     if items:
         worker: IngestWorker = request.app.state.ingest_worker
-        if not worker.enqueue_many(items):
+        accepted = (
+            await worker.publish_many(items)
+            if hasattr(worker, "publish_many")
+            else worker.enqueue_many(items)
+        )
+        if not accepted:
+            err_status, err_detail = _ingest_rejection(worker)
             _record_key_usage(
                 request,
                 resolved,
                 signal="logs",
                 started_at=t0,
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                status_code=err_status,
                 bytes_received=raw_len,
                 events_count=0,
             )
             raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Ingest queue full; retry shortly",
+                status_code=err_status,
+                detail=err_detail,
             )
     _record_key_usage(
         request,
@@ -316,19 +335,25 @@ async def ingest_metrics(request: Request) -> Response:
 
     if items:
         worker: IngestWorker = request.app.state.ingest_worker
-        if not worker.enqueue_many(items):
+        accepted = (
+            await worker.publish_many(items)
+            if hasattr(worker, "publish_many")
+            else worker.enqueue_many(items)
+        )
+        if not accepted:
+            err_status, err_detail = _ingest_rejection(worker)
             _record_key_usage(
                 request,
                 resolved,
                 signal="metrics",
                 started_at=t0,
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                status_code=err_status,
                 bytes_received=raw_len,
                 events_count=0,
             )
             raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Ingest queue full; retry shortly",
+                status_code=err_status,
+                detail=err_detail,
             )
     _record_key_usage(
         request,
@@ -405,19 +430,25 @@ async def ingest_traces(request: Request) -> Response:
         events_count = len(items)
         if items:
             worker: IngestWorker = request.app.state.ingest_worker
-            if not worker.enqueue_many(items):
+            accepted = (
+                await worker.publish_many(items)
+                if hasattr(worker, "publish_many")
+                else worker.enqueue_many(items)
+            )
+            if not accepted:
+                err_status, err_detail = _ingest_rejection(worker)
                 _record_key_usage(
                     request,
                     resolved,
                     signal="traces",
                     started_at=t0,
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    status_code=err_status,
                     bytes_received=raw_len,
                     events_count=0,
                 )
                 raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Ingest queue full; retry shortly",
+                    status_code=err_status,
+                    detail=err_detail,
                 )
     _record_key_usage(
         request,

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
 import os
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import engine_from_config, pool, text
+
+logger = logging.getLogger("alembic.env")
 
 config = context.config
 
@@ -43,9 +46,18 @@ def run_migrations_online() -> None:
         poolclass=pool.NullPool,
     )
     with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata)
-        with context.begin_transaction():
-            context.run_migrations()
+        connection.execute(text("SELECT pg_advisory_lock(72819234)"))
+        connection.commit()
+        try:
+            context.configure(connection=connection, target_metadata=target_metadata)
+            with context.begin_transaction():
+                context.run_migrations()
+        finally:
+            try:
+                connection.execute(text("SELECT pg_advisory_unlock(72819234)"))
+                connection.commit()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to release migration advisory lock (%s)", type(exc).__name__)
 
 
 if context.is_offline_mode():

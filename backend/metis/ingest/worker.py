@@ -13,6 +13,7 @@ from uuid import UUID
 import asyncpg
 
 from metis.config import settings
+from metis.ingest.stream import RedpandaConsumerWorker, RedpandaProducer
 from metis.models import (
     ActivityMetric,
     ApiEvent,
@@ -29,7 +30,7 @@ _MAX_COST_USD = Decimal("999999.999998")
 
 
 class IngestWorker:
-    """Bounded asyncio.Queue consumer that batches writes via asyncpg COPY."""
+    """Ingest transport coordinator supporting Redpanda/Kafka streaming or in-memory batching."""
 
     def __init__(self, pool: asyncpg.Pool) -> None:
         self.pool = pool
@@ -41,6 +42,38 @@ class IngestWorker:
         self._stop_event = asyncio.Event()
         self._pricing_cache: list[tuple[str, Decimal, Decimal, Decimal, Decimal]] = []
         self._pricing_loaded = False
+        self._backend = (settings.ingest_backend or "memory").strip().lower()
+        self._run_mode = (settings.metis_run_mode or "all").strip().lower()
+        self._producer: RedpandaProducer | None = None
+        self._consumer: RedpandaConsumerWorker | None = None
+
+    @property
+    def uses_stream(self) -> bool:
+        return self._backend in ("redpanda", "kafka")
+
+    def stream_status(self) -> dict[str, object]:
+        if not self.uses_stream:
+            return {
+                "ingest_backend": "memory",
+                "run_mode": self._run_mode,
+                "stream_connected": False,
+                "messages_published": 0,
+                "messages_consumed": 0,
+                "dlq_count": 0,
+            }
+        return {
+            "ingest_backend": self._backend,
+            "run_mode": self._run_mode,
+            "stream_connected": bool(
+                (self._producer and self._producer.connected)
+                or (self._consumer and self._consumer.connected)
+            ),
+            "messages_published": self._producer.messages_published if self._producer else 0,
+            "messages_consumed": self._consumer.messages_consumed if self._consumer else 0,
+            "dlq_count": self._producer.dlq_published if self._producer else 0,
+            "events_topic": settings.kafka_events_topic,
+            "dlq_topic": settings.kafka_dlq_topic,
+        }
 
     def record_key_usage(self, event: KeyUsageEvent) -> None:
         """Non-blocking buffer for per-key ingest telemetry."""
@@ -55,7 +88,7 @@ class IngestWorker:
         return drained
 
     def enqueue_many(self, items: list[IngestItem]) -> bool:
-        """Non-blocking enqueue. Returns False if queue is full."""
+        """Non-blocking in-memory enqueue. Returns False if queue is full."""
         if self.queue.qsize() + len(items) > self.queue.maxsize:
             return False
         for item in items:
@@ -65,16 +98,41 @@ class IngestWorker:
                 return False
         return True
 
+    async def publish_many(self, items: list[IngestItem]) -> bool:
+        """Publish sanitized items to Redpanda when streaming is enabled, else enqueue in memory."""
+        if not items:
+            return True
+        if self.uses_stream:
+            if self._producer is None:
+                return False
+            return await self._producer.publish_many(items)
+        return self.enqueue_many(items)
+
     async def start(self) -> None:
         await self.refresh_pricing_cache()
         self._stop_event.clear()
+        if self.uses_stream:
+            self._producer = RedpandaProducer()
+            await self._producer.start()
+            if self._run_mode in ("all", "worker"):
+                self._consumer = RedpandaConsumerWorker(
+                    flush_fn=self.flush_batch,
+                    producer=self._producer,
+                )
+                await self._consumer.start()
         self._task = asyncio.create_task(self._run(), name="metis-ingest-worker")
 
     async def stop(self) -> None:
         self._stop_event.set()
+        if self._consumer is not None:
+            await self._consumer.stop()
+            self._consumer = None
         if self._task is not None:
             await self._task
             self._task = None
+        if self._producer is not None:
+            await self._producer.stop()
+            self._producer = None
 
     async def refresh_pricing_cache(self) -> None:
         async with self.pool.acquire() as conn:

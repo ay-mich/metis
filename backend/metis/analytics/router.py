@@ -166,10 +166,13 @@ async def health(request: Request) -> dict:
     pool = request.app.state.pool
     async with pool.acquire() as conn:
         await conn.fetchval("SELECT 1")
+    worker = request.app.state.ingest_worker
+    stream = worker.stream_status() if hasattr(worker, "stream_status") else {}
     return {
         "status": "ok",
         "version": __version__,
-        "queue_depth": request.app.state.ingest_worker.queue.qsize(),
+        "queue_depth": worker.queue.qsize(),
+        **stream,
     }
 
 
