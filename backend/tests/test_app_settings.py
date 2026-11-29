@@ -219,3 +219,23 @@ def test_currency_fx_fetch_behavior_org_name_validation_and_dormant_days_365(mon
     user_res = client_utc.get("/api/v1/users/dev001@acme.dev?dormant_days=365")
     assert user_res.status_code == 200
     assert user_res.json()["dormant_days"] == 365
+
+
+def test_locale_setting_is_validated_and_audited(monkeypatch) -> None:
+    async def unavailable_rate():
+        return None
+
+    monkeypatch.setattr("metis.analytics.router.get_aud_exchange_rate", unavailable_rate)
+    client, audit_entries = _build_test_client({"timezone": "Australia/Sydney"})
+
+    get_res = client.get("/api/v1/settings").json()
+    assert get_res["settings"]["locale"] == "auto"
+
+    # Unsupported locale is rejected
+    assert client.put("/api/v1/settings", json={"locale": "xx-YY"}).status_code == 422
+
+    # Valid locale persists and logs audit diff
+    put_res = client.put("/api/v1/settings", json={"locale": "en-AU"})
+    assert put_res.status_code == 200
+    assert put_res.json()["settings"]["locale"] == "en-AU"
+    assert audit_entries[0]["changes"] == {"locale": {"from": "auto", "to": "en-AU"}}
