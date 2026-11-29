@@ -14,7 +14,47 @@ services:
       timeout: 5s
       retries: 10
 
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.3.6
+    restart: unless-stopped
+    command:
+      - redpanda
+      - start
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+      - --pandaproxy-addr internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr internal://redpanda:8082,external://localhost:18082
+      - --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr redpanda:33145
+      - --advertise-rpc-addr redpanda:33145
+      - --mode dev-container
+      - --smp 1
+      - --default-log-level=warn
+    ports:
+      - "${REDPANDA_BIND_ADDR:-127.0.0.1}:${REDPANDA_KAFKA_PORT:-19092}:19092"
+    volumes:
+      - metis_redpanda:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  redpanda-console:
+    image: docker.redpanda.com/redpandadata/console:v2.8.4
+    restart: unless-stopped
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    ports:
+      - "${REDPANDA_BIND_ADDR:-127.0.0.1}:${REDPANDA_CONSOLE_PORT:-8080}:8080"
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+      REDPANDA_ADMINAPI_ENABLED: "true"
+      REDPANDA_ADMINAPI_URLS: http://redpanda:9644
+
   metis:
+    image: metis-app:latest
     build:
       context: .
       dockerfile: Dockerfile
@@ -22,10 +62,25 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redpanda:
+        condition: service_healthy
     ports:
       - "${METIS_PORT:-8000}:8000"
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-metis}:${POSTGRES_PASSWORD:-metis}@postgres:5432/${POSTGRES_DB:-metis}
+      INGEST_BACKEND: ${INGEST_BACKEND:-redpanda}
+      METIS_RUN_MODE: ${METIS_RUN_MODE:-edge}
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-redpanda:9092}
+      KAFKA_EVENTS_TOPIC: ${KAFKA_EVENTS_TOPIC:-metis.otlp.events}
+      KAFKA_DLQ_TOPIC: ${KAFKA_DLQ_TOPIC:-metis.otlp.dlq}
+      KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP:-metis-ingest-workers}
+      KAFKA_SECURITY_PROTOCOL: ${KAFKA_SECURITY_PROTOCOL:-PLAINTEXT}
+      KAFKA_SASL_MECHANISM: ${KAFKA_SASL_MECHANISM:-}
+      KAFKA_SASL_USERNAME: ${KAFKA_SASL_USERNAME:-}
+      KAFKA_SASL_PASSWORD: ${KAFKA_SASL_PASSWORD:-}
+      STREAM_MAX_RETRIES: ${STREAM_MAX_RETRIES:-3}
+      KAFKA_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-1}
+      KAFKA_AUTO_CREATE_TOPICS: ${KAFKA_AUTO_CREATE_TOPICS:-true}
       DEFAULT_ORG_NAME: ${DEFAULT_ORG_NAME:-My Engineering Team}
       DEFAULT_ORG_SLUG: ${DEFAULT_ORG_SLUG:-default}
       INITIAL_INGEST_KEY: ${INITIAL_INGEST_KEY:-}
@@ -36,5 +91,35 @@ services:
       PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8000}
       METIS_DEMO_MODE: ${METIS_DEMO_MODE:-false}
 
+  metis-worker:
+    image: metis-app:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      metis:
+        condition: service_healthy
+    command: ["python", "-m", "metis.worker_main"]
+    healthcheck:
+      disable: true
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-metis}:${POSTGRES_PASSWORD:-metis}@postgres:5432/${POSTGRES_DB:-metis}
+      INGEST_BACKEND: ${INGEST_BACKEND:-redpanda}
+      METIS_RUN_MODE: worker
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-redpanda:9092}
+      KAFKA_EVENTS_TOPIC: ${KAFKA_EVENTS_TOPIC:-metis.otlp.events}
+      KAFKA_DLQ_TOPIC: ${KAFKA_DLQ_TOPIC:-metis.otlp.dlq}
+      KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP:-metis-ingest-workers}
+      KAFKA_SECURITY_PROTOCOL: ${KAFKA_SECURITY_PROTOCOL:-PLAINTEXT}
+      KAFKA_SASL_MECHANISM: ${KAFKA_SASL_MECHANISM:-}
+      KAFKA_SASL_USERNAME: ${KAFKA_SASL_USERNAME:-}
+      KAFKA_SASL_PASSWORD: ${KAFKA_SASL_PASSWORD:-}
+      STREAM_MAX_RETRIES: ${STREAM_MAX_RETRIES:-3}
+      KAFKA_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-1}
+      KAFKA_AUTO_CREATE_TOPICS: ${KAFKA_AUTO_CREATE_TOPICS:-true}
+
 volumes:
   metis_pgdata:
+  metis_redpanda:

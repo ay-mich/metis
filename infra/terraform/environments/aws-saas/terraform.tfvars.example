@@ -1,0 +1,21 @@
+aws_region               = "us-east-1"
+environment              = "prod"
+vpc_id                   = "vpc-0123456789abcdef0"
+public_subnet_ids        = ["subnet-pub-1", "subnet-pub-2"]
+private_subnet_ids       = ["subnet-priv-1", "subnet-priv-2"]
+metis_image              = "ghcr.io/your-org/metis:0.15.0"
+cpu_architecture         = "X86_64"
+public_url               = "https://app.metis.dev"
+acm_certificate_arn      = "arn:aws:acm:us-east-1:123456789012:certificate/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+auth_mode                = "password"
+kafka_bootstrap_servers  = "seed-xxxxxxxx.fmc.prd.cloud.redpanda.com:9092"
+kafka_security_protocol  = "SASL_SSL"
+kafka_sasl_mechanism     = "SCRAM-SHA-256"
+kafka_auto_create_topics = false
+kafka_replication_factor = 3
+# Provide secrets via environment variables:
+#   export TF_VAR_db_password="..."
+#   export TF_VAR_session_secret="..."
+#   export TF_VAR_admin_password="..."
+#   export TF_VAR_kafka_sasl_username="..."
+#   export TF_VAR_kafka_sasl_password="..."
