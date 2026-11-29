@@ -1980,6 +1980,131 @@
           ]
         }
       ]
+    },
+    {
+      "name": "Platform Observability",
+      "item": [
+        {
+          "name": "Get System Health",
+          "request": {
+            "method": "GET",
+            "description": "GET /api/v1/system/health\n\n- days: Range 1 through 365.\n- start_date: Use YYYY-MM-DD.\n- end_date: Use YYYY-MM-DD.",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/system/health?days=30",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "system",
+                "health"
+              ],
+              "query": [
+                {
+                  "key": "days",
+                  "value": "30",
+                  "disabled": false,
+                  "description": "Range 1 through 365."
+                },
+                {
+                  "key": "start_date",
+                  "value": "2026-01-01",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                },
+                {
+                  "key": "end_date",
+                  "value": "2026-01-31",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Update Dlq Event Status",
+          "request": {
+            "method": "PATCH",
+            "description": "PATCH /api/v1/system/dlq/{event_id}",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/system/dlq/:event_id",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "system",
+                "dlq",
+                ":event_id"
+              ],
+              "variable": [
+                {
+                  "key": "event_id",
+                  "value": "0"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"status\": \"quarantined\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ]
 }

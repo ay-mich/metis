@@ -1,4 +1,4 @@
-"""Examples and route behavior that FastAPI's OpenAPI schema does not describe."""
+"""Optional collection names, documentation, and request examples for known routes."""
 
 from dataclasses import dataclass
 
