@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
 import asyncpg
@@ -17,6 +19,8 @@ from metis.config import settings
 logger = logging.getLogger("metis.db")
 
 PARTITIONED_TABLES = ("api_events", "tool_events", "activity_metrics")
+EDGE_RUNTIME_ROLE = "metis_edge_runtime"
+WORKER_RUNTIME_ROLE = "metis_worker_runtime"
 
 
 def hash_api_key(raw_key: str) -> str:
@@ -30,15 +34,113 @@ def safe_key_prefix(raw_key: str) -> str:
     return raw_key[: min(6, max(1, len(raw_key) // 3))]
 
 
-def run_alembic_migrations() -> None:
+def run_alembic_migrations(database_url: str | None = None) -> None:
     """Run Alembic migrations synchronously on startup."""
     cwd_ini = Path.cwd() / "alembic.ini"
     backend_root = Path.cwd() if cwd_ini.is_file() else Path(__file__).resolve().parent.parent
     alembic_ini = backend_root / "alembic.ini"
     cfg = AlembicConfig(str(alembic_ini))
     cfg.set_main_option("script_location", str(backend_root / "migrations"))
+    cfg.attributes["database_url"] = database_url or settings.migration_database_url or settings.database_url
     alembic_command.upgrade(cfg, "head")
     logger.info("Alembic migrations are up to date.")
+
+
+def manage_schema_on_startup() -> bool:
+    is_shared = settings.deployment_mode == "shared"
+    if is_shared and settings.metis_manage_schema:
+        raise RuntimeError("Run migrations and partition maintenance in separate jobs in shared mode")
+    if settings.metis_manage_schema is None:
+        return not is_shared
+    return settings.metis_manage_schema
+
+
+async def validate_runtime_database(conn: asyncpg.Connection, roles: tuple[str, ...]) -> None:
+    """Check the effective login, including privileges it can assume through membership."""
+    elevated = await conn.fetchval(
+        """
+        SELECT session_user <> current_user
+          OR EXISTS (
+              SELECT 1 FROM pg_roles
+              WHERE (rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls OR rolreplication
+                     OR rolname::text = ANY(ARRAY[
+                         'pg_read_all_data',
+                         'pg_write_all_data',
+                         'pg_execute_server_program',
+                         'pg_read_server_files',
+                         'pg_write_server_files'
+                     ])
+                     OR has_schema_privilege(oid, 'public', 'CREATE'))
+                AND pg_has_role(oid, 'MEMBER')
+          )
+          OR EXISTS (
+              SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'S')
+                AND pg_has_role(c.relowner, 'MEMBER')
+          )
+        """
+    )
+    if elevated:
+        raise RuntimeError("Shared mode requires an unprivileged PostgreSQL runtime login")
+    has_roles = await conn.fetchval(
+        """
+        SELECT count(*) = cardinality($1::text[])
+        FROM pg_roles
+        WHERE rolname::text = ANY($1::text[]) AND pg_has_role(oid, 'USAGE')
+        """,
+        list(roles),
+    )
+    if not has_roles:
+        raise RuntimeError(f"Database login must inherit {', '.join(roles)}")
+    disallowed = [role for role in ("metis_edge_runtime", "metis_worker_runtime") if role not in roles]
+    if disallowed:
+        has_disallowed = await conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM pg_roles
+                WHERE rolname::text = ANY($1::text[]) AND pg_has_role(oid, 'MEMBER')
+            )
+            """,
+            disallowed,
+        )
+        if has_disallowed:
+            raise RuntimeError(f"Database login must not inherit {', '.join(disallowed)}")
+
+
+async def create_runtime_pool(process: Literal["edge", "worker"]) -> asyncpg.Pool:
+    pool = await asyncpg.create_pool(
+        dsn=settings.database_url,
+        min_size=2,
+        max_size=15,
+        command_timeout=30,
+        server_settings={"timezone": "UTC", "search_path": "public"},
+    )
+    if settings.deployment_mode == "shared":
+        roles = (WORKER_RUNTIME_ROLE,) if process == "worker" else (EDGE_RUNTIME_ROLE,)
+        if process == "edge" and (
+            settings.ingest_backend == "memory" or settings.metis_run_mode == "all"
+        ):
+            roles += (WORKER_RUNTIME_ROLE,)
+        try:
+            async with pool.acquire() as conn:
+                await validate_runtime_database(conn, roles)
+        except BaseException:
+            await pool.close()
+            raise
+    return pool
+
+
+async def get_default_org_id(pool: asyncpg.Pool) -> UUID:
+    # A separately deployed worker may start before the edge bootstraps the workspace.
+    for attempt in range(15):
+        org_id = await pool.fetchval(
+            "SELECT id FROM organizations WHERE slug = $1", settings.default_org_slug
+        )
+        if org_id is not None:
+            return org_id
+        if attempt < 14:
+            await asyncio.sleep(2)
+    raise RuntimeError("The dashboard edge must initialize the workspace before workers can start")
 
 
 def month_bounds(year: int, month: int) -> tuple[date, date]:
@@ -127,50 +229,76 @@ class PartitionManager:
 
     async def drop_expired_partitions(self, retention_days: int | None = None) -> list[str]:
         days = retention_days if retention_days is not None else settings.retention_days
-        if days <= 0:
-            return []
-        cutoff = (datetime.now(UTC) - timedelta(days=days)).date()
+        now = datetime.now(UTC)
+        cutoff = (now - timedelta(days=days)).date()
+        cutoff_time = datetime.combine(cutoff, datetime.min.time(), tzinfo=UTC)
         dropped: list[str] = []
 
         async with self.pool.acquire() as conn:
+            await self._prune_platform_telemetry(conn, now)
+            if days <= 0:
+                return []
             for table in PARTITIONED_TABLES:
                 rows = await conn.fetch(
                     """
                     SELECT child.relname AS partition_name
-                    FROM pg_inherits
-                    JOIN pg_class parent ON pg_inherits.inhparent = parent.oid
-                    JOIN pg_class child ON pg_inherits.inhrelid = child.oid
-                    WHERE parent.relname = $1
+                    FROM pg_catalog.pg_inherits
+                    JOIN pg_catalog.pg_class parent ON pg_inherits.inhparent = parent.oid
+                    JOIN pg_catalog.pg_class child ON pg_inherits.inhrelid = child.oid
+                    WHERE parent.oid = to_regclass($1) AND child.relnamespace = parent.relnamespace
                     """,
                     table,
                 )
                 prefix = f"{table}_"
                 for row in rows:
                     part_name: str = row["partition_name"]
-                    if part_name.endswith("_default") or not part_name.startswith(prefix):
+                    if not part_name.startswith(prefix):
                         continue
                     suffix = part_name[len(prefix) :]
-                    parts = suffix.split("_")
-                    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+                    if not re.fullmatch(r"[0-9]{4}_(?:0[1-9]|1[0-2])", suffix):
                         continue
-                    year, month = int(parts[0]), int(parts[1])
+                    year, month = map(int, suffix.split("_"))
+                    if not 1 <= year < 9999:
+                        continue
                     _, end = month_bounds(year, month)
                     if end < cutoff:
                         await conn.execute(f"DROP TABLE IF EXISTS {part_name};")
                         dropped.append(part_name)
+                await conn.execute(
+                    f"DELETE FROM {table}_default WHERE occurred_at < $1",
+                    cutoff_time,
+                )
+            await conn.execute("DELETE FROM daily_user_stats WHERE day < $1", cutoff)
+            await conn.execute("DELETE FROM ingest_key_daily_stats WHERE day < $1", cutoff)
             await conn.execute(
                 "DELETE FROM ingest_event_identities WHERE received_at < $1",
-                datetime.combine(cutoff, datetime.min.time(), tzinfo=UTC),
+                cutoff_time,
             )
             replay_days = max(1, settings.stream_replay_retention_days)
-            replay_cutoff = datetime.now(UTC) - timedelta(days=replay_days)
             await conn.execute(
                 "DELETE FROM ingest_stream_offsets WHERE applied_at < $1",
-                replay_cutoff,
+                now - timedelta(days=replay_days),
             )
         if dropped:
             logger.info("Dropped %d expired partitions: %s", len(dropped), ", ".join(dropped))
         return dropped
+
+    @staticmethod
+    async def _prune_platform_telemetry(conn: asyncpg.Connection, now: datetime) -> None:
+        security_cutoff = now - timedelta(days=settings.security_event_retention_days)
+        platform_cutoff = now - timedelta(days=settings.platform_telemetry_retention_days)
+        await conn.execute("DELETE FROM platform_auth_events WHERE occurred_at < $1", security_cutoff)
+        await conn.execute("DELETE FROM platform_dlq_events WHERE occurred_at < $1", security_cutoff)
+        await conn.execute("DELETE FROM platform_http_hourly WHERE bucket_hour < $1", platform_cutoff)
+        await conn.execute("DELETE FROM platform_pipeline_hourly WHERE bucket_hour < $1", platform_cutoff)
+        await conn.execute(
+            "DELETE FROM platform_instance_snapshots WHERE captured_at < $1", platform_cutoff
+        )
+        await conn.execute(
+            "DELETE FROM audit_logs WHERE occurred_at < $1",
+            now - timedelta(days=settings.audit_log_retention_days),
+        )
+        await conn.execute("DELETE FROM dashboard_sessions WHERE expires_at <= $1", now)
 
     def start_daily_loop(self) -> None:
         if self._task is None:
@@ -215,19 +343,31 @@ async def bootstrap_default_org(pool: asyncpg.Pool) -> UUID:
             return org_id
 
         existing_key = await conn.fetchval(
-            "SELECT id FROM ingest_keys WHERE org_id = $1 AND revoked_at IS NULL LIMIT 1",
+            """
+            SELECT id FROM ingest_keys WHERE org_id = $1 AND revoked_at IS NULL
+            AND (expires_at IS NULL OR expires_at > statement_timestamp())
+            LIMIT 1
+            """,
             org_id,
         )
         if existing_key is not None:
             return org_id
+
+        if (
+            not raw_key.startswith("mt_live_")
+            or len(raw_key) != 40
+            or not all(ch.isascii() and (ch.isalnum() or ch in "-_") for ch in raw_key[8:])
+            or len(set(raw_key[8:])) < 16
+        ):
+            raise ValueError("INITIAL_INGEST_KEY must use the generated Metis key format")
 
         key_prefix = safe_key_prefix(raw_key)
         key_hash = hash_api_key(raw_key)
 
         key_id = await conn.fetchval(
             """
-            INSERT INTO ingest_keys (org_id, name, key_prefix, key_hash)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO ingest_keys (org_id, name, key_prefix, key_hash, expires_at)
+            VALUES ($1, $2, $3, $4, NOW() + make_interval(days => $5::int))
             ON CONFLICT (key_hash) DO NOTHING
             RETURNING id
             """,
@@ -235,6 +375,7 @@ async def bootstrap_default_org(pool: asyncpg.Pool) -> UUID:
             "Default Ingest Key",
             key_prefix,
             key_hash,
+            settings.ingest_key_lifetime_days,
         )
         if key_id is not None:
             await AnalyticsRepository(pool).record_audit_log(

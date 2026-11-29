@@ -18,7 +18,11 @@ target_metadata = None
 
 
 def _get_sqlalchemy_url() -> str:
-    url = os.environ.get("DATABASE_URL", "postgresql://metis:metis@localhost:5432/metis")
+    url = (
+        config.attributes.get("database_url")
+        or os.environ.get("MIGRATION_DATABASE_URL")
+        or os.environ.get("DATABASE_URL", "postgresql://metis:metis@localhost:5432/metis")
+    )
     if url.startswith("postgresql://"):
         return url.replace("postgresql://", "postgresql+psycopg://", 1)
     if url.startswith("postgres://"):
