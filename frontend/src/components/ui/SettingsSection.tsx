@@ -1,12 +1,10 @@
 import { useId, type ReactNode } from "react";
-import type { LucideIcon } from "lucide-react";
 import { InfoTooltip } from "../InfoTooltip";
 import type { TooltipKey } from "../../lib/tooltips";
 
-export function SettingsSection({ title, description, icon: Icon, tooltipKey, children }: {
+export function SettingsSection({ title, description, tooltipKey, children }: {
   title: string;
   description?: string;
-  icon?: LucideIcon;
   tooltipKey?: TooltipKey;
   children: ReactNode;
 }) {
@@ -14,8 +12,7 @@ export function SettingsSection({ title, description, icon: Icon, tooltipKey, ch
   return (
     <section aria-labelledby={titleId} className="space-y-4 rounded-xl border border-slate-200 bg-white p-4 shadow-xs sm:p-5">
       <header>
-        <div className="flex items-center gap-2">
-          {Icon && <Icon className="h-4 w-4 text-indigo-600" aria-hidden="true" />}
+        <div className="flex items-center gap-1.5">
           <h2 id={titleId} className="text-sm font-semibold text-slate-900">{title}</h2>
           {tooltipKey && <InfoTooltip tooltipKey={tooltipKey} />}
         </div>

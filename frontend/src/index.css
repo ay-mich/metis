@@ -4,7 +4,7 @@
   color-scheme: light dark;
 
   --metis-canvas-light: #f8fafc;
-  --metis-canvas-dark: #0b1120;
+  --metis-canvas-dark: #080c14;
   --metis-text-light: #0f172a;
   --metis-text-dark: #f1f5f9;
   --metis-accent-light: #4f46e5;
@@ -194,15 +194,15 @@ dialog::backdrop {
 
 /* Shared SelectableCard (provider/agent selection in Setup & Onboarding) */
 .metis-selectable-card {
-  border-color: light-dark(#e2e8f0, #1e293b);
-  background-color: light-dark(#ffffff, #111827);
+  border-color: light-dark(#e2e8f0, #2a374e);
+  background-color: light-dark(#ffffff, #151e30);
 }
 .metis-selectable-card:hover {
-  border-color: light-dark(#cbd5e1, #334155);
+  border-color: light-dark(#cbd5e1, #3e5170);
 }
 .metis-selectable-card[data-selected="true"] {
   border-color: light-dark(#4f46e5, #818cf8);
-  background-color: light-dark(rgb(238 242 255 / 0.5), rgb(99 102 241 / 0.16));
+  background-color: light-dark(rgb(238 242 255 / 0.5), rgb(99 102 241 / 0.18));
   box-shadow: 0 0 0 1px light-dark(#4f46e5, #818cf8);
 }
 
@@ -230,31 +230,42 @@ dialog::backdrop {
    ========================================================================== */
 :root:has(> head > meta[name="color-scheme"][content="dark"]) {
   .metis-app-root {
-    background-color: #0b1120;
+    background-color: #080c14;
   }
 
   .metis-sidebar {
-    border-right: 1px solid #1e293b;
+    background-color: #0d1320;
+    border-right: 1px solid #26334a;
   }
 
   .metis-main-shell,
   dialog,
   [role="dialog"],
   .metis-filter-popover {
+    /* L1: Elevated cards, tiles, panels, header */
     & .bg-white,
     &.bg-white,
     & .bg-white\/80 {
-      background-color: #111827;
+      background-color: #121a29;
     }
 
+    /* Subtle top specular edge + depth shadow so cards & KPI tiles lift off the canvas */
+    & .shadow-xs {
+      box-shadow:
+        0 1px 0 0 rgb(255 255 255 / 0.05) inset,
+        0 2px 8px -2px rgb(0 0 0 / 0.55);
+    }
+
+    /* L2: Stepped secondary surfaces (table headers, filter ribbon, nested cards) */
     & .bg-slate-50,
     & .bg-slate-50\/80,
     & .bg-slate-50\/70 {
-      background-color: #0f172a;
+      background-color: #172133;
     }
 
+    /* L3: Interactive pills, badge surfaces, active controls */
     & .bg-slate-100 {
-      background-color: #1e293b;
+      background-color: #1f2c42;
     }
 
     & .bg-slate-200 {
@@ -265,19 +276,33 @@ dialog::backdrop {
       background-color: #475569;
     }
 
+    /* Recessed form controls for unmistakable input boundaries */
+    & input:not([type="checkbox"]):not([type="radio"]),
+    & select,
+    & textarea {
+      background-color: #0b101b;
+      border-color: #364764;
+      color: #f1f5f9;
+    }
+    & input:not([type="checkbox"]):not([type="radio"]):focus,
+    & select:focus,
+    & textarea:focus {
+      border-color: #818cf8;
+    }
+
     /* Hover backgrounds */
     & .hover\:bg-slate-50:hover,
     & .hover\:bg-slate-50\/70:hover,
     & .hover\:bg-slate-100:hover,
     & .hover\:bg-slate-200\/70:hover {
-      background-color: #1e293b;
+      background-color: #1c283d;
     }
 
     & .hover\:bg-indigo-50:hover,
     & .hover\:bg-indigo-50\/40:hover,
     & .hover\:bg-indigo-50\/50:hover,
     & .hover\:bg-indigo-100:hover {
-      background-color: rgb(99 102 241 / 0.18);
+      background-color: rgb(99 102 241 / 0.2);
     }
 
     & .hover\:bg-rose-50:hover,
@@ -285,23 +310,52 @@ dialog::backdrop {
       background-color: rgb(244 63 94 / 0.16);
     }
 
-    /* Borders & dividers */
+    /* Crisp, subtle boundaries & dividers */
     & .border-slate-200,
     &.border-slate-200,
     & .border-slate-200\/80,
-    & .border-slate-200\/70,
+    & .border-slate-200\/70 {
+      border-color: #2b3952;
+    }
+
     & .border-slate-100 {
-      border-color: #1e293b;
+      border-color: #222f45;
     }
 
     & .border-slate-300,
     &.border-slate-300 {
-      border-color: #334155;
+      border-color: #3c4e6e;
     }
 
     & .divide-slate-100 > :not(:last-child),
     & .divide-slate-200 > :not(:last-child) {
-      border-color: #1e293b;
+      border-color: #222f45;
+    }
+
+    /* Table headers, column sorting & row clarity */
+    & thead {
+      background-color: #182336;
+      border-bottom-color: #324361;
+    }
+    & thead th {
+      color: #cbd5e1;
+    }
+    & thead th button {
+      color: #cbd5e1;
+    }
+    & thead th button:hover {
+      color: #ffffff;
+    }
+    & thead th[aria-sort="ascending"],
+    & thead th[aria-sort="descending"] {
+      background-color: rgb(99 102 241 / 0.14);
+    }
+    & thead th[aria-sort="ascending"] button,
+    & thead th[aria-sort="descending"] button {
+      color: #a5b4fc;
+    }
+    & tbody tr:hover {
+      background-color: rgb(148 163 184 / 0.06);
     }
 
     /* Typography */
@@ -320,7 +374,7 @@ dialog::backdrop {
     }
 
     & .text-slate-600 {
-      color: #94a3b8;
+      color: #a3b3c9;
     }
 
     & .text-slate-500 {
@@ -328,7 +382,7 @@ dialog::backdrop {
     }
 
     & .text-slate-400 {
-      color: #64748b;
+      color: #7c8ea8;
     }
 
     & .hover\:text-slate-900:hover,
@@ -475,11 +529,12 @@ dialog::backdrop {
 @media (prefers-color-scheme: dark) {
   :root:not(:has(> head > meta[name="color-scheme"][content="light"])) {
     .metis-app-root {
-      background-color: #0b1120;
+      background-color: #080c14;
     }
 
     .metis-sidebar {
-      border-right: 1px solid #1e293b;
+      background-color: #0d1320;
+      border-right: 1px solid #26334a;
     }
 
     .metis-main-shell,
@@ -489,17 +544,23 @@ dialog::backdrop {
       & .bg-white,
       &.bg-white,
       & .bg-white\/80 {
-        background-color: #111827;
+        background-color: #121a29;
+      }
+
+      & .shadow-xs {
+        box-shadow:
+          0 1px 0 0 rgb(255 255 255 / 0.05) inset,
+          0 2px 8px -2px rgb(0 0 0 / 0.55);
       }
 
       & .bg-slate-50,
       & .bg-slate-50\/80,
       & .bg-slate-50\/70 {
-        background-color: #0f172a;
+        background-color: #172133;
       }
 
       & .bg-slate-100 {
-        background-color: #1e293b;
+        background-color: #1f2c42;
       }
 
       & .bg-slate-200 {
@@ -510,18 +571,31 @@ dialog::backdrop {
         background-color: #475569;
       }
 
+      & input:not([type="checkbox"]):not([type="radio"]),
+      & select,
+      & textarea {
+        background-color: #0b101b;
+        border-color: #364764;
+        color: #f1f5f9;
+      }
+      & input:not([type="checkbox"]):not([type="radio"]):focus,
+      & select:focus,
+      & textarea:focus {
+        border-color: #818cf8;
+      }
+
       & .hover\:bg-slate-50:hover,
       & .hover\:bg-slate-50\/70:hover,
       & .hover\:bg-slate-100:hover,
       & .hover\:bg-slate-200\/70:hover {
-        background-color: #1e293b;
+        background-color: #1c283d;
       }
 
       & .hover\:bg-indigo-50:hover,
       & .hover\:bg-indigo-50\/40:hover,
       & .hover\:bg-indigo-50\/50:hover,
       & .hover\:bg-indigo-100:hover {
-        background-color: rgb(99 102 241 / 0.18);
+        background-color: rgb(99 102 241 / 0.2);
       }
 
       & .hover\:bg-rose-50:hover,
@@ -532,19 +606,47 @@ dialog::backdrop {
       & .border-slate-200,
       &.border-slate-200,
       & .border-slate-200\/80,
-      & .border-slate-200\/70,
+      & .border-slate-200\/70 {
+        border-color: #2b3952;
+      }
+
       & .border-slate-100 {
-        border-color: #1e293b;
+        border-color: #222f45;
       }
 
       & .border-slate-300,
       &.border-slate-300 {
-        border-color: #334155;
+        border-color: #3c4e6e;
       }
 
       & .divide-slate-100 > :not(:last-child),
       & .divide-slate-200 > :not(:last-child) {
-        border-color: #1e293b;
+        border-color: #222f45;
+      }
+
+      & thead {
+        background-color: #182336;
+        border-bottom-color: #324361;
+      }
+      & thead th {
+        color: #cbd5e1;
+      }
+      & thead th button {
+        color: #cbd5e1;
+      }
+      & thead th button:hover {
+        color: #ffffff;
+      }
+      & thead th[aria-sort="ascending"],
+      & thead th[aria-sort="descending"] {
+        background-color: rgb(99 102 241 / 0.14);
+      }
+      & thead th[aria-sort="ascending"] button,
+      & thead th[aria-sort="descending"] button {
+        color: #a5b4fc;
+      }
+      & tbody tr:hover {
+        background-color: rgb(148 163 184 / 0.06);
       }
 
       & .text-slate-900,
@@ -562,7 +664,7 @@ dialog::backdrop {
       }
 
       & .text-slate-600 {
-        color: #94a3b8;
+        color: #a3b3c9;
       }
 
       & .text-slate-500 {
@@ -570,7 +672,7 @@ dialog::backdrop {
       }
 
       & .text-slate-400 {
-        color: #64748b;
+        color: #7c8ea8;
       }
 
       & .hover\:text-slate-900:hover,

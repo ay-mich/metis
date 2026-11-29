@@ -1,5 +1,4 @@
 import { useMemo } from "react";
-import { Clock, Users } from "lucide-react";
 import { ChartCard, InfoTooltip } from "../components/ui";
 import { formatNumber, type DeepInsightSections } from "../lib/api";
 import { formatLocalHour } from "../lib/displayTime";
@@ -39,7 +38,6 @@ export function AdoptionPatterns({ heatmap, cohorts }: DeepInsightSections["adop
       <ChartCard
         title={`Activity Cadence Heatmap (${heatmap.timezone || appSettings.timezone || "UTC"})`}
         tooltipKey="cadence_heatmap"
-        icon={<Clock className="h-4 w-4" />}
         isEmpty={heatmap.cells.length === 0}
         emptyMessage="No request activity in this date range."
         headerRight={
@@ -95,7 +93,6 @@ export function AdoptionPatterns({ heatmap, cohorts }: DeepInsightSections["adop
       <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
-            <Users className="h-4 w-4 text-indigo-600" />
             <h2 className="text-sm font-semibold text-slate-900">Adoption Maturity Cohorts</h2>
             <InfoTooltip tooltipKey="adoption_cohorts" />
           </div>

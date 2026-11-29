@@ -118,7 +118,7 @@ export default function App() {
   const [authMode, setAuthMode] = useState("none");
   const [authenticated, setAuthenticated] = useState(true);
   const [demoMode, setDemoMode] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.15.1");
+  const [appVersion, setAppVersion] = useState("0.16.3");
   const [password, setPassword] = useState("");
   const [loginError, setLoginError] = useState<string | null>(null);
 

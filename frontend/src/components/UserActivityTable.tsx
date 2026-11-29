@@ -5,7 +5,6 @@ import {
   ArrowUpDown,
   ChevronLeft,
   ChevronRight,
-  Clock,
   Search,
   ShieldCheck,
   X,
@@ -200,7 +199,6 @@ export function UserActivityTable({ userIdentifier, days, startDate, endDate, ag
     <section className="rounded-xl border border-slate-200 bg-white shadow-xs">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5">
         <div className="flex flex-wrap items-center gap-2">
-          <Clock className="h-4 w-4 text-slate-400" aria-hidden="true" />
           <h2 id={headingId} className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
             <span>Recent Activity Log</span>
             <InfoTooltip tooltipKey="user_recent_activity" />

@@ -3,7 +3,6 @@ import {
   ArrowRight,
   Check,
   Copy,
-  KeyRound,
   Plus,
   RotateCcw,
   Save,
@@ -252,8 +251,7 @@ export function SetupPage({
       {/* Ingest API Keys */}
       <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-            <KeyRound className="h-4 w-4 text-indigo-600" />
+          <h2 className="text-sm font-semibold text-slate-900">
             Ingest API Keys
           </h2>
           {onOpenApiKeys && (

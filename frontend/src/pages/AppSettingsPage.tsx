@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Database, Globe, Monitor, Moon, RotateCcw, Save, SlidersHorizontal, Sun } from "lucide-react";
+import { Monitor, Moon, RotateCcw, Save, Sun } from "lucide-react";
 import {
   AlertBanner, Button, SettingsRow, SettingsSection, settingsControlClass,
 } from "../components/ui";
@@ -46,7 +46,7 @@ export function AppSettingsPage({ initial, onSettingsSaved }: Props) {
 
   return (
     <form onSubmit={save} className="space-y-5">
-      <SettingsSection title="Workspace and analytics" icon={SlidersHorizontal} tooltipKey="app_settings_defaults">
+      <SettingsSection title="Workspace and analytics" tooltipKey="app_settings_defaults">
         <div className="divide-y divide-slate-200">
           <SettingsRow label="Organization Name" htmlFor="settings-org-name" tooltipKey="app_settings_org_name">
             <input id="settings-org-name" value={orgName} maxLength={120} className={settingsControlClass}
@@ -74,7 +74,7 @@ export function AppSettingsPage({ initial, onSettingsSaved }: Props) {
         </div>
       </SettingsSection>
 
-      <SettingsSection title="Localization" icon={Globe} tooltipKey="app_settings_localization">
+      <SettingsSection title="Localization" tooltipKey="app_settings_localization">
         <div className="divide-y divide-slate-200">
           <SettingsRow label="Display Timezone" htmlFor="settings-timezone" tooltipKey="app_settings_timezone">
             <div className="space-y-2">
@@ -125,7 +125,7 @@ export function AppSettingsPage({ initial, onSettingsSaved }: Props) {
 
       <AppearanceSettings />
 
-      <SettingsSection title="Storage and privacy" icon={Database}>
+      <SettingsSection title="Storage and privacy">
         <dl className="divide-y divide-slate-200 text-xs">
           {[
             ["Database timestamps", `${initial.storage_timezone} (TIMESTAMPTZ)`],
@@ -181,7 +181,7 @@ function AppearanceSettings() {
   const [theme, setTheme] = useState(getStoredColorScheme);
   useEffect(() => subscribeColorScheme(() => setTheme(getStoredColorScheme())), []);
   return (
-    <SettingsSection title="Appearance" icon={Sun} tooltipKey="theme_toggle"
+    <SettingsSection title="Appearance" tooltipKey="theme_toggle"
       description="The theme applies immediately in this browser.">
       <div className="flex flex-wrap gap-2" role="group" aria-label="Color theme">
         {([

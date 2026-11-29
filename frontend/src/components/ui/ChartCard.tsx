@@ -5,7 +5,6 @@ import type { TooltipKey } from "../../lib/tooltips";
 export interface ChartCardProps {
   title: string;
   tooltipKey?: TooltipKey;
-  icon?: ReactNode;
   subtitle?: ReactNode;
   headerRight?: ReactNode;
   isEmpty?: boolean;
@@ -17,7 +16,6 @@ export interface ChartCardProps {
 export function ChartCard({
   title,
   tooltipKey,
-  icon,
   subtitle,
   headerRight,
   isEmpty = false,
@@ -32,7 +30,6 @@ export function ChartCard({
       <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
         <div>
           <div className="flex items-center gap-1.5">
-            {icon && <span className="shrink-0 text-indigo-600">{icon}</span>}
             <h2 className="text-sm font-semibold text-slate-900">{title}</h2>
             {tooltipKey && <InfoTooltip tooltipKey={tooltipKey} />}
           </div>

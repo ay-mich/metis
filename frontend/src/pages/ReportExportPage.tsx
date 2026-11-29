@@ -49,7 +49,7 @@ export function ReportExportPage({ route }: { route: RouteState }) {
 
   return (
     <form onSubmit={download} className="space-y-4">
-      <SettingsSection title="Data exports" icon={Download} tooltipKey="report_exports"
+      <SettingsSection title="Data exports" tooltipKey="report_exports"
         description="Choose one or more reports. Metis downloads their CSV files together in a ZIP archive.">
         <dl className="grid gap-x-5 gap-y-2 rounded-lg bg-slate-50 p-3 text-xs sm:grid-cols-2">
           <div><dt className="text-slate-500">Workspace</dt><dd className="font-medium text-slate-800">{route.workspace === "demo" ? "Demo" : "Live"}</dd></div>

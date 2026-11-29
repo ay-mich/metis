@@ -248,7 +248,7 @@ export function DataTable<T>({
                               <ArrowDown className="h-3 w-3 shrink-0" />
                             )
                           ) : (
-                            <ArrowUpDown className="h-3 w-3 shrink-0 opacity-40" />
+                            <ArrowUpDown className="h-3 w-3 shrink-0 opacity-60" />
                           )}
                         </button>
                       ) : (

@@ -9,7 +9,6 @@ import {
   Info,
   Lightbulb,
   RotateCcw,
-  Sparkles,
   Target,
   TrendingUp,
   Zap,
@@ -63,7 +62,7 @@ const SEVERITY_META: Record<
 
 const KIND_META: Record<
   InsightCard["kind"],
-  { label: string; icon: typeof Sparkles }
+  { label: string; icon: typeof TrendingUp }
 > = {
   forecast: { label: "Forecast", icon: TrendingUp },
   anomaly: { label: "Anomaly", icon: AlertTriangle },
@@ -192,114 +191,149 @@ export function InsightsPanel({
     }
   };
 
+  const hasHeaderActions =
+    activeSelectedIds.length > 0 ||
+    doneHighlights.length > 0 ||
+    (showAll && !showingDone && activeHighlights.length > 3);
+
   return (
-    <section aria-labelledby={titleId} className="min-w-0">
-      <header className="mb-3">
-        <div className="flex items-center gap-2">
-          <Sparkles className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-          <h2 id={titleId} className="text-sm font-semibold text-slate-900">{title}</h2>
-          <InfoTooltip tooltipKey="insights_panel" />
+    <section
+      aria-labelledby={titleId}
+      className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs"
+    >
+      <header className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 px-5 py-3.5">
+        <div className="min-w-0">
+          <h2
+            id={titleId}
+            className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900"
+          >
+            <span>{title}</span>
+            <InfoTooltip tooltipKey="insights_panel" />
+          </h2>
+          <p className="mt-0.5 text-xs leading-relaxed text-slate-500">
+            {formatInsightMoney(headline)}
+          </p>
         </div>
-        <p className="mt-1 text-xs leading-relaxed text-slate-600">{formatInsightMoney(headline)}</p>
+
+        {hasHeaderActions && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {activeSelectedIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => markDone(activeSelectedIds)}
+                className="rounded-md px-2.5 py-1 font-medium text-indigo-700 hover:bg-indigo-50"
+              >
+                Mark {activeSelectedIds.length} selected done
+              </button>
+            )}
+            {doneHighlights.length > 0 && (
+              <button
+                type="button"
+                aria-pressed={showingDone}
+                onClick={() => {
+                  setShowDone((previous) => !previous);
+                  setShowAll(false);
+                  setSelectedIds(new Set());
+                }}
+                className="rounded-md px-2.5 py-1 font-medium text-indigo-700 hover:bg-indigo-50"
+              >
+                {showingDone ? "Show open" : `Show reviewed (${doneHighlights.length})`}
+              </button>
+            )}
+            {showingDone && doneHighlights.length > 1 && (
+              <button
+                type="button"
+                onClick={() => restoreDone(doneHighlights.map(({ id }) => id))}
+                className="rounded-md px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Restore all
+              </button>
+            )}
+            {!showingDone && showAll && activeHighlights.length > 3 && (
+              <button
+                type="button"
+                onClick={() => markDone(activeHighlights.map(({ id }) => id))}
+                className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50"
+              >
+                <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                Mark all done
+              </button>
+            )}
+          </div>
+        )}
       </header>
 
-      <div className="overflow-hidden rounded-xl border border-slate-200 bg-white" id={tableId}>
-          {(activeSelectedIds.length > 0 || doneHighlights.length > 0 || (showAll && !showingDone && activeHighlights.length > 3)) && (
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-3 py-2 text-xs">
-              {activeSelectedIds.length > 0 && (
-                <button type="button" onClick={() => markDone(activeSelectedIds)}
-                  className="rounded px-2 py-1 font-medium text-indigo-700 hover:bg-indigo-50">
-                  Mark {activeSelectedIds.length} selected done
-                </button>
-              )}
-              <div className="ml-auto flex flex-wrap items-center gap-2">
-                {doneHighlights.length > 0 && (
-                  <button type="button" aria-pressed={showingDone} onClick={() => {
-                    setShowDone((previous) => !previous);
-                    setShowAll(false);
-                    setSelectedIds(new Set());
-                  }} className="rounded px-2 py-1 font-medium text-indigo-700 hover:bg-indigo-50">
-                    {showingDone ? "Show open" : `Show reviewed (${doneHighlights.length})`}
-                  </button>
-                )}
-                {showingDone && doneHighlights.length > 1 && (
-                  <button type="button" onClick={() => restoreDone(doneHighlights.map(({ id }) => id))}
-                    className="rounded px-2 py-1 font-medium text-slate-700 hover:bg-slate-50">
-                    Restore all
-                  </button>
-                )}
-                {!showingDone && showAll && activeHighlights.length > 3 && (
-                  <button type="button" onClick={() => markDone(activeHighlights.map(({ id }) => id))}
-                    className="inline-flex items-center gap-1 rounded px-2 py-1 font-medium text-slate-700 hover:bg-slate-50">
-                    <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                    Mark all done
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-
-          {visibleRows.length === 0 ? (
-            <p className="px-4 py-4 text-xs text-slate-600" role="status">
-              {highlights.length === 0 ? "No findings for the current filters." : "All findings are marked as done."}
-            </p>
-          ) : (
-            <table className="w-full table-fixed text-left text-xs">
-              <thead className="border-b border-slate-200 bg-slate-50 text-[11px] text-slate-500">
-                <tr>
-                  <th scope="col" className="w-9 py-2 pl-3 sm:w-11 sm:pl-4">
-                    <input
-                      ref={selectAllRef}
-                      type="checkbox"
-                      aria-label="Select visible insights"
-                      disabled={selectableRows.length === 0}
-                      checked={allActiveSelected}
-                      onChange={toggleSelectAll}
-                      className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 disabled:opacity-40"
-                    />
-                  </th>
-                  <th scope="col" className="py-2 pr-2 font-medium">Finding</th>
-                  <th scope="col" className="w-11 py-2 pr-2 text-center font-medium sm:w-16">Done</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {visibleRows.map((card) => {
-                  const sev = SEVERITY_META[card.severity];
-                  const SevIcon = sev.icon;
-                  const kind = KIND_META[card.kind];
-                  const KindIcon = kind.icon;
-                  const isDone = doneIds.has(card.id);
-                  return (
-                    <tr key={card.id} className="hover:bg-slate-50/70">
-                      <td className="py-3 pl-3 align-top sm:pl-4">
-                        <input
-                          type="checkbox"
-                          aria-label={`Select ${card.title}`}
-                          disabled={isDone}
-                          checked={!isDone && selectedIds.has(card.id)}
-                          onChange={() => toggleSelect(card.id)}
-                          className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 disabled:opacity-40"
-                        />
-                      </td>
-                      <td className="break-words py-3 pr-2 align-top">
-                        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-                          <span className={`font-semibold text-slate-900 ${isDone ? "line-through" : ""}`}>
-                            {card.title}
-                          </span>
-                          <span className={`font-bold tabular-nums ${sev.metricClass}`}>{formatInsightMoney(card.metric)}</span>
-                        </div>
-                        <p className="mt-1 max-w-4xl leading-relaxed text-slate-600">{formatInsightMoney(card.detail)}</p>
-                        <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
-                          <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${sev.indicatorClass}`}>
-                            <SevIcon className="h-3 w-3" aria-hidden="true" />
-                            {sev.label}
-                          </span>
-                          <span className="inline-flex items-center gap-1 text-[10px] text-slate-500">
-                            <KindIcon className="h-3 w-3" aria-hidden="true" />
-                            {kind.label}
-                          </span>
-                        </div>
-                        {card.action && (onActionClick && card.action_target ? (
+      <div id={tableId}>
+        {visibleRows.length === 0 ? (
+          <p className="px-5 py-6 text-xs text-slate-500" role="status">
+            {highlights.length === 0
+              ? "No findings for the current filters."
+              : "All findings are marked as done."}
+          </p>
+        ) : (
+          <table className="w-full table-fixed text-left text-xs">
+            <thead className="border-b border-slate-200 bg-slate-50 text-slate-500">
+              <tr>
+                <th scope="col" className="w-10 py-3 pl-5">
+                  <input
+                    ref={selectAllRef}
+                    type="checkbox"
+                    aria-label="Select visible insights"
+                    disabled={selectableRows.length === 0}
+                    checked={allActiveSelected}
+                    onChange={toggleSelectAll}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 disabled:opacity-40"
+                  />
+                </th>
+                <th scope="col" className="py-3 pr-3 font-medium">Finding</th>
+                <th scope="col" className="w-16 py-3 pr-5 text-center font-medium">Done</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {visibleRows.map((card) => {
+                const sev = SEVERITY_META[card.severity];
+                const SevIcon = sev.icon;
+                const kind = KIND_META[card.kind];
+                const KindIcon = kind.icon;
+                const isDone = doneIds.has(card.id);
+                return (
+                  <tr key={card.id} className="hover:bg-slate-50/70">
+                    <td className="py-3.5 pl-5 align-top">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select ${card.title}`}
+                        disabled={isDone}
+                        checked={!isDone && selectedIds.has(card.id)}
+                        onChange={() => toggleSelect(card.id)}
+                        className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 disabled:opacity-40"
+                      />
+                    </td>
+                    <td className="break-words py-3.5 pr-3 align-top">
+                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                        <span className={`font-semibold text-slate-900 ${isDone ? "line-through" : ""}`}>
+                          {card.title}
+                        </span>
+                        <span className={`font-bold tabular-nums ${sev.metricClass}`}>
+                          {formatInsightMoney(card.metric)}
+                        </span>
+                      </div>
+                      <p className="mt-1 max-w-4xl leading-relaxed text-slate-600">
+                        {formatInsightMoney(card.detail)}
+                      </p>
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${sev.indicatorClass}`}
+                        >
+                          <SevIcon className="h-3 w-3" aria-hidden="true" />
+                          {sev.label}
+                        </span>
+                        <span className="inline-flex items-center gap-1 text-[10px] text-slate-500">
+                          <KindIcon className="h-3 w-3" aria-hidden="true" />
+                          {kind.label}
+                        </span>
+                      </div>
+                      {card.action &&
+                        (onActionClick && card.action_target ? (
                           <button
                             type="button"
                             onClick={() => onActionClick(card)}
@@ -309,36 +343,51 @@ export function InsightsPanel({
                             <ArrowRight className="h-3 w-3" aria-hidden="true" />
                           </button>
                         ) : (
-                          <p className="mt-2 max-w-4xl font-medium text-slate-700">{formatInsightMoney(card.action)}</p>
+                          <p className="mt-2 max-w-4xl font-medium text-slate-700">
+                            {formatInsightMoney(card.action)}
+                          </p>
                         ))}
-                      </td>
-                      <td className="py-2.5 pr-2 text-center align-top">
-                        <button
-                          type="button"
-                          onClick={() => isDone ? restoreDone([card.id]) : markDone([card.id])}
-                          title={isDone ? "Restore insight" : "Mark as done"}
-                          aria-label={isDone ? `Restore ${card.title}` : `Mark ${card.title} as done`}
-                          className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-500 hover:bg-indigo-50 hover:text-indigo-700 focus-visible:outline-2 focus-visible:outline-indigo-600"
-                        >
-                          {isDone ? <RotateCcw className="h-4 w-4" aria-hidden="true" /> : <Check className="h-4 w-4" aria-hidden="true" />}
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          )}
+                    </td>
+                    <td className="py-3 pr-5 text-center align-top">
+                      <button
+                        type="button"
+                        onClick={() => (isDone ? restoreDone([card.id]) : markDone([card.id]))}
+                        title={isDone ? "Restore insight" : "Mark as done"}
+                        aria-label={isDone ? `Restore ${card.title}` : `Mark ${card.title} as done`}
+                        className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-500 hover:bg-indigo-50 hover:text-indigo-700 focus-visible:outline-2 focus-visible:outline-indigo-600"
+                      >
+                        {isDone ? (
+                          <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                        ) : (
+                          <Check className="h-4 w-4" aria-hidden="true" />
+                        )}
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
       </div>
+
       {rows.length > 3 && (
-        <button type="button" aria-expanded={showAll} aria-controls={tableId}
-          onClick={() => {
-            setShowAll((previous) => !previous);
-            setSelectedIds(new Set());
-          }}
-          className="mt-2 rounded px-2 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-50 focus-visible:outline-2 focus-visible:outline-indigo-600">
-          {showAll ? "Show fewer findings" : `Show ${rows.length - 3} more ${rows.length === 4 ? "finding" : "findings"}`}
-        </button>
+        <div className="border-t border-slate-200 px-5 py-2.5">
+          <button
+            type="button"
+            aria-expanded={showAll}
+            aria-controls={tableId}
+            onClick={() => {
+              setShowAll((previous) => !previous);
+              setSelectedIds(new Set());
+            }}
+            className="rounded px-2 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-50 focus-visible:outline-2 focus-visible:outline-indigo-600"
+          >
+            {showAll
+              ? "Show fewer findings"
+              : `Show ${rows.length - 3} more ${rows.length === 4 ? "finding" : "findings"}`}
+          </button>
+        </div>
       )}
     </section>
   );

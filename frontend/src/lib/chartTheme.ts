@@ -77,17 +77,17 @@ const LIGHT_CHART_THEME: ChartTheme = {
 const DARK_CHART_THEME: ChartTheme = {
   scheme: "dark",
   isDark: true,
-  gridStroke: "#1e293b",
-  axisStroke: "#475569",
+  gridStroke: "#243247",
+  axisStroke: "#4b5e7a",
   tickFill: "#94a3b8",
   cursorFill: "rgba(129, 140, 248, 0.14)",
   tooltipContentStyle: {
-    backgroundColor: "#0f172a",
-    border: "1px solid #334155",
+    backgroundColor: "#0e1420",
+    border: "1px solid #334563",
     borderRadius: "0.5rem",
     color: "#f8fafc",
     fontSize: "12px",
-    boxShadow: "0 8px 20px rgba(0, 0, 0, 0.45)",
+    boxShadow: "0 8px 20px rgba(0, 0, 0, 0.5)",
   },
   tooltipLabelStyle: {
     color: "#f8fafc",

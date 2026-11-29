@@ -15,17 +15,13 @@ import {
   YAxis,
 } from "recharts";
 import {
-  AlertTriangle,
   ArrowLeft,
   Calendar,
   Check,
   Clock,
   DollarSign,
   Gauge,
-  Monitor,
   Pencil,
-  Terminal,
-  Wrench,
   X,
   Zap,
 } from "lucide-react";
@@ -753,7 +749,6 @@ export function UserDetail({
         <ChartCard
           title="Spend by Model"
           tooltipKey="spend_by_model"
-          icon={<Terminal className="h-4 w-4 text-slate-400" aria-hidden="true" />}
           className="lg:col-span-2"
           isEmpty={modelCostData.length === 0}
           emptyMessage={
@@ -795,8 +790,7 @@ export function UserDetail({
 
         <div className="space-y-6">
           <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-            <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900">
-              <Monitor className="h-4 w-4 text-slate-400" aria-hidden="true" />
+            <h2 className="mb-3 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <span>Client Surfaces</span>
               <InfoTooltip tooltipKey="client_surfaces" />
             </h2>
@@ -816,8 +810,7 @@ export function UserDetail({
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-            <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900">
-              <AlertTriangle className="h-4 w-4 text-slate-400" aria-hidden="true" />
+            <h2 className="mb-3 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <span>API Errors</span>
               <InfoTooltip tooltipKey="api_errors_by_category" />
             </h2>
@@ -840,8 +833,7 @@ export function UserDetail({
 
       {/* Tool Usage Table */}
       <div className="rounded-xl border border-slate-200 bg-white shadow-xs">
-        <div className="flex items-center gap-2 border-b border-slate-200 px-5 py-3.5">
-          <Wrench className="h-4 w-4 text-slate-400" aria-hidden="true" />
+        <div className="flex items-center border-b border-slate-200 px-5 py-3.5">
           <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
             <span>Tool Usage &amp; Accept Rates</span>
             <InfoTooltip tooltipKey="top_tool_calls" />

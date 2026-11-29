@@ -9,7 +9,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import { AlertTriangle, Clock, Monitor, Terminal, TrendingUp } from "lucide-react";
+import { AlertTriangle, Clock, Terminal, TrendingUp } from "lucide-react";
 import { ChartCard, DataTable, InfoTooltip, InsightsPanel, KpiCard, type Column } from "../components/ui";
 import { api, type AdoptionInterval, type AdoptionResponse } from "../lib/api";
 import { useLocalization } from "../lib/localization";
@@ -348,8 +348,7 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval }: Pro
 
         <div className="space-y-6">
           <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-            <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900">
-              <Monitor className="h-4 w-4 text-slate-400" />
+            <h2 className="mb-3 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <span>Client Surfaces</span>
               <InfoTooltip tooltipKey="client_surfaces" />
             </h2>
