@@ -343,7 +343,7 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
       },
       {
         key: "client_ip",
-        label: "Client IP",
+        label: "Client network",
         tooltipKey: "sys_auth_ip",
         sortValue: (r) => r.client_ip,
         cellClassName: "font-mono text-xs text-slate-700",
@@ -487,7 +487,7 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
         <KpiCard
           label="Admin Logins"
           value={summary.login_success_count.toLocaleString()}
-          subtext={`${summary.login_failure_count.toLocaleString()} failed · ${summary.unique_login_ips} unique IP${summary.unique_login_ips === 1 ? "" : "s"}`}
+          subtext={`${summary.login_failure_count.toLocaleString()} failed · ${summary.unique_login_ips} client network${summary.unique_login_ips === 1 ? "" : "s"}`}
           accent={summary.login_failure_count >= 5 ? "amber" : "default"}
           tooltipKey="sys_admin_logins"
           icon={<LogIn className="h-4 w-4" />}

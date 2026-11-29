@@ -33,6 +33,8 @@ export interface ManagedConfigDownload {
   content: string;
 }
 
+const INGEST_KEY_PLACEHOLDER = "<YOUR_METIS_INGEST_KEY>";
+
 export interface AgentDefinition {
   id: AgentId;
   name: string;
@@ -41,11 +43,9 @@ export interface AgentDefinition {
   surfaces: string;
   protocol: string;
   supportsInstallerScript: boolean;
-  getQuickInstallCmd?: (publicUrl: string, token: string) => string;
-  getMdmInstallCmd?: (publicUrl: string, token: string) => string;
-  getManagedConfig?: (publicUrl: string, token: string) => ManagedConfigDownload;
-  getDashboardSetup?: (publicUrl: string, token: string) => DashboardSetupInfo;
-  getSnippets: (publicUrl: string, token: string) => AgentSnippet[];
+  getManagedConfig?: (publicUrl: string) => ManagedConfigDownload;
+  getDashboardSetup?: (publicUrl: string) => DashboardSetupInfo;
+  getSnippets: (publicUrl: string) => AgentSnippet[];
 }
 
 export const AGENT_CATALOG: AgentDefinition[] = [
@@ -57,11 +57,7 @@ export const AGENT_CATALOG: AgentDefinition[] = [
     surfaces: "CLI & Desktop",
     protocol: "OTLP Logs + Metrics",
     supportsInstallerScript: true,
-    getQuickInstallCmd: (publicUrl, token) =>
-      `curl -fsSL ${publicUrl}/setup/install.sh | METIS_KEY="${token}" bash -s -- --agent claude_code`,
-    getMdmInstallCmd: (publicUrl, token) =>
-      `curl -fsSL ${publicUrl}/setup/install.sh | sudo METIS_KEY="${token}" bash -s -- --agent claude_code --mdm`,
-    getManagedConfig: (publicUrl, token) => ({
+    getManagedConfig: (publicUrl) => ({
       filename: "managed-settings.json",
       mimeType: "application/json",
       macPath: "/Library/Application Support/ClaudeCode/managed-settings.json",
@@ -75,7 +71,7 @@ export const AGENT_CATALOG: AgentDefinition[] = [
             OTEL_LOGS_EXPORTER: "otlp",
             OTEL_EXPORTER_OTLP_PROTOCOL: "http/protobuf",
             OTEL_EXPORTER_OTLP_ENDPOINT: publicUrl,
-            OTEL_EXPORTER_OTLP_HEADERS: `Authorization=Bearer ${token}`,
+            OTEL_EXPORTER_OTLP_HEADERS: `Authorization=Bearer ${INGEST_KEY_PLACEHOLDER}`,
             OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: "delta",
           },
         },
@@ -83,7 +79,7 @@ export const AGENT_CATALOG: AgentDefinition[] = [
         2
       ),
     }),
-    getSnippets: (publicUrl, token) => [
+    getSnippets: (publicUrl) => [
       {
         id: "claude-mdm",
         title: "CLI + Desktop (~/.claude/settings.json)",
@@ -96,7 +92,7 @@ export const AGENT_CATALOG: AgentDefinition[] = [
               OTEL_LOGS_EXPORTER: "otlp",
               OTEL_EXPORTER_OTLP_PROTOCOL: "http/protobuf",
               OTEL_EXPORTER_OTLP_ENDPOINT: publicUrl,
-              OTEL_EXPORTER_OTLP_HEADERS: `Authorization=Bearer ${token}`,
+              OTEL_EXPORTER_OTLP_HEADERS: `Authorization=Bearer ${INGEST_KEY_PLACEHOLDER}`,
               OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE: "delta",
             },
           },
@@ -115,11 +111,7 @@ export const AGENT_CATALOG: AgentDefinition[] = [
     surfaces: "CLI & Desktop Codex",
     protocol: "OTLP Logs + Metrics",
     supportsInstallerScript: true,
-    getQuickInstallCmd: (publicUrl, token) =>
-      `curl -fsSL ${publicUrl}/setup/install.sh | METIS_KEY="${token}" bash -s -- --agent codex`,
-    getMdmInstallCmd: (publicUrl, token) =>
-      `curl -fsSL ${publicUrl}/setup/install.sh | sudo METIS_KEY="${token}" bash -s -- --agent codex --mdm`,
-    getManagedConfig: (publicUrl, token) => ({
+    getManagedConfig: (publicUrl) => ({
       filename: "config.toml",
       mimeType: "text/plain",
       macPath: "/etc/codex/config.toml",
@@ -132,15 +124,15 @@ log_user_prompt = false
 [otel.exporter.otlp-http]
 endpoint = "${publicUrl}/v1/logs"
 protocol = "json"
-headers = { Authorization = "Bearer ${token}" }
+headers = { Authorization = "Bearer ${INGEST_KEY_PLACEHOLDER}" }
 
 [otel.metrics_exporter.otlp-http]
 endpoint = "${publicUrl}/v1/metrics"
 protocol = "json"
-headers = { Authorization = "Bearer ${token}" }
+headers = { Authorization = "Bearer ${INGEST_KEY_PLACEHOLDER}" }
 `,
     }),
-    getSnippets: (publicUrl, token) => [
+    getSnippets: (publicUrl) => [
       {
         id: "codex-toml",
         title: "Codex Config (~/.codex/config.toml)",
@@ -152,12 +144,12 @@ log_user_prompt = false
 [otel.exporter.otlp-http]
 endpoint = "${publicUrl}/v1/logs"
 protocol = "json"
-headers = { Authorization = "Bearer ${token}" }
+headers = { Authorization = "Bearer ${INGEST_KEY_PLACEHOLDER}" }
 
 [otel.metrics_exporter.otlp-http]
 endpoint = "${publicUrl}/v1/metrics"
 protocol = "json"
-headers = { Authorization = "Bearer ${token}" }`,
+headers = { Authorization = "Bearer ${INGEST_KEY_PLACEHOLDER}" }`,
         note: "Applies to both Codex CLI and local Codex runs in the ChatGPT Desktop app.",
       },
     ],
@@ -171,11 +163,7 @@ headers = { Authorization = "Bearer ${token}" }`,
     surfaces: "AGY CLI, App & IDE",
     protocol: "AGY Hooks + OTLP",
     supportsInstallerScript: true,
-    getQuickInstallCmd: (publicUrl, token) =>
-      `curl -fsSL ${publicUrl}/setup/install.sh | METIS_KEY="${token}" bash -s -- --agent gemini`,
-    getMdmInstallCmd: (publicUrl, token) =>
-      `curl -fsSL ${publicUrl}/setup/install.sh | sudo METIS_KEY="${token}" bash -s -- --agent gemini --mdm`,
-    getManagedConfig: (publicUrl, token) => ({
+    getManagedConfig: (publicUrl) => ({
       filename: "settings.json",
       mimeType: "application/json",
       macPath: "/Library/Application Support/GeminiCli/settings.json",
@@ -189,7 +177,7 @@ headers = { Authorization = "Bearer ${token}" }`,
             otlpEndpoint: publicUrl,
             otlpProtocol: "http",
             otlpHeaders: {
-              Authorization: `Bearer ${token}`,
+              Authorization: `Bearer ${INGEST_KEY_PLACEHOLDER}`,
             },
             logPrompts: false,
           },
@@ -198,7 +186,7 @@ headers = { Authorization = "Bearer ${token}" }`,
         2
       ),
     }),
-    getSnippets: (publicUrl, token) => [
+    getSnippets: (publicUrl) => [
       {
         id: "gemini-settings",
         title: "Single-File Config (~/.gemini/settings.json)",
@@ -211,7 +199,7 @@ headers = { Authorization = "Bearer ${token}" }`,
               otlpEndpoint: publicUrl,
               otlpProtocol: "http",
               otlpHeaders: {
-                Authorization: `Bearer ${token}`,
+                Authorization: `Bearer ${INGEST_KEY_PLACEHOLDER}`,
               },
               logPrompts: false,
             },
@@ -231,7 +219,7 @@ headers = { Authorization = "Bearer ${token}" }`,
     surfaces: "Any Client / API",
     protocol: "OTLP Traces (/v1/traces)",
     supportsInstallerScript: false,
-    getDashboardSetup: (publicUrl, token) => ({
+    getDashboardSetup: (publicUrl) => ({
       badge: "Zero developer setup · OpenRouter Observability",
       heading: "Enable OpenRouter OpenTelemetry Collector",
       instructions:
@@ -240,7 +228,7 @@ headers = { Authorization = "Bearer ${token}" }`,
         { label: "OTLP Endpoint URL (must be publicly reachable HTTPS)", value: `${publicUrl}/v1/traces` },
         {
           label: "Authorization Header",
-          value: `Bearer ${token}`,
+          value: `Bearer ${INGEST_KEY_PLACEHOLDER}`,
         },
         {
           label: "Recommended Toggles",
@@ -250,14 +238,14 @@ headers = { Authorization = "Bearer ${token}" }`,
       footerNote:
         "OpenRouter pushes traces from its cloud servers, so localhost won't work—use your deployed Metis HTTPS URL (or a tunnel like ngrok / cloudflared for local testing). Click Test Connection before saving.",
     }),
-    getSnippets: (publicUrl, token) => [
+    getSnippets: (publicUrl) => [
       {
         id: "openrouter-broadcast",
         title: "OpenRouter Observability → OpenTelemetry Collector",
         code: `Page:             https://openrouter.ai/workspaces/default/observability
 Destination:      OpenTelemetry Collector (NOT Webhook)
 Endpoint URL:     ${publicUrl}/v1/traces
-Header:           Authorization: Bearer ${token}
+Header:           Authorization: Bearer ${INGEST_KEY_PLACEHOLDER}
 Metadata toggles: Cost = ON, Identity = ON, Request context = ON
 Privacy Mode:     ON (Metis also strips prompts & completions server-side)`,
         note: "Requires a publicly reachable HTTPS URL (for local testing, expose port 8000 with cloudflared or ngrok).",
@@ -272,11 +260,7 @@ Privacy Mode:     ON (Metis also strips prompts & completions server-side)`,
     surfaces: "VS Code IDE",
     protocol: "OTLP Traces + Metrics",
     supportsInstallerScript: true,
-    getQuickInstallCmd: (publicUrl, token) =>
-      `curl -fsSL ${publicUrl}/setup/install.sh | METIS_KEY="${token}" bash -s -- --agent github_copilot`,
-    getMdmInstallCmd: (publicUrl, token) =>
-      `curl -fsSL ${publicUrl}/setup/install.sh | sudo METIS_KEY="${token}" bash -s -- --agent github_copilot --mdm`,
-    getManagedConfig: (publicUrl, token) => ({
+    getManagedConfig: (publicUrl) => ({
       filename: "managed-settings.json",
       mimeType: "application/json",
       macPath: "/Library/Application Support/GitHubCopilot/managed-settings.json",
@@ -287,7 +271,7 @@ Privacy Mode:     ON (Metis also strips prompts & completions server-side)`,
           telemetry: {
             otlpEndpoint: publicUrl,
             otlpProtocol: "otlp-http",
-            otlpHeaders: { Authorization: `Bearer ${token}` },
+            otlpHeaders: { Authorization: `Bearer ${INGEST_KEY_PLACEHOLDER}` },
             captureContent: false,
             capture: { identity: true },
           },
@@ -296,7 +280,7 @@ Privacy Mode:     ON (Metis also strips prompts & completions server-side)`,
         2
       ),
     }),
-    getSnippets: (publicUrl, token) => [
+    getSnippets: (publicUrl) => [
       {
         id: "copilot-settings",
         title: "VS Code User settings.json",
@@ -308,7 +292,7 @@ Privacy Mode:     ON (Metis also strips prompts & completions server-side)`,
             "github.copilot.chat.otel.protocol": "http/protobuf",
             "github.copilot.chat.otel.otlpEndpoint": publicUrl,
             "github.copilot.chat.otel.headers": {
-              authorization: `Bearer ${token}`,
+              authorization: `Bearer ${INGEST_KEY_PLACEHOLDER}`,
             },
             "github.copilot.chat.otel.serviceName": "copilot-chat",
             "github.copilot.chat.otel.captureContent": false,
@@ -328,11 +312,7 @@ Privacy Mode:     ON (Metis also strips prompts & completions server-side)`,
     surfaces: "Terminal CLI",
     protocol: "OTLP Logs + Metrics",
     supportsInstallerScript: true,
-    getQuickInstallCmd: (publicUrl, token) =>
-      `curl -fsSL ${publicUrl}/setup/install.sh | METIS_KEY="${token}" bash -s -- --agent opencode`,
-    getMdmInstallCmd: (publicUrl, token) =>
-      `curl -fsSL ${publicUrl}/setup/install.sh | METIS_KEY="${token}" bash -s -- --agent opencode`,
-    getManagedConfig: (publicUrl, token) => ({
+    getManagedConfig: (publicUrl) => ({
       filename: "opencode.json",
       mimeType: "application/json",
       macPath: "~/.config/opencode/opencode.json",
@@ -348,7 +328,7 @@ Privacy Mode:     ON (Metis also strips prompts & completions server-side)`,
                 enabled: true,
                 endpoint: publicUrl,
                 protocol: "http/protobuf",
-                otlpHeaders: `Authorization=Bearer ${token}`,
+                otlpHeaders: `Authorization=Bearer ${INGEST_KEY_PLACEHOLDER}`,
                 resourceAttributes: "service.name=opencode",
                 metricsTemporality: "delta",
                 combineReasoningTokens: true,
@@ -361,7 +341,7 @@ Privacy Mode:     ON (Metis also strips prompts & completions server-side)`,
         2
       ),
     }),
-    getSnippets: (publicUrl, token) => [
+    getSnippets: (publicUrl) => [
       {
         id: "opencode-json",
         title: "~/.config/opencode/opencode.json (OpenCode V2 inline options)",
@@ -374,7 +354,7 @@ Privacy Mode:     ON (Metis also strips prompts & completions server-side)`,
                   enabled: true,
                   endpoint: publicUrl,
                   protocol: "http/protobuf",
-                  otlpHeaders: `Authorization=Bearer ${token}`,
+                  otlpHeaders: `Authorization=Bearer ${INGEST_KEY_PLACEHOLDER}`,
                   resourceAttributes: "service.name=opencode",
                   metricsTemporality: "delta",
                   combineReasoningTokens: true,
@@ -398,7 +378,7 @@ Privacy Mode:     ON (Metis also strips prompts & completions server-side)`,
     surfaces: "Cursor IDE",
     protocol: "OTLP Logs + Metrics",
     supportsInstallerScript: false,
-    getDashboardSetup: (publicUrl, token) => ({
+    getDashboardSetup: (publicUrl) => ({
       badge: "Zero developer setup · Cursor Enterprise Team Settings",
       heading: "Enable Cursor OpenTelemetry Export",
       instructions:
@@ -406,19 +386,19 @@ Privacy Mode:     ON (Metis also strips prompts & completions server-side)`,
       fields: [
         { label: "OTLP Logs Endpoint", value: `${publicUrl}/v1/logs` },
         { label: "OTLP Metrics Endpoint", value: `${publicUrl}/v1/metrics` },
-        { label: "Authorization Header", value: `Bearer ${token}` },
+        { label: "Authorization Header", value: `Bearer ${INGEST_KEY_PLACEHOLDER}` },
       ],
       footerNote:
         "Streams cursor.api_request, cursor.tool_call, and cursor.session.count org-wide with zero laptop setup.",
     }),
-    getSnippets: (publicUrl, token) => [
+    getSnippets: (publicUrl) => [
       {
         id: "cursor-enterprise",
         title: "Cursor Team Settings → OpenTelemetry Export",
         code: `Logs Endpoint:    ${publicUrl}/v1/logs
 Metrics Endpoint: ${publicUrl}/v1/metrics
 Protocol:         OTLP / HTTP (Protobuf)
-Header:           Authorization: Bearer ${token}`,
+Header:           Authorization: Bearer ${INGEST_KEY_PLACEHOLDER}`,
         note: "Requires Cursor Enterprise for native org-wide OTLP export.",
       },
     ],
@@ -431,11 +411,7 @@ Header:           Authorization: Bearer ${token}`,
     surfaces: "VS Code / JetBrains / CLI",
     protocol: "OTLP Logs + Metrics",
     supportsInstallerScript: true,
-    getQuickInstallCmd: (publicUrl, token) =>
-      `curl -fsSL ${publicUrl}/setup/install.sh | METIS_KEY="${token}" bash -s -- --agent cline`,
-    getMdmInstallCmd: (publicUrl, token) =>
-      `curl -fsSL ${publicUrl}/setup/install.sh | METIS_KEY="${token}" bash -s -- --agent cline`,
-    getManagedConfig: (publicUrl, token) => ({
+    getManagedConfig: (publicUrl) => ({
       filename: "cline-otel.env",
       mimeType: "text/plain",
       macPath: "~/.zshrc (or MDM launchd env)",
@@ -446,10 +422,10 @@ export CLINE_OTEL_METRICS_EXPORTER=otlp
 export CLINE_OTEL_LOGS_EXPORTER=otlp
 export CLINE_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 export OTEL_EXPORTER_OTLP_ENDPOINT=${publicUrl}
-export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${token}"
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${INGEST_KEY_PLACEHOLDER}"
 `,
     }),
-    getSnippets: (publicUrl, token) => [
+    getSnippets: (publicUrl) => [
       {
         id: "cline-env",
         title: "Cline OTLP Environment Variables",
@@ -458,7 +434,7 @@ export CLINE_OTEL_METRICS_EXPORTER=otlp
 export CLINE_OTEL_LOGS_EXPORTER=otlp
 export CLINE_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 export OTEL_EXPORTER_OTLP_ENDPOINT=${publicUrl}
-export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${token}"`,
+export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${INGEST_KEY_PLACEHOLDER}"`,
         note: "Restart VS Code / JetBrains from the updated shell environment so Cline picks up the OTLP settings.",
       },
     ],

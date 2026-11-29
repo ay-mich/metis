@@ -1,0 +1,40 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { api, onSessionExpired, setApiWorkspace } from "../src/lib/api.ts";
+
+test("dashboard writes send a CSRF marker and keep credentials same-origin", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ authenticated: true, role: "admin" }));
+  setApiWorkspace("demo");
+  t.after(() => setApiWorkspace("live"));
+  await api.login("synthetic password for test");
+  await api.teams();
+
+  const write = fetch.mock.calls[0].arguments[1];
+  assert.equal(write.headers.get("X-Metis-CSRF"), "1");
+  assert.equal(write.headers.get("X-Metis-Workspace"), "demo");
+  assert.equal(write.credentials, "same-origin");
+  assert.equal(write.cache, "no-store");
+  assert.equal(fetch.mock.calls[1].arguments[1].headers.get("X-Metis-CSRF"), null);
+});
+
+test("an old unauthorized response cannot clear a newly established session", async (t) => {
+  let finishOldRequest;
+  const oldResponse = new Promise((resolve) => { finishOldRequest = resolve; });
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", (url) => {
+    if (url.endsWith("/login")) return Promise.resolve(Response.json({ authenticated: true, role: "admin" }));
+    if (++requests === 1) return oldResponse;
+    return Promise.resolve(new Response(null, { status: 401 }));
+  });
+  const expired = t.mock.fn();
+  t.after(onSessionExpired(expired));
+
+  const previousRequest = api.teams();
+  await api.login("synthetic password for test");
+  finishOldRequest(new Response(null, { status: 401 }));
+  await assert.rejects(previousRequest, { status: 401 });
+  assert.equal(expired.mock.callCount(), 0);
+  await assert.rejects(api.teams(), { status: 401 });
+  assert.equal(expired.mock.callCount(), 1);
+});

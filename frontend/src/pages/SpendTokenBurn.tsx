@@ -34,6 +34,7 @@ interface Props extends DeveloperNavigation {
   endDate?: string;
   team: string;
   availableTeams: string[];
+  canEdit: boolean;
   onTeamsChanged: () => void;
   agent: string;
 }
@@ -42,7 +43,7 @@ type TopUserRow = SpendResponse["top_users"][number];
 type TeamSpendRow = SpendResponse["by_team"][number];
 type ModelSpendRow = SpendResponse["by_model"][number];
 
-export function SpendTokenBurn({ days, startDate, endDate, team, agent, availableTeams, onTeamsChanged, onSelectUser, getUserHref }: Props) {
+export function SpendTokenBurn({ days, startDate, endDate, team, agent, availableTeams, canEdit, onTeamsChanged, onSelectUser, getUserHref }: Props) {
   const chartTheme = useChartTheme();
   const { formatChartDate } = useLocalization();
   const load = useCallback(
@@ -526,15 +527,15 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
         <DataTable
           title="Developer Spend"
           titleTooltipKey="top_spenders"
-          selection={bulk.selection}
-          toolbarRight={
+          selection={canEdit ? bulk.selection : undefined}
+          toolbarRight={canEdit && (
             <DeveloperBulkEdit
               identifiers={bulk.selection.selected}
               teams={availableTeams}
               onClear={bulk.clear}
               onSaved={bulk.saved}
             />
-          }
+          )}
           rows={data.top_users}
           columns={columns}
           rowKey={(u) => u.user_identifier}

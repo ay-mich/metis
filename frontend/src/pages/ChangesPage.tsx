@@ -77,6 +77,8 @@ const FIELD_LABELS: Record<string, string> = {
   is_licensed: "Licensed",
   provider: "Provider",
   name: "Key name",
+  expires_at: "Key expiry",
+  onboarding_completed: "Onboarding completed",
   status: "Status",
   org_name: "Organization name",
   timezone: "Timezone",
@@ -101,6 +103,7 @@ function formatDiffValue(field: string, value: unknown): string {
     return value.map((item) => formatDiffValue(field, item)).join(", ");
   }
   if (typeof value === "boolean") return value ? "Yes" : "No";
+  if (field === "expires_at" && typeof value === "string") return formatDateTime(value);
   if ((field === "monthly_seat_cost" || field === "default_seat_cost_usd") && typeof value === "number") {
     return `USD ${value.toFixed(2)}/mo`;
   }

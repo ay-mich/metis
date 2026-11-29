@@ -5,7 +5,10 @@ export function downloadCsv(
 ): void {
   const escapeCell = (val: string | number | boolean | null | undefined): string => {
     if (val === null || val === undefined) return "";
-    const str = typeof val === "string" && /^[=+\-@]/.test(val.trimStart()) ? `'${val}` : String(val);
+    const formula = typeof val === "string" && (
+      /^[\t\r\n]/.test(val) || /^[=+\-@＝＋－＠]/.test(val.trimStart())
+    );
+    const str = formula ? `'${val}` : String(val);
     if (str.includes(",") || str.includes('"') || str.includes("\n") || str.includes("\r")) {
       return `"${str.replaceAll('"', '""')}"`;
     }

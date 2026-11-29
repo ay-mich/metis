@@ -334,6 +334,10 @@ export const TOOLTIPS = {
     title: "Usage Frequency",
     text: "Average OTLP requests per active day for this key, helping identify heavily used vs. idle keys.",
   },
+  key_expiry: {
+    title: "Ingest Key Expiry",
+    text: "Metis rejects this key after its expiry. Rotate legacy keys without an expiry to set a lifetime.",
+  },
   key_events_payload: {
     title: "Events & Payload",
     text: "Total telemetry events extracted and raw payload bytes ingested through this key.",
@@ -852,7 +856,7 @@ export const TOOLTIPS = {
   },
   sys_auth_table: {
     title: "Admin Login & Auth Activity",
-    text: "Audit trail of admin dashboard sign-ins, failed password attempts, and logouts with source IP and user agent.",
+    text: "Dashboard sign-ins, rejected attempts, and logouts with an approximate client network and browser family.",
   },
   sys_auth_time: {
     title: "Timestamp",
@@ -867,12 +871,12 @@ export const TOOLTIPS = {
     text: "Admin identity associated with the session.",
   },
   sys_auth_ip: {
-    title: "Client IP",
-    text: "Source IP address observed by Metis (honoring X-Forwarded-For from trusted proxies).",
+    title: "Client network",
+    text: "Metis shows approximate client networks, using IPv4 /24 or IPv6 /56.",
   },
   sys_auth_details: {
     title: "Auth Mode & Details",
-    text: "Configured auth mode, failure reason (if rejected), and truncated browser/client user agent.",
+    text: "Configured authentication mode, failure reason, and browser or client family when available.",
   },
 } as const satisfies Record<string, TooltipEntry>;
 

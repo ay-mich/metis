@@ -28,6 +28,7 @@ interface Props extends DeveloperNavigation {
   endDate?: string;
   team: string;
   availableTeams: string[];
+  canEdit: boolean;
   agent: string;
   onTeamsChanged: () => void;
 }
@@ -40,6 +41,7 @@ export function SeatUtilization({
   agent,
   onTeamsChanged,
   availableTeams,
+  canEdit,
   onSelectUser,
   getUserHref,
 }: Props) {
@@ -223,7 +225,7 @@ export function SeatUtilization({
       <InsightHeading
         page="seats"
         sections={[{ id: "developer-roster", label: "Find a developer" }]}
-        actions={
+        actions={canEdit && (
           <div className="flex items-center gap-2">
             <input
               ref={fileRef}
@@ -243,7 +245,7 @@ export function SeatUtilization({
             </button>
 
           </div>
-        }
+        )}
       />
 
       {importMsg && (
@@ -411,14 +413,14 @@ export function SeatUtilization({
         <DataTable
           title="Developer Roster"
           titleTooltipKey="developer_roster"
-          selection={bulk.selection}
+          selection={canEdit ? bulk.selection : undefined}
           rows={filteredSeats}
           columns={columns}
           rowKey={(s) => s.user_identifier}
           defaultSortKey="cost_usd"
           defaultSortDir="desc"
           searchPlaceholder="Search developers…"
-          emptyMessage="No seats match your filters. Import a CSV roster or connect an agent in Settings."
+          emptyMessage={canEdit ? "No seats match your filters. Import a CSV roster or connect an agent in Settings." : "No seats match your filters."}
           onRowClick={(s) => onSelectUser(s.user_identifier)}
           toolbarLeft={
             <div className="flex items-center gap-1.5">
@@ -442,8 +444,8 @@ export function SeatUtilization({
           }
           toolbarRight={
             <div className="flex flex-wrap items-center gap-3 text-xs text-slate-600">
-              <DeveloperBulkEdit identifiers={bulk.selection.selected} teams={availableTeams}
-                onClear={bulk.clear} onSaved={bulk.saved} />
+              {canEdit && <DeveloperBulkEdit identifiers={bulk.selection.selected} teams={availableTeams}
+                onClear={bulk.clear} onSaved={bulk.saved} />}
               <label className="flex items-center gap-1.5">
                 Dormant after
                 <select

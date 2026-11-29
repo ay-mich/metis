@@ -1,5 +1,5 @@
 import type { InsightTab } from "./insightPages";
-import { formatMoney } from "./money";
+import { formatMoney } from "./money.ts";
 
 export type InsightSeverity = "positive" | "info" | "warning" | "critical";
 export type InsightKind =
@@ -399,11 +399,12 @@ export interface IngestKeyStats {
   name: string;
   key_prefix: string;
   default_team: string | null;
-  status: "active" | "unused" | "stale" | "revoked";
+  status: "active" | "unused" | "stale" | "expired" | "revoked";
   created_at: string;
   first_used_at: string | null;
   last_used_at: string | null;
   revoked_at: string | null;
+  expires_at: string | null;
   request_count: number;
   error_count: number;
   error_rate_pct: number;
@@ -436,6 +437,7 @@ export interface IngestKeysOverviewResponse {
     active_keys: number;
     unused_keys: number;
     stale_keys: number;
+    expired_keys: number;
     revoked_keys: number;
     total_requests: number;
     window_requests: number;
@@ -455,11 +457,12 @@ export interface IngestKeyDetailResponse {
     name: string;
     key_prefix: string;
     default_team: string | null;
-    status: "active" | "unused" | "stale" | "revoked";
+    status: IngestKeyStats["status"];
     created_at: string;
     first_used_at: string | null;
     last_used_at: string | null;
     revoked_at: string | null;
+    expires_at: string | null;
     request_count: number;
     error_count: number;
     error_rate_pct: number;
@@ -809,8 +812,30 @@ export interface AnalyticsFilters {
 }
 
 export type WorkspaceMode = "live" | "demo";
+export type DashboardRole = "admin" | "viewer";
+
+interface DashboardSession {
+  authenticated: boolean;
+  role: DashboardRole | null;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
 
 let currentWorkspace: WorkspaceMode = "live";
+let sessionGeneration = 0;
+const sessionEvents = new EventTarget();
+
+export function onSessionExpired(listener: () => void): () => void {
+  sessionEvents.addEventListener("expired", listener);
+  return () => sessionEvents.removeEventListener("expired", listener);
+}
 
 export function setApiWorkspace(ws: WorkspaceMode): void {
   currentWorkspace = ws;
@@ -821,13 +846,28 @@ export function getApiWorkspace(): WorkspaceMode {
 }
 
 async function fetchResponse(url: string, init?: RequestInit): Promise<Response> {
+  const requestSession = sessionGeneration;
   const headers = new Headers(init?.headers);
   headers.set("X-Metis-Workspace", currentWorkspace);
-  const res = await fetch(url, { credentials: "include", ...init, headers });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(text || `HTTP ${res.status}`);
+  if (init?.method && !["GET", "HEAD", "OPTIONS"].includes(init.method.toUpperCase())) {
+    headers.set("X-Metis-CSRF", "1");
   }
+  const res = await fetch(url, { ...init, credentials: "same-origin", cache: "no-store", headers });
+  if (!res.ok) {
+    if (res.status === 401 && requestSession === sessionGeneration && !url.startsWith("/api/v1/auth/")) {
+      ++sessionGeneration;
+      sessionEvents.dispatchEvent(new Event("expired"));
+    }
+    let message = `Request failed (HTTP ${res.status}).`;
+    if (res.status < 500 && res.headers.get("content-type")?.includes("application/json")) {
+      const body: unknown = await res.json().catch(() => null);
+      if (body && typeof body === "object" && "detail" in body && typeof body.detail === "string") {
+        message = body.detail;
+      }
+    }
+    throw new ApiError(res.status, message);
+  }
+  if (url === "/api/v1/auth/login" || url === "/api/v1/auth/logout") ++sessionGeneration;
   return res;
 }
 
@@ -848,11 +888,11 @@ function buildQuery(params: Record<string, string | number | undefined | null>):
 
 export const api = {
   authStatus: () =>
-    fetchJson<{ auth_mode: string; authenticated: boolean; demo_mode: boolean; version?: string }>(
+    fetchJson<DashboardSession & { auth_mode: string; demo_mode: boolean; version?: string }>(
       "/api/v1/auth/status"
     ),
   login: (password: string) =>
-    fetchJson<{ authenticated: boolean }>("/api/v1/auth/login", {
+    fetchJson<DashboardSession>("/api/v1/auth/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ password }),
@@ -993,7 +1033,7 @@ export const api = {
   keyDetail: (id: string, days = 30) =>
     fetchJson<IngestKeyDetailResponse>(`/api/v1/keys/${encodeURIComponent(id)}${buildQuery({ days })}`),
   createKey: (name: string, defaultTeam?: string) =>
-    fetchJson<{ id: string; name: string; key_prefix: string; key: string }>("/api/v1/keys", {
+    fetchJson<{ id: string; name: string; key_prefix: string; key: string; expires_at: string }>("/api/v1/keys", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name, default_team: defaultTeam || null }),
@@ -1303,7 +1343,7 @@ export function formatNumber(n: number): string {
   return n.toLocaleString();
 }
 
-export { formatMoney, formatMoneyAxis } from "./money";
+export { formatMoney, formatMoneyAxis } from "./money.ts";
 
 export function knownCost(amount: number, coverage?: CostCoverage): number | null {
   if (coverage && amount === 0 && coverage.unavailable > 0 &&

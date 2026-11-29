@@ -412,7 +412,6 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView }: Props)
           <AgentInstallCard
             agent={agentDef}
             publicUrl={setup?.public_url || window.location.origin}
-            token="<YOUR_METIS_INGEST_KEY>"
           />
         </div>
       )}

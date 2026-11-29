@@ -63,6 +63,10 @@ const STATUS_BADGE: Record<IngestKeyStats["status"], { label: string; className:
     label: "Stale (14d+)",
     className: "border-amber-200 bg-amber-50 text-amber-700",
   },
+  expired: {
+    label: "Expired",
+    className: "border-rose-200 bg-rose-50 text-rose-700",
+  },
   revoked: {
     label: "Revoked",
     className: "border-rose-200 bg-rose-50 text-rose-700",
@@ -122,7 +126,7 @@ export function ApiKeysSettings({
   const [newKeyName, setNewKeyName] = useState("");
   const [newKeyTeam, setNewKeyTeam] = useState("");
   const [creating, setCreating] = useState(false);
-  const [createdKey, setCreatedKey] = useState<string | null>(null);
+  const [createdKey, setCreatedKey] = useState<{ key: string; expires_at: string } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   // Native <dialog> state for Revoke Confirmation
@@ -301,7 +305,7 @@ export function ApiKeysSettings({
     setError(null);
     try {
       const res = await api.createKey(newKeyName || "Team Key", newKeyTeam || undefined);
-      setCreatedKey(res.key);
+      setCreatedKey({ key: res.key, expires_at: res.expires_at });
       setNewKeyName("");
       setNewKeyTeam("");
       onKeyCreated?.(res.key);
@@ -798,6 +802,10 @@ export function ApiKeysSettings({
                 <dd className="tabular-nums text-slate-900">{formatDateTime(k.created_at)}</dd>
               </div>
               <div className="flex items-center justify-between py-2">
+                <dt className="flex items-center gap-1 text-slate-500">Expires <InfoTooltip tooltipKey="key_expiry" /></dt>
+                <dd className="tabular-nums text-slate-900">{k.expires_at ? formatDateTime(k.expires_at) : "Legacy key without expiry"}</dd>
+              </div>
+              <div className="flex items-center justify-between py-2">
                 <dt className="text-slate-500">First Used</dt>
                 <dd className="tabular-nums text-slate-900">
                   {k.first_used_at ? formatDateTime(k.first_used_at) : "Never"}
@@ -907,6 +915,15 @@ export function ApiKeysSettings({
           )}
         </div>
       ),
+    },
+    {
+      key: "expires_at",
+      label: "Expires",
+      tooltipKey: "key_expiry",
+      headerClassName: "hidden lg:table-cell",
+      cellClassName: "hidden tabular-nums lg:table-cell",
+      sortValue: (k) => k.expires_at ?? "",
+      render: (k) => k.expires_at ? formatDate(k.expires_at) : "No expiry",
     },
     {
       key: "avg_daily_requests",
@@ -1041,7 +1058,7 @@ export function ApiKeysSettings({
             label="Active Keys"
             tooltipKey="key_overview_active"
             value={String(summary.active_keys)}
-            subtext={`${summary.total_keys} total · ${summary.unused_keys} unused · ${summary.revoked_keys} revoked`}
+            subtext={`${summary.total_keys} total · ${summary.unused_keys} unused · ${summary.expired_keys} expired · ${summary.revoked_keys} revoked`}
             accent="emerald"
             icon={<KeyRound className="h-4 w-4" />}
           />
@@ -1108,14 +1125,15 @@ export function ApiKeysSettings({
 
         {createdKey && (
           <AlertBanner variant="amber" className="p-3">
-            <div className="font-medium">
-              Copy this key now—it will not be shown again:
+            <div className="flex items-center justify-between gap-2 font-medium">
+              <span>Copy this key now. It expires on {formatDateTime(createdKey.expires_at)}.</span>
+              <button type="button" onClick={() => setCreatedKey(null)} className="underline">Hide key</button>
             </div>
             <div className="mt-1.5 flex items-center justify-between gap-2 rounded bg-white px-2.5 py-1.5 font-mono text-slate-900">
-              <span className="truncate">{createdKey}</span>
+              <span className="truncate">{createdKey.key}</span>
               <button
                 type="button"
-                onClick={() => copyText("new-key", createdKey)}
+                onClick={() => copyText("new-key", createdKey.key)}
                 aria-label="Copy new API key"
                 className="text-indigo-600 hover:text-indigo-800"
               >

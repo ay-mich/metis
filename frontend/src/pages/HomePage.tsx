@@ -42,6 +42,7 @@ interface Props {
   team: string;
   selectedAgents: string[];
   setup: SetupResponse | null;
+  canConfigure: boolean;
   onSelectAgents: (agents: string[]) => void;
   onNavigate: (tab: NavTarget) => void;
   onRedoOnboarding: () => void;
@@ -54,6 +55,7 @@ export function HomePage({
   team,
   selectedAgents,
   setup,
+  canConfigure,
   onSelectAgents,
   onNavigate,
   onRedoOnboarding,
@@ -164,20 +166,20 @@ export function HomePage({
             Selected Coding Agents &amp; Providers
             <InfoTooltip tooltipKey="connected_providers" />
           </div>
-          <button
+          {canConfigure && <button
             type="button"
             onClick={() => onNavigate("setup")}
             className="text-xs font-medium text-indigo-600 hover:text-indigo-800"
           >
             Manage in Settings →
-          </button>
+          </button>}
         </div>
         <div className="mt-3 flex flex-wrap gap-2">
           {setup === null ? (
             <span className="text-xs text-slate-400">Loading connected providers…</span>
           ) : enabledAgents.length === 0 ? (
             <span className="text-xs text-slate-500">
-              No coding agents selected yet. Choose your agents in Settings.
+              {canConfigure ? "No coding agents selected yet. Choose your agents in Settings." : "No coding agents selected yet."}
             </span>
           ) : (
             enabledAgents.map((id) => {
@@ -278,7 +280,9 @@ export function HomePage({
               headline={executiveHeadline}
               highlights={executiveHighlights}
               onActionClick={(card) => {
-                if (card.action_target) onNavigate(card.action_target);
+                if (card.action_target && (canConfigure || card.action_target !== "setup")) {
+                  onNavigate(card.action_target);
+                }
               }}
             />
           )}
@@ -358,7 +362,7 @@ export function HomePage({
                     </code>{" "}
                     and charts will populate automatically.
                   </p>
-                  <div className="mt-4 flex items-center justify-center gap-2">
+                  {canConfigure && <div className="mt-4 flex items-center justify-center gap-2">
                     {setup && (
                       <button
                         type="button"
@@ -375,7 +379,7 @@ export function HomePage({
                     >
                       View Setup &amp; Keys
                     </button>
-                  </div>
+                  </div>}
                 </>
               )}
             </div>

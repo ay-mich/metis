@@ -11,39 +11,70 @@ import {
   Trash2,
 } from "lucide-react";
 import type { AgentDefinition } from "../lib/agents";
+import { downloadBlob } from "../lib/csv";
 import { AlertBanner } from "./ui";
 
 interface Props {
   agent: AgentDefinition;
   publicUrl: string;
-  token: string;
 }
 
-export function AgentInstallCard({ agent, publicUrl, token }: Props) {
+interface VerifiedInstaller {
+  text: string;
+  version: string;
+  checksum: string;
+}
+
+async function loadInstaller(): Promise<VerifiedInstaller> {
+  const response = await fetch("/setup/install.sh", {
+    cache: "no-store",
+    credentials: "same-origin",
+  });
+  const version = response.headers.get("X-Metis-Installer-Version");
+  const checksum = response.headers.get("X-Metis-Installer-SHA256");
+  if (!response.ok || !version || !checksum || !globalThis.crypto?.subtle) {
+    throw new Error("Installer verification is unavailable");
+  }
+  const expected = checksum.trim().toLowerCase();
+  const bytes = await response.arrayBuffer();
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const actual = Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+  if (actual !== expected) throw new Error("Installer checksum differs");
+  return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), version, checksum: expected };
+}
+
+export function AgentInstallCard({ agent, publicUrl }: Props) {
   const [mode, setMode] = useState<"quick" | "mdm">("quick");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showManual, setShowManual] = useState(false);
   const [showUninstall, setShowUninstall] = useState(false);
   const [showScript, setShowScript] = useState(false);
-  const [scriptText, setScriptText] = useState<string | null>(null);
+  const [installer, setInstaller] = useState<VerifiedInstaller | null>(null);
+  const [scriptError, setScriptError] = useState<string | null>(null);
   const [loadingScript, setLoadingScript] = useState(false);
 
-  const copyText = (id: string, text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 1500);
+  const copyText = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 1500);
+    } catch {
+      setCopiedId(null);
+    }
   };
 
   const handleToggleScript = async () => {
     const next = !showScript;
     setShowScript(next);
-    if (next && !scriptText) {
+    if (next && !installer && !loadingScript) {
       setLoadingScript(true);
+      setScriptError(null);
       try {
-        const res = await fetch("/setup/install.sh");
-        setScriptText(await res.text());
+        setInstaller(await loadInstaller());
       } catch {
-        setScriptText("# Failed to load /setup/install.sh");
+        setScriptError("Could not verify the installer. Open Metis over HTTPS or on localhost.");
       } finally {
         setLoadingScript(false);
       }
@@ -51,22 +82,16 @@ export function AgentInstallCard({ agent, publicUrl, token }: Props) {
   };
 
   const handleDownloadConfig = () => {
-    const cfg = agent.getManagedConfig?.(publicUrl, token);
+    const cfg = agent.getManagedConfig?.(publicUrl);
     if (!cfg) return;
-    const blob = new Blob([cfg.content], { type: cfg.mimeType });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = cfg.filename;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadBlob(new Blob([cfg.content], { type: cfg.mimeType }), cfg.filename);
   };
 
-  const snippets = agent.getSnippets(publicUrl, token);
+  const snippets = agent.getSnippets(publicUrl);
 
   // Server-side / admin-dashboard integrations (OpenRouter Broadcast, Cursor Enterprise)
   if (!agent.supportsInstallerScript && agent.getDashboardSetup) {
-    const info = agent.getDashboardSetup(publicUrl, token);
+    const info = agent.getDashboardSetup(publicUrl);
 
     return (
       <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
@@ -113,18 +138,16 @@ export function AgentInstallCard({ agent, publicUrl, token }: Props) {
     );
   }
 
-  const quickCmd = agent.getQuickInstallCmd!(publicUrl, token);
-  const mdmCmd = agent.getMdmInstallCmd!(publicUrl, token);
-  const managedCfg = agent.getManagedConfig!(publicUrl, token);
+  const managedCfg = agent.getManagedConfig!(publicUrl);
   const agentCliArg = agent.id === "gemini_cli" ? "gemini" : agent.id;
-  const uninstallCmd =
-    mode === "mdm"
-      ? `curl -fsSL ${publicUrl}/setup/install.sh | sudo bash -s -- --agent ${agentCliArg} --mdm --uninstall`
-      : `curl -fsSL ${publicUrl}/setup/install.sh | bash -s -- --agent ${agentCliArg} --uninstall`;
+  const quickCmd = `bash ./install-metis.sh --agent ${agentCliArg}`;
+  const managedArg = agent.id === "opencode" || agent.id === "cline" ? "" : " --mdm";
+  const mdmCmd = quickCmd + managedArg;
+  const uninstallCmd = (mode === "mdm" ? mdmCmd : quickCmd) + " --uninstall";
 
   return (
     <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
-      {/* Mode Switcher: Individual 1-Line Auto-Install vs. Team MDM Rollout */}
+      {/* Individual or team-managed installation */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
         <div className="inline-flex rounded-lg bg-slate-100 p-0.5 text-xs">
           <button
@@ -137,7 +160,7 @@ export function AgentInstallCard({ agent, publicUrl, token }: Props) {
             }`}
           >
             <Terminal className="h-3.5 w-3.5 text-indigo-600" />
-            1-Line Auto-Install (This Machine)
+            Install on this machine
           </button>
           <button
             type="button"
@@ -149,7 +172,7 @@ export function AgentInstallCard({ agent, publicUrl, token }: Props) {
             }`}
           >
             <Building2 className="h-3.5 w-3.5 text-indigo-600" />
-            Team / MDM Rollout (Zero Dev Setup)
+            Team / MDM rollout
           </button>
         </div>
 
@@ -160,7 +183,7 @@ export function AgentInstallCard({ agent, publicUrl, token }: Props) {
             className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-indigo-600"
           >
             <Eye className="h-3.5 w-3.5" />
-            {showScript ? "Hide script" : "Inspect script"}
+            {showScript ? "Hide installer" : "Inspect and download"}
           </button>
         </div>
       </div>
@@ -173,8 +196,8 @@ export function AgentInstallCard({ agent, publicUrl, token }: Props) {
                 Install {agent.name} telemetry automatically
               </h3>
               <p className="text-xs text-slate-500">
-                Paste once in your terminal. Safely backs up and merges your config file—no manual
-                file editing or env vars needed.
+                Download and review the installer, then run it from your download folder. Enter the
+                ingest key when prompted.
               </p>
             </div>
             <button
@@ -206,8 +229,8 @@ export function AgentInstallCard({ agent, publicUrl, token }: Props) {
                 Deploy across your entire team (Jamf / Kandji / Intune / Ansible)
               </h3>
               <p className="text-xs text-slate-500">
-                Push once via IT/MDM—<strong>zero developers</strong> have to open a terminal or
-                edit any config files.
+                Distribute the verified installer through IT. Supply the ingest key through your
+                deployment secret manager. The config template includes a key placeholder.
               </p>
             </div>
             <button
@@ -216,7 +239,7 @@ export function AgentInstallCard({ agent, publicUrl, token }: Props) {
               className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700"
             >
               <Download className="h-3.5 w-3.5" />
-              Download {managedCfg.filename}
+              Download config template
             </button>
           </div>
 
@@ -239,7 +262,7 @@ export function AgentInstallCard({ agent, publicUrl, token }: Props) {
           <div>
             <div className="mb-1.5 flex items-center justify-between text-xs">
               <span className="font-medium text-slate-700">
-                Or run this 1-line MDM post-install script:
+                Run the downloaded installer on managed devices
               </span>
               <button
                 type="button"
@@ -266,20 +289,31 @@ export function AgentInstallCard({ agent, publicUrl, token }: Props) {
         <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
           <div className="mb-2 flex items-center justify-between text-xs">
             <span className="font-semibold text-slate-800">
-              Auditable Script Preview (/setup/install.sh)
+              {installer ? `Installer ${installer.version}` : "Installer"}
             </span>
-            <a
-              href="/setup/install.sh"
-              download="install-metis.sh"
+            <button
+              type="button"
+              disabled={!installer}
+              onClick={() => {
+                if (installer) {
+                  downloadBlob(new Blob([installer.text], { type: "text/x-shellscript" }),
+                    "install-metis.sh");
+                }
+              }}
               className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:text-indigo-800"
             >
               <Download className="h-3.5 w-3.5" />
               Download .sh
-            </a>
+            </button>
           </div>
           <pre className="max-h-56 overflow-auto rounded-lg bg-slate-900 p-3 text-[11px] leading-relaxed text-slate-100">
-            {loadingScript ? "Loading script…" : scriptText}
+            {loadingScript ? "Verifying installer…" : installer?.text ?? scriptError}
           </pre>
+          {installer && (
+            <p className="mt-2 break-all font-mono text-[10px] text-slate-500">
+              SHA-256 {installer.checksum}
+            </p>
+          )}
         </div>
       )}
 

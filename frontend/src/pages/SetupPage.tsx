@@ -42,6 +42,7 @@ export function SetupPage({
   const [newKeyName, setNewKeyName] = useState("");
   const [newKeyTeam, setNewKeyTeam] = useState("");
   const [createdKey, setCreatedKey] = useState<string | null>(null);
+  const [createdKeyExpiresAt, setCreatedKeyExpiresAt] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
@@ -89,6 +90,7 @@ export function SetupPage({
     try {
       const res = await api.createKey(newKeyName || "Team Key", newKeyTeam || undefined);
       setCreatedKey(res.key);
+      setCreatedKeyExpiresAt(res.expires_at ?? null);
       setNewKeyName("");
       setNewKeyTeam("");
       retry();
@@ -129,7 +131,6 @@ export function SetupPage({
     return <div className="p-8 text-sm text-slate-500">Loading settings…</div>;
   }
 
-  const tokenPlaceholder = createdKey || "<YOUR_METIS_INGEST_KEY>";
   const observedSet = new Set(data.observed_agents || []);
   const visibleAgents = showAllAdapters
     ? AGENT_CATALOG
@@ -143,7 +144,7 @@ export function SetupPage({
         <div>
           <h1 className="text-xl font-semibold text-slate-900">Settings &amp; Agent Setup</h1>
           <p className="text-sm text-slate-500">
-            Choose your coding agents, manage ingest keys, and deploy via 1-line install or MDM.
+            Choose your coding agents, manage ingest keys, and install telemetry locally or through MDM.
           </p>
         </div>
         {onRedoOnboarding && (
@@ -295,9 +296,25 @@ export function SetupPage({
 
         {createdKey && (
           <AlertBanner variant="amber" className="p-3">
-            <div className="font-medium">
-              Copy this key now—it will not be shown again (also pre-filled in installer commands
-              below):
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-medium">
+                Copy this key now and enter it when the installer prompts for it.
+                {createdKeyExpiresAt && (
+                  <span className="ml-1 font-normal opacity-90">
+                    Expires {new Date(createdKeyExpiresAt).toLocaleDateString()}.
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setCreatedKey(null);
+                  setCreatedKeyExpiresAt(null);
+                }}
+                className="text-xs font-medium underline hover:opacity-80"
+              >
+                Hide key
+              </button>
             </div>
             <div className="mt-1.5 flex items-center justify-between gap-2 rounded bg-white px-2.5 py-1.5 font-mono text-slate-900">
               <span className="truncate">{createdKey}</span>
@@ -331,6 +348,7 @@ export function SetupPage({
                 </div>
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px] text-slate-500">
                   <span>{k.key_prefix}…</span>
+                  {k.status === "expired" && <span className="font-sans text-rose-700">Expired</span>}
                   <span className="font-sans">
                     · first used{" "}
                     {k.first_used_at ? formatDate(k.first_used_at) : "never"}
@@ -418,7 +436,6 @@ export function SetupPage({
         <AgentInstallCard
           agent={currentTabAgent}
           publicUrl={data.public_url}
-          token={tokenPlaceholder}
         />
       </div>
     </div>

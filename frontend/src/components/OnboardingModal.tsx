@@ -21,6 +21,8 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
     initialSelected[0] || "claude_code"
   );
   const [generatedKey, setGeneratedKey] = useState<string | null>(null);
+  const [generatedKeyExpiresAt, setGeneratedKeyExpiresAt] = useState<string | null>(null);
+  const [keyCopied, setKeyCopied] = useState(false);
   const [creatingKey, setCreatingKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -52,6 +54,7 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
     try {
       const res = await api.createKey("Onboarding Key");
       setGeneratedKey(res.key);
+      setGeneratedKeyExpiresAt(res.expires_at ?? null);
     } catch {
       setError("Could not generate an ingest key.");
     } finally {
@@ -84,7 +87,6 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
     }
   };
 
-  const token = generatedKey || "<YOUR_METIS_INGEST_KEY>";
   const currentDef = AGENT_BY_ID[activeAgent] || AGENT_CATALOG[0];
 
   return (
@@ -109,7 +111,7 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
                 Step {step} of 2 ·{" "}
                 {step === 1
                   ? "Choose your coding agents"
-                  : "1-line auto-install or zero-touch MDM rollout"}
+                  : "Install telemetry or distribute it through MDM"}
               </p>
             </div>
           </div>
@@ -183,11 +185,11 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
                   <KeyRound className="h-4 w-4 text-indigo-600" />
                   {generatedKey ? (
                     <span>
-                      Fresh ingest key pre-filled below—copy your command now (key shown once).
+                      Save this ingest key now. Enter it when the installer prompts for it.
                     </span>
                   ) : (
                     <span>
-                      Generate a fresh ingest key to pre-fill the 1-line command &amp; MDM config:
+                      Generate an ingest key to use in the installer or your deployment secret manager.
                     </span>
                   )}
                 </div>
@@ -203,6 +205,46 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
                   </button>
                 )}
               </div>
+
+              {generatedKey && (
+                <div className="space-y-1.5 rounded-lg bg-slate-50 p-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <code className="break-all">{generatedKey}</code>
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        className="shrink-0 font-medium text-indigo-600 hover:text-indigo-800"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(generatedKey);
+                            setKeyCopied(true);
+                          } catch {
+                            setError("Could not copy the ingest key.");
+                          }
+                        }}
+                      >
+                        {keyCopied ? "Key copied" : "Copy ingest key"}
+                      </button>
+                      <button
+                        type="button"
+                        className="shrink-0 font-medium text-slate-600 hover:text-slate-800"
+                        onClick={() => {
+                          setGeneratedKey(null);
+                          setGeneratedKeyExpiresAt(null);
+                          setKeyCopied(false);
+                        }}
+                      >
+                        Hide key
+                      </button>
+                    </div>
+                  </div>
+                  {generatedKeyExpiresAt && (
+                    <div className="text-[11px] text-slate-500">
+                      Expires {new Date(generatedKeyExpiresAt).toLocaleDateString()}.
+                    </div>
+                  )}
+                </div>
+              )}
 
               {selected.length > 1 && (
                 <div className="flex flex-wrap gap-1.5">
@@ -230,7 +272,6 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
               <AgentInstallCard
                 agent={currentDef}
                 publicUrl={setup.public_url}
-                token={token}
               />
             </div>
           )}

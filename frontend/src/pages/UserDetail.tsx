@@ -41,6 +41,7 @@ interface Props {
   endDate?: string;
   agent: string;
   teams: string[];
+  canEdit: boolean;
   backLabel: string;
   onBack: () => void;
   onTeamsChanged?: () => void;
@@ -59,6 +60,7 @@ export function UserDetail({
   endDate,
   agent,
   teams,
+  canEdit,
   backLabel,
   onBack,
   onTeamsChanged,
@@ -272,7 +274,7 @@ export function UserDetail({
         </div>
 
         <div className="flex items-center gap-2">
-          <button
+          {canEdit && <button
             type="button"
             onClick={() => (editing ? setEditing(false) : openEditor())}
             aria-expanded={editing}
@@ -290,7 +292,7 @@ export function UserDetail({
                 Edit User
               </>
             )}
-          </button>
+          </button>}
           <ReportExportLink />
         </div>
       </div>
@@ -305,7 +307,7 @@ export function UserDetail({
         </div>
       )}
 
-      {editing && (
+      {canEdit && editing && (
         <section
           id={`${formId}-panel`}
           className="rounded-xl border border-indigo-200 bg-white p-5 shadow-xs"

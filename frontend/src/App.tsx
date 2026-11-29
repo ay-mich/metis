@@ -26,7 +26,7 @@ import { ProviderFilterBar, type ProviderOption } from "./components/ProviderFil
 import { TeamMultiSelect } from "./components/TeamMultiSelect";
 import { ThemeToggle } from "./components/ThemeToggle";
 import { AGENT_BY_ID, AGENT_CATALOG, isAgentId } from "./lib/agents";
-import { api, setApiWorkspace, type AdoptionInterval, type AppSettingsResponse, type ReportSection, type SetupResponse, type WorkspaceMode } from "./lib/api";
+import { api, ApiError, onSessionExpired, setApiWorkspace, type AdoptionInterval, type AppSettingsResponse, type DashboardRole, type ReportSection, type SetupResponse, type WorkspaceMode } from "./lib/api";
 import { DEFAULT_APP_SETTINGS, formatDate, setAppSettings, useAppSettings } from "./lib/localization";
 import { getMoneyDisplay } from "./lib/money";
 import { INSIGHT_PAGES } from "./lib/insightPages";
@@ -121,11 +121,14 @@ export default function App() {
   const [authChecked, setAuthChecked] = useState(false);
   const [authError, setAuthError] = useState(false);
   const [authMode, setAuthMode] = useState("none");
-  const [authenticated, setAuthenticated] = useState(true);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [role, setRole] = useState<DashboardRole | null>(null);
+  const isAdmin = role === "admin";
   const [demoMode, setDemoMode] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.18.0");
+  const [appVersion, setAppVersion] = useState("1.0.1");
   const [password, setPassword] = useState("");
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [logoutFailed, setLogoutFailed] = useState(false);
 
   const demoModeRef = useRef(demoMode);
   demoModeRef.current = demoMode;
@@ -217,16 +220,18 @@ export default function App() {
         setShowOnboarding(false);
         setApiWorkspace(next.workspace);
         window.localStorage.setItem("metis_workspace", next.workspace);
-        loadTeams();
-        loadSetup(next.workspace === "demo" || demoModeRef.current);
-        loadSettings();
+        if (authenticated) {
+          loadTeams();
+          loadSetup(next.workspace === "demo" || demoModeRef.current || !isAdmin);
+          loadSettings();
+        }
       }
       setRoute(next);
       setMobileNavOpen(false);
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, [loadSettings, loadSetup, loadTeams]);
+  }, [authenticated, isAdmin, loadSettings, loadSetup, loadTeams]);
 
   // Close mobile sidebar on Escape
   useEffect(() => {
@@ -335,7 +340,7 @@ export default function App() {
       { replace: true }
     );
     loadTeams();
-    loadSetup(next === "demo" || demoMode);
+    loadSetup(next === "demo" || demoMode || !isAdmin);
     loadSettings();
   };
 
@@ -348,17 +353,19 @@ export default function App() {
         const isDemo = Boolean(res.demo_mode);
         setAuthMode(res.auth_mode);
         setAuthenticated(res.authenticated);
+        setRole(res.role);
         setDemoMode(isDemo);
         if (res.version) setAppVersion(res.version);
         setAuthChecked(true);
         if (res.authenticated) {
           loadTeams();
-          loadSetup(workspaceRef.current === "demo" || isDemo);
+          loadSetup(workspaceRef.current === "demo" || isDemo || res.role !== "admin");
           loadSettings();
         }
       })
       .catch(() => {
         setAuthenticated(false);
+        setRole(null);
         setAuthError(true);
         setSettingsFailed(true);
         setAuthChecked(true);
@@ -369,8 +376,29 @@ export default function App() {
     checkAuth();
   }, [checkAuth]);
 
+  const clearSession = useCallback(() => {
+    ++teamsRequest.current;
+    ++setupRequest.current;
+    ++settingsRequest.current;
+    setTeams([]);
+    setSettingsData(null);
+    setSetupData(null);
+    setShowOnboarding(false);
+    setAppSettings(DEFAULT_APP_SETTINGS);
+    setPassword("");
+    setRole(null);
+    setAuthenticated(false);
+    navigateTab("home");
+  }, [navigateTab]);
+
+  useEffect(() => onSessionExpired(clearSession), [clearSession]);
+
   // Keep document.title in sync with every route
   useEffect(() => {
+    if (!authenticated) {
+      document.title = "Metis";
+      return;
+    }
     if (selectedUser) return; // UserDetail updates title with the developer's display name
     if (selectedProvider) {
       const label = isAgentId(selectedProvider)
@@ -381,35 +409,42 @@ export default function App() {
     }
     const current = NAV_ITEMS.find((n) => n.id === tab);
     document.title = tab === "exports" ? "Data Exports | Metis" : current ? `${current.label} | Metis` : "Metis";
-  }, [tab, selectedUser, selectedProvider]);
+  }, [authenticated, tab, selectedUser, selectedProvider]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
     try {
-      await api.login(password);
-      setAuthenticated(true);
+      const session = await api.login(password);
+      setAuthenticated(session.authenticated);
+      setRole(session.role);
+      setLogoutFailed(false);
+      if (session.authenticated) {
+        loadTeams();
+        loadSetup(workspace === "demo" || demoMode || session.role !== "admin");
+        loadSettings();
+      }
+    } catch (error) {
+      setLoginError(error instanceof ApiError && error.status === 401
+        ? "Invalid password."
+        : error instanceof ApiError && error.status === 429
+          ? "Too many sign-in attempts. Try again shortly."
+          : "Could not sign in. Try again.");
+    } finally {
       setPassword("");
-      loadTeams();
-      loadSetup(workspace === "demo" || demoMode);
-      loadSettings();
-    } catch {
-      setLoginError("Invalid password");
     }
   };
 
   const handleLogout = async () => {
+    setLogoutFailed(false);
     try {
       await api.logout();
-    } catch {
-      // Clear local session state even if the logout request fails
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 401)) {
+        setLogoutFailed(true);
+      }
     } finally {
-      setTeams([]);
-      setSettingsData(null);
-      setSetupData(null);
-      setShowOnboarding(false);
-      setAppSettings(DEFAULT_APP_SETTINGS);
-      setAuthenticated(false);
+      clearSession();
     }
   };
 
@@ -462,14 +497,14 @@ export default function App() {
             htmlFor="admin-password"
             className="mt-4 block text-xs font-medium text-slate-300"
           >
-            Admin password
+            Password
           </label>
           <input
             id="admin-password"
             type="password"
             required
             autoComplete="current-password"
-            placeholder="Enter admin password"
+            placeholder="Enter password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             aria-invalid={Boolean(loginError)}
@@ -479,6 +514,12 @@ export default function App() {
           {loginError && (
             <p id="login-error" role="alert" className="mt-2 text-xs text-rose-400">
               {loginError}
+            </p>
+          )}
+          {logoutFailed && (
+            <p role="alert" className="mt-2 text-xs text-rose-400">
+              Metis could not confirm sign-out.{" "}
+              <button type="button" onClick={handleLogout} className="underline">Retry sign out</button>
             </p>
           )}
           <button
@@ -504,13 +545,14 @@ export default function App() {
     exportReport,
     exportDeveloper: selectedUser ?? undefined,
   };
-  const exportLink = (exportReport || tab === "home") ? {
+  const exportLink = isAdmin && (exportReport || tab === "home") ? {
     href: buildUrlFromRoute(exportRoute),
     buildHref: (adoptionInterval?: AdoptionInterval) =>
       buildUrlFromRoute(adoptionInterval ? { ...exportRoute, adoptionInterval } : exportRoute),
     open: (adoptionInterval?: AdoptionInterval) =>
       navigate(adoptionInterval ? { ...exportRoute, adoptionInterval } : exportRoute),
   } : null;
+  const adminRoute = tab === "exports" || tab === "changes" || ADMIN_NAV_ITEMS.some((item) => item.id === tab);
 
   const renderNavList = (items: readonly NavItem[], labelId: string) => (
     <ul aria-labelledby={labelId} className="space-y-1">
@@ -608,7 +650,7 @@ export default function App() {
             >
               Overview
             </div>
-            {renderNavList(OVERVIEW_NAV_ITEMS, `nav-group-overview-${surface}`)}
+            {renderNavList(isAdmin ? OVERVIEW_NAV_ITEMS : OVERVIEW_NAV_ITEMS.filter(({ id }) => id !== "changes"), `nav-group-overview-${surface}`)}
           </div>
 
           <div>
@@ -622,7 +664,7 @@ export default function App() {
           </div>
         </div>
 
-        <div className="mt-auto border-t border-slate-800 pt-3">
+        {isAdmin && <div className="mt-auto border-t border-slate-800 pt-3">
           <div
             id={`nav-group-admin-${surface}`}
             className="mb-1.5 px-3 text-[10px] font-semibold uppercase tracking-wider text-slate-500"
@@ -630,7 +672,7 @@ export default function App() {
             Admin
           </div>
           {renderNavList(ADMIN_NAV_ITEMS, `nav-group-admin-${surface}`)}
-        </div>
+        </div>}
       </nav>
 
       <div className="border-t border-slate-800 p-4 text-[11px] text-slate-400">
@@ -804,7 +846,9 @@ export default function App() {
           key={workspace}
         >
           <ReportExportContext.Provider value={exportLink}>
-          {selectedUser ? (
+          {!isAdmin && adminRoute ? (
+            <p role="alert" className="text-sm text-slate-600">This page requires administrator access.</p>
+          ) : selectedUser ? (
             <UserDetail
               userIdentifier={selectedUser}
               days={days}
@@ -812,6 +856,7 @@ export default function App() {
               endDate={endDate}
               agent={agentParam}
               teams={teams}
+              canEdit={isAdmin}
               backLabel={NAV_ITEMS.find((n) => n.id === tab)?.label ?? "Dashboard"}
               onBack={() => navigate({ selectedUser: null })}
               onTeamsChanged={loadTeams}
@@ -841,6 +886,7 @@ export default function App() {
                   team={teamParam}
                   selectedAgents={selectedAgents}
                   setup={setupData}
+                  canConfigure={isAdmin}
                   onSelectAgents={(nextAgents) =>
                     navigate({ agents: nextAgents }, { replace: true })
                   }
@@ -863,6 +909,7 @@ export default function App() {
                   endDate={endDate}
                   team={teamParam}
                   availableTeams={teams}
+                  canEdit={isAdmin}
                   agent={agentParam}
                   onTeamsChanged={loadTeams}
                   onSelectUser={selectUser}
@@ -876,6 +923,7 @@ export default function App() {
                   endDate={endDate}
                   team={teamParam}
                   availableTeams={teams}
+                  canEdit={isAdmin}
                   onTeamsChanged={loadTeams}
                   agent={agentParam}
                   onSelectUser={selectUser}
@@ -978,7 +1026,7 @@ export default function App() {
         </main>
       </div>
 
-      {showOnboarding && setupData && (
+      {isAdmin && showOnboarding && setupData && (
         <OnboardingModal
           setup={setupData}
           onComplete={(updatedAgents) => {
