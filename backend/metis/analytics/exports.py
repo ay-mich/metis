@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
 from datetime import date
 from typing import Any, Literal
+from unicodedata import normalize
 from uuid import UUID
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -29,6 +31,10 @@ class ReportExportRequest(BaseModel):
     agent: str | None = Field(default=None, max_length=1500)
     adoption_interval: AdoptionInterval = "week"
     developer_id: str | None = Field(default=None, min_length=1, max_length=512)
+
+
+MAX_REPORT_ROWS = 50_000
+_MAX_REPORT_BYTES = 32 * 1024 * 1024
 
 
 _COVERAGE = "reported_requests estimated_requests historical_requests unavailable_requests"
@@ -93,32 +99,52 @@ class DeveloperReportNotFound(Exception):
     """The requested developer is absent from this workspace."""
 
 
+class ReportExportTooLarge(Exception):
+    """An export exceeds its row or byte budget."""
+
+
 def _csv_value(value: Any) -> Any:
     if isinstance(value, dict):
         return json.dumps(value, ensure_ascii=False)
-    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+    if isinstance(value, str) and (
+        value.startswith(("\t", "\r", "\n"))
+        or normalize("NFKC", value).lstrip().startswith(("=", "+", "-", "@"))
+    ):
         return "'" + value
     return value
 
 
-def _write_csv(archive: ZipFile, name: str, rows: list[dict]) -> None:
+def _encode_csv(name: str, rows: list[dict], budget: int) -> bytes:
+    if len(rows) > MAX_REPORT_ROWS:
+        raise ReportExportTooLarge
     columns = _FILE_COLUMNS[name].split()
-    output = io.StringIO(newline="")
-    writer = csv.writer(output)
-    writer.writerow(columns)
-    for row in rows:
-        values = {**row, "monthly_seat_cost_usd": row.get("monthly_seat_cost")}
-        coverage = row.get("cost_coverage")
-        if coverage is not None:
-            values.update({f"{kind}_requests": count for kind, count in coverage.items()})
-            if coverage["unavailable"] and not any(
-                coverage[key] for key in ("reported", "estimated", "historical")
-            ):
-                for key in ("cost_usd", "total_cost_usd"):
-                    if not values.get(key):
-                        values[key] = None
-        writer.writerow([_csv_value(values.get(key)) for key in columns])
-    archive.writestr(f"{name}.csv", output.getvalue().encode("utf-8-sig"))
+    output = io.BytesIO()
+    with io.TextIOWrapper(output, encoding="utf-8-sig", newline="", write_through=True) as text:
+        writer = csv.writer(text)
+        writer.writerow(columns)
+        if output.tell() > budget:
+            raise ReportExportTooLarge
+        for row in rows:
+            values = {**row, "monthly_seat_cost_usd": row.get("monthly_seat_cost")}
+            coverage = row.get("cost_coverage")
+            if coverage is not None:
+                values.update({f"{kind}_requests": count for kind, count in coverage.items()})
+                if coverage["unavailable"] and not any(
+                    coverage[key] for key in ("reported", "estimated", "historical")
+                ):
+                    for key in ("cost_usd", "total_cost_usd"):
+                        if not values.get(key):
+                            values[key] = None
+            writer.writerow([_csv_value(values.get(key)) for key in columns])
+            if output.tell() > budget:
+                raise ReportExportTooLarge
+        return output.getvalue()
+
+
+async def _write_csv(archive: ZipFile, name: str, rows: list[dict]) -> None:
+    budget = _MAX_REPORT_BYTES - sum(member.file_size for member in archive.filelist)
+    content = await asyncio.to_thread(_encode_csv, name, rows, budget)
+    archive.writestr(f"{name}.csv", content)
 
 
 def _blank_unpriced_right_sizing(row: dict[str, Any]) -> dict[str, Any]:
@@ -148,34 +174,37 @@ async def build_report_archive(
             match section:
                 case "seats":
                     report = await repo.get_seat_utilization(
-                        org_id, dormant_days=settings["default_dormant_days"], **filters
+                        org_id,
+                        dormant_days=settings["default_dormant_days"],
+                        user_limit=MAX_REPORT_ROWS + 1,
+                        **filters,
                     )
-                    _write_csv(archive, "seat-summary", [report["summary"]])
-                    _write_csv(archive, "seat-roster", report["seats"])
+                    await _write_csv(archive, "seat-summary", [report["summary"]])
+                    await _write_csv(archive, "seat-roster", report["seats"])
                 case "spend":
-                    report = await repo.get_spend_and_tokens(org_id, user_limit=None, **filters)
-                    _write_csv(archive, "spend-summary", [report["summary"]])
+                    report = await repo.get_spend_and_tokens(org_id, user_limit=MAX_REPORT_ROWS + 1, **filters)
+                    await _write_csv(archive, "spend-summary", [report["summary"]])
                     for path, filename in (
                         ("daily", "spend-daily"), ("by_model", "spend-models"),
                         ("by_team", "spend-teams"), ("top_users", "spend-developers"),
                     ):
-                        _write_csv(archive, filename, report[path])
+                        await _write_csv(archive, filename, report[path])
                     breakdown = await repo.get_deep_insights(org_id, section="spend", **filters)
-                    _write_csv(archive, "spend-reasoning", breakdown["reasoning"]["by_model"])
-                    _write_csv(
+                    await _write_csv(archive, "spend-reasoning", breakdown["reasoning"]["by_model"])
+                    await _write_csv(
                         archive,
                         "spend-right-sizing",
                         [_blank_unpriced_right_sizing(r) for r in breakdown["right_sizing"]["candidates"]],
                     )
                 case "cache":
-                    report = await repo.get_cache_efficiency(org_id, user_limit=None, **filters)
-                    _write_csv(
+                    report = await repo.get_cache_efficiency(org_id, user_limit=MAX_REPORT_ROWS + 1, **filters)
+                    await _write_csv(
                         archive,
                         "cache-summary",
                         [_blank_unpriced_cache_savings(report["summary"])],
                     )
-                    _write_csv(archive, "cache-daily", report["daily"])
-                    _write_csv(
+                    await _write_csv(archive, "cache-daily", report["daily"])
+                    await _write_csv(
                         archive,
                         "cache-developers",
                         [_blank_unpriced_cache_savings(r) for r in report["by_user"]],
@@ -190,25 +219,25 @@ async def build_report_archive(
                             {**row, "period_start": row["week_start"], "active_users": row["wau"]}
                             for row in report["weekly"]
                         ]
-                    _write_csv(archive, "adoption-activity", periods)
-                    _write_csv(archive, "adoption-surfaces", report["surfaces"])
-                    _write_csv(archive, "adoption-errors", report["errors"])
-                    _write_csv(archive, "adoption-tools", report["top_tools"])
+                    await _write_csv(archive, "adoption-activity", periods)
+                    await _write_csv(archive, "adoption-surfaces", report["surfaces"])
+                    await _write_csv(archive, "adoption-errors", report["errors"])
+                    await _write_csv(archive, "adoption-tools", report["top_tools"])
                     breakdown = await repo.get_deep_insights(
                         org_id, section="adoption", timezone=settings["timezone"], **filters
                     )
-                    _write_csv(archive, "adoption-cohorts", breakdown["cohorts"]["summary"])
-                    _write_csv(archive, "adoption-cohorts-by-team", breakdown["cohorts"]["by_team"])
+                    await _write_csv(archive, "adoption-cohorts", breakdown["cohorts"]["summary"])
+                    await _write_csv(archive, "adoption-cohorts-by-team", breakdown["cohorts"]["by_team"])
                     heatmap = breakdown["heatmap"]
-                    _write_csv(archive, "adoption-heatmap", [
+                    await _write_csv(archive, "adoption-heatmap", [
                         {**row, "timezone": heatmap["timezone"]} for row in heatmap["cells"]
                     ])
                 case "productivity":
                     report = await repo.get_deep_insights(org_id, section="productivity", **filters)
-                    _write_csv(archive, "productivity-summary", [report["productivity"]["summary"]])
-                    _write_csv(archive, "productivity-daily", report["productivity"]["daily"])
-                    _write_csv(archive, "productivity-teams", report["productivity"]["by_team"])
-                    _write_csv(
+                    await _write_csv(archive, "productivity-summary", [report["productivity"]["summary"]])
+                    await _write_csv(archive, "productivity-daily", report["productivity"]["daily"])
+                    await _write_csv(archive, "productivity-teams", report["productivity"]["by_team"])
+                    await _write_csv(
                         archive,
                         "session-depth",
                         [
@@ -225,17 +254,17 @@ async def build_report_archive(
                     )
                 case "mcp":
                     report = await repo.get_deep_insights(org_id, section="mcp", **filters)
-                    _write_csv(archive, "mcp-summary", [report["mcp"]["summary"]])
-                    _write_csv(archive, "mcp-servers", report["mcp"]["servers"])
-                    _write_csv(archive, "tool-hotspots", report["tool_hotspots"])
+                    await _write_csv(archive, "mcp-summary", [report["mcp"]["summary"]])
+                    await _write_csv(archive, "mcp-servers", report["mcp"]["servers"])
+                    await _write_csv(archive, "tool-hotspots", report["tool_hotspots"])
                 case "reliability":
                     report = await repo.get_deep_insights(org_id, section="reliability", **filters)
-                    _write_csv(archive, "reliability-summary", [report["latency_reliability"]["summary"]])
-                    _write_csv(archive, "reliability-models", report["latency_reliability"]["by_model"])
-                    _write_csv(archive, "client-versions", report["client_versions"])
+                    await _write_csv(archive, "reliability-summary", [report["latency_reliability"]["summary"]])
+                    await _write_csv(archive, "reliability-models", report["latency_reliability"]["by_model"])
+                    await _write_csv(archive, "client-versions", report["client_versions"])
                 case "changes":
                     report = await repo.get_audit_logs(org_id, limit=500, **dates)
-                    _write_csv(archive, "changes", report["changes"])
+                    await _write_csv(archive, "changes", report["changes"])
                 case "developer":
                     if not request.developer_id:
                         raise DeveloperReportNotFound
@@ -244,5 +273,5 @@ async def build_report_archive(
                     )
                     if report is None:
                         raise DeveloperReportNotFound
-                    _write_csv(archive, "developer-daily", report["daily"])
+                    await _write_csv(archive, "developer-daily", report["daily"])
     return archive_bytes.getvalue()

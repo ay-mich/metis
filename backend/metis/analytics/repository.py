@@ -17,9 +17,21 @@ from metis.analytics.insights import (
     compute_seat_insights,
     compute_spend_insights,
 )
+from metis.platform_telemetry import sanitize_client_network, sanitize_user_agent
 
 AdoptionInterval = Literal["day", "week", "month"]
 InsightSection = Literal["spend", "adoption", "productivity", "mcp", "reliability"]
+
+
+def _ingest_key_status(row: asyncpg.Record, now: datetime) -> str:
+    if row["revoked_at"] is not None:
+        return "revoked"
+    if row["expires_at"] is not None and row["expires_at"] <= now:
+        return "expired"
+    if row["last_used_at"] is None:
+        return "unused"
+    return "stale" if row["last_used_at"] < now - timedelta(days=14) else "active"
+
 
 DEFAULT_APP_SETTINGS: dict[str, Any] = {
     "timezone": "UTC",
@@ -187,6 +199,7 @@ class AnalyticsRepository:
         agent: str | list[str] | None = None,
         start_date: date | None = None,
         end_date: date | None = None,
+        user_limit: int | None = None,
     ) -> dict[str, Any]:
         now = datetime.now(UTC)
         cutoff_7d = now - timedelta(days=7)
@@ -232,6 +245,11 @@ class AnalyticsRepository:
                 dormant_expr = "(s.last_seen_at IS NULL OR s.last_seen_at < $3) AS is_dormant"
                 agent_seen_join = ""
 
+            limit_clause = ""
+            if user_limit is not None:
+                params.append(user_limit)
+                limit_clause = f"LIMIT ${len(params)}"
+
             rows = await conn.fetch(
                 f"""
                 WITH period_stats AS (
@@ -276,6 +294,7 @@ class AnalyticsRepository:
                 {agent_seen_join}
                 WHERE s.org_id = $1 {team_filter}
                 ORDER BY is_dormant DESC, cost_usd DESC, s.user_identifier ASC
+                {limit_clause}
                 """,
                 *params,
             )
@@ -337,40 +356,66 @@ class AnalyticsRepository:
         result["insights"] = compute_seat_insights(result, days=span_days)
         return result
 
-    async def import_roster(self, org_id: UUID, rows: list[dict[str, Any]]) -> int:
-        if not rows:
-            return 0
-        records = [
-            (
-                org_id,
-                r["email"].strip().lower(),
-                (r.get("display_name") or "").strip() or None,
-                (r.get("team_name") or "Unassigned").strip() or "Unassigned",
-                float(r.get("monthly_seat_cost") or 0),
+    async def import_roster(
+        self, org_id: UUID, rows: list[dict[str, Any]], *, actor: str | None = None
+    ) -> int:
+        records: dict[str, tuple[str | None, str, float]] = {}
+        for row in rows:
+            email = row.get("email", "").strip().lower()
+            if not email:
+                continue
+            previous_name = records[email][0] if email in records else None
+            records[email] = (
+                (row.get("display_name") or "").strip() or previous_name,
+                (row.get("team_name") or "Unassigned").strip() or "Unassigned",
+                float(row.get("monthly_seat_cost") or 0),
             )
-            for r in rows
-            if r.get("email", "").strip()
-        ]
         if not records:
             return 0
 
-        async with self.pool.acquire() as conn:
-            await conn.executemany(
+        names, teams, costs = zip(*records.values(), strict=True)
+        async with self.pool.acquire() as conn, conn.transaction():
+            command = await conn.execute(
                 """
                 INSERT INTO seats (
                     org_id, user_identifier, display_name, team_name,
                     is_licensed, monthly_seat_cost
                 )
-                VALUES ($1, $2, $3, $4, TRUE, $5)
+                SELECT $1, email, name, team, TRUE, seat_cost::numeric(10, 2)
+                FROM unnest($2::text[], $3::text[], $4::text[], $5::float8[])
+                     AS imported(email, name, team, seat_cost)
+                ORDER BY email
                 ON CONFLICT (org_id, user_identifier) DO UPDATE SET
                     display_name = COALESCE(EXCLUDED.display_name, seats.display_name),
                     team_name = EXCLUDED.team_name,
                     is_licensed = TRUE,
                     monthly_seat_cost = EXCLUDED.monthly_seat_cost
+                WHERE (seats.display_name, seats.team_name, seats.is_licensed, seats.monthly_seat_cost)
+                    IS DISTINCT FROM (
+                        COALESCE(EXCLUDED.display_name, seats.display_name),
+                        EXCLUDED.team_name, TRUE, EXCLUDED.monthly_seat_cost
+                    )
                 """,
-                records,
+                org_id,
+                list(records),
+                names,
+                teams,
+                costs,
             )
-        return len(records)
+            changed = int(command.rsplit(" ", 1)[-1])
+            if changed and actor is not None:
+                await self.record_audit_log(
+                    org_id=org_id,
+                    actor=actor,
+                    category="account",
+                    action="account.imported",
+                    entity_type="roster",
+                    entity_id="roster",
+                    summary=f"Imported {changed} seat{'s' if changed != 1 else ''}",
+                    changes={"imported_count": changed, "teams": sorted(set(teams))[:10]},
+                    connection=conn,
+                )
+        return changed
 
     async def get_spend_and_tokens(
         self,
@@ -1953,7 +1998,6 @@ class AnalyticsRepository:
         day_24h = (now - timedelta(days=1)).date()
         day_7d = (now - timedelta(days=7)).date()
         day_30d = (now - timedelta(days=30)).date()
-        stale_cutoff = now - timedelta(days=14)
         revoked_clause = "" if include_revoked else "AND k.revoked_at IS NULL"
 
         async with self.pool.acquire() as conn:
@@ -1985,6 +2029,7 @@ class AnalyticsRepository:
                     k.first_used_at,
                     k.last_used_at,
                     k.revoked_at,
+                    k.expires_at,
                     k.request_count,
                     k.error_count,
                     k.events_ingested,
@@ -2033,26 +2078,18 @@ class AnalyticsRepository:
             active_days = int(r["active_days"])
             avg_daily_requests = round(win_req / active_days, 1) if active_days > 0 else 0.0
 
-            if r["revoked_at"] is not None:
-                key_status = "revoked"
-            elif r["last_used_at"] is None:
-                key_status = "unused"
-            elif r["last_used_at"] < stale_cutoff:
-                key_status = "stale"
-            else:
-                key_status = "active"
-
             out.append(
                 {
                     "id": str(r["id"]),
                     "name": r["name"],
                     "key_prefix": r["key_prefix"],
                     "default_team": r["default_team"],
-                    "status": key_status,
+                    "status": _ingest_key_status(r, now),
                     "created_at": r["created_at"].isoformat(),
                     "first_used_at": r["first_used_at"].isoformat() if r["first_used_at"] else None,
                     "last_used_at": r["last_used_at"].isoformat() if r["last_used_at"] else None,
                     "revoked_at": r["revoked_at"].isoformat() if r["revoked_at"] else None,
+                    "expires_at": r["expires_at"].isoformat() if r["expires_at"] else None,
                     "request_count": req_total,
                     "error_count": err_total,
                     "error_rate_pct": err_rate,
@@ -2093,6 +2130,7 @@ class AnalyticsRepository:
         active_keys = sum(1 for k in keys if k["status"] == "active")
         unused_keys = sum(1 for k in keys if k["status"] == "unused")
         stale_keys = sum(1 for k in keys if k["status"] == "stale")
+        expired_keys = sum(1 for k in keys if k["status"] == "expired")
         revoked_keys = sum(1 for k in keys if k["status"] == "revoked")
 
         total_requests = sum(k["request_count"] for k in keys)
@@ -2118,6 +2156,7 @@ class AnalyticsRepository:
                 "active_keys": active_keys,
                 "unused_keys": unused_keys,
                 "stale_keys": stale_keys,
+                "expired_keys": expired_keys,
                 "revoked_keys": revoked_keys,
                 "total_requests": total_requests,
                 "window_requests": window_requests,
@@ -2139,14 +2178,13 @@ class AnalyticsRepository:
     ) -> dict[str, Any] | None:
         now = datetime.now(UTC)
         since_day, *_ = _resolve_date_window(days)
-        stale_cutoff = now - timedelta(days=14)
 
         async with self.pool.acquire() as conn:
             key_row = await conn.fetchrow(
                 """
                 SELECT
                     id, name, key_prefix, default_team,
-                    created_at, first_used_at, last_used_at, revoked_at,
+                    created_at, first_used_at, last_used_at, revoked_at, expires_at,
                     request_count, error_count, events_ingested, bytes_ingested,
                     total_latency_ms, logs_requests, metrics_requests, traces_requests,
                     last_status_code, last_signal
@@ -2187,15 +2225,6 @@ class AnalyticsRepository:
             round(key_row["total_latency_ms"] / req_total, 1) if req_total > 0 else 0.0
         )
         err_rate = round((err_total / req_total) * 100.0, 2) if req_total > 0 else 0.0
-
-        if key_row["revoked_at"] is not None:
-            key_status = "revoked"
-        elif key_row["last_used_at"] is None:
-            key_status = "unused"
-        elif key_row["last_used_at"] < stale_cutoff:
-            key_status = "stale"
-        else:
-            key_status = "active"
 
         daily_out = []
         win_req = 0
@@ -2274,7 +2303,7 @@ class AnalyticsRepository:
                 "name": key_row["name"],
                 "key_prefix": key_row["key_prefix"],
                 "default_team": key_row["default_team"],
-                "status": key_status,
+                "status": _ingest_key_status(key_row, now),
                 "created_at": key_row["created_at"].isoformat(),
                 "first_used_at": (
                     key_row["first_used_at"].isoformat() if key_row["first_used_at"] else None
@@ -2285,6 +2314,7 @@ class AnalyticsRepository:
                 "revoked_at": (
                     key_row["revoked_at"].isoformat() if key_row["revoked_at"] else None
                 ),
+                "expires_at": key_row["expires_at"].isoformat() if key_row["expires_at"] else None,
                 "request_count": req_total,
                 "error_count": err_total,
                 "error_rate_pct": err_rate,
@@ -3377,11 +3407,13 @@ class AnalyticsRepository:
         org_id: UUID,
         updates: dict[str, Any],
         org_name: str | None = None,
+        *,
+        connection: asyncpg.Connection | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Persist validated application settings for an organization and return (before, after)."""
-        async with self.pool.acquire() as conn:
+        async with (self.pool.acquire() if connection is None else nullcontext(connection)) as conn:
             prev_row = await conn.fetchrow(
-                "SELECT name, app_settings FROM organizations WHERE id = $1",
+                "SELECT name, app_settings FROM organizations WHERE id = $1 FOR UPDATE",
                 org_id,
             )
             prev_org_name = (
@@ -3797,8 +3829,8 @@ class AnalyticsRepository:
                 "occurred_at": r["occurred_at"].isoformat(),
                 "event_type": str(r["event_type"]),
                 "actor": str(r["actor"]),
-                "client_ip": str(r["client_ip"]),
-                "user_agent": r["user_agent"],
+                "client_ip": sanitize_client_network(r["client_ip"]),
+                "user_agent": sanitize_user_agent(r["user_agent"]),
                 "auth_mode": str(r["auth_mode"]),
                 "failure_reason": r["failure_reason"],
             }
@@ -3845,15 +3877,18 @@ class AnalyticsRepository:
         org_id: UUID,
         event_id: int,
         new_status: str,
+        *,
+        connection: asyncpg.Connection | None = None,
     ) -> dict[str, Any] | None:
         """Update the triage status of a DLQ event scoped by org_id; returns before/after dict or None."""
-        async with self.pool.acquire() as conn:
+        async with (self.pool.acquire() if connection is None else nullcontext(connection)) as conn:
             row = await conn.fetchrow(
                 """
                 WITH prev AS (
                     SELECT id, status, error_type, signal, source_topic
                     FROM platform_dlq_events
                     WHERE id = $1 AND org_id = $2
+                    FOR UPDATE
                 )
                 UPDATE platform_dlq_events e
                 SET status = $3

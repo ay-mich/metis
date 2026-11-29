@@ -7,7 +7,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import asyncpg
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -15,12 +16,18 @@ from fastapi.staticfiles import StaticFiles
 from metis import __version__
 from metis.analytics.repository import AnalyticsRepository
 from metis.analytics.router import router as analytics_router
-from metis.auth import IngestKeyCache, extract_bearer_token
+from metis.auth import IngestKeyCache
 from metis.config import settings
+from metis.dashboard_security import (
+    DashboardSecurityMiddleware,
+    dashboard_local_origins,
+)
 from metis.db import (
     PartitionManager,
     bootstrap_default_org,
     bootstrap_demo_org,
+    create_runtime_pool,
+    manage_schema_on_startup,
     run_alembic_migrations,
 )
 from metis.ingest.installer import router as installer_router
@@ -39,23 +46,19 @@ logger = logging.getLogger("metis.main")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 1. Run Alembic migrations
-    run_alembic_migrations()
-
-    # 2. Create asyncpg pool
-    pool = await asyncpg.create_pool(
-        dsn=settings.database_url,
-        min_size=2,
-        max_size=15,
-        server_settings={"timezone": "UTC"},
-    )
+    if settings.metis_run_mode == "worker":
+        raise RuntimeError("Start standalone workers with python -m metis.worker_main")
+    manage_schema = manage_schema_on_startup()
+    if manage_schema:
+        await asyncio.to_thread(run_alembic_migrations)
+    pool = await create_runtime_pool("edge")
     app.state.pool = pool
 
-    # 3. Ensure monthly partitions (+N months ahead), enforce retention, and start daily maintenance task
-    partition_mgr = PartitionManager(pool)
-    await partition_mgr.ensure_partitions()
-    await partition_mgr.drop_expired_partitions()
-    partition_mgr.start_daily_loop()
+    partition_mgr = PartitionManager(pool) if manage_schema else None
+    if partition_mgr is not None:
+        await partition_mgr.ensure_partitions()
+        await partition_mgr.drop_expired_partitions()
+        partition_mgr.start_daily_loop()
     app.state.partition_manager = partition_mgr
 
     # 4. Seed default (Live) org + initial ingest key, and isolated Demo org
@@ -88,7 +91,8 @@ async def lifespan(app: FastAPI):
     finally:
         await platform_telemetry.stop()
         await worker.stop()
-        await partition_mgr.stop()
+        if partition_mgr is not None:
+            await partition_mgr.stop()
         await pool.close()
 
 
@@ -97,15 +101,26 @@ app = FastAPI(
     description="Open-source, privacy-first analytics dashboard for AI coding agents",
     version=__version__,
     lifespan=lifespan,
+    docs_url="/docs" if settings.deployment_mode == "local" else None,
+    redoc_url="/redoc" if settings.deployment_mode == "local" else None,
+    openapi_url="/openapi.json" if settings.deployment_mode == "local" else None,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+if settings.deployment_mode == "local":
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(dashboard_local_origins()),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=["Content-Type", "X-Metis-CSRF", "X-Metis-Workspace"],
+    )
+
+app.add_middleware(DashboardSecurityMiddleware)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+    return JSONResponse({"detail": "Request validation failed"}, status_code=422)
 
 
 @app.middleware("http")
@@ -136,41 +151,15 @@ async def record_platform_http_metrics(request: Request, call_next):
         return response
     finally:
         collector = getattr(request.app.state, "platform_telemetry", None)
-        if collector is not None:
-            # Attribute to Live org (demo workspace browsing is not live instance load)
-            ws = (
-                request.headers.get("x-metis-workspace")
-                or request.query_params.get("workspace")
-                or "live"
-            ).strip().lower()
-            if ws != "demo":
-                duration_ms = max(0, int((time.perf_counter() - t0) * 1000))
-                collector.record_http(
-                    route_group=classify_route_group(request.url.path),
-                    status_code=status_code,
-                    bytes_in=bytes_in,
-                    bytes_out=bytes_out,
-                    duration_ms=duration_ms,
-                )
-
-
-@app.middleware("http")
-async def enforce_write_only_ingest_keys(request: Request, call_next):
-    """Explicitly reject ingest tokens (Bearer / X-Metis-Key) on all /api/* routes.
-
-    Ingest keys (`mt_live_...`) are strictly write-only and valid ONLY on OTLP
-    ingestion routes (`/v1/logs`, `/v1/metrics`, `/v1/traces`).
-    """
-    if request.url.path.startswith("/api/"):
-        token = extract_bearer_token(request)
-        if token is not None:
-            return JSONResponse(
-                status_code=403,
-                content={
-                    "detail": "Ingest keys are write-only and cannot access dashboard or admin APIs."
-                },
+        if collector is not None and getattr(request.state, "resolved_workspace", None) != "demo":
+            duration_ms = max(0, int((time.perf_counter() - t0) * 1000))
+            collector.record_http(
+                route_group=classify_route_group(request.url.path),
+                status_code=status_code,
+                bytes_in=bytes_in,
+                bytes_out=bytes_out,
+                duration_ms=duration_ms,
             )
-    return await call_next(request)
 
 
 async def _check_dashboard_ready(request: Request) -> tuple[bool, str | None]:
@@ -209,13 +198,15 @@ async def _check_ingest_ready(request: Request) -> tuple[bool, str | None]:
 @app.get("/livez", tags=["health"])
 async def livez() -> JSONResponse:
     """Process liveness probe — succeeds whenever the FastAPI event loop is responsive."""
-    return JSONResponse(status_code=200, content={"status": "ok", "version": __version__})
+    return JSONResponse(status_code=200, content={"status": "ok"})
 
 
 @app.get("/readyz/ingest", tags=["health"])
 async def readyz_ingest(request: Request) -> JSONResponse:
     """Ingest readiness probe — actively checks Redpanda readiness independent of PostgreSQL."""
     ready, detail = await _check_ingest_ready(request)
+    if settings.deployment_mode == "shared":
+        return _minimal_readiness(ready)
     if not ready:
         return JSONResponse(
             status_code=503,
@@ -228,6 +219,8 @@ async def readyz_ingest(request: Request) -> JSONResponse:
 async def readyz_dashboard(request: Request) -> JSONResponse:
     """Dashboard readiness probe — reflects PostgreSQL connectivity."""
     ready, detail = await _check_dashboard_ready(request)
+    if settings.deployment_mode == "shared":
+        return _minimal_readiness(ready)
     if not ready:
         return JSONResponse(
             status_code=503,
@@ -254,6 +247,9 @@ async def healthz(request: Request) -> JSONResponse:
     else:
         healthy = dashboard_ready and ingest_ready
 
+    if settings.deployment_mode == "shared":
+        return _minimal_readiness(healthy)
+
     if not healthy:
         logger.warning(
             "Health check failed (ingest_ready=%s, dashboard_ready=%s)",
@@ -278,6 +274,13 @@ async def healthz(request: Request) -> JSONResponse:
             "ingest_ready": ingest_ready,
             "dashboard_ready": dashboard_ready,
         },
+    )
+
+
+def _minimal_readiness(ready: bool) -> JSONResponse:
+    return JSONResponse(
+        status_code=200 if ready else 503,
+        content={"status": "ok" if ready else "unavailable"},
     )
 
 
@@ -312,4 +315,6 @@ if _static_dir and _static_dir.is_dir():
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
+        if full_path.split("/", 1)[0] in {"api", "v1"}:
+            raise HTTPException(status_code=404, detail="Not found")
         return FileResponse(str(_resolve_spa_file(_static_dir, full_path)))

@@ -14,6 +14,7 @@ import httpx
 _ECB_URL = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
 _FEED_NAMESPACE = "{http://www.ecb.int/vocabulary/2002-08-01/eurofxref}"
 _MAX_RATE_AGE = timedelta(days=7)
+_MAX_FEED_BYTES = 32_768
 
 
 class DisplayExchangeRate(TypedDict):
@@ -22,12 +23,13 @@ class DisplayExchangeRate(TypedDict):
 
 
 def _parse_ecb_rate(payload: bytes) -> DisplayExchangeRate:
-    if len(payload) > 32_768:
+    if len(payload) > _MAX_FEED_BYTES:
         raise ValueError("Unexpected ECB XML size")
     xml = payload.decode("utf-8")
     if "<!" in xml:
         raise ValueError("Unexpected ECB XML")
-    root = ElementTree.fromstring(xml)
+    # Accept only bounded UTF-8 and reject all declaration syntax, including DTDs and entities.
+    root = ElementTree.fromstring(xml)  # nosec B314
     day = root.find(f"./{_FEED_NAMESPACE}Cube/{_FEED_NAMESPACE}Cube")
     if day is None:
         raise ValueError("Missing ECB rate date")
@@ -65,13 +67,23 @@ async def get_aud_exchange_rate() -> DisplayExchangeRate | None:
     async with _get_refresh_lock():
         if monotonic() >= _retry_at:
             try:
-                async with httpx.AsyncClient(timeout=1.5) as client:
-                    response = await client.get(_ECB_URL)
+                feed = bytearray()
+                async with (
+                    asyncio.timeout(3),
+                    httpx.AsyncClient(timeout=1.5, trust_env=False, follow_redirects=False) as client,
+                    client.stream("GET", _ECB_URL, headers={"Accept-Encoding": "identity"}) as response,
+                ):
                     response.raise_for_status()
-                rate = _parse_ecb_rate(response.content)
+                    if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                        raise ValueError("Unexpected ECB content encoding")
+                    async for chunk in response.aiter_raw():
+                        if len(chunk) > _MAX_FEED_BYTES - len(feed):
+                            raise ValueError("Unexpected ECB XML size")
+                        feed.extend(chunk)
+                rate = _parse_ecb_rate(bytes(feed))
                 if not _is_recent(rate):
                     raise ValueError("Out-of-date ECB rate")
-            except (httpx.HTTPError, ValueError, InvalidOperation, ElementTree.ParseError, KeyError):
+            except (httpx.HTTPError, TimeoutError, ValueError, InvalidOperation, ElementTree.ParseError, KeyError):
                 _retry_at = monotonic() + 300
             else:
                 _cached_rate = rate

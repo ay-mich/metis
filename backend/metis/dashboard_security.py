@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+import asyncio
+from urllib.parse import urlsplit
+
+import asyncpg
+from starlette.datastructures import MutableHeaders
+from starlette.exceptions import HTTPException
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from metis.auth import extract_bearer_token, resolve_dashboard_role
+from metis.config import settings
+
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+_PUBLIC_API = frozenset({
+    ("GET", "/api/v1/health"),
+    ("GET", "/api/v1/auth/status"),
+    ("POST", "/api/v1/auth/login"),
+    ("POST", "/api/v1/auth/logout"),
+})
+_VIEWER_API = frozenset({
+    "/api/v1/teams", "/api/v1/seats", "/api/v1/spend", "/api/v1/cache", "/api/v1/adoption",
+    "/api/v1/deep-insights", "/api/v1/setup", "/api/v1/settings",
+})
+_VIEWER_API_PREFIXES = ("/api/v1/users/", "/api/v1/providers/")
+_PUBLIC_PROBES = frozenset({"/livez", "/healthz", "/readyz/ingest", "/readyz/dashboard"})
+_DEVELOPMENT_DOCS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"})
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_LOCAL_ORIGINS = tuple(
+    f"http://{host}:{port}" for host in ("localhost", "127.0.0.1", "[::1]") for port in (5173, 8000)
+)
+_SENSITIVE_DOWNLOADS = frozenset({"/api/v1/exports", "/api/v1/seats/import"})
+MAX_CSV_UPLOAD_BYTES = 5 * 1024 * 1024
+_MAX_JSON_REQUEST_BYTES = 1024 * 1024
+_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; object-src 'none'; base-uri 'none'; "
+    "frame-ancestors 'none'; form-action 'self'"
+)
+
+
+def dashboard_local_origins() -> tuple[str, ...]:
+    if settings.deployment_mode != "local":
+        return ()
+    public_url = urlsplit(settings.public_url)
+    local_origins = _LOCAL_ORIGINS
+    if public_url.hostname in _LOOPBACK_HOSTS:
+        port = f":{public_url.port}" if public_url.port else ""
+        local_origins += tuple(
+            f"{public_url.scheme}://{host}{port}" for host in ("localhost", "127.0.0.1", "[::1]")
+        )
+    return local_origins
+
+
+def _trusted_host(request: Request) -> bool:
+    values = request.headers.getlist("host")
+    if len(values) != 1:
+        return False
+    public_url = urlsplit(settings.public_url)
+    try:
+        authority = urlsplit(f"{public_url.scheme}://{values[0]}")
+        if authority.netloc != values[0] or authority.username or authority.password:
+            return False
+        if settings.deployment_mode == "local" and authority.hostname in _LOOPBACK_HOSTS:
+            return True
+        default_port = 443 if public_url.scheme == "https" else 80
+        return authority.hostname == public_url.hostname and (
+            authority.port or default_port
+        ) == (public_url.port or default_port)
+    except ValueError:
+        return False
+
+
+async def require_dashboard_access(request: Request) -> None:
+    if getattr(request.state, "dashboard_access_checked", False):
+        return
+    await _check_dashboard_access(request)
+    request.state.dashboard_access_checked = True
+
+
+async def _check_dashboard_access(request: Request) -> None:
+    path, method = request.url.path, request.method
+    if extract_bearer_token(request) is not None:
+        raise HTTPException(status_code=403, detail="Ingest keys are write-only")
+
+    if method not in _SAFE_METHODS:
+        origin = request.headers.getlist("origin")
+        allowed_origins = (settings.public_url, *dashboard_local_origins())
+        if (origin and (len(origin) != 1 or origin[0] not in allowed_origins)) or (
+            request.headers.get("sec-fetch-site") == "cross-site"
+        ):
+            raise HTTPException(status_code=403, detail="Request origin is not allowed")
+        if (
+            settings.auth_mode == "password" or origin or "sec-fetch-site" in request.headers
+        ) and request.headers.getlist("x-metis-csrf") != ["1"]:
+            raise HTTPException(status_code=403, detail="Dashboard CSRF header is required")
+
+    if method == "OPTIONS" or (method, path) in {
+        ("GET", "/api/v1/health"), ("POST", "/api/v1/auth/login"),
+    }:
+        return
+
+    try:
+        role = await resolve_dashboard_role(request)
+    except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Dashboard authentication is unavailable",
+            headers={"Retry-After": "5"},
+        ) from exc
+    request.state.dashboard_role = role
+    if (method, path) in _PUBLIC_API:
+        return
+    if role is None:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    viewer_allowed = method in _SAFE_METHODS and (
+        path in _VIEWER_API or path.startswith(_VIEWER_API_PREFIXES)
+    )
+    if role != "admin" and not viewer_allowed:
+        raise HTTPException(status_code=403, detail="Administrator access required")
+
+
+class DashboardSecurityMiddleware:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+        self._heavy_requests = asyncio.BoundedSemaphore(value=4)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope, receive)
+        path = scope["path"]
+        is_dashboard_api = path.startswith("/api/")
+
+        async def secure_send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["X-Frame-Options"] = "DENY"
+                headers["Referrer-Policy"] = "no-referrer"
+                headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+                if not (settings.deployment_mode == "local" and path in {"/docs", "/redoc"}):
+                    headers["Content-Security-Policy"] = _CSP
+                if settings.deployment_mode == "shared":
+                    headers["Strict-Transport-Security"] = "max-age=31536000"
+                if is_dashboard_api or path == "/setup/install.sh":
+                    headers["Cache-Control"] = "no-store"
+            await send(message)
+
+        if path not in _PUBLIC_PROBES and not _trusted_host(request):
+            response = JSONResponse({"detail": "Request host is not allowed"}, status_code=400)
+            await response(scope, receive, secure_send)
+            return
+
+        if settings.deployment_mode == "shared" and path.rstrip("/") in _DEVELOPMENT_DOCS:
+            response = JSONResponse({"detail": "Not found"}, status_code=404)
+            await response(scope, receive, secure_send)
+            return
+
+        if is_dashboard_api:
+            try:
+                await require_dashboard_access(request)
+            except HTTPException as exc:
+                response = JSONResponse({"detail": exc.detail}, exc.status_code, headers=exc.headers)
+                await response(scope, receive, secure_send)
+                return
+            if request.method not in _SAFE_METHODS:
+                if path in _SENSITIVE_DOWNLOADS:
+                    if self._heavy_requests.locked():
+                        response = JSONResponse(
+                            {"detail": "Too many active reports or uploads"},
+                            429,
+                            headers={"Retry-After": "5"},
+                        )
+                        await response(scope, receive, secure_send)
+                        return
+                    async with self._heavy_requests:
+                        await self._bounded_body(scope, receive, secure_send, request)
+                    return
+                await self._bounded_body(scope, receive, secure_send, request)
+                return
+
+        await self.app(scope, receive, secure_send)
+
+    async def _bounded_body(
+        self, scope: Scope, receive: Receive, send: Send, request: Request,
+    ) -> None:
+        match request.url.path:
+            case "/api/v1/seats/import":
+                limit = MAX_CSV_UPLOAD_BYTES + 64 * 1024
+            case "/api/v1/auth/login":
+                limit = 16 * 1024
+            case _:
+                limit = _MAX_JSON_REQUEST_BYTES
+        body = bytearray()
+        try:
+            async with asyncio.timeout(15):
+                async for chunk in request.stream():
+                    if len(chunk) > limit - len(body):
+                        response = JSONResponse({"detail": "Request body is too large"}, 413)
+                        await response(scope, receive, send)
+                        return
+                    body.extend(chunk)
+        except ClientDisconnect:
+            response = JSONResponse({"detail": "Client disconnected"}, 499)
+            await response(scope, receive, send)
+            return
+        except TimeoutError:
+            response = JSONResponse({"detail": "Request body timed out"}, 408)
+            await response(scope, receive, send)
+            return
+
+        sent = False
+
+        async def replay_body() -> Message:
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": bytes(body), "more_body": False}
+
+        await self.app(scope, replay_body, send)

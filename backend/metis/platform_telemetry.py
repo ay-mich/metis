@@ -7,6 +7,7 @@ admins can monitor the Metis instance itself without adding hot-path latency.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import platform
 import resource
@@ -26,6 +27,7 @@ logger = logging.getLogger("metis.platform_telemetry")
 
 _PROCESS_START_MONOTONIC = time.monotonic()
 _PROCESS_START_UTC = datetime.now(UTC)
+_AUTH_EVENT_TIMEOUT_SECONDS = 1.0
 
 
 def classify_route_group(path: str) -> str:
@@ -44,7 +46,7 @@ def classify_route_group(path: str) -> str:
         return "system_api"
     if path.startswith("/api/v1/"):
         return "analytics_api"
-    if path.startswith("/install"):
+    if path == "/setup/install.sh" or path.startswith("/install"):
         return "installer"
     if path == "/" or path.startswith("/assets/") or path.endswith((".js", ".css", ".svg", ".ico", ".png")):
         return "static_ui"
@@ -74,10 +76,39 @@ def get_process_resource_usage() -> dict[str, float]:
 
 
 def sanitize_user_agent(raw: str | None) -> str | None:
-    if not raw:
+    if not raw or not raw.strip():
         return None
-    cleaned = "".join(ch for ch in raw.strip() if 32 <= ord(ch) < 127)
-    return cleaned[:200] if cleaned else None
+    if raw in ("Edge", "Firefox", "Chrome", "Safari", "curl", "Other"):
+        return raw
+    value = raw[:1024].lower()
+    for marker, family in (
+        ("edg/", "Edge"),
+        ("edga/", "Edge"),
+        ("edgios/", "Edge"),
+        ("firefox/", "Firefox"),
+        ("fxios/", "Firefox"),
+        ("chrome/", "Chrome"),
+        ("crios/", "Chrome"),
+        ("safari/", "Safari"),
+        ("curl/", "curl"),
+    ):
+        if marker in value:
+            return family
+    return "Other"
+
+
+def sanitize_client_network(raw: str) -> str:
+    try:
+        client = ipaddress.ip_interface(raw)
+    except ValueError:
+        return "unknown"
+    address = client.ip
+    prefix = client.network.prefixlen
+    if address.version == 6 and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+        prefix = max(0, prefix - 96)
+    prefix = min(prefix, 24 if address.version == 4 else 56)
+    return str(ipaddress.ip_network(f"{address}/{prefix}", strict=False))
 
 
 @dataclass(slots=True)
@@ -256,9 +287,9 @@ class PlatformTelemetryCollector:
         failure_reason: str | None = None,
         org_id: UUID | None = None,
     ) -> None:
-        """Persist an admin authentication event immediately (low-volume, security-relevant)."""
+        """Persist an authentication event within the request's telemetry budget."""
         try:
-            async with self.pool.acquire() as conn:
+            async with asyncio.timeout(_AUTH_EVENT_TIMEOUT_SECONDS), self.pool.acquire() as conn:
                 await conn.execute(
                     """
                     INSERT INTO platform_auth_events (
@@ -270,7 +301,7 @@ class PlatformTelemetryCollector:
                     org_id or self.default_org_id,
                     event_type[:64],
                     (actor or "admin")[:120],
-                    (client_ip or "unknown")[:120],
+                    sanitize_client_network(client_ip),
                     sanitize_user_agent(user_agent),
                     (auth_mode or settings.auth_mode or "none").lower()[:32],
                     failure_reason[:120] if failure_reason else None,

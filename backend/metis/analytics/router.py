@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import math
@@ -10,11 +11,13 @@ from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import asyncpg
 from fastapi import (
     APIRouter,
     Depends,
     File,
     HTTPException,
+    Path,
     Query,
     Request,
     Response,
@@ -27,6 +30,7 @@ from metis.analytics.exchange_rates import get_aud_exchange_rate
 from metis.analytics.exports import (
     DeveloperReportNotFound,
     ReportExportRequest,
+    ReportExportTooLarge,
     build_report_archive,
 )
 from metis.analytics.repository import (
@@ -36,19 +40,23 @@ from metis.analytics.repository import (
     cost_coverage,
 )
 from metis.auth import (
+    DASHBOARD_SESSION_COOKIE,
     IngestKeyCache,
+    check_dashboard_password,
+    create_dashboard_session,
     get_current_actor,
-    make_session_cookie,
-    require_dashboard_auth,
-    verify_session_cookie,
+    revoke_dashboard_session,
 )
 from metis.config import settings
+from metis.dashboard_security import MAX_CSV_UPLOAD_BYTES, require_dashboard_access
 from metis.db import hash_api_key
 from metis.ingest.providers import PROVIDER_SPECS, run_provider_test_scenario
-from metis.ingest.router import _client_ip
+from metis.ingest.router import SlidingWindowRateLimiter, _client_ip
 from metis.platform_telemetry import collect_live_runtime
 
-router = APIRouter(prefix="/api/v1", tags=["analytics"])
+router = APIRouter(
+    prefix="/api/v1", tags=["analytics"], dependencies=[Depends(require_dashboard_access)]
+)
 
 
 def _get_repo(request: Request) -> AnalyticsRepository:
@@ -56,19 +64,22 @@ def _get_repo(request: Request) -> AnalyticsRepository:
 
 
 def _get_org_id(request: Request) -> UUID:
-    ws = (
-        request.headers.get("x-metis-workspace")
-        or request.query_params.get("workspace")
-        or "live"
-    ).strip().lower()
-    if ws == "demo":
+    requested = [
+        value.strip().lower()
+        for value in request.headers.getlist("x-metis-workspace")
+        + request.query_params.getlist("workspace")
+    ]
+    workspace = requested[0] if requested else "live"
+    if workspace not in {"live", "demo"} or any(value != workspace for value in requested):
+        raise HTTPException(status_code=422, detail="Invalid workspace selection")
+    org_id = request.app.state.default_org_id
+    if workspace == "demo":
         demo_id = getattr(request.app.state, "demo_org_id", None)
-        if demo_id is not None:
-            return demo_id
-    return request.app.state.default_org_id
-
-
-_MAX_CSV_UPLOAD_BYTES = 5 * 1024 * 1024
+        if demo_id is None or demo_id == org_id:
+            raise HTTPException(status_code=404, detail="Demo workspace is unavailable")
+        org_id = demo_id
+    request.state.resolved_workspace = workspace
+    return org_id
 
 
 def _validate_date_range(start_date: date | None, end_date: date | None) -> None:
@@ -92,7 +103,7 @@ def _validate_date_range(start_date: date | None, end_date: date | None) -> None
 
 
 class LoginRequest(BaseModel):
-    password: str
+    password: str = Field(max_length=1024)
 
 
 AGENT_LABELS: dict[str, str] = {
@@ -120,7 +131,7 @@ class UpdateKeyRequest(BaseModel):
 
 
 class UpdatePreferencesRequest(BaseModel):
-    enabled_agents: list[str]
+    enabled_agents: list[Annotated[str, Field(max_length=64)]] = Field(max_length=32)
     onboarding_completed: bool | None = None
 
 
@@ -145,7 +156,7 @@ class BulkDeveloperUpdateRequest(BaseModel):
 
 class UpdateAppSettingsRequest(BaseModel):
     org_name: str | None = Field(default=None, min_length=1, max_length=120)
-    timezone: str | None = None
+    timezone: str | None = Field(default=None, max_length=128)
     locale: Literal["auto", "en-US", "en-AU", "en-GB"] | None = None
     date_format: Literal["iso", "dmy", "mdy", "medium"] | None = None
     time_format: Literal["24h", "12h"] | None = None
@@ -154,7 +165,9 @@ class UpdateAppSettingsRequest(BaseModel):
     default_date_range_days: Literal[7, 14, 30, 90] | None = None
     default_dormant_days: int | None = Field(default=None, ge=1, le=365)
     cache_hit_target_pct: int | None = Field(default=None, ge=10, le=95)
-    default_seat_cost_usd: float | None = Field(default=None, ge=0.0, le=10000.0)
+    default_seat_cost_usd: float | None = Field(
+        default=None, allow_inf_nan=False, ge=0.0, le=10000.0
+    )
 
     @field_validator("org_name")
     @classmethod
@@ -166,6 +179,8 @@ class UpdateAppSettingsRequest(BaseModel):
 
 @router.get("/health")
 async def health(request: Request) -> dict:
+    if settings.deployment_mode == "shared":
+        return {"status": "ok"}
     pool = request.app.state.pool
     async with pool.acquire() as conn:
         await conn.fetchval("SELECT 1")
@@ -181,69 +196,92 @@ async def health(request: Request) -> dict:
 
 @router.get("/auth/status")
 async def auth_status(request: Request) -> dict:
-    auth_required = settings.auth_mode.lower() == "password"
-    authenticated = True
-    if auth_required:
-        authenticated = verify_session_cookie(request.cookies.get("metis_session"))
+    role = getattr(request.state, "dashboard_role", None)
     return {
-        "auth_mode": settings.auth_mode.lower(),
-        "authenticated": authenticated,
-        "demo_mode": settings.metis_demo_mode,
-        "version": __version__,
+        "auth_mode": settings.auth_mode,
+        "authenticated": role is not None,
+        "role": role,
+        "demo_mode": settings.metis_demo_mode if role else False,
+        **({"version": __version__} if role else {}),
     }
 
 
 @router.post("/auth/login")
 async def login(request: Request, payload: LoginRequest, response: Response) -> dict:
-    collector = getattr(request.app.state, "platform_telemetry", None)
+    if settings.auth_mode == "none" and settings.deployment_mode == "local":
+        return {"authenticated": True, "role": "admin"}
+    if settings.auth_mode != "password":
+        raise HTTPException(status_code=503, detail="Dashboard authentication is unavailable")
+
     client_ip = _client_ip(request)
+    state = request.app.state
+    limits = getattr(state, "dashboard_login_limits", None)
+    if limits is None:
+        limits = state.dashboard_login_limits = (
+            SlidingWindowRateLimiter(10), SlidingWindowRateLimiter(100, max_buckets=1)
+        )
+    per_address, instance = limits
+    if not per_address.can_allow(client_ip) or not instance.can_allow("instance"):
+        raise HTTPException(
+            status_code=429, detail="Too many login attempts", headers={"Retry-After": "60"}
+        )
+    per_address.allow(client_ip)
+    instance.allow("instance")
+
+    collector = getattr(state, "platform_telemetry", None)
     user_agent = request.headers.get("user-agent")
-    if settings.auth_mode.lower() != "password":
-        if collector is not None:
-            await collector.record_auth_event(
-                event_type="login_success",
-                actor="admin",
-                client_ip=client_ip,
-                user_agent=user_agent,
-                auth_mode=settings.auth_mode,
-            )
-        return {"authenticated": True}
-    if not settings.admin_password or not secrets.compare_digest(
-        payload.password, settings.admin_password
-    ):
+    role = check_dashboard_password(payload.password)
+    if role is None:
         if collector is not None:
             await collector.record_auth_event(
                 event_type="login_failure",
-                actor="admin",
+                actor="anonymous",
                 client_ip=client_ip,
                 user_agent=user_agent,
                 auth_mode=settings.auth_mode,
                 failure_reason="invalid_password",
             )
         raise HTTPException(status_code=401, detail="Invalid password")
+    try:
+        session_token = await create_dashboard_session(request, role)
+    except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication service is temporarily unavailable",
+            headers={"Retry-After": "5"},
+        ) from exc
     response.set_cookie(
-        key="metis_session",
-        value=make_session_cookie("admin"),
+        key=DASHBOARD_SESSION_COOKIE,
+        value=session_token,
         httponly=True,
+        secure=settings.public_url.startswith("https://"),
         samesite="lax",
-        max_age=7 * 24 * 3600,
+        max_age=settings.dashboard_session_ttl_seconds,
     )
     if collector is not None:
         await collector.record_auth_event(
             event_type="login_success",
-            actor="admin",
+            actor=role,
             client_ip=client_ip,
             user_agent=user_agent,
             auth_mode=settings.auth_mode,
         )
-    return {"authenticated": True}
+    return {"authenticated": True, "role": role}
 
 
 @router.post("/auth/logout")
 async def logout(request: Request, response: Response) -> dict:
     actor = get_current_actor(request)
+    try:
+        await revoke_dashboard_session(request)
+    except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication service is temporarily unavailable",
+            headers={"Retry-After": "5"},
+        ) from exc
     collector = getattr(request.app.state, "platform_telemetry", None)
-    if collector is not None:
+    if collector is not None and settings.auth_mode == "password" and actor != "anonymous":
         await collector.record_auth_event(
             event_type="logout",
             actor=actor,
@@ -251,18 +289,23 @@ async def logout(request: Request, response: Response) -> dict:
             user_agent=request.headers.get("user-agent"),
             auth_mode=settings.auth_mode,
         )
-    response.delete_cookie("metis_session")
+    response.delete_cookie(
+        DASHBOARD_SESSION_COOKIE,
+        httponly=True,
+        secure=settings.public_url.startswith("https://"),
+        samesite="lax",
+    )
     return {"authenticated": False}
 
 
-@router.get("/teams", dependencies=[Depends(require_dashboard_auth)])
+@router.get("/teams")
 async def get_teams(request: Request) -> dict:
     repo = _get_repo(request)
     teams = await repo.get_teams(_get_org_id(request))
     return {"teams": teams}
 
 
-@router.get("/seats", dependencies=[Depends(require_dashboard_auth)])
+@router.get("/seats")
 async def get_seats(
     request: Request,
     days: int = Query(30, ge=1, le=365),
@@ -285,13 +328,13 @@ async def get_seats(
     )
 
 
-@router.post("/seats/import", dependencies=[Depends(require_dashboard_auth)])
+@router.post("/seats/import")
 async def import_seats_csv(
     request: Request,
     file: Annotated[UploadFile, File(...)],
 ) -> dict:
-    raw = await file.read(_MAX_CSV_UPLOAD_BYTES + 1)
-    if len(raw) > _MAX_CSV_UPLOAD_BYTES:
+    raw = await file.read(MAX_CSV_UPLOAD_BYTES + 1)
+    if len(raw) > MAX_CSV_UPLOAD_BYTES:
         raise HTTPException(
             status_code=413,
             detail="CSV file exceeds maximum size of 5 MiB",
@@ -301,58 +344,51 @@ async def import_seats_csv(
     except UnicodeDecodeError as exc:
         raise HTTPException(status_code=400, detail="CSV must be UTF-8 encoded") from exc
 
-    reader = csv.DictReader(io.StringIO(text))
+    reader = csv.DictReader(io.StringIO(text, newline=""), strict=True)
     rows = []
-    for row in reader:
-        norm = {k.strip().lower(): (v.strip() if v else "") for k, v in row.items() if k}
-        email = norm.get("email") or norm.get("user_identifier") or ""
-        if not email:
-            continue
-        cost_str = norm.get("monthly_seat_cost") or norm.get("seat_cost") or "0"
-        try:
-            cost = float(cost_str)
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Invalid monthly_seat_cost for {email}: {cost_str!r}",
-            ) from exc
-        if not math.isfinite(cost) or cost < 0 or cost > 99999999.99:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Invalid monthly_seat_cost for {email}: must be between 0 and 99999999.99",
-            )
-        rows.append(
-            {
-                "email": email,
-                "display_name": norm.get("display_name") or norm.get("name") or "",
-                "team_name": norm.get("team_name") or norm.get("team") or "Unassigned",
-                "monthly_seat_cost": cost,
-            }
-        )
+    try:
+        headers = [field.strip().lower() for field in (reader.fieldnames or [])]
+        if len(headers) > 32 or len(set(headers)) != len(headers) or not (
+            set(headers) & {"email", "user_identifier"}
+        ):
+            raise HTTPException(status_code=422, detail="Invalid CSV headers")
+        for row_number, row in enumerate(reader, start=2):
+            if row_number > 10_001:
+                raise HTTPException(status_code=413, detail="CSV has more than 10,000 rows")
+            if None in row:
+                raise HTTPException(status_code=422, detail=f"Malformed CSV row {row_number}")
+            norm = {k.strip().lower(): (v.strip() if v else "") for k, v in row.items()}
+            email = norm.get("email") or norm.get("user_identifier") or ""
+            if not email:
+                continue
+            name = norm.get("display_name") or norm.get("name") or ""
+            team = norm.get("team_name") or norm.get("team") or "Unassigned"
+            if any("\x00" in value for value in (email, name, team)) or (
+                len(email) > 512 or len(name) > 120 or len(team) > 120
+            ):
+                raise HTTPException(status_code=422, detail=f"Invalid CSV fields in row {row_number}")
+            cost_str = norm.get("monthly_seat_cost") or norm.get("seat_cost") or "0"
+            try:
+                cost = float(cost_str)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=422, detail=f"Invalid monthly seat cost in CSV row {row_number}"
+                ) from exc
+            if not math.isfinite(cost) or not 0 <= cost <= 99999999.99:
+                raise HTTPException(
+                    status_code=422, detail=f"Invalid monthly seat cost in CSV row {row_number}"
+                )
+            rows.append({"email": email, "display_name": name, "team_name": team, "monthly_seat_cost": cost})
+    except csv.Error as exc:
+        raise HTTPException(status_code=422, detail="Malformed CSV") from exc
 
     org_id = _get_org_id(request)
     repo = _get_repo(request)
-    imported = await repo.import_roster(org_id, rows)
-    if imported > 0:
-        filename = file.filename or "roster.csv"
-        teams_in_csv = sorted({r["team_name"] for r in rows})
-        await repo.record_audit_log(
-            org_id=org_id,
-            actor=get_current_actor(request),
-            category="account",
-            action="account.imported",
-            entity_type="roster",
-            entity_id=filename,
-            summary=f"Imported {imported} seat{'s' if imported != 1 else ''} from {filename}",
-            changes={
-                "imported_count": imported,
-                "teams": teams_in_csv[:10],
-            },
-        )
+    imported = await repo.import_roster(org_id, rows, actor=get_current_actor(request))
     return {"imported": imported}
 
 
-@router.get("/spend", dependencies=[Depends(require_dashboard_auth)])
+@router.get("/spend")
 async def get_spend(
     request: Request,
     days: int = Query(30, ge=1, le=365),
@@ -373,7 +409,7 @@ async def get_spend(
     )
 
 
-@router.get("/cache", dependencies=[Depends(require_dashboard_auth)])
+@router.get("/cache")
 async def get_cache(
     request: Request,
     days: int = Query(30, ge=1, le=365),
@@ -394,7 +430,7 @@ async def get_cache(
     )
 
 
-@router.get("/adoption", dependencies=[Depends(require_dashboard_auth)])
+@router.get("/adoption")
 async def get_adoption(
     request: Request,
     weeks: int = Query(8, ge=1, le=52),
@@ -419,7 +455,7 @@ async def get_adoption(
     )
 
 
-@router.get("/deep-insights", dependencies=[Depends(require_dashboard_auth)])
+@router.get("/deep-insights")
 async def get_deep_insights(
     request: Request,
     days: int = Query(30, ge=1, le=365),
@@ -448,7 +484,7 @@ async def get_deep_insights(
     )
 
 
-@router.patch("/seats/bulk", dependencies=[Depends(require_dashboard_auth)])
+@router.patch("/seats/bulk")
 async def update_developer_seats(request: Request, payload: BulkDeveloperUpdateRequest) -> dict:
     """Update selected developer seats within the active workspace."""
     if payload.team_name is None and payload.monthly_seat_cost is None:
@@ -470,10 +506,10 @@ async def update_developer_seats(request: Request, payload: BulkDeveloperUpdateR
     return {"updated": changed, "selected": len(ids)}
 
 
-@router.get("/users/{user_identifier:path}/events", dependencies=[Depends(require_dashboard_auth)])
+@router.get("/users/{user_identifier:path}/events")
 async def get_user_events(
     request: Request,
-    user_identifier: str,
+    user_identifier: Annotated[str, Path(min_length=1, max_length=512)],
     days: int = Query(30, ge=1, le=365),
     agent: str | None = Query(None, max_length=1500),
     start_date: Annotated[date | None, Query()] = None,
@@ -506,10 +542,10 @@ async def get_user_events(
     )
 
 
-@router.get("/users/{user_identifier:path}", dependencies=[Depends(require_dashboard_auth)])
+@router.get("/users/{user_identifier:path}")
 async def get_user_detail(
     request: Request,
-    user_identifier: str,
+    user_identifier: Annotated[str, Path(min_length=1, max_length=512)],
     days: int = Query(30, ge=1, le=365),
     dormant_days: int = Query(14, ge=1, le=365),
     agent: str | None = Query(None, max_length=1500),
@@ -532,10 +568,10 @@ async def get_user_detail(
     return detail
 
 
-@router.patch("/users/{user_identifier:path}", dependencies=[Depends(require_dashboard_auth)])
+@router.patch("/users/{user_identifier:path}")
 async def update_user_profile(
     request: Request,
-    user_identifier: str,
+    user_identifier: Annotated[str, Path(min_length=1, max_length=512)],
     payload: UpdateUserRequest,
 ) -> dict:
     fields = payload.model_fields_set
@@ -558,11 +594,11 @@ async def update_user_profile(
     return {"profile": profile}
 
 
-@router.get("/setup", dependencies=[Depends(require_dashboard_auth)])
+@router.get("/setup")
 async def get_setup(request: Request) -> dict:
     org_id = _get_org_id(request)
     repo = _get_repo(request)
-    keys = await repo.list_ingest_keys(org_id)
+    keys = await repo.list_ingest_keys(org_id) if get_current_actor(request) == "admin" else []
     async with request.app.state.pool.acquire() as conn:
         org = await conn.fetchrow(
             "SELECT name, enabled_agents, onboarding_completed FROM organizations WHERE id = $1",
@@ -586,7 +622,7 @@ async def get_setup(request: Request) -> dict:
     }
 
 
-@router.put("/setup/preferences", dependencies=[Depends(require_dashboard_auth)])
+@router.put("/setup/preferences")
 async def update_setup_preferences(
     request: Request, payload: UpdatePreferencesRequest
 ) -> dict:
@@ -598,9 +634,9 @@ async def update_setup_preferences(
             detail=f"Select at least one supported agent ({', '.join(sorted(VALID_AGENTS))})",
         )
 
-    async with request.app.state.pool.acquire() as conn:
+    async with request.app.state.pool.acquire() as conn, conn.transaction():
         prev_org = await conn.fetchrow(
-            "SELECT enabled_agents, onboarding_completed FROM organizations WHERE id = $1",
+            "SELECT enabled_agents, onboarding_completed FROM organizations WHERE id = $1 FOR UPDATE",
             org_id,
         )
         prev_agents = (
@@ -634,51 +670,54 @@ async def update_setup_preferences(
                 payload.onboarding_completed,
             )
 
-    new_agents = list(row["enabled_agents"]) if row else cleaned
-    new_onboarded = bool(row["onboarding_completed"]) if row else False
-    actor = get_current_actor(request)
-    repo = _get_repo(request)
+        new_agents = list(row["enabled_agents"]) if row else cleaned
+        new_onboarded = bool(row["onboarding_completed"]) if row else False
+        actor = get_current_actor(request)
+        repo = _get_repo(request)
 
-    added_agents = [a for a in new_agents if a not in prev_agents]
-    removed_agents = [a for a in prev_agents if a not in new_agents]
+        added_agents = [a for a in new_agents if a not in prev_agents]
+        removed_agents = [a for a in prev_agents if a not in new_agents]
 
-    for agent_id in added_agents:
-        label = AGENT_LABELS.get(agent_id, agent_id)
-        await repo.record_audit_log(
-            org_id=org_id,
-            actor=actor,
-            category="provider",
-            action="provider.added",
-            entity_type="provider",
-            entity_id=agent_id,
-            summary=f'Added provider "{label}"',
-            changes={"provider": {"from": None, "to": label}},
-        )
+        for agent_id in added_agents:
+            label = AGENT_LABELS.get(agent_id, agent_id)
+            await repo.record_audit_log(
+                org_id=org_id,
+                actor=actor,
+                category="provider",
+                action="provider.added",
+                entity_type="provider",
+                entity_id=agent_id,
+                summary=f'Added provider "{label}"',
+                changes={"provider": {"from": None, "to": label}},
+                connection=conn,
+            )
 
-    for agent_id in removed_agents:
-        label = AGENT_LABELS.get(agent_id, agent_id)
-        await repo.record_audit_log(
-            org_id=org_id,
-            actor=actor,
-            category="provider",
-            action="provider.removed",
-            entity_type="provider",
-            entity_id=agent_id,
-            summary=f'Removed provider "{label}"',
-            changes={"provider": {"from": label, "to": None}},
-        )
+        for agent_id in removed_agents:
+            label = AGENT_LABELS.get(agent_id, agent_id)
+            await repo.record_audit_log(
+                org_id=org_id,
+                actor=actor,
+                category="provider",
+                action="provider.removed",
+                entity_type="provider",
+                entity_id=agent_id,
+                summary=f'Removed provider "{label}"',
+                changes={"provider": {"from": label, "to": None}},
+                connection=conn,
+            )
 
-    if not prev_onboarded and new_onboarded:
-        await repo.record_audit_log(
-            org_id=org_id,
-            actor=actor,
-            category="system",
-            action="onboarding.completed",
-            entity_type="organization",
-            entity_id=str(org_id),
-            summary=f"Completed workspace onboarding ({len(new_agents)} provider{'s' if len(new_agents) != 1 else ''} enabled)",
-            changes={"enabled_agents": new_agents},
-        )
+        if prev_onboarded != new_onboarded:
+            await repo.record_audit_log(
+                org_id=org_id,
+                actor=actor,
+                category="system",
+                action="onboarding.completed" if new_onboarded else "onboarding.reset",
+                entity_type="organization",
+                entity_id=str(org_id),
+                summary="Completed workspace onboarding" if new_onboarded else "Reset workspace onboarding",
+                changes={"onboarding_completed": {"from": prev_onboarded, "to": new_onboarded}},
+                connection=conn,
+            )
 
     return {
         "enabled_agents": new_agents,
@@ -695,15 +734,20 @@ async def _settings_with_exchange_rate(result: dict) -> dict:
     return {**result, "display_exchange_rate": await get_aud_exchange_rate() if use_aud else None}
 
 
-@router.post("/exports", dependencies=[Depends(require_dashboard_auth)])
+@router.post("/exports")
 async def export_reports(request: Request, payload: ReportExportRequest) -> Response:
     if "developer" in payload.sections and not payload.developer_id:
         raise HTTPException(status_code=422, detail="Select a developer to export their report")
     _validate_date_range(payload.start_date, payload.end_date)
     try:
-        archive = await build_report_archive(_get_repo(request), _get_org_id(request), payload)
+        async with asyncio.timeout(45):
+            archive = await build_report_archive(_get_repo(request), _get_org_id(request), payload)
     except DeveloperReportNotFound as exc:
         raise HTTPException(status_code=404, detail="Developer not found") from exc
+    except ReportExportTooLarge as exc:
+        raise HTTPException(status_code=413, detail="Report is too large; narrow its scope") from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="Report took too long; narrow its scope") from exc
     return Response(
         archive,
         media_type="application/zip",
@@ -714,13 +758,13 @@ async def export_reports(request: Request, payload: ReportExportRequest) -> Resp
     )
 
 
-@router.get("/settings", dependencies=[Depends(require_dashboard_auth)])
+@router.get("/settings")
 async def get_app_settings(request: Request) -> dict:
     repo = _get_repo(request)
     return await _settings_with_exchange_rate(await repo.get_app_settings(_get_org_id(request)))
 
 
-@router.put("/settings", dependencies=[Depends(require_dashboard_auth)])
+@router.put("/settings")
 async def update_app_settings(
     request: Request, payload: UpdateAppSettingsRequest
 ) -> dict:
@@ -731,7 +775,7 @@ async def update_app_settings(
         except (ZoneInfoNotFoundError, ValueError) as exc:
             raise HTTPException(
                 status_code=400,
-                detail=f"Invalid IANA timezone: {tz_candidate}",
+                detail="Invalid IANA timezone",
             ) from exc
     else:
         tz_candidate = None
@@ -756,40 +800,43 @@ async def update_app_settings(
 
     org_id = _get_org_id(request)
     repo = _get_repo(request)
-    before, after = await repo.update_app_settings(
-        org_id,
-        updates=updates,
-        org_name=payload.org_name,
-    )
-
-    changes: dict[str, dict[str, object]] = {}
-    if before["org_name"] != after["org_name"]:
-        changes["org_name"] = {"from": before["org_name"], "to": after["org_name"]}
-    for key, new_val in after["settings"].items():
-        old_val = before["settings"].get(key)
-        if old_val != new_val:
-            changes[key] = {"from": old_val, "to": new_val}
-
-    if changes:
-        changed_keys = ", ".join(changes.keys())
-        await repo.record_audit_log(
-            org_id=org_id,
-            actor=get_current_actor(request),
-            category="system",
-            action="settings.updated",
-            entity_type="organization",
-            entity_id=str(org_id),
-            summary=f"Updated application settings ({changed_keys})",
-            changes=changes,
+    async with request.app.state.pool.acquire() as conn, conn.transaction():
+        before, after = await repo.update_app_settings(
+            org_id,
+            updates=updates,
+            org_name=payload.org_name,
+            connection=conn,
         )
+
+        changes: dict[str, dict[str, object]] = {}
+        if before["org_name"] != after["org_name"]:
+            changes["org_name"] = {"from": before["org_name"], "to": after["org_name"]}
+        for key, new_val in after["settings"].items():
+            old_val = before["settings"].get(key)
+            if old_val != new_val:
+                changes[key] = {"from": old_val, "to": new_val}
+
+        if changes:
+            changed_keys = ", ".join(changes.keys())
+            await repo.record_audit_log(
+                org_id=org_id,
+                actor=get_current_actor(request),
+                category="system",
+                action="settings.updated",
+                entity_type="organization",
+                entity_id=str(org_id),
+                summary=f"Updated application settings ({changed_keys})",
+                changes=changes,
+                connection=conn,
+            )
 
     return await _settings_with_exchange_rate(after)
 
 
-@router.get("/providers/{agent_id}", dependencies=[Depends(require_dashboard_auth)])
+@router.get("/providers/{agent_id}")
 async def get_provider_detail(request: Request, agent_id: str) -> dict:
     if agent_id not in PROVIDER_SPECS:
-        raise HTTPException(status_code=404, detail=f"Unknown provider: {agent_id}")
+        raise HTTPException(status_code=404, detail="Unknown provider")
 
     org_id = _get_org_id(request)
     spec = PROVIDER_SPECS[agent_id]
@@ -977,14 +1024,14 @@ async def get_provider_detail(request: Request, agent_id: str) -> dict:
     }
 
 
-@router.post("/providers/{agent_id}/test", dependencies=[Depends(require_dashboard_auth)])
+@router.post("/providers/{agent_id}/test")
 async def test_provider_scenario(agent_id: str) -> dict:
     if agent_id not in PROVIDER_SPECS:
-        raise HTTPException(status_code=404, detail=f"Unknown provider: {agent_id}")
+        raise HTTPException(status_code=404, detail="Unknown provider")
     return run_provider_test_scenario(agent_id)
 
 
-@router.get("/keys", dependencies=[Depends(require_dashboard_auth)])
+@router.get("/keys")
 async def list_keys(
     request: Request,
     include_revoked: bool = Query(True),
@@ -996,7 +1043,7 @@ async def list_keys(
     )
 
 
-@router.get("/keys/{key_id}", dependencies=[Depends(require_dashboard_auth)])
+@router.get("/keys/{key_id}")
 async def get_key_detail(
     request: Request,
     key_id: UUID,
@@ -1009,7 +1056,7 @@ async def get_key_detail(
     return detail
 
 
-@router.post("/keys", dependencies=[Depends(require_dashboard_auth)])
+@router.post("/keys")
 async def create_ingest_key(request: Request, payload: CreateKeyRequest) -> dict:
     org_id = _get_org_id(request)
     raw_key = f"mt_live_{secrets.token_urlsafe(24)}"
@@ -1017,40 +1064,40 @@ async def create_ingest_key(request: Request, payload: CreateKeyRequest) -> dict
     key_hash = hash_api_key(raw_key)
 
     key_name = payload.name.strip() or "Ingest Key"
-    key_team = payload.default_team.strip() if payload.default_team else None
+    key_team = (payload.default_team or "").strip() or None
 
-    async with request.app.state.pool.acquire() as conn:
+    async with request.app.state.pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
             """
-            INSERT INTO ingest_keys (org_id, name, key_prefix, key_hash, default_team)
-            VALUES ($1, $2, $3, $4, $5)
-            RETURNING id, created_at
+            INSERT INTO ingest_keys (org_id, name, key_prefix, key_hash, default_team, expires_at)
+            VALUES ($1, $2, $3, $4, $5, NOW() + make_interval(days => $6::int))
+            RETURNING id, created_at, expires_at
             """,
             org_id,
             key_name,
             key_prefix,
             key_hash,
             key_team,
+            settings.ingest_key_lifetime_days,
         )
 
-    key_cache: IngestKeyCache = request.app.state.key_cache
-    key_cache.invalidate()
-
-    repo = _get_repo(request)
-    team_note = f' (default team: "{key_team}")' if key_team else ""
-    await repo.record_audit_log(
-        org_id=org_id,
-        actor=get_current_actor(request),
-        category="api_key",
-        action="api_key.created",
-        entity_type="ingest_key",
-        entity_id=key_prefix,
-        summary=f'Created API key "{key_name}" ({key_prefix}){team_note}',
-        changes={
-            "name": {"from": None, "to": key_name},
-            "default_team": {"from": None, "to": key_team},
-        },
-    )
+        repo = _get_repo(request)
+        team_note = f' (default team: "{key_team}")' if key_team else ""
+        await repo.record_audit_log(
+            org_id=org_id,
+            actor=get_current_actor(request),
+            category="api_key",
+            action="api_key.created",
+            entity_type="ingest_key",
+            entity_id=key_prefix,
+            summary=f'Created API key "{key_name}" ({key_prefix}){team_note}',
+            changes={
+                "name": {"from": None, "to": key_name},
+                "default_team": {"from": None, "to": key_team},
+                "expires_at": {"from": None, "to": row["expires_at"].isoformat()},
+            },
+            connection=conn,
+        )
 
     return {
         "id": str(row["id"]),
@@ -1058,10 +1105,11 @@ async def create_ingest_key(request: Request, payload: CreateKeyRequest) -> dict
         "key_prefix": key_prefix,
         "key": raw_key,  # Shown once on creation
         "created_at": row["created_at"].isoformat(),
+        "expires_at": row["expires_at"].isoformat(),
     }
 
 
-@router.patch("/keys/{key_id}", dependencies=[Depends(require_dashboard_auth)])
+@router.patch("/keys/{key_id}")
 async def update_ingest_key(
     request: Request, key_id: UUID, payload: UpdateKeyRequest
 ) -> dict:
@@ -1075,13 +1123,14 @@ async def update_ingest_key(
         else None
     )
 
-    async with request.app.state.pool.acquire() as conn:
+    async with request.app.state.pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
             """
             WITH prev AS (
                 SELECT name, default_team, key_prefix
                 FROM ingest_keys
                 WHERE id = $1 AND org_id = $2 AND revoked_at IS NULL
+                FOR UPDATE
             )
             UPDATE ingest_keys k
             SET
@@ -1103,36 +1152,37 @@ async def update_ingest_key(
             "default_team" in payload.model_fields_set,
             cleaned_team,
         )
-    if row is None:
-        raise HTTPException(status_code=404, detail="Active ingest key not found")
+        if row is None:
+            raise HTTPException(status_code=404, detail="Active ingest key not found")
+
+        row_keys = set(row.keys())
+        if "prev_name" in row_keys:
+            diff: dict[str, dict[str, str | None]] = {}
+            parts: list[str] = []
+            if row["name"] != row["prev_name"]:
+                diff["name"] = {"from": row["prev_name"], "to": row["name"]}
+                parts.append(f'renamed "{row["prev_name"]}" → "{row["name"]}"')
+            if row["default_team"] != row["prev_default_team"]:
+                diff["default_team"] = {"from": row["prev_default_team"], "to": row["default_team"]}
+                parts.append(
+                    f'team label "{row["prev_default_team"] or "None"}" → "{row["default_team"] or "None"}"'
+                )
+            if diff:
+                repo = _get_repo(request)
+                await repo.record_audit_log(
+                    org_id=org_id,
+                    actor=get_current_actor(request),
+                    category="api_key",
+                    action="api_key.updated",
+                    entity_type="ingest_key",
+                    entity_id=row["key_prefix"],
+                    summary=f'Updated API key "{row["name"]}": {", ".join(parts)}',
+                    changes=diff,
+                    connection=conn,
+                )
 
     key_cache: IngestKeyCache = request.app.state.key_cache
     key_cache.invalidate()
-
-    row_keys = set(row.keys())
-    if "prev_name" in row_keys:
-        diff: dict[str, dict[str, str | None]] = {}
-        parts: list[str] = []
-        if row["name"] != row["prev_name"]:
-            diff["name"] = {"from": row["prev_name"], "to": row["name"]}
-            parts.append(f'renamed "{row["prev_name"]}" → "{row["name"]}"')
-        if row["default_team"] != row["prev_default_team"]:
-            diff["default_team"] = {"from": row["prev_default_team"], "to": row["default_team"]}
-            parts.append(
-                f'team label "{row["prev_default_team"] or "None"}" → "{row["default_team"] or "None"}"'
-            )
-        if diff:
-            repo = _get_repo(request)
-            await repo.record_audit_log(
-                org_id=org_id,
-                actor=get_current_actor(request),
-                category="api_key",
-                action="api_key.updated",
-                entity_type="ingest_key",
-                entity_id=row["key_prefix"],
-                summary=f'Updated API key "{row["name"]}": {", ".join(parts)}',
-                changes=diff,
-            )
 
     return {
         "id": str(row["id"]),
@@ -1141,10 +1191,10 @@ async def update_ingest_key(
     }
 
 
-@router.delete("/keys/{key_id}", dependencies=[Depends(require_dashboard_auth)])
+@router.delete("/keys/{key_id}")
 async def revoke_ingest_key(request: Request, key_id: UUID) -> dict:
     org_id = _get_org_id(request)
-    async with request.app.state.pool.acquire() as conn:
+    async with request.app.state.pool.acquire() as conn, conn.transaction():
         row = await conn.fetchrow(
             """
             UPDATE ingest_keys
@@ -1155,21 +1205,21 @@ async def revoke_ingest_key(request: Request, key_id: UUID) -> dict:
             key_id,
             org_id,
         )
+        if row is not None:
+            repo = _get_repo(request)
+            await repo.record_audit_log(
+                org_id=org_id,
+                actor=get_current_actor(request),
+                category="api_key",
+                action="api_key.revoked",
+                entity_type="ingest_key",
+                entity_id=row["key_prefix"],
+                summary=f'Revoked API key "{row["name"]}" ({row["key_prefix"]})',
+                changes={"status": {"from": "active", "to": "revoked"}},
+                connection=conn,
+            )
     key_cache: IngestKeyCache = request.app.state.key_cache
     key_cache.invalidate()
-
-    if row is not None:
-        repo = _get_repo(request)
-        await repo.record_audit_log(
-            org_id=org_id,
-            actor=get_current_actor(request),
-            category="api_key",
-            action="api_key.revoked",
-            entity_type="ingest_key",
-            entity_id=row["key_prefix"],
-            summary=f'Revoked API key "{row["name"]}" ({row["key_prefix"]})',
-            changes={"status": {"from": "active", "to": "revoked"}},
-        )
     return {"revoked": True}
 
 
@@ -1177,7 +1227,7 @@ class UpdateDlqStatusRequest(BaseModel):
     status: Literal["quarantined", "acknowledged", "resolved"]
 
 
-@router.get("/system/health", dependencies=[Depends(require_dashboard_auth)])
+@router.get("/system/health")
 async def get_system_health(
     request: Request,
     days: int = Query(30, ge=1, le=365),
@@ -1240,7 +1290,7 @@ async def get_system_health(
     )
 
 
-@router.patch("/system/dlq/{event_id}", dependencies=[Depends(require_dashboard_auth)])
+@router.patch("/system/dlq/{event_id}")
 async def update_dlq_event_status(
     request: Request,
     event_id: int,
@@ -1248,24 +1298,28 @@ async def update_dlq_event_status(
 ) -> dict:
     org_id = _get_org_id(request)
     repo = _get_repo(request)
-    updated = await repo.update_dlq_event_status(org_id, event_id, payload.status)
-    if updated is None:
-        raise HTTPException(status_code=404, detail="DLQ event not found")
-
-    if updated["prev_status"] != updated["status"]:
-        await repo.record_audit_log(
-            org_id=org_id,
-            actor=get_current_actor(request),
-            category="system",
-            action="dlq.updated",
-            entity_type="dlq_event",
-            entity_id=f"dlq-{event_id}",
-            summary=(
-                f'Updated DLQ event #{event_id} ({updated["error_type"]}): '
-                f'status "{updated["prev_status"]}" → "{updated["status"]}"'
-            ),
-            changes={"status": {"from": updated["prev_status"], "to": updated["status"]}},
+    async with request.app.state.pool.acquire() as conn, conn.transaction():
+        updated = await repo.update_dlq_event_status(
+            org_id, event_id, payload.status, connection=conn
         )
+        if updated is None:
+            raise HTTPException(status_code=404, detail="DLQ event not found")
+
+        if updated["prev_status"] != updated["status"]:
+            await repo.record_audit_log(
+                org_id=org_id,
+                actor=get_current_actor(request),
+                category="system",
+                action="dlq.updated",
+                entity_type="dlq_event",
+                entity_id=f"dlq-{event_id}",
+                summary=(
+                    f'Updated DLQ event #{event_id} ({updated["error_type"]}): '
+                    f'status "{updated["prev_status"]}" → "{updated["status"]}"'
+                ),
+                changes={"status": {"from": updated["prev_status"], "to": updated["status"]}},
+                connection=conn,
+            )
 
     return {
         "id": updated["id"],
@@ -1273,15 +1327,15 @@ async def update_dlq_event_status(
     }
 
 
-@router.get("/changes", dependencies=[Depends(require_dashboard_auth)])
+@router.get("/changes")
 async def get_changes(
     request: Request,
     days: int = Query(30, ge=1, le=365),
     start_date: Annotated[date | None, Query()] = None,
     end_date: Annotated[date | None, Query()] = None,
-    category: str | None = Query(None),
-    actor: str | None = Query(None),
-    search: str | None = Query(None),
+    category: str | None = Query(None, max_length=48),
+    actor: str | None = Query(None, max_length=120),
+    search: str | None = Query(None, max_length=512),
     limit: int = Query(200, ge=1, le=500),
 ) -> dict:
     _validate_date_range(start_date, end_date)
