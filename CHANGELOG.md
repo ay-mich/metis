@@ -15,6 +15,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.15.1] - 2026-11-29
+
+### Fixed
+- **Redpanda Consumer DLQ Deduplication (`backend/metis/ingest/stream.py`)**: Deferred DLQ publishing of malformed records until after transient PostgreSQL flush errors are ruled out so a DB outage seek-back never publishes duplicate DLQ entries for the same malformed offset.
+- **OTLP Edge Broker Unavailability Status (`backend/metis/ingest/router.py`)**: Return HTTP `503 Service Unavailable` when Redpanda publishing fails in streaming mode (while keeping `429 Too Many Requests` when the in-memory queue is full).
+
+---
+
+## [0.15.0] - 2026-11-29
+
+### Added
+- **Redpanda (Kafka Protocol) Durable Streaming Ingest & Dead-Letter Queue**:
+  - Added `backend/metis/ingest/stream.py` (`RedpandaProducer`, `RedpandaConsumerWorker`, privacy-first JSON envelope serialization) powered by `aiokafka` with `acks="all"`, idempotent publishing partitioned by `org_id`, exponential-backoff retries, manual offset commits after PostgreSQL `COPY`, and automatic Dead-Letter Queue (`metis.otlp.dlq`) routing for malformed or unflushable records.
+  - Added standalone horizontally-scaled consumer entrypoint (`backend/metis/worker_main.py`) and `METIS_RUN_MODE` (`all` | `edge` | `worker`) plus `INGEST_BACKEND` (`redpanda` | `kafka` | `memory`) and TLS/SASL settings for Redpanda Cloud, Confluent Cloud, and AWS MSK.
+  - Updated `docker-compose.yml` to run the full 5-service stack: `postgres`, `redpanda`, `redpanda-console` (`:8080`), stateless `metis` OTLP Edge (`:8000`), and dedicated `metis-worker` consumer.
+  - Extended `/api/v1/health` with live streaming status (`ingest_backend`, `run_mode`, `stream_connected`, `messages_published`, `messages_consumed`, `dlq_count`).
+- **Terraform Infrastructure as Code (`infra/terraform/`)**:
+  - Added `infra/terraform/environments/local/` (Docker provider provisioning the full Metis + Postgres + Redpanda + Redpanda Console + worker stack).
+  - Added `infra/terraform/environments/aws-saas/` (production AWS ECS Fargate stateless `metis-edge` + `metis-worker` services, RDS PostgreSQL 16, ALB, Secrets Manager, and SASL/SSL Redpanda Cloud / Kafka integration).
+
+---
+
 ## [0.14.0] - 2026-11-29
 
 ### Added

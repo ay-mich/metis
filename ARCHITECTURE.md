@@ -19,13 +19,15 @@ Optimized for **a solo developer**, **long-term Python maintainability**, **low 
 
 | Layer | Choice | Why |
 |---|---|---|
-| **Backend & OTLP Receiver** | **Python 3.12+** (`uv`), **FastAPI + Uvicorn** | Clean async HTTP, fast iteration, easy long-term debugging. Handles 120–2,000+ seats comfortably within a single Uvicorn worker. |
+| **OTLP Edge & Dashboard API** | **Python 3.12+** (`uv`), **FastAPI + Uvicorn** (`METIS_RUN_MODE=edge`) | Stateless async HTTP edge handling OTLP ingestion (`POST /v1/logs`, `/v1/metrics`, `/v1/traces`), API key auth, privacy sanitization, and the Dashboard REST API (`/api/v1/*`). |
 | **OTLP Decoding** | **`opentelemetry-proto`** + **`protobuf`** | Official OpenTelemetry protobuf definitions supporting both `http/protobuf` (`ParseFromString`) and `http/json` (`google.protobuf.json_format.Parse`), plus `gzip` decompression. |
-| **Database & Driver** | **PostgreSQL 16** + **`asyncpg`** | `asyncpg`'s `copy_records_to_table` gives high-throughput batched async writes via `asyncio.Queue`. Holds both relational data (orgs, seats, ingest keys, pricing) and monthly range-partitioned event tables in **one** service—avoiding ClickHouse's 2–4 GB RAM overhead for MVP. |
+| **Event Stream & DLQ** | **Redpanda (Kafka protocol)** + **`aiokafka`** + **Redpanda Console** | Single-binary C++ Kafka-compatible broker (no JVM/ZooKeeper). Provides durable buffering (`acks="all"`, idempotent producer, partitioned by `org_id`), burst smoothing during DB maintenance, and Dead-Letter Queue (`metis.otlp.dlq`) isolation. Same codebase runs locally on Redpanda or in SaaS on Redpanda Cloud / Confluent Cloud / AWS MSK. |
+| **Ingest Consumer Workers** | **Dedicated Python Worker** (`python -m metis.worker_main`, `METIS_RUN_MODE=worker`) | Horizontally-scalable Kafka consumer group (`metis-ingest-workers`) draining `metis.otlp.events` in batches into PostgreSQL via `COPY`, committing offsets only after DB commit, with exponential-backoff retries and DLQ routing. |
+| **Database & Driver** | **PostgreSQL 16** + **`asyncpg`** | `asyncpg`'s `copy_records_to_table` gives high-throughput batched async writes. Holds both relational data (orgs, seats, ingest keys, pricing, audit logs) and monthly range-partitioned event tables. |
 | **Migrations** | **Alembic** | Standard, versioned SQL schema migrations run automatically on container startup. |
 | **Frontend** | **React 19 + TypeScript + Vite** | Fast HMR in dev; compiled static bundle served directly by FastAPI (`StaticFiles`) in the same Docker container. |
-| **UI & Charts** | **Tailwind CSS + Recharts + Lucide Icons** | Clean, opinionated executive dashboard components with minimal boilerplate. |
-| **Packaging** | **Docker Compose (2 containers)** | Only `metis` (FastAPI API + OTLP receiver + built React static UI) and `postgres:16-alpine`. |
+| **UI & Charts** | **Tailwind CSS + Recharts + Lucide Icons** | Clean, opinionated executive dashboard components with full light/dark theme support. |
+| **Packaging & IaC** | **Docker Compose (5 services)** & **Terraform (`infra/terraform/`)** | `postgres`, `redpanda`, `redpanda-console` (`:8080`), `metis` Edge (`:8000`), and `metis-worker`. Includes runnable local Docker Terraform and production AWS ECS Fargate + RDS + Redpanda Cloud Terraform environments. |
 | **License** | **Apache-2.0** | Permissive enterprise-friendly open-source license with patent grant. |
 
 ### Why Not ClickHouse / Grafana?
@@ -39,48 +41,59 @@ Optimized for **a solo developer**, **long-term Python maintainability**, **low 
 ```mermaid
 flowchart LR
     subgraph DevMachines["Developer Machines (Zero Proxy)"]
-        CLI["Claude Code CLI"]
-        Desktop["Claude Code Desktop"]
+        Agents["Coding Agents<br/>(Claude Code, Codex, Gemini CLI,<br/>Copilot, OpenCode, Cursor, Cline)"]
     end
 
-    subgraph MetisContainer["Metis Container (Python 3.12 + FastAPI + Built React UI)"]
+    subgraph Edge["Metis Edge (FastAPI + Built React SPA)"]
         direction TB
-        OTLP["OTLP/HTTP Receiver<br/>POST /v1/logs, /v1/metrics<br/>(protobuf & JSON, gzip)"]
+        OTLP["OTLP/HTTP Receiver<br/>POST /v1/logs, /v1/metrics, /v1/traces<br/>(protobuf & JSON, gzip)"]
         Auth["API Key Auth &<br/>Org/Team Resolution"]
-        Sanitizer["Privacy Allowlist Filter<br/>(Strips prompts, code, args)"]
-        Queue["Bounded asyncio.Queue<br/>(Batching: 500 events or 2s)"]
-        Worker["Async Batch Writer<br/>(asyncpg copy_records_to_table)<br/>& Daily Rollup Upserter"]
-        PartMgr["Partition Manager<br/>(Startup + Daily Task:<br/>+2 Months Ahead + DEFAULT)"]
+        Sanitizer["Privacy Allowlist Filter<br/>(Strips prompts, code, args in memory)"]
+        Producer["RedpandaProducer (aiokafka)<br/>acks=all · gzip · key=org_id"]
         API["Dashboard REST API<br/>/api/v1/*"]
         SPA["Static React SPA<br/>(FastAPI StaticFiles)"]
     end
 
-    subgraph Storage["PostgreSQL 16 Container"]
-        Events["Partitioned Event Tables<br/>(api_events, tool_events, activity_metrics)"]
-        Rollups["Pre-aggregated Rollups<br/>(daily_user_stats)"]
-        Meta["Relational Tables<br/>(organizations, seats, ingest_keys, model_pricing)"]
+    subgraph Stream["Redpanda (Kafka Protocol) + Console (:8080)"]
+        EventsTopic["Topic: metis.otlp.events<br/>(6 partitions, partitioned by org_id)"]
+        DlqTopic["Topic: metis.otlp.dlq<br/>(2 partitions, Dead-Letter Queue)"]
+        Console["Redpanda Console (:8080)<br/>Topics, Lag & DLQ Inspector"]
     end
 
-    CLI -- "Async OTLP/HTTP<br/>(Bearer token)" --> OTLP
-    Desktop -- "Async OTLP/HTTP<br/>(Bearer token)" --> OTLP
-    OTLP --> Auth --> Sanitizer --> Queue
-    Queue --> Worker
-    Worker --> Events
-    Worker --> Rollups
-    PartMgr --> Events
+    subgraph Worker["Metis Ingest Worker (metis-worker)"]
+        Consumer["RedpandaConsumerWorker<br/>(group: metis-ingest-workers)<br/>Batching + Retries + Manual Commit"]
+        Writer["Async Batch Writer<br/>(asyncpg COPY + Daily Rollups)"]
+    end
+
+    subgraph Storage["PostgreSQL 16"]
+        Events["Partitioned Event Tables<br/>(api_events, tool_events, activity_metrics)"]
+        Rollups["Pre-aggregated Rollups<br/>(daily_user_stats)"]
+        Meta["Relational Tables<br/>(organizations, seats, ingest_keys, audit_logs)"]
+    end
+
+    Agents -- "Async OTLP/HTTP<br/>(Bearer token)" --> OTLP
+    OTLP --> Auth --> Sanitizer --> Producer
+    Producer -- "Kafka Binary Protocol" --> EventsTopic
+    EventsTopic --> Consumer
+    Consumer -- "On malformed /<br/>exhausted retries" --> DlqTopic
+    Consumer --> Writer
+    Writer -- "asyncpg COPY<br/>(commit offset after DB commit)" --> Events
+    Writer --> Rollups
+    Console -. "Admin API" .- EventsTopic
+    Console -. "Admin API" .- DlqTopic
     SPA --> API
     API --> Rollups
     API --> Events
     API --> Meta
 ```
 
-### Asynchronous Ingestion Pipeline
-1. **Non-Blocking Receive**: `POST /v1/logs` and `POST /v1/metrics` (and a no-op `200 OK` on `POST /v1/traces`) decompress `gzip` if present and decode either `application/x-protobuf` or `application/json` using `opentelemetry-proto`.
+### Asynchronous Streaming Ingestion Pipeline
+1. **Non-Blocking Receive**: `POST /v1/logs`, `POST /v1/metrics`, and `POST /v1/traces` decompress `gzip` if present and decode either `application/x-protobuf` or `application/json` using `opentelemetry-proto`.
 2. **Auth & Tenant Scoping**: Validates `Authorization: Bearer mt_...` (or `X-Metis-Key`) against an in-memory TTL cache of SHA-256 hashed `ingest_keys`, resolving `org_id` (and optional `default_team`).
-3. **Privacy-First Allowlist**: Only explicitly allowlisted attribute keys are extracted into typed Python dataclasses. Log `body` text, `prompt`, `assistant_response`, `tool_parameters`, and raw payloads are **dropped in memory** and never written to disk or application logs.
-4. **Async Buffering**: Parsed dataclasses are pushed into a bounded `asyncio.Queue(maxsize=10_000)`. The HTTP handler immediately returns `200 OK` (`{}`), ensuring Claude Code never stalls. If the queue is full under extreme burst load, Metis returns `429 Too Many Requests` so the OTel SDK backs off cleanly.
-5. **Batch Persistence**: A background `asyncio.Task` flushes batches (every `500` records or `2s`) via `asyncpg`'s `copy_records_to_table`, auto-discovers unseen users into `seats`, and incrementally upserts `daily_user_stats` in the same transaction.
-6. **Automatic Partition Management**: A `PartitionManager` runs on application startup and once daily via a background task to pre-create monthly range partitions **2 months ahead** for `api_events`, `tool_events`, and `activity_metrics`. Every partitioned table also has a `DEFAULT` partition so ingestion never fails on a month rollover.
+3. **Privacy-First Allowlist (Before Queuing)**: Only explicitly allowlisted attribute keys are extracted into typed Python dataclasses. Log `body` text, `prompt`, `assistant_response`, `tool_parameters`, and raw payloads are **dropped in memory before anything is serialized or published to Redpanda**—so raw prompts never enter the broker, DLQ, database, or logs.
+4. **Durable Stream Publish (`RedpandaProducer`)**: Sanitized dataclasses are serialized to compact JSON envelopes and published over the **Kafka binary protocol** (`aiokafka`) to `metis.otlp.events` partitioned by `org_id` (`acks="all"`, idempotent, `gzip`). FastAPI returns `200 OK` only once Redpanda acknowledges the write—ensuring zero silent loss even if PostgreSQL is down for maintenance. (An `INGEST_BACKEND=memory` fallback remains available for unit tests and lightweight local dev.)
+5. **Consumer Workers, Retries & DLQ (`metis-worker`)**: One or more horizontally-scaled `metis-worker` containers (`python -m metis.worker_main`, consumer group `metis-ingest-workers`) poll batches (up to `500` records or `2s`), bulk-write into PostgreSQL via `asyncpg`'s `copy_records_to_table`, auto-discover unseen users into `seats`, and upsert `daily_user_stats` in the same transaction. Offsets are committed **only after the PostgreSQL transaction succeeds**. Transient DB errors retry with exponential backoff; malformed records or exhausted batches are routed to `metis.otlp.dlq` with diagnostic headers so one bad payload never stalls a partition.
+6. **Automatic Partition Management**: A `PartitionManager` runs on startup and once daily to pre-create monthly range partitions **2 months ahead** for `api_events`, `tool_events`, and `activity_metrics`, backed by `DEFAULT` partitions so month rollovers never fail.
 
 ---
 

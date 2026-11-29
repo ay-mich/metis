@@ -2,12 +2,13 @@
 
 **Open-source, privacy-first, self-hostable analytics dashboard for AI coding agents** — starting with **Claude Code** (Terminal CLI & Desktop) on Team/Enterprise plans.
 
-- **Zero Proxy**: Native OpenTelemetry (OTLP/HTTP) receiver (`http/protobuf`, `http/json`, `gzip`). Developers keep their normal Anthropic Team login and workflow.
-- **Privacy-First**: Strict server-side attribute allowlist strips raw prompts, assistant responses, code, and tool arguments in memory before anything hits PostgreSQL.
-- **Insights**: Seat Utilization with developer profiles, Spend, Cache Efficiency, Adoption, Productivity, MCP, and Reliability.
-- **Single-Command Deploy**: 2-container `docker compose up` (Python/FastAPI + PostgreSQL 16).
+- **Zero Proxy**: Native OpenTelemetry (OTLP/HTTP) receiver (`http/protobuf`, `http/json`, `gzip`) across Claude Code, OpenAI Codex, Gemini CLI, GitHub Copilot, OpenCode, Cursor, Cline, and OpenRouter.
+- **Privacy-First**: Strict server-side attribute allowlist strips raw prompts, assistant responses, code, and tool arguments in memory **before** anything is published to Redpanda or persisted to PostgreSQL.
+- **Resilient Streaming Ingest**: Stateless FastAPI OTLP Edge publishes sanitized batches to **Redpanda** (Kafka protocol, partitioned by `org_id`) with dedicated consumer workers (`metis-worker`), exponential-backoff retries, manual offset commits, and a Dead-Letter Queue (`metis.otlp.dlq`).
+- **Insights**: Seat Utilization with developer profiles, Spend, Cache Efficiency, Adoption, Productivity & MCP, Reasoning Tokens, Model Right-Sizing, Latency Percentiles, and Client Version Drift.
+- **Single-Command Deploy & Terraform IaC**: 5-service `docker compose up` (`postgres`, `redpanda`, `redpanda-console`, `metis`, `metis-worker`) plus local Docker and AWS ECS Fargate SaaS Terraform stacks under [infra/terraform/](./infra/terraform/README.md).
 
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system design, database schema, and roadmap, and [CHANGELOG.md](./CHANGELOG.md) for release history.
+See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system design and streaming data flow, [SECURITY.md](./SECURITY.md) for privacy & security guarantees, and [CHANGELOG.md](./CHANGELOG.md) for release history.
 
 ---
 
@@ -15,12 +16,16 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system design, database sc
 
 ```bash
 cp .env.example .env
-docker compose up --build
+docker compose up -d --build
 ```
 
-On first boot, Metis runs Alembic migrations, creates monthly PostgreSQL partitions (+2 months ahead + `DEFAULT` partitions), and seeds your default organization. Create an ingest key in the dashboard under **API Keys**, or supply your own through `INITIAL_INGEST_KEY` before startup.
+On first boot, Metis runs Alembic migrations, creates monthly PostgreSQL partitions (+2 months ahead + `DEFAULT` partitions), creates the Redpanda topics (`metis.otlp.events` and `metis.otlp.dlq`), and seeds your default organization. Create an ingest key in the dashboard under **API Keys**, or supply your own through `INITIAL_INGEST_KEY` before startup.
 
-Open the dashboard at **http://localhost:8000**.
+- **Metis Dashboard & OTLP Edge**: **http://localhost:8000**
+- **Redpanda Console (Topics, Lag & DLQ)**: **http://localhost:8080**
+
+### Deploy with Terraform
+See [infra/terraform/README.md](./infra/terraform/README.md) for both the local Docker Terraform environment (`infra/terraform/environments/local`) and the production AWS SaaS environment (`infra/terraform/environments/aws-saas`).
 
 ### Simulate a 120-Person Team Locally
 

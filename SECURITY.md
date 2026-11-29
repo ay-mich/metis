@@ -14,9 +14,9 @@ By default, Claude Code does not export prompt or code content. As defense-in-de
 - **Unit tests:** [`backend/tests/test_otlp_privacy.py`](backend/tests/test_otlp_privacy.py) & [`backend/tests/test_security.py`](backend/tests/test_security.py)
 
 Even if a developer misconfigures Claude Code with `OTEL_LOG_USER_PROMPTS=1`, `OTEL_LOG_ASSISTANT_RESPONSES=1`, `OTEL_LOG_TOOL_DETAILS=1`, or `OTEL_LOG_RAW_API_BODIES=1`:
-1. Raw log `body` text, `prompt`, `assistant_response`, `tool_parameters`, `raw_body`, `file_content`, and all unapproved attributes are **dropped in memory** at parse time and never persisted to PostgreSQL or written to application logs.
-2. Free-text error messages on `claude_code.api_error` are mapped to a fixed safe enum (`rate_limit`, `overloaded`, `auth_error`, `timeout`, `server_error`, `network_error`, `bad_request`, `unknown`).
-3. Raw OTLP JSON/protobuf payloads are never stored.
+1. Raw log `body` text, `prompt`, `assistant_response`, `tool_parameters`, `raw_body`, `file_content`, and all unapproved attributes are **dropped in memory at the FastAPI edge before publishing to Redpanda**—so unapproved fields never enter `metis.otlp.events`, `metis.otlp.dlq`, PostgreSQL, or application logs.
+2. Free-text error messages on API errors are mapped to a fixed safe enum (`rate_limit`, `overloaded`, `auth_error`, `timeout`, `server_error`, `network_error`, `bad_request`, `unknown`).
+3. Raw OTLP JSON/protobuf payloads are never stored or forwarded to the message broker.
 
 ---
 
@@ -34,7 +34,7 @@ Ingest keys (`mt_live_...`) are scoped strictly to **telemetry ingestion**:
 
 - **2 MB Request & Gzip-Bomb Limit:** Both raw `Content-Length`/streamed body size and decompressed `gzip` payload size are capped at `INGEST_MAX_BODY_BYTES` (default `2,097,152` bytes / 2 MB). Oversized payloads or gzip bombs are rejected with `413 Payload Too Large` before protobuf parsing.
 - **Per-IP Rate Limiting:** In-memory sliding-window rate limiter on `/v1/*` (`INGEST_RATE_LIMIT_PER_MIN`, default `300 req/min/IP`), returning `429 Too Many Requests` with `Retry-After: 60`.
-- **Bounded Queue Backpressure:** Ingestion uses a bounded `asyncio.Queue` (`INGEST_QUEUE_SIZE`, default `10,000`). If the database falls behind under extreme load, Metis returns `429 Too Many Requests` rather than growing memory unboundedly.
+- **Durable Stream Buffering & Backpressure:** In streaming mode (`INGEST_BACKEND=redpanda`), sanitized events are durably buffered in Redpanda (`acks="all"`, partitioned by `org_id`) and drained at a controlled rate by `metis-worker` consumer groups, with failed/malformed records isolated to `metis.otlp.dlq`. In lightweight `memory` mode, a bounded `asyncio.Queue` (`INGEST_QUEUE_SIZE`, default `10,000`) returns `429 Too Many Requests` rather than growing memory unboundedly.
 
 ---
 
