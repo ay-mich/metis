@@ -8,6 +8,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 from uuid import uuid4
 
+import asyncpg
 import pytest
 from aiokafka.errors import KafkaError
 
@@ -184,9 +185,10 @@ async def test_redpanda_consumer_routes_malformed_and_commits_valid() -> None:
             worker._stop_event.set()
             return {}
 
-        async def commit(self) -> None:
+        async def commit_partition(self, _partition, _offset: int) -> bool:
             nonlocal committed
             committed += 1
+            return True
 
     async def _flush(items: list) -> None:
         flushed_batches.append(list(items))
@@ -307,9 +309,10 @@ async def test_consumer_transient_db_error_preserves_records_and_seeks_back(
         def seek(self, partition: object, offset: int) -> None:
             seeks.append((partition, offset))
 
-        async def commit(self) -> None:
+        async def commit_partition(self, _partition, _offset: int) -> bool:
             nonlocal committed
             committed += 1
+            return True
 
     async def _failing_flush(_items: list) -> None:
         nonlocal flush_attempts
@@ -374,22 +377,23 @@ async def test_consumer_permanent_db_error_dlq_and_commit_behavior(
         def seek(self, partition: object, offset: int) -> None:
             seeks.append((partition, offset))
 
-        async def commit(self) -> None:
+        async def commit_partition(self, _partition, _offset: int) -> bool:
             nonlocal committed
             committed += 1
+            return True
 
     async def _permanent_fail(_items: list) -> None:
         nonlocal flush_attempts
         flush_attempts += 1
-        raise ValueError("constraint violation")
+        raise asyncpg.CheckViolationError("constraint violation")
 
     worker = RedpandaConsumerWorker(flush_fn=_permanent_fail, producer=_FakeProducer())  # type: ignore[arg-type]
     worker._consumer = _FakeConsumer()  # type: ignore[assignment]
     await worker._run()
 
-    assert flush_attempts == 2
+    assert flush_attempts == 1
     assert len(dlq_calls) == 1
-    assert dlq_calls[0][1] == "flush:ValueError"
+    assert dlq_calls[0][1] == "flush:CheckViolationError"
     if dlq_ok:
         assert worker.dlq_routed == 1
         assert committed == 1
@@ -536,7 +540,7 @@ async def test_consumer_mixed_batch_transient_db_error_does_not_spam_dlq(
         def seek(self, partition: object, offset: int) -> None:
             seeks.append((partition, offset))
 
-        async def commit(self) -> None:
+        async def commit_partition(self, _partition, _offset: int) -> bool:
             raise AssertionError("commit must not be called on transient DB error")
 
     async def _transient_db_fail(_items: list) -> None:
@@ -553,7 +557,9 @@ async def test_consumer_mixed_batch_transient_db_error_does_not_spam_dlq(
 def test_ingest_rejection_status_distinguishes_stream_503_from_memory_429() -> None:
     from metis.ingest.router import _ingest_rejection
 
-    stream_status, _ = _ingest_rejection(SimpleNamespace(uses_stream=True))  # type: ignore[arg-type]
-    memory_status, _ = _ingest_rejection(SimpleNamespace(uses_stream=False))  # type: ignore[arg-type]
+    stream_status, _, stream_headers = _ingest_rejection(SimpleNamespace(uses_stream=True))  # type: ignore[arg-type]
+    memory_status, _, memory_headers = _ingest_rejection(SimpleNamespace(uses_stream=False))  # type: ignore[arg-type]
     assert stream_status == 503
+    assert stream_headers.get("Retry-After") == "5"
     assert memory_status == 429
+    assert memory_headers.get("Retry-After") == "5"

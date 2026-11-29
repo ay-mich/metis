@@ -17,6 +17,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
 from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord, ResourceLogs, ScopeLogs
 from opentelemetry.proto.metrics.v1.metrics_pb2 import (
+    AggregationTemporality,
     Metric,
     NumberDataPoint,
     ResourceMetrics,
@@ -227,6 +228,7 @@ def test_parse_otlp_metrics_sessions_and_active_time() -> None:
                             Metric(
                                 name="claude_code.session.count",
                                 sum=Sum(
+                                    aggregation_temporality=AggregationTemporality.AGGREGATION_TEMPORALITY_DELTA,
                                     data_points=[
                                         NumberDataPoint(
                                             attributes=[
@@ -241,6 +243,7 @@ def test_parse_otlp_metrics_sessions_and_active_time() -> None:
                             Metric(
                                 name="claude_code.active_time.total",
                                 sum=Sum(
+                                    aggregation_temporality=AggregationTemporality.AGGREGATION_TEMPORALITY_DELTA,
                                     data_points=[
                                         NumberDataPoint(
                                             attributes=[_kv("user.email", "dev1@acme.dev")],
@@ -695,6 +698,7 @@ def test_parse_otlp_metrics_rejects_unbounded_values() -> None:
                             Metric(
                                 name="claude_code.session.count",
                                 sum=Sum(
+                                    aggregation_temporality=AggregationTemporality.AGGREGATION_TEMPORALITY_DELTA,
                                     data_points=[
                                         NumberDataPoint(
                                             attributes=[_kv("user.email", "dev@acme.dev")],
@@ -710,6 +714,7 @@ def test_parse_otlp_metrics_rejects_unbounded_values() -> None:
                             Metric(
                                 name="claude_code.commit.count",
                                 sum=Sum(
+                                    aggregation_temporality=AggregationTemporality.AGGREGATION_TEMPORALITY_DELTA,
                                     data_points=[
                                         NumberDataPoint(
                                             attributes=[_kv("user.email", "dev@acme.dev")],
@@ -721,6 +726,7 @@ def test_parse_otlp_metrics_rejects_unbounded_values() -> None:
                             Metric(
                                 name="claude_code.pull_request.count",
                                 sum=Sum(
+                                    aggregation_temporality=AggregationTemporality.AGGREGATION_TEMPORALITY_DELTA,
                                     data_points=[
                                         NumberDataPoint(
                                             attributes=[_kv("user.email", "dev@acme.dev")],
@@ -732,6 +738,7 @@ def test_parse_otlp_metrics_rejects_unbounded_values() -> None:
                             Metric(
                                 name="claude_code.active_time.total",
                                 sum=Sum(
+                                    aggregation_temporality=AggregationTemporality.AGGREGATION_TEMPORALITY_DELTA,
                                     data_points=[
                                         NumberDataPoint(
                                             attributes=[_kv("user.email", "dev@acme.dev")],

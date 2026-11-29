@@ -85,6 +85,7 @@ def test_parse_otlp_metrics_sets_agent_type() -> None:
                             {
                                 "name": "gemini_cli.session.count",
                                 "sum": {
+                                    "aggregationTemporality": 1,
                                     "dataPoints": [
                                         {
                                             "asInt": "1",
@@ -98,6 +99,7 @@ def test_parse_otlp_metrics_sets_agent_type() -> None:
                             {
                                 "name": "opencode.active_time.total",
                                 "sum": {
+                                    "aggregationTemporality": 1,
                                     "dataPoints": [
                                         {
                                             "asDouble": 120.0,
