@@ -255,6 +255,8 @@ def make_request(example: Example, operation: dict, schemas: dict, group: str) -
         url += "?" + enabled_query
 
     headers = {"Accept": example.accept}
+    if example.path.startswith("/api/v1/") and example.method not in {"GET", "HEAD", "OPTIONS"}:
+        headers["X-Metis-CSRF"] = "1"
     if (
         example.path.startswith("/api/v1/")
         and group in (ANALYTICS, WRITES, PLATFORM)

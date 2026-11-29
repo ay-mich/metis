@@ -290,6 +290,10 @@
                 "value": "application/json"
               },
               {
+                "key": "X-Metis-CSRF",
+                "value": "1"
+              },
+              {
                 "key": "Content-Type",
                 "value": "application/json"
               }
@@ -346,6 +350,10 @@
               {
                 "key": "Accept",
                 "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
               }
             ],
             "url": {
@@ -1116,6 +1124,10 @@
               {
                 "key": "Accept",
                 "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
               }
             ],
             "url": {
@@ -1351,6 +1363,10 @@
                 "value": "application/zip"
               },
               {
+                "key": "X-Metis-CSRF",
+                "value": "1"
+              },
+              {
                 "key": "X-Metis-Workspace",
                 "value": "{{workspace}}"
               },
@@ -1408,6 +1424,10 @@
                 "value": "application/json"
               },
               {
+                "key": "X-Metis-CSRF",
+                "value": "1"
+              },
+              {
                 "key": "X-Metis-Workspace",
                 "value": "{{workspace}}"
               }
@@ -1456,6 +1476,10 @@
               {
                 "key": "Accept",
                 "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
               },
               {
                 "key": "X-Metis-Workspace",
@@ -1509,6 +1533,10 @@
               {
                 "key": "Accept",
                 "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
               },
               {
                 "key": "X-Metis-Workspace",
@@ -1570,6 +1598,10 @@
                 "value": "application/json"
               },
               {
+                "key": "X-Metis-CSRF",
+                "value": "1"
+              },
+              {
                 "key": "X-Metis-Workspace",
                 "value": "{{workspace}}"
               },
@@ -1621,6 +1653,10 @@
               {
                 "key": "Accept",
                 "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
               },
               {
                 "key": "X-Metis-Workspace",
@@ -1675,6 +1711,10 @@
                 "value": "application/json"
               },
               {
+                "key": "X-Metis-CSRF",
+                "value": "1"
+              },
+              {
                 "key": "X-Metis-Workspace",
                 "value": "{{workspace}}"
               },
@@ -1725,6 +1765,10 @@
               {
                 "key": "Accept",
                 "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
               },
               {
                 "key": "X-Metis-Workspace",
@@ -1784,6 +1828,10 @@
               {
                 "key": "Accept",
                 "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
               },
               {
                 "key": "X-Metis-Workspace",
@@ -2053,6 +2101,10 @@
               {
                 "key": "Accept",
                 "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
               },
               {
                 "key": "X-Metis-Workspace",
