@@ -80,6 +80,7 @@ const FIELD_LABELS: Record<string, string> = {
   status: "Status",
   org_name: "Organization name",
   timezone: "Timezone",
+  locale: "Language & spelling",
   display_currency: "Display currency",
   date_format: "Date format",
   time_format: "Time format",

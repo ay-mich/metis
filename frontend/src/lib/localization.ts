@@ -5,6 +5,7 @@ import type { AppSettings, DateFormatOption, DisplayExchangeRate, TimeFormatOpti
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   timezone: "UTC",
+  locale: "auto",
   display_currency: "auto",
   date_format: "iso",
   time_format: "24h",

@@ -1,0 +1,18 @@
+{
+  "nav": {
+    "seats": "Seat Utilisation"
+  },
+  "settings": {
+    "orgName": "Organisation Name",
+    "localization": "Localisation",
+    "colorTheme": "Colour theme"
+  },
+  "seats": {
+    "title": "Seat Utilisation",
+    "insightsTitle": "Seat Utilisation Insights",
+    "teamUtilizationChart": "Team Utilisation & Dormancy"
+  },
+  "setup": {
+    "agentsSubtitle": "Select the agents your organisation uses. All charts stay unified across every adapter."
+  }
+}

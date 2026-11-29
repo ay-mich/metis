@@ -9,6 +9,7 @@ import {
   YAxis,
 } from "recharts";
 import { Upload, UserCheck, UserMinus, Users, Wallet } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { ChartCard, DataTable, InfoTooltip, InsightsPanel, KpiCard, type Column } from "../components/ui";
 import { api, formatKnownCost, formatMoney, knownCost, type SeatRow } from "../lib/api";
 import { useChartTheme } from "../lib/chartTheme";
@@ -42,6 +43,7 @@ export function SeatUtilization({
   onSelectUser,
   getUserHref,
 }: Props) {
+  const { t } = useTranslation();
   const chartTheme = useChartTheme();
   const appSettings = useAppSettings();
   const [revision, setRevision] = useState(0);
@@ -303,7 +305,7 @@ export function SeatUtilization({
       {data.insights && data.insights.metrics.by_team_utilization.length > 0 && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
           <ChartCard
-            title="Team Utilization & Dormancy"
+            title={t("seats.teamUtilizationChart")}
             tooltipKey="seat_team_utilization_chart"
             className="lg:col-span-2"
             headerRight={

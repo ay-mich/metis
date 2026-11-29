@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import {
   History,
   Home,
   KeyRound,
   LogOut,
   Menu,
+  Server,
   Settings,
   Shield,
   SlidersHorizontal,
@@ -44,6 +46,7 @@ import { Adoption } from "./pages/Adoption";
 import { Productivity } from "./pages/Productivity";
 import { Mcp } from "./pages/Mcp";
 import { Reliability } from "./pages/Reliability";
+import { SystemHealth } from "./pages/SystemHealth";
 import { SetupPage } from "./pages/SetupPage";
 import { AppSettingsPage } from "./pages/AppSettingsPage";
 import { ReportExportPage } from "./pages/ReportExportPage";
@@ -62,6 +65,7 @@ const OVERVIEW_NAV_ITEMS: NavItem[] = [
 ];
 
 const ADMIN_NAV_ITEMS: NavItem[] = [
+  { id: "system", label: "Instance Health", icon: Server },
   { id: "keys", label: "API Keys", icon: KeyRound },
   { id: "setup", label: "Agent Setup", icon: Settings },
   { id: "settings", label: "Application Settings", icon: SlidersHorizontal },
@@ -87,6 +91,7 @@ function getInitialRoute(): RouteState {
 }
 
 export default function App() {
+  const { t } = useTranslation();
   const [route, setRoute] = useState<RouteState>(getInitialRoute);
   const appSettings = useAppSettings();
   const { quote, usingFallback } = getMoneyDisplay();
@@ -118,7 +123,7 @@ export default function App() {
   const [authMode, setAuthMode] = useState("none");
   const [authenticated, setAuthenticated] = useState(true);
   const [demoMode, setDemoMode] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.16.3");
+  const [appVersion, setAppVersion] = useState("0.18.0");
   const [password, setPassword] = useState("");
   const [loginError, setLoginError] = useState<string | null>(null);
 
@@ -549,7 +554,7 @@ export default function App() {
                 />
               )}
               <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{label}</span>
+              <span>{t(`nav.${id}`, { defaultValue: label })}</span>
             </a>
           </li>
         );
@@ -734,7 +739,7 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-3">
             {((tab !== "setup" && tab !== "keys" && tab !== "settings") || selectedUser) && !selectedProvider && (
               <>
-                {!selectedUser && tab !== "changes" && (
+                {!selectedUser && tab !== "changes" && tab !== "system" && (
                   <div className="inline-flex items-center gap-1">
                     <TeamMultiSelect
                       teams={teams}
@@ -772,7 +777,7 @@ export default function App() {
         </header>
 
         {/* Prominent Multi-Select Provider Filter Ribbon */}
-        {((tab !== "setup" && tab !== "keys" && tab !== "settings" && tab !== "changes") || selectedUser) &&
+        {((tab !== "setup" && tab !== "keys" && tab !== "settings" && tab !== "changes" && tab !== "system") || selectedUser) &&
           !selectedProvider && (
             <ProviderFilterBar
               options={availableAgents}
@@ -918,6 +923,13 @@ export default function App() {
                     {(data) => <Reliability {...data} />}
                   </InsightSection>
                 </div>
+              )}
+              {tab === "system" && (
+                <SystemHealth
+                  days={days}
+                  startDate={startDate}
+                  endDate={endDate}
+                />
               )}
               {tab === "keys" && (
                 <ApiKeysSettings

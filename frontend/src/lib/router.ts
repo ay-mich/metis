@@ -6,6 +6,7 @@ export type Tab =
   | "home"
   | "changes"
   | InsightTab
+  | "system"
   | "keys"
   | "setup"
   | "settings"
@@ -38,6 +39,7 @@ export const TAB_PATHS: Record<Tab, string> = {
   productivity: "/productivity",
   mcp: "/mcp",
   reliability: "/reliability",
+  system: "/system",
   keys: "/keys",
   setup: "/setup",
   settings: "/settings",

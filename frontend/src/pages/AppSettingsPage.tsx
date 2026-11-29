@@ -1,8 +1,10 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Monitor, Moon, RotateCcw, Save, Sun } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import {
   AlertBanner, Button, SettingsRow, SettingsSection, settingsControlClass,
 } from "../components/ui";
+import { resolveLocale } from "../i18n";
 import { api, type AppSettings, type AppSettingsResponse } from "../lib/api";
 import {
   DEFAULT_APP_SETTINGS, formatDateTime, getAllIanaTimezones, getBrowserTimezone,
@@ -17,10 +19,12 @@ interface Props {
 const TIMEZONES = getAllIanaTimezones().sort();
 
 export function AppSettingsPage({ initial, onSettingsSaved }: Props) {
+  const { t } = useTranslation();
   const [orgName, setOrgName] = useState(initial.org_name);
   const [draft, setDraft] = useState(initial.settings);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<"saved" | "error" | null>(null);
+  const autoLocale = resolveLocale("auto", draft.timezone);
 
   const update = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
     setDraft((previous) => ({ ...previous, [key]: value }));
@@ -46,9 +50,9 @@ export function AppSettingsPage({ initial, onSettingsSaved }: Props) {
 
   return (
     <form onSubmit={save} className="space-y-5">
-      <SettingsSection title="Workspace and analytics" tooltipKey="app_settings_defaults">
+      <SettingsSection title={t("settings.workspaceAndAnalytics")} tooltipKey="app_settings_defaults">
         <div className="divide-y divide-slate-200">
-          <SettingsRow label="Organization Name" htmlFor="settings-org-name" tooltipKey="app_settings_org_name">
+          <SettingsRow label={t("settings.orgName")} htmlFor="settings-org-name" tooltipKey="app_settings_org_name">
             <input id="settings-org-name" value={orgName} maxLength={120} className={settingsControlClass}
               onChange={(event) => { setOrgName(event.target.value); setNotice(null); }} />
           </SettingsRow>
@@ -74,9 +78,9 @@ export function AppSettingsPage({ initial, onSettingsSaved }: Props) {
         </div>
       </SettingsSection>
 
-      <SettingsSection title="Localization" tooltipKey="app_settings_localization">
+      <SettingsSection title={t("settings.localization")} tooltipKey="app_settings_localization">
         <div className="divide-y divide-slate-200">
-          <SettingsRow label="Display Timezone" htmlFor="settings-timezone" tooltipKey="app_settings_timezone">
+          <SettingsRow label={t("settings.displayTimezone")} htmlFor="settings-timezone" tooltipKey="app_settings_timezone">
             <div className="space-y-2">
               <input id="settings-timezone" list="settings-timezones" value={draft.timezone} required
                 maxLength={64} placeholder="Search IANA timezones" className={settingsControlClass}
@@ -85,9 +89,18 @@ export function AppSettingsPage({ initial, onSettingsSaved }: Props) {
                 {TIMEZONES.map((zone) => <option key={zone} value={zone} />)}
               </datalist>
               <button type="button" className="rounded text-xs font-medium text-indigo-700 hover:underline"
-                onClick={() => update("timezone", getBrowserTimezone())}>Use browser timezone</button>
+                onClick={() => update("timezone", getBrowserTimezone())}>{t("settings.useBrowserTimezone")}</button>
               <DisplayClock settings={draft} />
             </div>
+          </SettingsRow>
+          <SettingsRow label={t("settings.languageLocale")} htmlFor="settings-locale" tooltipKey="app_settings_locale">
+            <select id="settings-locale" value={draft.locale} className={settingsControlClass}
+              onChange={(event) => update("locale", event.target.value as AppSettings["locale"])}>
+              <option value="auto">{t("settings.localeAuto", { resolved: autoLocale })}</option>
+              <option value="en-AU">{t("settings.localeEnAU")}</option>
+              <option value="en-GB">{t("settings.localeEnGB")}</option>
+              <option value="en-US">{t("settings.localeEnUS")}</option>
+            </select>
           </SettingsRow>
           <SettingsRow label="Date Format" htmlFor="settings-date-format" tooltipKey="app_settings_date_format">
             <select id="settings-date-format" value={draft.date_format} className={settingsControlClass}
@@ -178,12 +191,13 @@ function DisplayClock({ settings }: { settings: AppSettings }) {
 }
 
 function AppearanceSettings() {
+  const { t } = useTranslation();
   const [theme, setTheme] = useState(getStoredColorScheme);
   useEffect(() => subscribeColorScheme(() => setTheme(getStoredColorScheme())), []);
   return (
-    <SettingsSection title="Appearance" tooltipKey="theme_toggle"
-      description="The theme applies immediately in this browser.">
-      <div className="flex flex-wrap gap-2" role="group" aria-label="Color theme">
+    <SettingsSection title={t("settings.appearance")} tooltipKey="theme_toggle"
+      description={t("settings.appearanceDescription")}>
+      <div className="flex flex-wrap gap-2" role="group" aria-label={t("settings.colorTheme")}>
         {([
           { value: null, label: "System", icon: Monitor },
           { value: "light", label: "Light", icon: Sun },

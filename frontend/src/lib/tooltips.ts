@@ -506,6 +506,10 @@ export const TOOLTIPS = {
     title: "Display Timezone",
     text: "IANA timezone (e.g. Australia/Sydney) used to convert stored UTC timestamps for display and to align the Activity Cadence Heatmap.",
   },
+  app_settings_locale: {
+    title: "Language & Spelling",
+    text: "Controls regional English spelling across navigation, headings, tooltips, and insights (for example Utilisation vs. Utilization). Defaults to Automatic from timezone.",
+  },
   app_settings_date_format: {
     title: "Date Format",
     text: "Preferred date layout applied across tables, audit logs, and activity timestamps.",
@@ -743,6 +747,132 @@ export const TOOLTIPS = {
   key_overview_errors: {
     title: "Ingest Latency & Errors",
     text: "Average server-side OTLP processing latency alongside the HTTP error rate across all API keys.",
+  },
+
+  // ── Instance Health / Metis Self-Observability ───────────────────────────
+  sys_http_requests: {
+    title: "HTTP Requests",
+    text: "Total HTTP requests served by this Metis instance across OTLP ingest, dashboard API, auth, and health endpoints.",
+  },
+  sys_bandwidth: {
+    title: "Bandwidth (Data In & Out)",
+    text: "Total bytes received from OTLP clients and dashboard requests (Data In) plus bytes sent back in API and UI responses (Data Out).",
+  },
+  sys_messages_processed: {
+    title: "Messages Processed",
+    text: "Telemetry events written to PostgreSQL by the ingest pipeline, alongside deduplicated retries and average batch flush latency.",
+  },
+  sys_dlq_events: {
+    title: "Dead-Letter Queue (DLQ)",
+    text: "Malformed, oversized, or unparseable payloads quarantined to protect ingest throughput. Raw payload contents are never stored.",
+  },
+  sys_admin_logins: {
+    title: "Admin Logins",
+    text: "Successful and failed admin dashboard authentication attempts recorded during the selected period, plus distinct source IPs.",
+  },
+  sys_instance_runtime: {
+    title: "Instance Runtime",
+    text: "Live Metis process memory (RSS), PostgreSQL connection pool usage, database ping latency, and total database size.",
+  },
+  sys_bandwidth_chart: {
+    title: "Daily Bandwidth (In vs. Out)",
+    text: "Daily inbound OTLP/request volume compared against outbound dashboard API and UI response bytes.",
+  },
+  sys_pipeline_chart: {
+    title: "Message Pipeline & DLQ",
+    text: "Daily telemetry messages ingested into PostgreSQL, duplicate retries skipped, and payloads quarantined to the Dead-Letter Queue.",
+  },
+  sys_http_latency_chart: {
+    title: "HTTP Traffic & Avg Latency",
+    text: "Daily HTTP request volume, 4xx/5xx error counts, and average server-side response time in milliseconds.",
+  },
+  sys_resources_chart: {
+    title: "Memory & Database Ping",
+    text: "Periodic runtime snapshots tracking Metis process RSS memory (MB) and PostgreSQL round-trip ping latency (ms).",
+  },
+  sys_storage_table: {
+    title: "Database Table Storage",
+    text: "Largest PostgreSQL tables in this Metis database by total disk footprint (including indexes) and approximate live row counts.",
+  },
+  sys_routes_table: {
+    title: "Traffic & Bandwidth by Endpoint Group",
+    text: "Aggregated HTTP volume, error rates, inbound/outbound bytes, and server latency grouped by Metis route family.",
+  },
+  sys_route_group: {
+    title: "Endpoint Group",
+    text: "Low-cardinality route category (OTLP logs/metrics/traces, Analytics API, Auth API, Health probes, or Static UI).",
+  },
+  sys_route_requests: {
+    title: "Requests",
+    text: "Total HTTP requests handled by this endpoint group in the selected period.",
+  },
+  sys_route_errors: {
+    title: "4xx / 5xx Errors",
+    text: "Count of client errors (4xx) and server errors (5xx) returned by this endpoint group.",
+  },
+  sys_route_error_rate: {
+    title: "Error Rate",
+    text: "Percentage of requests in this endpoint group that returned an HTTP 4xx or 5xx status.",
+  },
+  sys_route_bytes_in: {
+    title: "Data In",
+    text: "Total request payload bytes received by this endpoint group.",
+  },
+  sys_route_bytes_out: {
+    title: "Data Out",
+    text: "Total response payload bytes transmitted by this endpoint group.",
+  },
+  sys_route_latency: {
+    title: "Avg / Max Latency",
+    text: "Mean and peak server-side handling time (ms) for requests in this endpoint group.",
+  },
+  sys_dlq_table: {
+    title: "Dead-Letter Queue Events",
+    text: "Privacy-safe metadata for quarantined records (error class, signal, topic/partition/offset, and byte size). Update status as you triage.",
+  },
+  sys_dlq_time: {
+    title: "Occurred At",
+    text: "Timestamp when the record was quarantined to the DLQ.",
+  },
+  sys_dlq_error: {
+    title: "Error Type",
+    text: "Exception or validation class explaining why the payload could not be ingested.",
+  },
+  sys_dlq_source: {
+    title: "Source & Offset",
+    text: "Originating OTLP signal or Redpanda topic, partition, and offset for the quarantined message.",
+  },
+  sys_dlq_bytes: {
+    title: "Payload Size",
+    text: "Size in bytes of the rejected payload (raw payload body is omitted for privacy).",
+  },
+  sys_dlq_status: {
+    title: "Triage Status",
+    text: "Current review state: Quarantined (new), Acknowledged (under investigation), or Resolved.",
+  },
+  sys_auth_table: {
+    title: "Admin Login & Auth Activity",
+    text: "Audit trail of admin dashboard sign-ins, failed password attempts, and logouts with source IP and user agent.",
+  },
+  sys_auth_time: {
+    title: "Timestamp",
+    text: "When the authentication event occurred.",
+  },
+  sys_auth_event: {
+    title: "Event",
+    text: "Authentication outcome: successful login, failed login, or explicit logout.",
+  },
+  sys_auth_actor: {
+    title: "Actor",
+    text: "Admin identity associated with the session.",
+  },
+  sys_auth_ip: {
+    title: "Client IP",
+    text: "Source IP address observed by Metis (honoring X-Forwarded-For from trusted proxies).",
+  },
+  sys_auth_details: {
+    title: "Auth Mode & Details",
+    text: "Configured auth mode, failure reason (if rejected), and truncated browser/client user agent.",
   },
 } as const satisfies Record<string, TooltipEntry>;
 

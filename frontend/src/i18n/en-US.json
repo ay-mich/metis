@@ -1,0 +1,56 @@
+{
+  "nav": {
+    "home": "Home",
+    "changes": "Changes",
+    "seats": "Seat Utilization",
+    "spend": "Spend & Tokens",
+    "cache": "Cache Efficiency",
+    "adoption": "Adoption",
+    "productivity": "Productivity & MCP",
+    "reliability": "Reliability",
+    "keys": "API Keys",
+    "setup": "Agent Setup",
+    "settings": "Application Settings",
+    "exports": "Data Exports"
+  },
+  "settings": {
+    "workspaceAndAnalytics": "Workspace and analytics",
+    "orgName": "Organization Name",
+    "defaultDateRange": "Default Date Range",
+    "seatDormancyThreshold": "Seat Dormancy Threshold (days)",
+    "cacheHitTarget": "Cache Hit Ratio Target (%)",
+    "defaultSeatCost": "Default Monthly Seat Cost (USD)",
+    "localization": "Localization",
+    "displayTimezone": "Display Timezone",
+    "useBrowserTimezone": "Use browser timezone",
+    "workspaceTime": "Workspace time",
+    "languageLocale": "Language & Spelling",
+    "localeAuto": "Automatic from timezone ({{resolved}})",
+    "localeEnUS": "English (United States)",
+    "localeEnAU": "English (Australia)",
+    "localeEnGB": "English (United Kingdom)",
+    "dateFormat": "Date Format",
+    "timeFormat": "Time Format",
+    "weekStartsOn": "Week Starts On",
+    "displayCurrency": "Display Currency",
+    "currencyAuto": "Automatic from timezone",
+    "appearance": "Appearance",
+    "appearanceDescription": "The theme applies immediately in this browser.",
+    "colorTheme": "Color theme",
+    "storageAndPrivacy": "Storage and privacy",
+    "resetDefaults": "Reset Defaults",
+    "saveSettings": "Save Settings",
+    "saving": "Saving…",
+    "saved": "Settings saved.",
+    "saveError": "Could not save settings. Check your entries and try again."
+  },
+  "seats": {
+    "title": "Seat Utilization",
+    "insightsTitle": "Seat Utilization Insights",
+    "teamUtilizationChart": "Team Utilization & Dormancy",
+    "engagementDistribution": "Engagement Distribution"
+  },
+  "setup": {
+    "agentsSubtitle": "Select the agents your organization uses. All charts stay unified across every adapter."
+  }
+}

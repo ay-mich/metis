@@ -9,6 +9,7 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { AgentInstallCard } from "../components/AgentInstallCard";
 import { AlertBanner, SelectableCard } from "../components/ui";
 import { AGENT_CATALOG, isAgentId, type AgentId } from "../lib/agents";
@@ -30,6 +31,7 @@ export function SetupPage({
   onOpenApiKeys,
   onInspectProvider,
 }: Props) {
+  const { t } = useTranslation();
   const { data, failed, retry } = useAnalyticsData(api.setup);
   const [selectedAgents, setSelectedAgents] = useState<AgentId[]>(["claude_code"]);
   const [activeAgentTab, setActiveAgentTab] = useState<AgentId>("claude_code");
@@ -178,8 +180,7 @@ export function SetupPage({
           <div>
             <h2 className="text-sm font-semibold text-slate-900">Coding Agents &amp; Providers</h2>
             <p className="text-xs text-slate-500">
-              Select the agents your organization uses. All charts stay unified across every
-              adapter.
+              {t("setup.agentsSubtitle")}
             </p>
           </div>
           <button

@@ -1057,6 +1057,16 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
+  systemHealth: (days: number, startDate?: string, endDate?: string) =>
+    fetchJson<PlatformHealthResponse>(
+      `/api/v1/system/health${buildQuery({ days, start_date: startDate, end_date: endDate })}`
+    ),
+  updateDlqStatus: (eventId: number, status: DlqEventStatus) =>
+    fetchJson<{ id: number; status: DlqEventStatus }>(`/api/v1/system/dlq/${eventId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status }),
+    }),
 };
 
 export type DateFormatOption = "iso" | "dmy" | "mdy" | "medium";
@@ -1064,6 +1074,7 @@ export type TimeFormatOption = "24h" | "12h";
 export type WeekStartOption = "monday" | "sunday";
 
 export type DisplayCurrency = "auto" | "USD" | "AUD";
+export type LocaleOption = "auto" | "en-US" | "en-AU" | "en-GB";
 
 export interface DisplayExchangeRate {
   aud_per_usd: number;
@@ -1072,6 +1083,7 @@ export interface DisplayExchangeRate {
 
 export interface AppSettings {
   timezone: string;
+  locale: LocaleOption;
   display_currency: DisplayCurrency;
   date_format: DateFormatOption;
   time_format: TimeFormatOption;
@@ -1091,6 +1103,7 @@ export interface AppSettingsResponse {
 
 export interface UpdateAppSettingsPayload {
   org_name?: string;
+  locale?: LocaleOption;
   display_currency?: DisplayCurrency;
   timezone?: string;
   date_format?: DateFormatOption;
@@ -1100,6 +1113,187 @@ export interface UpdateAppSettingsPayload {
   default_dormant_days?: number;
   cache_hit_target_pct?: number;
   default_seat_cost_usd?: number;
+}
+
+export type DlqEventStatus = "quarantined" | "acknowledged" | "resolved";
+
+export interface PlatformTableStorage {
+  table_name: string;
+  total_bytes: number;
+  approx_rows: number;
+}
+
+export interface PlatformRuntime {
+  status: "healthy" | "degraded" | string;
+  version: string;
+  python_version: string;
+  started_at: string;
+  process_uptime_sec: number;
+  memory_rss_mb: number;
+  cpu_user_sec: number;
+  cpu_sys_sec: number;
+  ingest_backend: string;
+  run_mode: string;
+  auth_mode: string;
+  retention_days: number;
+  db_ok: boolean;
+  db_ping_ms: number;
+  db_size_bytes: number;
+  db_pool_size: number;
+  db_pool_in_use: number;
+  db_pool_free: number;
+  db_pool_max: number;
+  queue_depth: number;
+  queue_capacity: number;
+  uses_stream: boolean;
+  stream_connected: boolean;
+  worker_state: string;
+  oldest_unprocessed_event_age_sec: number | null;
+  events_topic?: string | null;
+  dlq_topic?: string | null;
+  table_storage: PlatformTableStorage[];
+}
+
+export interface PlatformHealthSummary {
+  total_requests: number;
+  status_2xx: number;
+  error_4xx: number;
+  error_5xx: number;
+  error_rate_pct: number;
+  rate_limited_count: number;
+  avg_latency_ms: number;
+  max_latency_ms: number;
+  bytes_in: number;
+  bytes_out: number;
+  total_bandwidth_bytes: number;
+  messages_received: number;
+  messages_published: number;
+  messages_consumed: number;
+  messages_deduplicated: number;
+  dlq_count: number;
+  publish_timeouts: number;
+  offset_commit_failures: number;
+  flush_batches: number;
+  flush_errors: number;
+  avg_flush_ms: number;
+  max_flush_ms: number;
+  max_queue_depth: number;
+  max_lag_sec: number;
+  login_success_count: number;
+  login_failure_count: number;
+  logout_count: number;
+  unique_login_ips: number;
+}
+
+export interface PlatformDailyPoint {
+  day: string;
+  requests: number;
+  errors: number;
+  errors_5xx: number;
+  bytes_in: number;
+  bytes_out: number;
+  avg_latency_ms: number;
+  rate_limited: number;
+  messages_received: number;
+  messages_consumed: number;
+  messages_deduplicated: number;
+  dlq_count: number;
+  max_queue_depth: number;
+  login_success: number;
+  login_failure: number;
+}
+
+export interface PlatformRouteRow {
+  route_group: string;
+  requests: number;
+  status_2xx: number;
+  status_4xx: number;
+  status_5xx: number;
+  error_rate_pct: number;
+  bytes_in: number;
+  bytes_out: number;
+  avg_latency_ms: number;
+  max_latency_ms: number;
+  rate_limited_count: number;
+}
+
+export interface PlatformDlqEvent {
+  id: number;
+  occurred_at: string;
+  source_topic: string;
+  source_partition: number;
+  source_offset: number;
+  error_type: string;
+  signal: string;
+  payload_bytes: number;
+  payload_omitted: boolean;
+  status: DlqEventStatus;
+}
+
+export interface PlatformAuthEvent {
+  id: number;
+  occurred_at: string;
+  event_type: "login_success" | "login_failure" | "logout" | string;
+  actor: string;
+  client_ip: string;
+  user_agent: string | null;
+  auth_mode: string;
+  failure_reason: string | null;
+}
+
+export interface PlatformSnapshot {
+  captured_at: string;
+  process_uptime_sec: number;
+  memory_rss_mb: number;
+  cpu_user_sec: number;
+  cpu_sys_sec: number;
+  db_pool_size: number;
+  db_pool_free: number;
+  db_pool_in_use: number;
+  db_pool_max: number;
+  db_ping_ms: number;
+  queue_depth: number;
+  queue_capacity: number;
+  stream_connected: boolean;
+  worker_state: string;
+  db_size_bytes: number;
+}
+
+export interface PlatformHealthResponse {
+  window_days: number;
+  runtime: PlatformRuntime;
+  summary: PlatformHealthSummary;
+  daily: PlatformDailyPoint[];
+  by_route: PlatformRouteRow[];
+  dlq_summary: {
+    total: number;
+    quarantined: number;
+    acknowledged: number;
+    resolved: number;
+    by_error_type: Array<{ error_type: string; signal: string; count: number }>;
+  };
+  dlq_events: PlatformDlqEvent[];
+  auth_events: PlatformAuthEvent[];
+  snapshots: PlatformSnapshot[];
+  insights: {
+    headline: string;
+    highlights: InsightCard[];
+    metrics: {
+      avg_daily_bandwidth_bytes: number;
+      pool_utilization_pct: number;
+      peak_memory_rss_mb: number;
+      login_failure_rate_pct: number;
+      anomaly_count: number;
+    };
+    anomalies: Array<{
+      day: string;
+      value: number;
+      baseline: number;
+      z_score: number;
+      direction: string;
+      delta_pct: number;
+    }>;
+  };
 }
 
 export function formatNumber(n: number): string {

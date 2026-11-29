@@ -13,6 +13,8 @@ import {
   TrendingUp,
   Zap,
 } from "lucide-react";
+import { useTranslation } from "react-i18next";
+import { localizeCopy } from "../i18n";
 import { formatInsightMoney } from "../lib/money";
 import { InfoTooltip } from "./InfoTooltip";
 import { getApiWorkspace, type InsightCard, type InsightSeverity } from "../lib/api";
@@ -101,6 +103,8 @@ export function InsightsPanel({
   highlights,
   onActionClick,
 }: InsightsPanelProps) {
+  const { i18n } = useTranslation();
+  const loc = (text: string) => localizeCopy(formatInsightMoney(text), i18n.language);
   const workspaceKey = getApiWorkspace() === "demo" ? `demo_${storageKey}` : storageKey;
   const doneKey = `metis_insights_done_${workspaceKey}`;
 
@@ -207,11 +211,11 @@ export function InsightsPanel({
             id={titleId}
             className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900"
           >
-            <span>{title}</span>
+            <span>{localizeCopy(title, i18n.language)}</span>
             <InfoTooltip tooltipKey="insights_panel" />
           </h2>
           <p className="mt-0.5 text-xs leading-relaxed text-slate-500">
-            {formatInsightMoney(headline)}
+            {loc(headline)}
           </p>
         </div>
 
@@ -311,14 +315,14 @@ export function InsightsPanel({
                     <td className="break-words py-3.5 pr-3 align-top">
                       <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
                         <span className={`font-semibold text-slate-900 ${isDone ? "line-through" : ""}`}>
-                          {card.title}
+                          {localizeCopy(card.title, i18n.language)}
                         </span>
                         <span className={`font-bold tabular-nums ${sev.metricClass}`}>
-                          {formatInsightMoney(card.metric)}
+                          {loc(card.metric)}
                         </span>
                       </div>
                       <p className="mt-1 max-w-4xl leading-relaxed text-slate-600">
-                        {formatInsightMoney(card.detail)}
+                        {loc(card.detail)}
                       </p>
                       <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1">
                         <span
@@ -339,12 +343,12 @@ export function InsightsPanel({
                             onClick={() => onActionClick(card)}
                             className="mt-2 inline-flex items-center gap-1 rounded font-medium text-indigo-700 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
                           >
-                            {formatInsightMoney(card.action)}
+                            {loc(card.action)}
                             <ArrowRight className="h-3 w-3" aria-hidden="true" />
                           </button>
                         ) : (
                           <p className="mt-2 max-w-4xl font-medium text-slate-700">
-                            {formatInsightMoney(card.action)}
+                            {loc(card.action)}
                           </p>
                         ))}
                     </td>
