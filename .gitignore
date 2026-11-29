@@ -16,3 +16,12 @@ frontend/tsconfig.tsbuildinfo
 .env.local
 *.log
 .DS_Store
+
+# Terraform
+**/.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfvars
+!*.tfvars.example

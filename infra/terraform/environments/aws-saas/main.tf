@@ -174,6 +174,8 @@ resource "aws_lb_target_group" "edge" {
   target_type = "ip"
   vpc_id      = var.vpc_id
 
+  # /healthz stays 200 (degraded) during a PostgreSQL-only outage so warm-key OTLP
+  # ingestion continues flowing to Redpanda; monitor /readyz/ingest and /readyz/dashboard separately.
   health_check {
     path                = "/healthz"
     matcher             = "200"
@@ -217,6 +219,7 @@ locals {
     { name = "KAFKA_EVENTS_TOPIC", value = var.kafka_events_topic },
     { name = "KAFKA_DLQ_TOPIC", value = var.kafka_dlq_topic },
     { name = "KAFKA_CONSUMER_GROUP", value = "${local.name_prefix}-workers" },
+    { name = "KAFKA_STREAM_ID", value = local.name_prefix },
     { name = "KAFKA_AUTO_CREATE_TOPICS", value = tostring(var.kafka_auto_create_topics) },
     { name = "KAFKA_REPLICATION_FACTOR", value = tostring(var.kafka_replication_factor) },
   ]
@@ -284,12 +287,22 @@ resource "aws_ecs_task_definition" "worker" {
   }
 
   container_definitions = jsonencode([{
-    name        = "metis-worker"
-    image       = var.metis_image
-    essential   = true
-    command     = ["python", "-m", "metis.worker_main"]
-    environment = concat(local.common_env, [{ name = "METIS_RUN_MODE", value = "worker" }])
-    secrets     = local.common_secrets
+    name      = "metis-worker"
+    image     = var.metis_image
+    essential = true
+    command   = ["python", "-m", "metis.worker_main"]
+    environment = concat(local.common_env, [
+      { name = "METIS_RUN_MODE", value = "worker" },
+      { name = "WORKER_HEALTH_PORT", value = "8001" },
+    ])
+    secrets = local.common_secrets
+    healthCheck = {
+      command     = ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=2)\""]
+      interval    = 15
+      timeout     = 5
+      retries     = 3
+      startPeriod = 20
+    }
     logConfiguration = {
       logDriver = "awslogs"
       options = {

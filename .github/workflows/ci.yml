@@ -40,6 +40,56 @@ jobs:
       - name: Run backend tests
         run: uv run pytest -v
 
+  failure-recovery:
+    name: Failure-Recovery (Real Redpanda + PostgreSQL)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: metis
+          POSTGRES_PASSWORD: metis-test
+          POSTGRES_DB: metis_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U metis -d metis_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Start disposable Redpanda broker
+        run: |
+          docker run -d --name metis-ci-redpanda -p 19092:19092 \
+            docker.redpanda.com/redpandadata/redpanda:v24.3.6 \
+            redpanda start \
+            --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092 \
+            --advertise-kafka-addr internal://127.0.0.1:9092,external://127.0.0.1:19092 \
+            --mode dev-container --smp 1 --default-log-level=warn
+          for i in $(seq 1 30); do
+            if docker exec metis-ci-redpanda rpk cluster health | grep -q "Healthy:.*true"; then
+              break
+            fi
+            sleep 1
+          done
+      - name: Install Python 3.12 and dependencies
+        run: uv sync --python 3.12 --frozen --extra dev
+      - name: Run Redpanda + PostgreSQL failure-recovery tests
+        env:
+          METIS_TEST_DATABASE_URL: postgresql://metis:metis-test@127.0.0.1:5432/metis_test
+          METIS_TEST_KAFKA_BOOTSTRAP: 127.0.0.1:19092
+        run: uv run pytest -v tests/test_reliability_hardening.py
+      - name: Cleanup disposable Redpanda
+        if: always()
+        run: docker rm -f metis-ci-redpanda || true
+
   frontend:
     name: Frontend (tsc + vite build)
     runs-on: ubuntu-latest

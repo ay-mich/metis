@@ -173,13 +173,19 @@ resource "docker_container" "metis_worker" {
   command = ["python", "-m", "metis.worker_main"]
 
   healthcheck {
-    test = ["NONE"]
+    test         = ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=2)"]
+    interval     = "15s"
+    timeout      = "5s"
+    retries      = 3
+    start_period = "15s"
   }
 
   env = [
     "DATABASE_URL=${local.database_url}",
     "INGEST_BACKEND=redpanda",
     "METIS_RUN_MODE=worker",
+    "WORKER_HEALTH_PORT=8001",
+    "KAFKA_STREAM_ID=local",
     "KAFKA_BOOTSTRAP_SERVERS=metis-redpanda:9092",
     "KAFKA_EVENTS_TOPIC=${var.events_topic}",
     "KAFKA_DLQ_TOPIC=${var.dlq_topic}",
