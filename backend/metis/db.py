@@ -162,6 +162,12 @@ class PartitionManager:
                 "DELETE FROM ingest_event_identities WHERE received_at < $1",
                 datetime.combine(cutoff, datetime.min.time(), tzinfo=UTC),
             )
+            replay_days = max(1, settings.stream_replay_retention_days)
+            replay_cutoff = datetime.now(UTC) - timedelta(days=replay_days)
+            await conn.execute(
+                "DELETE FROM ingest_stream_offsets WHERE applied_at < $1",
+                replay_cutoff,
+            )
         if dropped:
             logger.info("Dropped %d expired partitions: %s", len(dropped), ", ".join(dropped))
         return dropped

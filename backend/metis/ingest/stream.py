@@ -5,16 +5,33 @@ import json
 import logging
 import math
 import ssl
+import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
 import asyncpg
-from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRebalanceListener
 from aiokafka.admin import AIOKafkaAdminClient, NewTopic
-from aiokafka.errors import KafkaError, TopicAlreadyExistsError
+from aiokafka.errors import (
+    CommitFailedError,
+    GroupCoordinatorNotAvailableError,
+    IllegalGenerationError,
+    IllegalStateError,
+    KafkaError,
+    NoError,
+    NotCoordinatorForGroupError,
+    RebalanceInProgressError,
+    RequestTimedOutError,
+    TopicAlreadyExistsError,
+    UnknownMemberIdError,
+    for_code,
+)
+from aiokafka.protocol.commit import OffsetCommitRequest
+from aiokafka.structs import TopicPartition
 
 from metis.config import settings
 from metis.models import (
@@ -22,6 +39,7 @@ from metis.models import (
     ApiEvent,
     IngestItem,
     SeatPing,
+    StreamSource,
     ToolEvent,
 )
 
@@ -37,14 +55,73 @@ _TRANSIENT_DB_ERRORS = (
     asyncpg.CannotConnectNowError,
     asyncpg.DeadlockDetectedError,
     asyncpg.SerializationError,
+    asyncpg.AdminShutdownError,
+    asyncpg.CrashShutdownError,
+    asyncpg.InterfaceError,
+    asyncpg.QueryCanceledError,
     ConnectionError,
     OSError,
     TimeoutError,
 )
 
+_RECORD_SPECIFIC_DB_ERRORS = (
+    asyncpg.ForeignKeyViolationError,
+    asyncpg.CheckViolationError,
+    asyncpg.NotNullViolationError,
+    asyncpg.StringDataRightTruncationError,
+    asyncpg.InvalidTextRepresentationError,
+    asyncpg.NumericValueOutOfRangeError,
+)
+
 
 def _is_transient_db_error(exc: Exception) -> bool:
     return isinstance(exc, _TRANSIENT_DB_ERRORS)
+
+
+def _is_record_specific_db_error(exc: Exception) -> bool:
+    # asyncpg.DataError also wraps client-side bind and codec bugs (without a server SQLSTATE).
+    return isinstance(exc, _RECORD_SPECIFIC_DB_ERRORS)
+
+
+class _RebalanceTracker(ConsumerRebalanceListener):
+    """Tracks partition ownership and assignment generation across rebalances."""
+
+    def __init__(self) -> None:
+        self.assigned: set[Any] = set()
+        self.revoked: set[Any] = set()
+        self.generation: int = 0
+        self.partition_generation: dict[Any, int] = {}
+
+    async def on_partitions_revoked(self, revoked: set[Any]) -> None:
+        self.generation += 1
+        self.revoked.update(revoked)
+        self.assigned.difference_update(revoked)
+        for tp in revoked:
+            self.partition_generation.pop(tp, None)
+        logger.info(
+            "Redpanda partitions revoked (gen=%d): %s",
+            self.generation,
+            sorted(str(tp) for tp in revoked),
+        )
+
+    async def on_partitions_assigned(self, assigned: set[Any]) -> None:
+        self.generation += 1
+        self.assigned = set(assigned)
+        self.revoked.difference_update(assigned)
+        for tp in assigned:
+            self.partition_generation[tp] = self.generation
+        logger.info(
+            "Redpanda partitions assigned (gen=%d): %s",
+            self.generation,
+            sorted(str(tp) for tp in assigned),
+        )
+
+
+@dataclass(slots=True)
+class _DecodedRecord:
+    record: Any
+    item: IngestItem
+    source: StreamSource
 
 
 def _cap_str(val: Any, max_len: int) -> str:
@@ -101,12 +178,64 @@ def _parse_metric_value(raw_val: Any) -> float:
     return value
 
 
-def _seek_batch_start(consumer: Any, records_by_tp: dict[Any, list[Any]]) -> None:
+def _is_partition_owned(
+    consumer: Any,
+    tp: Any,
+    tracker: _RebalanceTracker,
+    *,
+    expected_gen: int | None = None,
+) -> bool:
+    if expected_gen is not None and tracker.partition_generation.get(tp) != expected_gen:
+        return False
+    if tp in tracker.revoked:
+        return False
+    if hasattr(consumer, "assignment"):
+        assignment = consumer.assignment()
+        if assignment is not None and tp not in assignment:
+            return False
+    return True
+
+
+def _safe_seek(
+    consumer: Any,
+    tp: Any,
+    offset: int,
+    tracker: _RebalanceTracker,
+    *,
+    expected_gen: int | None = None,
+) -> bool:
+    if not hasattr(consumer, "seek") or not _is_partition_owned(
+        consumer, tp, tracker, expected_gen=expected_gen
+    ):
+        return False
+    try:
+        consumer.seek(tp, offset)
+        return True
+    except IllegalStateError:
+        tracker.revoked.add(tp)
+        tracker.partition_generation.pop(tp, None)
+        logger.info("Skipped seek on revoked partition %s (offset=%d)", tp, offset)
+        return False
+
+
+def _seek_batch_start(
+    consumer: Any,
+    records_by_tp: dict[Any, list[Any]],
+    tracker: _RebalanceTracker | None = None,
+) -> None:
     if not hasattr(consumer, "seek"):
         return
+    tr = tracker or _RebalanceTracker()
     for tp, recs in records_by_tp.items():
         if recs:
-            consumer.seek(tp, recs[0].offset)
+            _safe_seek(consumer, tp, recs[0].offset, tr)
+
+
+def _record_age_seconds(rec: Any, now_epoch: float) -> float | None:
+    ts_ms = getattr(rec, "timestamp", None)
+    if isinstance(ts_ms, (int, float)) and ts_ms > 0:
+        return max(0.0, now_epoch - (ts_ms / 1000.0))
+    return None
 
 
 def _kafka_security_kwargs() -> dict[str, Any]:
@@ -339,58 +468,105 @@ class RedpandaProducer:
 
     def __init__(self) -> None:
         self._producer: AIOKafkaProducer | None = None
+        self._inflight = asyncio.Semaphore(max(1, settings.stream_max_inflight_publishes))
         self.connected: bool = False
         self.messages_published: int = 0
         self.dlq_published: int = 0
+        self.publish_timeouts: int = 0
 
     async def start(self) -> None:
         await ensure_redpanda_topics()
+        req_timeout_ms = max(1000, int(settings.stream_publish_timeout_sec * 1000))
         self._producer = AIOKafkaProducer(
             bootstrap_servers=settings.kafka_bootstrap_servers,
             acks="all",
             compression_type="gzip",
             enable_idempotence=True,
             linger_ms=5,
+            request_timeout_ms=req_timeout_ms,
             client_id="metis-ingest-edge",
             **_kafka_security_kwargs(),
         )
         await self._producer.start()
         self.connected = True
         logger.info(
-            "Redpanda producer connected to %s (topic=%s)",
+            "Redpanda producer connected to %s (topic=%s, timeout_ms=%d)",
             settings.kafka_bootstrap_servers,
             settings.kafka_events_topic,
+            req_timeout_ms,
         )
 
     async def stop(self) -> None:
         if self._producer is not None:
             try:
-                await self._producer.flush()
-                await self._producer.stop()
+                await asyncio.wait_for(
+                    self._producer.flush(),
+                    timeout=min(5.0, settings.worker_shutdown_timeout_sec),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Timed out or failed flushing producer on stop (%s)", type(exc).__name__)
+            try:
+                await asyncio.wait_for(
+                    self._producer.stop(),
+                    timeout=min(5.0, settings.worker_shutdown_timeout_sec),
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Timed out or failed stopping producer (%s)", type(exc).__name__)
             finally:
                 self._producer = None
                 self.connected = False
 
+    async def check_ready(self, timeout_sec: float = 1.5) -> bool:
+        """Actively probe broker connectivity via metadata refresh without requiring ingest traffic."""
+        if self._producer is None:
+            self.connected = False
+            return False
+        client = getattr(self._producer, "client", None)
+        if client is None or not hasattr(client, "force_metadata_update"):
+            return self.connected
+        try:
+            async with asyncio.timeout(max(0.2, timeout_sec)):
+                updated = await client.force_metadata_update()
+            self.connected = bool(updated)
+            return self.connected
+        except (TimeoutError, KafkaError, OSError):
+            self.connected = False
+            return False
+
     async def publish_many(self, items: list[IngestItem]) -> bool:
-        """Publish sanitized items partitioned by org_id and await broker durability."""
+        """Publish sanitized items partitioned by org_id within a single shared deadline."""
         if not items:
             return True
         if self._producer is None:
             return False
 
-        topic = settings.kafka_events_topic
-        futures = []
+        timeout_sec = max(0.2, float(settings.stream_publish_timeout_sec))
+        acquired = False
         try:
-            for item in items:
-                key = str(item.org_id).encode("utf-8")
-                value = serialize_item(item)
-                fut = await self._producer.send(topic, value=value, key=key)
-                futures.append(fut)
-            await asyncio.gather(*futures)
+            async with asyncio.timeout(timeout_sec):
+                await self._inflight.acquire()
+                acquired = True
+                topic = settings.kafka_events_topic
+                futures = []
+                for item in items:
+                    key = str(item.org_id).encode("utf-8")
+                    value = serialize_item(item)
+                    fut = await self._producer.send(topic, value=value, key=key)
+                    futures.append(fut)
+                await asyncio.gather(*futures)
             self.connected = True
             self.messages_published += len(items)
             return True
-        except (KafkaError, OSError, TimeoutError) as exc:
+        except TimeoutError:
+            self.connected = False
+            self.publish_timeouts += 1
+            logger.error(
+                "Timed out publishing %d items to Redpanda after %.2fs",
+                len(items),
+                timeout_sec,
+            )
+            return False
+        except (KafkaError, OSError) as exc:
             self.connected = False
             logger.error(
                 "Failed to publish %d items to Redpanda (%s)",
@@ -398,6 +574,9 @@ class RedpandaProducer:
                 type(exc).__name__,
             )
             return False
+        finally:
+            if acquired:
+                self._inflight.release()
 
     async def publish_dlq(
         self,
@@ -407,49 +586,184 @@ class RedpandaProducer:
         source_topic: str,
         source_partition: int,
         source_offset: int,
+        payload_omitted: bool = False,
     ) -> bool:
-        """Route a poison or unflushable message to the Dead-Letter Queue topic."""
+        """Route a quarantined record to the Dead-Letter Queue topic.
+
+        When `payload_omitted` is True (e.g. undecodable/malformed bytes), raw bytes
+        are omitted from the DLQ body so unvalidated content is never persisted.
+        """
         if self._producer is None:
             return False
+
+        stream_id = settings.kafka_stream_id
+        if payload_omitted:
+            body = json.dumps(
+                {
+                    "quarantined": True,
+                    "reason": error_type,
+                    "stream_id": stream_id,
+                    "source_topic": source_topic,
+                    "source_partition": source_partition,
+                    "source_offset": source_offset,
+                    "payload_bytes": len(raw_value),
+                    "payload_omitted": True,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+        else:
+            body = raw_value
+
         headers = [
             ("x-metis-error-type", error_type.encode("utf-8")),
+            ("x-metis-stream-id", stream_id.encode("utf-8")),
             ("x-metis-source-topic", source_topic.encode("utf-8")),
             ("x-metis-source-partition", str(source_partition).encode("utf-8")),
             ("x-metis-source-offset", str(source_offset).encode("utf-8")),
+            ("x-metis-payload-omitted", b"true" if payload_omitted else b"false"),
         ]
+        timeout_sec = max(0.5, float(settings.stream_publish_timeout_sec))
         try:
-            await self._producer.send_and_wait(
-                settings.kafka_dlq_topic,
-                value=raw_value,
-                headers=headers,
+            await asyncio.wait_for(
+                self._producer.send_and_wait(
+                    settings.kafka_dlq_topic,
+                    value=body,
+                    headers=headers,
+                ),
+                timeout=timeout_sec,
             )
             self.dlq_published += 1
             return True
         except Exception as exc:  # noqa: BLE001
+            self.connected = False
             logger.error("Failed to publish record to DLQ (%s)", type(exc).__name__)
             return False
 
 
+class _GenerationFencedConsumer(AIOKafkaConsumer):
+    async def commit_partition(self, tp: TopicPartition, next_offset: int) -> bool:
+        coordinator = self._coordinator
+        subscription = self._subscription.subscription
+        assignment = subscription.assignment if subscription is not None else None
+        if assignment is None or not assignment.active or tp not in assignment.tps:
+            return False
+
+        generation, member_id = coordinator.generation, coordinator.member_id
+        if generation < 0 or not member_id:
+            return False
+
+        # aiokafka's public commit reads the live generation after awaiting the coordinator
+        # and commit lock. Carry the original membership in the Kafka request so the broker
+        # also fences a rebalance that happens while the request is being sent.
+        request = OffsetCommitRequest(
+            coordinator.group_id,
+            generation,
+            member_id,
+            OffsetCommitRequest.DEFAULT_RETENTION_TIME,
+            [(tp.topic, [(tp.partition, next_offset, "")])],
+        )
+        await coordinator.ensure_coordinator_known()
+        async with coordinator._commit_lock:
+            if not assignment.active or (coordinator.generation, coordinator.member_id) != (
+                generation, member_id
+            ):
+                return False
+            response = await coordinator._send_req(request)
+
+        for topic, partitions in response.topics:
+            for partition, error_code in partitions:
+                if (topic, partition) != (tp.topic, tp.partition):
+                    continue
+                error = for_code(error_code)
+                if error is NoError:
+                    return True
+                if error in (IllegalGenerationError, UnknownMemberIdError, RebalanceInProgressError):
+                    if assignment.active:
+                        coordinator.request_rejoin()
+                    raise CommitFailedError("Broker rejected the offset commit for this assignment")
+                if error in (
+                    GroupCoordinatorNotAvailableError, NotCoordinatorForGroupError, RequestTimedOutError,
+                ):
+                    coordinator.coordinator_dead()
+                raise error()
+        raise KafkaError("Offset commit response did not include the requested partition")
+
+
 class RedpandaConsumerWorker:
-    """Durable consumer group draining Redpanda into PostgreSQL with retries and DLQ."""
+    """Rebalance-safe consumer group draining Redpanda into PostgreSQL with isolation and DLQ."""
 
     def __init__(
         self,
-        flush_fn: Callable[[list[IngestItem]], Awaitable[None]],
+        flush_fn: Callable[..., Awaitable[None]],
         producer: RedpandaProducer,
+        *,
+        on_fatal: Callable[[Exception], None] | None = None,
     ) -> None:
         self._flush_fn = flush_fn
         self._producer = producer
-        self._consumer: AIOKafkaConsumer | None = None
+        self._on_fatal = on_fatal
+        self._consumer: _GenerationFencedConsumer | None = None
+        self._rebalance_tracker = _RebalanceTracker()
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self.connected: bool = False
         self.messages_consumed: int = 0
         self.dlq_routed: int = 0
+        self.offset_commit_failures: int = 0
+        self.fatal_error: str | None = None
+        self._last_poll_at: float | None = None
+        self._last_flush_at: float | None = None
+        self._partition_unprocessed_since: dict[Any, float] = {}
+
+    @property
+    def task(self) -> asyncio.Task[None] | None:
+        return self._task
+
+    @property
+    def oldest_unprocessed_event_age_sec(self) -> float | None:
+        if not self._partition_unprocessed_since:
+            return None
+        oldest = min(self._partition_unprocessed_since.values())
+        return round(max(0.0, time.time() - oldest), 2)
+
+    @property
+    def healthy(self) -> bool:
+        if self.fatal_error is not None:
+            return False
+        if self._task is not None and self._task.done() and not self._stop_event.is_set():
+            return False
+        age = self.oldest_unprocessed_event_age_sec
+        if age is not None and age >= settings.worker_stall_threshold_sec:
+            return False
+        return self.connected
+
+    def progress_status(self) -> dict[str, Any]:
+        age = self.oldest_unprocessed_event_age_sec
+        if self.fatal_error is not None or (
+            self._task is not None and self._task.done() and not self._stop_event.is_set()
+        ):
+            state = "unhealthy"
+        elif not self.connected:
+            state = "disconnected"
+        elif age is not None and age >= settings.worker_stall_threshold_sec:
+            state = "stalled"
+        elif age is not None:
+            state = "catching_up"
+        else:
+            state = "idle"
+        return {
+            "worker_state": state,
+            "healthy": self.healthy,
+            "stream_connected": self.connected,
+            "messages_consumed": self.messages_consumed,
+            "dlq_count": self._producer.dlq_published,
+            "offset_commit_failures": self.offset_commit_failures,
+            "oldest_unprocessed_event_age_sec": age,
+            "fatal_error": self.fatal_error,
+        }
 
     async def start(self) -> None:
-        self._consumer = AIOKafkaConsumer(
-            settings.kafka_events_topic,
+        self._consumer = _GenerationFencedConsumer(
             bootstrap_servers=settings.kafka_bootstrap_servers,
             group_id=settings.kafka_consumer_group,
             enable_auto_commit=False,
@@ -458,27 +772,330 @@ class RedpandaConsumerWorker:
             client_id="metis-ingest-worker",
             **_kafka_security_kwargs(),
         )
+        self._consumer.subscribe(
+            [settings.kafka_events_topic],
+            listener=self._rebalance_tracker,
+        )
         await self._consumer.start()
         self.connected = True
+        self.fatal_error = None
         self._stop_event.clear()
-        self._task = asyncio.create_task(self._run(), name="metis-redpanda-consumer")
+        self._task = asyncio.create_task(self._supervised_run(), name="metis-redpanda-consumer")
         logger.info(
-            "Redpanda consumer started (group=%s, topic=%s)",
+            "Redpanda consumer started (group=%s, topic=%s, stream_id=%s)",
             settings.kafka_consumer_group,
             settings.kafka_events_topic,
+            settings.kafka_stream_id,
         )
 
     async def stop(self) -> None:
         self._stop_event.set()
+        timeout = max(2.0, float(settings.worker_shutdown_timeout_sec))
         if self._task is not None:
-            await self._task
-            self._task = None
+            try:
+                await asyncio.wait_for(self._task, timeout=timeout)
+            except TimeoutError:
+                logger.error("Consumer task did not exit within %.1fs; cancelling", timeout)
+                self._task.cancel()
+                try:
+                    await asyncio.wait_for(self._task, timeout=2.0)
+                except (asyncio.CancelledError, TimeoutError):
+                    pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Ignoring consumer task exception on stop (%s)", type(exc).__name__)
+            finally:
+                self._task = None
         if self._consumer is not None:
             try:
-                await self._consumer.stop()
+                await asyncio.wait_for(self._consumer.stop(), timeout=min(5.0, timeout))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Timed out or failed stopping consumer (%s)", type(exc).__name__)
             finally:
                 self._consumer = None
                 self.connected = False
+
+    async def _supervised_run(self) -> None:
+        try:
+            await self._run()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.fatal_error = f"{type(exc).__name__}: {exc}"
+            self.connected = False
+            logger.exception("Fatal error in Redpanda consumer task: %s", self.fatal_error)
+            if self._on_fatal is not None:
+                self._on_fatal(exc)
+            raise
+
+    async def _call_flush(self, entries: list[_DecodedRecord]) -> None:
+        items = [e.item for e in entries]
+        sources = [e.source for e in entries]
+        try:
+            await self._flush_fn(items, stream_sources=sources)
+        except TypeError as exc:
+            # Backwards-compatible fallback for simple test flush_fn(items) callables
+            if "stream_sources" in str(exc):
+                await self._flush_fn(items)
+            else:
+                raise
+
+    async def _flush_with_isolation(
+        self,
+        entries: list[_DecodedRecord],
+        *,
+        max_retries: int,
+    ) -> tuple[set[int], dict[int, str], bool]:
+        """Flush decoded entries, isolating single poison records via binary split.
+
+        Returns `(flushed_offsets, quarantined_errors_by_offset, hit_infra_error)`.
+        If `hit_infra_error` is True, the caller must seek back and retry later without
+        advancing past unhandled records or DLQ'ing healthy data.
+        """
+        if not entries:
+            return set(), {}, False
+
+        last_exc: Exception | None = None
+        for attempt in range(1, max_retries + 1):
+            try:
+                await self._call_flush(entries)
+                self.messages_consumed += len(entries)
+                self._last_flush_at = time.monotonic()
+                return {e.record.offset for e in entries}, {}, False
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if _is_record_specific_db_error(exc):
+                    # Deterministic record-specific error: do not waste retries on the whole batch
+                    break
+                logger.warning(
+                    "DB flush attempt %d/%d failed for %d streamed items (%s)",
+                    attempt,
+                    max_retries,
+                    len(entries),
+                    type(exc).__name__,
+                )
+                if attempt < max_retries:
+                    await asyncio.sleep(min(2.0**attempt, 8.0))
+
+        assert last_exc is not None
+        if not _is_record_specific_db_error(last_exc):
+            # Transient DB outage, schema mismatch, or unexpected app error: never DLQ healthy records
+            return set(), {}, True
+
+        if len(entries) == 1:
+            rec = entries[0].record
+            return set(), {rec.offset: f"flush:{type(last_exc).__name__}"}, False
+
+        mid = len(entries) // 2
+        left_flushed, left_quarantined, left_infra = await self._flush_with_isolation(
+            entries[:mid], max_retries=max_retries
+        )
+        if left_infra:
+            return left_flushed, left_quarantined, True
+        right_flushed, right_quarantined, right_infra = await self._flush_with_isolation(
+            entries[mid:], max_retries=max_retries
+        )
+        return (
+            left_flushed | right_flushed,
+            {**left_quarantined, **right_quarantined},
+            right_infra,
+        )
+
+    async def _commit_partition_offset(
+        self,
+        tp: Any,
+        next_offset: int,
+        *,
+        expected_gen: int | None = None,
+    ) -> bool:
+        assert self._consumer is not None
+        if not _is_partition_owned(
+            self._consumer, tp, self._rebalance_tracker, expected_gen=expected_gen
+        ):
+            logger.info(
+                "Skipping commit for stale/revoked partition %s (offset=%d, expected_gen=%s)",
+                tp,
+                next_offset,
+                expected_gen,
+            )
+            return False
+        try:
+            return await self._consumer.commit_partition(tp, next_offset)
+        except (CommitFailedError, IllegalStateError) as exc:
+            self.offset_commit_failures += 1
+            if self._rebalance_tracker.partition_generation.get(tp) == expected_gen:
+                self._rebalance_tracker.revoked.add(tp)
+                self._rebalance_tracker.partition_generation.pop(tp, None)
+            logger.warning(
+                "Offset commit failed for %s at offset %d (%s); partition will resume from last committed offset",
+                tp,
+                next_offset,
+                type(exc).__name__,
+            )
+            return False
+        except Exception as exc:  # noqa: BLE001
+            self.offset_commit_failures += 1
+            self.connected = False
+            logger.warning(
+                "Failed to commit Redpanda offset %d for %s (%s)",
+                next_offset,
+                tp,
+                type(exc).__name__,
+            )
+            return False
+
+    async def _process_partition_records(
+        self,
+        tp: Any,
+        recs: list[Any],
+        *,
+        max_retries: int,
+        expected_gen: int | None = None,
+    ) -> bool:
+        """Process a single partition's records with isolation, DLQ, and explicit offset commit.
+
+        Returns True if the partition experienced a retryable infrastructure error (caller should back off).
+        """
+        assert self._consumer is not None
+        if not recs or not _is_partition_owned(
+            self._consumer, tp, self._rebalance_tracker, expected_gen=expected_gen
+        ):
+            self._partition_unprocessed_since.pop(tp, None)
+            return False
+
+        stream_id = settings.kafka_stream_id
+        decoded_entries: list[_DecodedRecord] = []
+        malformed_by_offset: dict[int, str] = {}
+
+        for rec in recs:
+            try:
+                item = deserialize_item(rec.value)
+                src = StreamSource(
+                    stream_id=stream_id,
+                    topic=rec.topic,
+                    partition=rec.partition,
+                    offset=rec.offset,
+                )
+                decoded_entries.append(_DecodedRecord(record=rec, item=item, source=src))
+            except Exception as exc:  # noqa: BLE001
+                malformed_by_offset[rec.offset] = f"deserialize:{type(exc).__name__}"
+
+        flushed_offsets: set[int] = set()
+        quarantined_by_offset: dict[int, str] = {}
+        hit_infra_error = False
+
+        if decoded_entries:
+            flushed_offsets, quarantined_by_offset, hit_infra_error = (
+                await self._flush_with_isolation(decoded_entries, max_retries=max_retries)
+            )
+
+        if hit_infra_error:
+            first_offset = recs[0].offset
+            logger.error(
+                "Infrastructure/DB error on %s; preserving records from offset %d and seeking back",
+                tp,
+                first_offset,
+            )
+            now_epoch = time.time()
+            rec_age = _record_age_seconds(recs[0], now_epoch)
+            self._partition_unprocessed_since.setdefault(
+                tp, now_epoch - rec_age if rec_age is not None else now_epoch
+            )
+            _safe_seek(
+                self._consumer, tp, first_offset, self._rebalance_tracker, expected_gen=expected_gen
+            )
+            return True
+
+        # Walk records in contiguous offset order, advancing past quarantined/malformed records
+        # ONLY after the broker acknowledges the DLQ write.
+        contiguous_next_offset: int | None = None
+        blocked_offset: int | None = None
+
+        for rec in recs:
+            if not _is_partition_owned(
+                self._consumer, tp, self._rebalance_tracker, expected_gen=expected_gen
+            ):
+                self._partition_unprocessed_since.pop(tp, None)
+                return False
+
+            if rec.offset in flushed_offsets:
+                contiguous_next_offset = rec.offset + 1
+                continue
+
+            if rec.offset in malformed_by_offset:
+                err_type = malformed_by_offset[rec.offset]
+                logger.warning(
+                    "Quarantining malformed stream record (%s, partition=%d, offset=%d)",
+                    err_type,
+                    rec.partition,
+                    rec.offset,
+                )
+                ok = await self._producer.publish_dlq(
+                    rec.value or b"",
+                    error_type=err_type,
+                    source_topic=rec.topic,
+                    source_partition=rec.partition,
+                    source_offset=rec.offset,
+                    payload_omitted=True,
+                )
+                if ok:
+                    self.dlq_routed += 1
+                    contiguous_next_offset = rec.offset + 1
+                else:
+                    blocked_offset = rec.offset
+                    break
+                continue
+
+            if rec.offset in quarantined_by_offset:
+                err_type = quarantined_by_offset[rec.offset]
+                logger.warning(
+                    "Quarantining failing stream record (%s, partition=%d, offset=%d)",
+                    err_type,
+                    rec.partition,
+                    rec.offset,
+                )
+                ok = await self._producer.publish_dlq(
+                    rec.value or b"",
+                    error_type=err_type,
+                    source_topic=rec.topic,
+                    source_partition=rec.partition,
+                    source_offset=rec.offset,
+                    payload_omitted=False,
+                )
+                if ok:
+                    self.dlq_routed += 1
+                    contiguous_next_offset = rec.offset + 1
+                else:
+                    blocked_offset = rec.offset
+                    break
+                continue
+
+            blocked_offset = rec.offset
+            break
+
+        if contiguous_next_offset is not None:
+            await self._commit_partition_offset(
+                tp, contiguous_next_offset, expected_gen=expected_gen
+            )
+
+        if blocked_offset is not None:
+            logger.error(
+                "Partition %s blocked at offset %d (DLQ publish failed); seeking back",
+                tp,
+                blocked_offset,
+            )
+            now_epoch = time.time()
+            self._partition_unprocessed_since.setdefault(tp, now_epoch)
+            _safe_seek(
+                self._consumer,
+                tp,
+                blocked_offset,
+                self._rebalance_tracker,
+                expected_gen=expected_gen,
+            )
+            return True
+
+        self._partition_unprocessed_since.pop(tp, None)
+        return False
 
     async def _run(self) -> None:
         assert self._consumer is not None
@@ -491,10 +1108,11 @@ class RedpandaConsumerWorker:
                     timeout_ms=timeout_ms,
                     max_records=settings.ingest_batch_size,
                 )
+                self._last_poll_at = time.monotonic()
                 self.connected = True
             except asyncio.CancelledError:
-                break
-            except Exception as exc:  # noqa: BLE001
+                raise
+            except (KafkaError, OSError, TimeoutError) as exc:
                 self.connected = False
                 logger.warning("Redpanda poll error (%s); retrying shortly", type(exc).__name__)
                 await asyncio.sleep(1.0)
@@ -503,99 +1121,21 @@ class RedpandaConsumerWorker:
             if not records_by_tp:
                 continue
 
-            raw_records = [rec for recs in records_by_tp.values() for rec in recs]
-            items: list[IngestItem] = []
-            valid_records = []
-            malformed_records: list[tuple[Any, str]] = []
-            all_handled = True
-
-            for rec in raw_records:
-                try:
-                    items.append(deserialize_item(rec.value))
-                    valid_records.append(rec)
-                except Exception as exc:  # noqa: BLE001
-                    malformed_records.append((rec, f"deserialize:{type(exc).__name__}"))
-
-            if items:
-                flushed = False
-                last_exc: Exception | None = None
-                for attempt in range(1, max_retries + 1):
-                    try:
-                        await self._flush_fn(items)
-                        flushed = True
-                        self.messages_consumed += len(items)
-                        break
-                    except Exception as exc:  # noqa: BLE001
-                        last_exc = exc
-                        logger.warning(
-                            "DB flush attempt %d/%d failed for %d streamed items (%s)",
-                            attempt,
-                            max_retries,
-                            len(items),
-                            type(exc).__name__,
-                        )
-                        if attempt < max_retries:
-                            await asyncio.sleep(min(2.0**attempt, 8.0))
-
-                if not flushed:
-                    last_err = type(last_exc).__name__ if last_exc is not None else "unknown"
-                    if last_exc is not None and _is_transient_db_error(last_exc):
-                        logger.error(
-                            "Transient DB error (%s) after %d attempts; preserving %d records and seeking back",
-                            last_err,
-                            max_retries,
-                            len(valid_records),
-                        )
-                        _seek_batch_start(self._consumer, records_by_tp)
-                        await asyncio.sleep(2.0)
-                        continue
-
-                    logger.error(
-                        "Exhausted %d flush retries; routing %d records to DLQ (%s)",
-                        max_retries,
-                        len(valid_records),
-                        last_err,
-                    )
-                    for rec in valid_records:
-                        if await self._producer.publish_dlq(
-                            rec.value or b"",
-                            error_type=f"flush:{last_err}",
-                            source_topic=rec.topic,
-                            source_partition=rec.partition,
-                            source_offset=rec.offset,
-                        ):
-                            self.dlq_routed += 1
-                        else:
-                            all_handled = False
-
-            # Publish malformed records to DLQ only after transient DB errors are ruled out
-            # so a DB outage seek-back never spams duplicate DLQ entries.
-            for rec, err_type in malformed_records:
-                logger.warning(
-                    "Routing malformed stream record to DLQ (%s, partition=%d, offset=%d)",
-                    err_type,
-                    rec.partition,
-                    rec.offset,
-                )
-                if await self._producer.publish_dlq(
-                    rec.value or b"",
-                    error_type=err_type,
-                    source_topic=rec.topic,
-                    source_partition=rec.partition,
-                    source_offset=rec.offset,
+            poll_generations = {
+                tp: self._rebalance_tracker.partition_generation.get(tp)
+                for tp in records_by_tp
+            }
+            needs_backoff = False
+            for tp, recs in records_by_tp.items():
+                if self._stop_event.is_set():
+                    break
+                if await self._process_partition_records(
+                    tp,
+                    recs,
+                    max_retries=max_retries,
+                    expected_gen=poll_generations.get(tp),
                 ):
-                    self.dlq_routed += 1
-                else:
-                    all_handled = False
+                    needs_backoff = True
 
-            if all_handled:
-                try:
-                    await self._consumer.commit()
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Failed to commit Redpanda offsets (%s)", type(exc).__name__)
-            else:
-                logger.error(
-                    "One or more records could not be routed to DLQ; seeking back without committing"
-                )
-                _seek_batch_start(self._consumer, records_by_tp)
-                await asyncio.sleep(1.0)
+            if needs_backoff and not self._stop_event.is_set():
+                await asyncio.sleep(1.5)

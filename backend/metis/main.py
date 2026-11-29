@@ -120,23 +120,112 @@ async def enforce_write_only_ingest_keys(request: Request, call_next):
     return await call_next(request)
 
 
-@app.get("/healthz", tags=["health"])
-async def healthz(request: Request) -> JSONResponse:
-    """Lightweight ALB/Kubernetes health check verifying PostgreSQL connectivity."""
+async def _check_dashboard_ready(request: Request) -> tuple[bool, str | None]:
     pool = getattr(request.app.state, "pool", None)
     if pool is None:
-        return JSONResponse(
-            status_code=503, content={"status": "unhealthy", "detail": "DB pool unavailable"}
-        )
+        return False, "DB pool unavailable"
     try:
         async with pool.acquire(timeout=2.0) as conn:
             await asyncio.wait_for(conn.fetchval("SELECT 1"), timeout=2.0)
+        return True, None
     except (asyncpg.PostgresError, OSError, TimeoutError):
-        logger.warning("Health check failed: PostgreSQL unreachable")
+        return False, "PostgreSQL unreachable"
+
+
+async def _check_ingest_ready(request: Request) -> tuple[bool, str | None]:
+    worker = getattr(request.app.state, "ingest_worker", None)
+    if worker is None:
+        return True, None
+    if getattr(worker, "uses_stream", False):
+        producer = getattr(worker, "_producer", None)
+        if producer is None:
+            return False, "Redpanda producer unavailable"
+        if hasattr(producer, "check_ready"):
+            ready = await producer.check_ready(timeout_sec=1.5)
+        else:
+            ready = bool(getattr(producer, "connected", False))
+        if not ready:
+            return False, "Redpanda broker unreachable"
+        return True, None
+    queue = getattr(worker, "queue", None)
+    if queue is not None and queue.full():
+        return False, "In-memory ingest queue full"
+    return True, None
+
+
+@app.get("/livez", tags=["health"])
+async def livez() -> JSONResponse:
+    """Process liveness probe — succeeds whenever the FastAPI event loop is responsive."""
+    return JSONResponse(status_code=200, content={"status": "ok", "version": __version__})
+
+
+@app.get("/readyz/ingest", tags=["health"])
+async def readyz_ingest(request: Request) -> JSONResponse:
+    """Ingest readiness probe — actively checks Redpanda readiness independent of PostgreSQL."""
+    ready, detail = await _check_ingest_ready(request)
+    if not ready:
         return JSONResponse(
-            status_code=503, content={"status": "unhealthy", "detail": "PostgreSQL unreachable"}
+            status_code=503,
+            content={"status": "unhealthy", "ingest_ready": False, "detail": detail},
         )
-    return JSONResponse(status_code=200, content={"status": "ok"})
+    return JSONResponse(status_code=200, content={"status": "ok", "ingest_ready": True})
+
+
+@app.get("/readyz/dashboard", tags=["health"])
+async def readyz_dashboard(request: Request) -> JSONResponse:
+    """Dashboard readiness probe — reflects PostgreSQL connectivity."""
+    ready, detail = await _check_dashboard_ready(request)
+    if not ready:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unhealthy", "dashboard_ready": False, "detail": detail},
+        )
+    return JSONResponse(status_code=200, content={"status": "ok", "dashboard_ready": True})
+
+
+@app.get("/healthz", tags=["health"])
+async def healthz(request: Request) -> JSONResponse:
+    """Combined edge health check for ALB/Docker.
+
+    In streaming mode (`INGEST_BACKEND=redpanda`), stays 200 (degraded) during a
+    PostgreSQL-only outage so warm-key OTLP ingestion is not pulled from rotation,
+    and returns 503 if ingest is down or both ingest and dashboard are down.
+    """
+    dashboard_ready, dashboard_detail = await _check_dashboard_ready(request)
+    ingest_ready, ingest_detail = await _check_ingest_ready(request)
+    worker = getattr(request.app.state, "ingest_worker", None)
+    uses_stream = bool(getattr(worker, "uses_stream", False))
+
+    if uses_stream:
+        healthy = ingest_ready or dashboard_ready
+    else:
+        healthy = dashboard_ready and ingest_ready
+
+    if not healthy:
+        logger.warning(
+            "Health check failed (ingest_ready=%s, dashboard_ready=%s)",
+            ingest_ready,
+            dashboard_ready,
+        )
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unhealthy",
+                "ingest_ready": ingest_ready,
+                "dashboard_ready": dashboard_ready,
+                "detail": ingest_detail or dashboard_detail,
+            },
+        )
+
+    status_label = "ok" if (ingest_ready and dashboard_ready) else "degraded"
+    return JSONResponse(
+        status_code=200,
+        content={
+            "status": status_label,
+            "ingest_ready": ingest_ready,
+            "dashboard_ready": dashboard_ready,
+        },
+    )
 
 
 # Mount OTLP/HTTP receiver, 1-line installer script, and Dashboard API

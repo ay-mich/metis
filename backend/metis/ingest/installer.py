@@ -313,6 +313,8 @@ def main() -> None:
                     "metrics": [{{
                         "name": "gemini_cli.session.count",
                         "sum": {{
+                            "aggregationTemporality": 1,
+                            "isMonotonic": True,
                             "dataPoints": [{{
                                 "timeUnixNano": now_ns,
                                 "asInt": "1",

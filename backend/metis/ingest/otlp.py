@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import math
 import zlib
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -18,6 +19,7 @@ from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
+from opentelemetry.proto.metrics.v1.metrics_pb2 import AggregationTemporality
 from opentelemetry.proto.trace.v1.trace_pb2 import Status
 
 from metis.ingest.allowlist import (
@@ -919,12 +921,26 @@ LOC_METRIC_NAMES = frozenset(
 )
 
 
-def parse_otlp_metrics(
+@dataclass(slots=True)
+class MetricsParseResult:
+    items: list[IngestItem]
+    rejected_data_points: int = 0
+    error_message: str = ""
+
+
+def parse_otlp_metrics_with_status(
     payload: bytes,
     content_type: str,
     org_id: UUID,
     default_team: str | None = None,
-) -> list[IngestItem]:
+) -> MetricsParseResult:
+    """Parse OTLP metrics, honoring DELTA sums and rejecting unsupported cumulative sums.
+
+    Cumulative counters cannot be accurately converted on a stateless edge without
+    durable per-process series tracking, so unsupported cumulative/unspecified Sum
+    points are explicitly rejected via OTLP partial_success while valid delta/gauge
+    points in the same request are still accepted.
+    """
     req = ExportMetricsServiceRequest()
     if "json" in content_type.lower():
         json_format.Parse(payload.decode("utf-8"), req, ignore_unknown_fields=True)
@@ -932,6 +948,8 @@ def parse_otlp_metrics(
         req.ParseFromString(payload)
 
     items: list[IngestItem] = []
+    rejected_data_points = 0
+    rejected_reasons: set[str] = set()
 
     for resource_metrics in req.resource_metrics:
         res_attrs = extract_allowed_attrs(
@@ -946,6 +964,18 @@ def parse_otlp_metrics(
 
                 data_kind = metric.WhichOneof("data")
                 if data_kind == "sum":
+                    if (
+                        metric.sum.aggregation_temporality
+                        != AggregationTemporality.AGGREGATION_TEMPORALITY_DELTA
+                    ):
+                        count = len(metric.sum.data_points)
+                        if count > 0:
+                            rejected_data_points += count
+                            rejected_reasons.add(
+                                "Cumulative or unspecified sum temporality is unsupported; "
+                                "configure OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta"
+                            )
+                        continue
                     data_points = metric.sum.data_points
                 elif data_kind == "gauge":
                     data_points = metric.gauge.data_points
@@ -1012,7 +1042,22 @@ def parse_otlp_metrics(
                         )
                     )
 
-    return items
+    return MetricsParseResult(
+        items=items,
+        rejected_data_points=rejected_data_points,
+        error_message="; ".join(sorted(rejected_reasons)),
+    )
+
+
+def parse_otlp_metrics(
+    payload: bytes,
+    content_type: str,
+    org_id: UUID,
+    default_team: str | None = None,
+) -> list[IngestItem]:
+    return parse_otlp_metrics_with_status(
+        payload, content_type, org_id=org_id, default_team=default_team
+    ).items
 
 
 def parse_otlp_traces(

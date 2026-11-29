@@ -86,4 +86,12 @@ class KeyUsageEvent:
     is_error: bool
 
 
+@dataclass(slots=True, frozen=True)
+class StreamSource:
+    stream_id: str
+    topic: str
+    partition: int
+    offset: int
+
+
 IngestItem = ApiEvent | ToolEvent | ActivityMetric | SeatPing

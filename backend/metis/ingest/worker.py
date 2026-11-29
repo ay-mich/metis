@@ -20,6 +20,7 @@ from metis.models import (
     IngestItem,
     KeyUsageEvent,
     SeatPing,
+    StreamSource,
     ToolEvent,
 )
 
@@ -61,7 +62,7 @@ class IngestWorker:
                 "messages_consumed": 0,
                 "dlq_count": 0,
             }
-        return {
+        base: dict[str, object] = {
             "ingest_backend": self._backend,
             "run_mode": self._run_mode,
             "stream_connected": bool(
@@ -69,11 +70,22 @@ class IngestWorker:
                 or (self._consumer and self._consumer.connected)
             ),
             "messages_published": self._producer.messages_published if self._producer else 0,
+            "publish_timeouts": self._producer.publish_timeouts if self._producer else 0,
             "messages_consumed": self._consumer.messages_consumed if self._consumer else 0,
             "dlq_count": self._producer.dlq_published if self._producer else 0,
+            "offset_commit_failures": (
+                self._consumer.offset_commit_failures if self._consumer else 0
+            ),
+            "oldest_unprocessed_event_age_sec": (
+                self._consumer.oldest_unprocessed_event_age_sec if self._consumer else None
+            ),
             "events_topic": settings.kafka_events_topic,
             "dlq_topic": settings.kafka_dlq_topic,
         }
+        if self._consumer is not None:
+            base["worker_state"] = self._consumer.progress_status()["worker_state"]
+            base["worker_healthy"] = self._consumer.healthy
+        return base
 
     def record_key_usage(self, event: KeyUsageEvent) -> None:
         """Non-blocking buffer for per-key ingest telemetry."""
@@ -365,10 +377,67 @@ class IngestWorker:
                 ],
             )
 
-    async def flush_batch(self, batch: list[IngestItem]) -> None:
+    async def flush_batch(
+        self,
+        batch: list[IngestItem],
+        *,
+        stream_sources: list[StreamSource | None] | None = None,
+    ) -> None:
+        if not batch:
+            return
+        if stream_sources is not None and len(stream_sources) != len(batch):
+            raise ValueError("stream_sources length must match batch length")
         if not self._pricing_cache and not self._pricing_loaded:
             await self.refresh_pricing_cache()
         async with self.pool.acquire() as conn, conn.transaction():
+            # 1. Claim Kafka/Redpanda stream offsets atomically in the same DB transaction
+            #    so replays after a pre-commit crash never double-apply logs, metrics, seats, or audits.
+            if stream_sources is not None:
+                unique_sources = sorted(
+                    {src for src in stream_sources if src is not None},
+                    key=lambda s: (s.stream_id, s.topic, s.partition, s.offset),
+                )
+                claimed_sources: set[StreamSource] = set()
+                if unique_sources:
+                    claimed_rows = await conn.fetch(
+                        """
+                        INSERT INTO ingest_stream_offsets (
+                            stream_id, topic, partition_id, record_offset
+                        )
+                        SELECT stream_id, topic, partition_id, record_offset
+                        FROM unnest($1::text[], $2::text[], $3::int[], $4::bigint[])
+                             AS src(stream_id, topic, partition_id, record_offset)
+                        ORDER BY stream_id, topic, partition_id, record_offset
+                        ON CONFLICT DO NOTHING
+                        RETURNING stream_id, topic, partition_id, record_offset
+                        """,
+                        [s.stream_id for s in unique_sources],
+                        [s.topic for s in unique_sources],
+                        [s.partition for s in unique_sources],
+                        [s.offset for s in unique_sources],
+                    )
+                    claimed_sources = {
+                        StreamSource(
+                            stream_id=row["stream_id"],
+                            topic=row["topic"],
+                            partition=row["partition_id"],
+                            offset=row["record_offset"],
+                        )
+                        for row in claimed_rows
+                    }
+
+                unseen_batch: list[IngestItem] = []
+                for item, src in zip(batch, stream_sources, strict=True):
+                    if src is None:
+                        unseen_batch.append(item)
+                    elif src in claimed_sources:
+                        unseen_batch.append(item)
+                        claimed_sources.remove(src)
+                batch = unseen_batch
+                if not batch:
+                    return
+
+            # 2. Preserve provider-level event_id deduplication (covers exporter retries at new offsets).
             identified = {(item.org_id, item.event_id) for item in batch if item.event_id is not None}
 
             claimed_ids: set[tuple[UUID, bytes]] = set()
@@ -396,7 +465,8 @@ class IngestWorker:
                     accepted.append(item)
                     claimed_ids.remove(identity)
 
-            await self._write_batch(conn, accepted)
+            if accepted:
+                await self._write_batch(conn, accepted)
 
     async def _write_batch(self, conn: asyncpg.Connection, batch: list[IngestItem]) -> None:
         api_rows: list[tuple] = []

@@ -6,7 +6,13 @@ import time
 from collections import deque
 from datetime import UTC, datetime
 
+import asyncpg
 from fastapi import APIRouter, HTTPException, Request, Response, status
+from google.protobuf import json_format
+from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
+    ExportMetricsPartialSuccess,
+    ExportMetricsServiceResponse,
+)
 
 from metis.auth import IngestKeyCache, ResolvedKey, extract_bearer_token
 from metis.config import settings
@@ -14,7 +20,7 @@ from metis.ingest.otlp import (
     PayloadTooLargeError,
     decompress_body,
     parse_otlp_logs,
-    parse_otlp_metrics,
+    parse_otlp_metrics_with_status,
     parse_otlp_traces,
 )
 from metis.ingest.worker import IngestWorker
@@ -133,7 +139,18 @@ async def _authenticate_otlp(request: Request):
             detail="Missing Authorization Bearer token or X-Metis-Key header",
         )
     key_cache: IngestKeyCache = request.app.state.key_cache
-    resolved = await key_cache.resolve(token)
+    try:
+        resolved = await key_cache.resolve(token)
+    except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
+        logger.warning(
+            "Database unavailable during OTLP key verification (%s); returning 503",
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication backend temporarily unavailable; retry shortly",
+            headers={"Retry-After": "5"},
+        ) from exc
     if resolved is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -148,16 +165,42 @@ def _otlp_ok_response(content_type: str) -> Response:
     return Response(content=b"", media_type="application/x-protobuf", status_code=200)
 
 
-def _ingest_rejection(worker: IngestWorker) -> tuple[int, str]:
-    """Return 503 when the streaming broker is unavailable, or 429 when in-memory queue is full."""
+def _otlp_metrics_response(
+    content_type: str,
+    *,
+    rejected_data_points: int = 0,
+    error_message: str = "",
+) -> Response:
+    if rejected_data_points <= 0:
+        return _otlp_ok_response(content_type)
+    msg = ExportMetricsServiceResponse(
+        partial_success=ExportMetricsPartialSuccess(
+            rejected_data_points=rejected_data_points,
+            error_message=error_message,
+        )
+    )
+    if "json" in content_type.lower():
+        body = json_format.MessageToJson(msg, indent=None).encode("utf-8")
+        return Response(content=body, media_type="application/json", status_code=200)
+    return Response(
+        content=msg.SerializeToString(),
+        media_type="application/x-protobuf",
+        status_code=200,
+    )
+
+
+def _ingest_rejection(worker: IngestWorker) -> tuple[int, str, dict[str, str]]:
+    """Return retryable 503 when streaming broker is unavailable, or 429 when memory queue is full."""
     if getattr(worker, "uses_stream", False):
         return (
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "Telemetry stream temporarily unavailable; retry shortly",
+            {"Retry-After": "5"},
         )
     return (
         status.HTTP_429_TOO_MANY_REQUESTS,
         "Ingest queue full; retry shortly",
+        {"Retry-After": "5"},
     )
 
 
@@ -252,7 +295,7 @@ async def ingest_logs(request: Request) -> Response:
             else worker.enqueue_many(items)
         )
         if not accepted:
-            err_status, err_detail = _ingest_rejection(worker)
+            err_status, err_detail, err_headers = _ingest_rejection(worker)
             _record_key_usage(
                 request,
                 resolved,
@@ -265,6 +308,7 @@ async def ingest_logs(request: Request) -> Response:
             raise HTTPException(
                 status_code=err_status,
                 detail=err_detail,
+                headers=err_headers,
             )
     _record_key_usage(
         request,
@@ -303,9 +347,10 @@ async def ingest_metrics(request: Request) -> Response:
     content_type = request.headers.get("content-type", "application/x-protobuf")
     try:
         body = decompress_body(raw, request.headers.get("content-encoding"), max_bytes=max_bytes)
-        items = parse_otlp_metrics(
+        parsed = parse_otlp_metrics_with_status(
             body, content_type, org_id=resolved.org_id, default_team=resolved.default_team
         )
+        items = parsed.items
     except PayloadTooLargeError as exc:
         _record_key_usage(
             request,
@@ -341,7 +386,7 @@ async def ingest_metrics(request: Request) -> Response:
             else worker.enqueue_many(items)
         )
         if not accepted:
-            err_status, err_detail = _ingest_rejection(worker)
+            err_status, err_detail, err_headers = _ingest_rejection(worker)
             _record_key_usage(
                 request,
                 resolved,
@@ -354,6 +399,7 @@ async def ingest_metrics(request: Request) -> Response:
             raise HTTPException(
                 status_code=err_status,
                 detail=err_detail,
+                headers=err_headers,
             )
     _record_key_usage(
         request,
@@ -364,7 +410,11 @@ async def ingest_metrics(request: Request) -> Response:
         bytes_received=raw_len,
         events_count=len(items),
     )
-    return _otlp_ok_response(content_type)
+    return _otlp_metrics_response(
+        content_type,
+        rejected_data_points=parsed.rejected_data_points,
+        error_message=parsed.error_message,
+    )
 
 
 @router.post("/v1/traces")
@@ -436,7 +486,7 @@ async def ingest_traces(request: Request) -> Response:
                 else worker.enqueue_many(items)
             )
             if not accepted:
-                err_status, err_detail = _ingest_rejection(worker)
+                err_status, err_detail, err_headers = _ingest_rejection(worker)
                 _record_key_usage(
                     request,
                     resolved,
@@ -449,6 +499,7 @@ async def ingest_traces(request: Request) -> Response:
                 raise HTTPException(
                     status_code=err_status,
                     detail=err_detail,
+                    headers=err_headers,
                 )
     _record_key_usage(
         request,
