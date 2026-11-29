@@ -5,10 +5,5 @@ output "metis_url" {
 
 output "redpanda_console_url" {
   description = "Redpanda Console UI URL for inspecting topics, lag, and DLQ"
-  value       = "http://localhost:${var.redpanda_console_port}"
-}
-
-output "redpanda_bootstrap_external" {
-  description = "External Kafka bootstrap address for local CLI tools (rpk)"
-  value       = "localhost:${var.redpanda_external_port}"
+  value       = var.enable_console ? "http://localhost:${var.redpanda_console_port}" : null
 }

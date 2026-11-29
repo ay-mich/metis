@@ -1,47 +1,49 @@
 # Stage 1: Build React/Vite frontend
-FROM node:22-alpine AS frontend-builder
+FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS frontend-builder
 WORKDIR /app/frontend
-COPY frontend/package.json frontend/package-lock.json* ./
-RUN npm ci || npm install
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build
 
-# Stage 2: Python 3.12 + uv runtime serving FastAPI + static UI as non-root user
-FROM python:3.12-slim AS runtime
+# Install frozen Python dependencies in a build stage so uv stays out of the runtime.
+FROM ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f AS uv
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS python-base
+FROM python-base AS python-builder
 WORKDIR /app
+COPY --from=uv /uv /usr/local/bin/uv
+COPY backend/pyproject.toml backend/uv.lock ./
+COPY backend/metis ./metis
+RUN uv sync --frozen --no-dev --no-editable --compile-bytecode --link-mode copy
 
-# Install uv from official distroless image
-COPY --from=ghcr.io/astral-sh/uv:0.13.10 /uv /usr/local/bin/uv
-
+FROM python-base AS runtime
+WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy \
     PATH="/app/.venv/bin:$PATH" \
     STATIC_DIR=/app/static
-
-# Create non-root user and group
+# Apply the Debian security update for libzstd1 until the pinned base includes it.
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o APT::Update::Error-Mode=any update \
+    && apt-get install -y --no-install-recommends --only-upgrade libzstd1 \
+    && rm -rf /var/lib/apt/lists/*
 RUN groupadd --gid 10001 appuser \
-    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin appuser
-
-# Install strictly pinned dependencies from uv.lock (--frozen)
-COPY backend/pyproject.toml backend/uv.lock backend/alembic.ini ./
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin appuser \
+    && chown 10001:10001 /tmp && chmod 0700 /tmp
+COPY --from=python-builder /app/.venv /app/.venv
+COPY backend/alembic.ini ./
 COPY backend/migrations ./migrations
-COPY backend/metis ./metis
-
-RUN uv sync --frozen --no-dev --no-editable
-
-# Copy built frontend static assets
 COPY --from=frontend-builder /app/frontend/dist /app/static
 
-# Ensure non-root ownership of application directory
-RUN chown -R appuser:appuser /app
+# CA bundle for RDS DSNs that use sslmode=verify-full.
+ADD --chmod=0444 --checksum=sha256:90a6f1a7978a1b1b096dca6c57511ca48d3b8cf052f8e704baf358f34ea2f21b https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /app/certs/rds-global-bundle.pem
 
 USER appuser
 
+VOLUME ["/tmp"]
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)" || exit 1
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
 
-CMD ["uvicorn", "metis.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "metis.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers", "--no-access-log"]

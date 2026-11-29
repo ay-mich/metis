@@ -15,24 +15,26 @@ resource "docker_volume" "redpanda" {
 }
 
 resource "docker_image" "postgres" {
-  name         = "postgres:16-alpine"
+  name         = "postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
   keep_locally = true
 }
 
 resource "docker_image" "redpanda" {
-  name         = "docker.redpanda.com/redpandadata/redpanda:v24.3.6"
+  name         = var.redpanda_image
   keep_locally = true
 }
 
 resource "docker_image" "redpanda_console" {
-  name         = "docker.redpanda.com/redpandadata/console:v2.8.4"
+  count        = var.enable_console ? 1 : 0
+  name         = "docker.redpanda.com/redpandadata/console:v3.15.0@sha256:aa055a971965606f89c00cc2367e38c95f93f0cb3a4ff96701cbb117af8e23f8"
   keep_locally = true
 }
 
 resource "docker_container" "postgres" {
-  name    = "metis-postgres"
-  image   = docker_image.postgres.image_id
-  restart = "unless-stopped"
+  name          = "metis-postgres"
+  image         = docker_image.postgres.image_id
+  restart       = "unless-stopped"
+  security_opts = ["no-new-privileges:true"]
 
   env = [
     "POSTGRES_USER=${var.postgres_user}",
@@ -46,7 +48,7 @@ resource "docker_container" "postgres" {
   }
 
   healthcheck {
-    test         = ["CMD-SHELL", "pg_isready -U ${var.postgres_user} -d ${var.postgres_db}"]
+    test         = ["CMD-SHELL", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
     interval     = "5s"
     timeout      = "5s"
     retries      = 10
@@ -59,30 +61,22 @@ resource "docker_container" "postgres" {
 }
 
 resource "docker_container" "redpanda" {
-  name    = "metis-redpanda"
-  image   = docker_image.redpanda.image_id
-  restart = "unless-stopped"
+  name          = "metis-redpanda"
+  image         = docker_image.redpanda.image_id
+  restart       = "unless-stopped"
+  security_opts = ["no-new-privileges:true"]
 
   command = [
     "redpanda",
     "start",
-    "--kafka-addr", "internal://0.0.0.0:9092,external://0.0.0.0:19092",
-    "--advertise-kafka-addr", "internal://metis-redpanda:9092,external://localhost:${var.redpanda_external_port}",
-    "--pandaproxy-addr", "internal://0.0.0.0:8082,external://0.0.0.0:18082",
-    "--advertise-pandaproxy-addr", "internal://metis-redpanda:8082,external://localhost:18082",
-    "--schema-registry-addr", "internal://0.0.0.0:8081,external://0.0.0.0:18081",
+    "--kafka-addr", "internal://0.0.0.0:9092",
+    "--advertise-kafka-addr", "internal://metis-redpanda:9092",
     "--rpc-addr", "metis-redpanda:33145",
     "--advertise-rpc-addr", "metis-redpanda:33145",
     "--mode", "dev-container",
     "--smp", "1",
     "--default-log-level=warn",
   ]
-
-  ports {
-    ip       = var.bind_address
-    internal = 19092
-    external = var.redpanda_external_port
-  }
 
   volumes {
     volume_name    = docker_volume.redpanda.name
@@ -103,16 +97,21 @@ resource "docker_container" "redpanda" {
 }
 
 resource "docker_container" "redpanda_console" {
-  name    = "metis-redpanda-console"
-  image   = docker_image.redpanda_console.image_id
-  restart = "unless-stopped"
+  count         = var.enable_console ? 1 : 0
+  name          = "metis-redpanda-console"
+  image         = docker_image.redpanda_console[0].image_id
+  restart       = "unless-stopped"
+  security_opts = ["no-new-privileges:true"]
+  read_only     = true
+  tmpfs         = { "/tmp" = "rw,noexec,nosuid,nodev,size=64m" }
+
+  capabilities { drop = ["ALL"] }
 
   depends_on = [docker_container.redpanda]
 
   env = [
     "KAFKA_BROKERS=metis-redpanda:9092",
-    "REDPANDA_ADMINAPI_ENABLED=true",
-    "REDPANDA_ADMINAPI_URLS=http://metis-redpanda:9644",
+    "REDPANDA_ADMINAPI_ENABLED=false",
   ]
 
   ports {
@@ -127,9 +126,14 @@ resource "docker_container" "redpanda_console" {
 }
 
 resource "docker_container" "metis_edge" {
-  name    = "metis-edge"
-  image   = var.metis_image
-  restart = "unless-stopped"
+  name          = "metis-edge"
+  image         = var.metis_image
+  restart       = "unless-stopped"
+  security_opts = ["no-new-privileges:true"]
+  read_only     = true
+  tmpfs         = { "/tmp" = "rw,noexec,nosuid,nodev,size=64m" }
+
+  capabilities { drop = ["ALL"] }
 
   depends_on = [
     docker_container.postgres,
@@ -138,11 +142,13 @@ resource "docker_container" "metis_edge" {
 
   env = [
     "DATABASE_URL=${local.database_url}",
+    "DEPLOYMENT_MODE=local",
     "INGEST_BACKEND=redpanda",
     "METIS_RUN_MODE=edge",
     "KAFKA_BOOTSTRAP_SERVERS=metis-redpanda:9092",
     "KAFKA_EVENTS_TOPIC=${var.events_topic}",
     "KAFKA_DLQ_TOPIC=${var.dlq_topic}",
+    "KAFKA_STREAM_ID=local",
     "KAFKA_CONSUMER_GROUP=metis-ingest-workers",
     "PUBLIC_URL=${var.public_url}",
   ]
@@ -159,10 +165,15 @@ resource "docker_container" "metis_edge" {
 }
 
 resource "docker_container" "metis_worker" {
-  count   = var.worker_replicas
-  name    = "metis-worker-${count.index + 1}"
-  image   = var.metis_image
-  restart = "unless-stopped"
+  count         = var.worker_replicas
+  name          = "metis-worker-${count.index + 1}"
+  image         = var.metis_image
+  restart       = "unless-stopped"
+  security_opts = ["no-new-privileges:true"]
+  read_only     = true
+  tmpfs         = { "/tmp" = "rw,noexec,nosuid,nodev,size=64m" }
+
+  capabilities { drop = ["ALL"] }
 
   depends_on = [
     docker_container.postgres,
@@ -182,6 +193,7 @@ resource "docker_container" "metis_worker" {
 
   env = [
     "DATABASE_URL=${local.database_url}",
+    "DEPLOYMENT_MODE=local",
     "INGEST_BACKEND=redpanda",
     "METIS_RUN_MODE=worker",
     "WORKER_HEALTH_PORT=8001",
@@ -195,4 +207,14 @@ resource "docker_container" "metis_worker" {
   networks_advanced {
     name = docker_network.metis.name
   }
+}
+
+moved {
+  from = docker_image.redpanda_console
+  to   = docker_image.redpanda_console[0]
+}
+
+moved {
+  from = docker_container.redpanda_console
+  to   = docker_container.redpanda_console[0]
 }

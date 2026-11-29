@@ -1,17 +1,74 @@
-# Optional TLS overlay using Caddy for automatic Let's Encrypt HTTPS.
-# Usage:
-#   METIS_DOMAIN=metis.yourcompany.com docker compose -f docker-compose.yml -f docker-compose.caddy.yml up -d
+# Shared HTTPS deployment using a provisioned external SASL/TLS broker and separate DB roles.
+name: metis-shared
+
 services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set the PostgreSQL owner password}
+
+  redpanda:
+    profiles: [local-broker]
+
+  redpanda-console:
+    profiles: !override [local-broker]
+
   metis:
     ports: !reset []
     expose:
       - "8000"
+    depends_on: !override
+      postgres:
+        condition: service_healthy
+    networks: [default, caddy-ingress]
     environment:
-      PUBLIC_URL: https://${METIS_DOMAIN:-localhost}
+      DEPLOYMENT_MODE: shared
+      METIS_MANAGE_SCHEMA: "false"
+      DATABASE_URL: ${METIS_EDGE_DATABASE_URL:?Set the edge runtime PostgreSQL DSN}
+      PUBLIC_URL: https://${METIS_DOMAIN:?Set the shared HTTPS hostname}
+      AUTH_MODE: password
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set a strong dashboard password}
+      SESSION_SECRET: ${SESSION_SECRET:?Set a unique random session secret}
+      TRUSTED_PROXY_CIDRS: ${METIS_CADDY_ADDRESS:-172.30.246.2}/32
+      INGEST_BACKEND: redpanda
+      METIS_RUN_MODE: edge
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:?Set external TLS Kafka endpoints}
+      KAFKA_SECURITY_PROTOCOL: SASL_SSL
+      KAFKA_SASL_MECHANISM: ${KAFKA_SASL_MECHANISM:-SCRAM-SHA-256}
+      KAFKA_SASL_USERNAME: ${KAFKA_EDGE_SASL_USERNAME:?Set the edge Kafka principal}
+      KAFKA_SASL_PASSWORD: ${KAFKA_EDGE_SASL_PASSWORD:?Set the edge Kafka password}
+      METIS_STREAM_SIGNING_SECRET: ${METIS_STREAM_SIGNING_SECRET:?Set a unique random stream signing secret}
+      METIS_STREAM_PREVIOUS_SIGNING_SECRET: ${METIS_STREAM_PREVIOUS_SIGNING_SECRET:-}
+      KAFKA_AUTO_CREATE_TOPICS: "false"
+
+  metis-worker:
+    depends_on: !override
+      postgres:
+        condition: service_healthy
+      metis:
+        condition: service_healthy
+    environment:
+      DEPLOYMENT_MODE: shared
+      METIS_MANAGE_SCHEMA: "false"
+      DATABASE_URL: ${METIS_WORKER_DATABASE_URL:?Set the worker runtime PostgreSQL DSN}
+      INGEST_BACKEND: redpanda
+      KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:?Set external TLS Kafka endpoints}
+      KAFKA_SECURITY_PROTOCOL: SASL_SSL
+      KAFKA_SASL_MECHANISM: ${KAFKA_SASL_MECHANISM:-SCRAM-SHA-256}
+      KAFKA_SASL_USERNAME: ${KAFKA_WORKER_SASL_USERNAME:?Set the worker Kafka principal}
+      KAFKA_SASL_PASSWORD: ${KAFKA_WORKER_SASL_PASSWORD:?Set the worker Kafka password}
+      METIS_STREAM_SIGNING_SECRET: ${METIS_STREAM_SIGNING_SECRET:?Set a unique random stream signing secret}
+      METIS_STREAM_PREVIOUS_SIGNING_SECRET: ${METIS_STREAM_PREVIOUS_SIGNING_SECRET:-}
+      KAFKA_AUTO_CREATE_TOPICS: "false"
 
   caddy:
-    image: caddy:2-alpine
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    pids_limit: 128
+    mem_limit: 512m
     depends_on:
       - metis
     ports:
@@ -19,11 +76,21 @@ services:
       - "443:443"
       - "443:443/udp"
     environment:
-      METIS_DOMAIN: ${METIS_DOMAIN:-localhost}
+      METIS_DOMAIN: ${METIS_DOMAIN:?Set the shared HTTPS hostname}
+      METIS_DASHBOARD_CIDRS: ${METIS_DASHBOARD_CIDRS:?Set trusted dashboard source CIDRs, separated by spaces}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    networks:
+      caddy-ingress:
+        ipv4_address: ${METIS_CADDY_ADDRESS:-172.30.246.2}
+
+networks:
+  caddy-ingress:
+    ipam:
+      config:
+        - subnet: ${METIS_CADDY_SUBNET:-172.30.246.0/24}
 
 volumes:
   caddy_data:

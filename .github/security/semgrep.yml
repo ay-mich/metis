@@ -1,0 +1,39 @@
+rules:
+  - id: metis-browser-html
+    languages: [javascript, typescript]
+    message: Keep data in React text nodes. Review and sanitize any required HTML rendering boundary.
+    severity: ERROR
+    pattern-either:
+      - pattern: <$TAG ... dangerouslySetInnerHTML={$VALUE} ... />
+      - pattern: <$TAG ... dangerouslySetInnerHTML={$VALUE} ...>...</$TAG>
+      - pattern: $ELEMENT.innerHTML = $VALUE
+      - pattern: $ELEMENT.outerHTML = $VALUE
+      - pattern: $ELEMENT.insertAdjacentHTML(...)
+      - pattern: document.write(...)
+  - id: metis-browser-dynamic-code
+    languages: [javascript, typescript]
+    message: Replace runtime evaluation with explicit application logic.
+    severity: ERROR
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+  - id: metis-python-dynamic-code
+    languages: [python]
+    message: Do not execute or deserialize code from untrusted Python objects.
+    severity: ERROR
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+      - pattern: pickle.loads(...)
+      - pattern: pickle.load(...)
+      - pattern: subprocess.$CALL(..., shell=True, ...)
+      - pattern: os.system(...)
+  - id: metis-python-disable-verification
+    languages: [python]
+    message: Keep TLS certificate verification enabled for network clients.
+    severity: ERROR
+    pattern-either:
+      - pattern: ssl._create_unverified_context(...)
+      - pattern: httpx.AsyncClient(..., verify=False, ...)
+      - pattern: httpx.Client(..., verify=False, ...)
+      - pattern: requests.$CALL(..., verify=False, ...)

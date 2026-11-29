@@ -1,54 +1,79 @@
-# Metis Infrastructure as Code (Terraform)
+# Deploying Metis
 
-This directory contains production-ready Terraform configurations for deploying the full **Metis** streaming telemetry architecture:
+Metis separates the dashboard and OTLP edge from the broker worker in streamed deployments. Configure the browser access boundary, distinct database and Kafka logins, and broker retention before exposing a shared installation.
 
-- **Stateless OTLP Edge (`metis`)** — Authenticates ingest keys, strips prompts/code/secrets in memory, and publishes sanitized OTLP event envelopes to Redpanda partitioned by `org_id`.
-- **Durable Event Stream (`Redpanda` / Kafka protocol)** — Buffers bursts, survives database maintenance without telemetry loss, and routes failed/malformed batches to a Dead-Letter Queue (`metis.otlp.dlq`).
-- **Horizontally-Scaled Ingest Workers (`metis-worker`)** — Kafka consumer group that drains `metis.otlp.events` into PostgreSQL via `COPY`, commits offsets only after DB commit, and routes unrecoverable records to `metis.otlp.dlq`.
-- **Relational & Analytics Store (`PostgreSQL 16`)** — Partitioned monthly telemetry tables, accounts/seats, budgets, and audit logs.
+For direct Uvicorn deployments, use `--no-access-log --no-proxy-headers`. Metis records grouped HTTP metrics and validates forwarding headers from explicitly trusted proxies.
 
----
+CI blocks image secret findings and checks fixable high and critical advisories in Metis before publishing its image. It reports advisories in the pinned Compose service images separately. Before rolling out a shared Compose installation, run `.github/security/scan-images.sh` with `METIS_ENFORCE_IMAGE_POLICY=all` and the intended release image in `METIS_IMAGE_UNDER_TEST`, then resolve any vendor findings that would block the rollout.
 
-## Environments
+## Local Terraform
 
-### 1. Local / Self-Hosted Docker (`environments/local`)
-Provisions the complete 5-container stack (`postgres`, `redpanda`, `redpanda-console`, `metis`, `metis-worker`), isolated Docker network, and persistent volumes via the `kreuzwerker/docker` provider.
-
-First, build the local Metis image from the repository root, then apply the Terraform stack:
+Use [the local configuration](environments/local) for loopback development on a single machine.
 
 ```bash
 docker build -t metis-app:latest .
-
 cd infra/terraform/environments/local
 terraform init
+terraform validate
 terraform plan
-terraform apply
 ```
 
-Endpoints after `terraform apply` (bound to `127.0.0.1` by default via `bind_address`):
-- **Metis Dashboard & OTLP Edge**: `http://localhost:8000`
-- **Redpanda Console (Topics, Lag & DLQ)**: `http://localhost:8080`
-- **Redpanda External Kafka Broker**: `localhost:19092`
+Apply the reviewed plan to bring up the edge at `http://localhost:8000`. PostgreSQL and the dev broker stay on the Docker network. Use `enable_console = true` for a loopback-only Redpanda Console at `http://localhost:8080`. Use `docker exec metis-redpanda rpk` for local broker administration.
 
-### 2. Multi-Tenant AWS SaaS (`environments/aws-saas`)
-Provisions a production AWS deployment on ECS Fargate + RDS PostgreSQL 16 + Application Load Balancer + Secrets Manager + Redpanda Cloud (or any SASL/SSL Kafka cluster such as Confluent Cloud or AWS MSK):
+Before updating an existing Redpanda volume, back it up and follow the vendor's supported feature-release upgrade path. The previous default was Redpanda 24.3 and the new default is 26.3. Upgrade one feature release at a time with the latest patch in each release. Set `redpanda_image` for Terraform or `REDPANDA_IMAGE` for Compose to the reviewed tag and digest for each step. Keep the same named volume and check broker health, topics, and consumer lag between steps. [Redpanda upgrade documentation](https://docs.redpanda.com/streaming/current/upgrade/rolling-upgrade/)
 
-#### Prerequisites & Production Notes
-- **Remote Encrypted State**: Configure a remote S3 backend with encryption (`encrypt = true`) and state locking (DynamoDB or S3 native lockfile) in `versions.tf` before applying in staging or production, because Terraform state contains sensitive values such as RDS credentials and Secrets Manager payloads.
-- **Private Subnet Egress**: ECS Fargate tasks run in `private_subnet_ids` without public IPs. Ensure those subnets have outbound routing via a **NAT Gateway** or the required **VPC Interface/Gateway Endpoints** (ECR API/DKR, S3, Secrets Manager, CloudWatch Logs, and your Kafka bootstrap endpoints).
-- **Pre-Provisioned Kafka Topics**: `kafka_auto_create_topics` defaults to `false` in `aws-saas`. Pre-create both `metis.otlp.events` and `metis.otlp.dlq` with replication factor **RF >= 3** and partition count **>= your maximum `worker_desired_count`** (so every worker replica can own at least one partition).
-- **AWS MSK Authentication**: When using AWS MSK, enable **SASL/SCRAM** (`SASL_SSL` with `SCRAM-SHA-256` or `SCRAM-SHA-512`) — MSK IAM authentication (`AWS_MSK_IAM`) is not supported.
+## Shared HTTPS with Caddy
+
+Use [the Caddy overlay](../../docker-compose.caddy.yml) on a trusted Docker host with an external SASL/TLS Kafka broker. Restrict firewall ingress to the networks you intend to serve and set `METIS_DASHBOARD_CIDRS` to the approved dashboard source CIDRs separated by spaces. The Caddyfile restricts dashboard requests at the proxy and allows OTLP POSTs on the three ingest routes. When forwarding from an upstream network, preserve the real source at the firewall and proxy. Caddy uses its direct peer's address for the allowlist. The app trusts forwarding headers from Caddy's configured address on a dedicated bridge.
+
+Provision the external broker topics, edge and worker logins, and database roles first. Use the procedure in [Database roles and maintenance](../../SECURITY.md). The owner password is the PostgreSQL bootstrap credential. Set separate `METIS_EDGE_DATABASE_URL` and `METIS_WORKER_DATABASE_URL` values for the restricted application roles. Keep the privileged admin DSNs out of the application containers. Render the Compose model with `config --quiet` to avoid printing credential values.
+
+Use the `metis-shared` project consistently to select its separate volume. On a fresh installation, start only PostgreSQL and build the application, then run migrations against the new database.
+
+```bash
+docker compose -p metis-shared up -d postgres
+docker compose -p metis-shared build metis
+docker compose -p metis-shared run --rm metis-db-admin
+docker compose -f docker-compose.yml -f docker-compose.caddy.yml config --quiet
+docker compose -f docker-compose.yml -f docker-compose.caddy.yml up -d
+```
+
+Use the same project to run daily maintenance from a trusted scheduler with `MAINTENANCE_DATABASE_URL` supplied to the one-shot command.
+
+```bash
+docker compose -p metis-shared run --rm --no-deps metis-db-admin python -m metis.db_admin maintain
+```
+
+Supply the strong `ADMIN_PASSWORD` and `SESSION_SECRET`, the shared `METIS_STREAM_SIGNING_SECRET`, plus the independent edge and worker Kafka principal credentials shown in [the environment example](../../.env.example). Configure `METIS_CADDY_SUBNET` and `METIS_CADDY_ADDRESS` together if the default subnet overlaps an existing network. Back up any previous shared project and decide how to migrate its database and broker data before switching project names or ingest endpoints.
+
+## AWS shared workspace
+
+[The AWS configuration](environments/aws-saas) deploys an ECS edge and worker, private encrypted RDS, and an internal HTTPS ALB by default. If a public ingest listener is required, set `enable_public_ingest` and use the appropriate public subnets and allowed `ingest_cidrs`. The ALB forwards dashboard traffic only from `dashboard_cidrs` and forwards approved OTLP methods and paths from ingest sources. Existing security groups with unrestricted egress are replaced by the restricted groups in the plan. An existing AWS deployment needs a reviewed transition plan for the ALB, database master credential, secrets, and ECS services.
+
+1. Set up a private, versioned S3 state bucket with a scoped state IAM policy. Initialize the encrypted backend with S3 locking. Configure required private subnets, routes, endpoints, their HTTPS destinations, the Kafka endpoint CIDRs and port, the approved dashboard CIDRs, and the security group of the private migration runner in a copy of `terraform.tfvars.example`.
+2. Set `enable_application = false` for a **new** environment's first apply. Provision the network and RDS. RDS manages the master password in Secrets Manager. Reach the database from the private migration runner and apply the schema and database roles using the separate migration credentials. Schedule the maintenance task there. Set `enable_application = true` for an existing environment whose services must stay deployed.
+3. Create independent Kafka principals. Grant the edge producer rights only to the events topic. Give the worker rights to consume that topic with its configured group and publish to the DLQ. Pre-create the topics and set broker retention, quotas, encryption, and ACLs. Include bootstrap and all advertised broker endpoints in the destination ranges. Both services use SASL over verified TLS.
+4. Provision the three JSON Secrets Manager values outside Terraform, using the same region as ECS. Configure their ARNs in Terraform. Scope KMS keys and include the key ARNs if using customer-managed encryption. Force a new ECS deployment after a secret is changed so running tasks read the new value. Confirm each DB URL uses the private DB hostname and ends with `?sslmode=verify-full&sslrootcert=/app/certs/rds-global-bundle.pem`. The Metis image contains the pinned AWS RDS CA bundle.
+5. Set a verified `metis_image` digest and enable the application. The workflow publishes and attests a Linux AMD64 image after its scans pass. Match `cpu_architecture` to the image and use a registry accessible by ECS from private subnets, such as private ECR. Add AWS ECR, Secrets Manager, CloudWatch and S3 destinations to the allowlist and configure optional ALB access logs, KMS, and WAF for the deployment. Plan and check the effective task IAM and network rules before applying.
+
+| Secret | JSON keys |
+|---|---|
+| Edge | `DATABASE_URL`, `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD`, `ADMIN_PASSWORD`, `SESSION_SECRET`, and `DASHBOARD_VIEWER_PASSWORD` when viewer login is enabled |
+| Worker | `DATABASE_URL`, `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD` |
+| Stream | `METIS_STREAM_SIGNING_SECRET` and `METIS_STREAM_PREVIOUS_SIGNING_SECRET` when the rotation key is enabled |
+
+Store the administrator, session, and stream secrets independently. Rotate the streaming key in phases. First make the new verifier available as the previous key to every consumer, while the old key remains active. Then switch publishers and readers to the new active key and keep the old verifier during the backlog and retention window. Remove the old verifier after all known retained events signed with it have drained.
 
 ```bash
 cd infra/terraform/environments/aws-saas
+cp backend.hcl.example backend.hcl
 cp terraform.tfvars.example terraform.tfvars
-# Fill in VPC/subnet IDs, ACM cert ARN, container image, and Kafka/Redpanda credentials
-export TF_VAR_db_password="..."
-export TF_VAR_session_secret="..."
-export TF_VAR_admin_password="..."
-export TF_VAR_kafka_sasl_username="..."
-export TF_VAR_kafka_sasl_password="..."
-terraform init
+# Populate the backend and variable files with your environment's identifiers.
+terraform init -backend-config=backend.hcl
+terraform validate
 terraform plan
-terraform apply
 ```
+
+Consider any credentials held in prior Terraform state versions exposed to authorized state readers. Rotate those values and apply your state-retention and access policy to the old backend and state snapshots.
+
+[Terraform S3 backend](https://developer.hashicorp.com/terraform/language/backend/s3) · [RDS PostgreSQL certificate verification](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/PostgreSQL.Concepts.General.SSL.html)

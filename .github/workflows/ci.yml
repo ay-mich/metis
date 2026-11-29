@@ -4,6 +4,17 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  schedule:
+    - cron: '24 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the scanned image to GHCR from the default branch
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
   backend:
@@ -11,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
         env:
           POSTGRES_USER: metis
           POSTGRES_PASSWORD: metis-test
@@ -29,9 +40,12 @@ jobs:
       run:
         working-directory: backend
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          version: 0.13.10
           enable-cache: true
       - name: Install Python 3.12 and dependencies
         run: uv sync --python 3.12 --frozen --extra dev
@@ -47,7 +61,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
         env:
           POSTGRES_USER: metis
           POSTGRES_PASSWORD: metis-test
@@ -63,14 +77,17 @@ jobs:
       run:
         working-directory: backend
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          version: 0.13.10
           enable-cache: true
       - name: Start disposable Redpanda broker
         run: |
-          docker run -d --name metis-ci-redpanda -p 19092:19092 \
-            docker.redpanda.com/redpandadata/redpanda:v24.3.6 \
+          docker run -d --name metis-ci-redpanda -p 127.0.0.1:19092:19092 \
+            docker.redpanda.com/redpandadata/redpanda:v26.3.1@sha256:260532f70fd840bf2159106bd4ef900f199c1f5ca2a23cb362642320513b90f5 \
             redpanda start \
             --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092 \
             --advertise-kafka-addr internal://127.0.0.1:9092,external://127.0.0.1:19092 \
@@ -79,6 +96,7 @@ jobs:
             if docker exec metis-ci-redpanda rpk cluster health | grep -q "Healthy:.*true"; then
               break
             fi
+            if [[ "$i" == 30 ]]; then exit 1; fi
             sleep 1
           done
       - name: Install Python 3.12 and dependencies
@@ -99,8 +117,10 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
@@ -112,17 +132,144 @@ jobs:
       - name: Typecheck and build
         run: npm run build
 
-  docker:
-    name: Docker Image Build
+  source-security:
+    name: Secrets, SAST, Dependencies, and IaC
     runs-on: ubuntu-latest
-    needs: [backend, frontend]
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan source and local Git history for secrets
+        run: python3 .github/security/scan-secrets.py
+      - name: Lint Actions definitions
+        run: |
+          docker run --rm --network none -v "$PWD:/repo:ro" -w /repo \
+            rhysd/actionlint:1.7.10@sha256:ef8299f97635c4c30e2298f48f30763ab782a4ad2c95b744649439a039421e36
+      - name: Scan Python and TypeScript with Semgrep
+        run: |
+          docker run --rm --network none -v "$PWD:/repo:ro" -w /repo \
+            semgrep/semgrep:1.187.0@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062 \
+            semgrep scan --metrics=off --disable-version-check --error \
+              --config .github/security/semgrep.yml backend/metis frontend/src
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          version: 0.13.10
+      - name: Check Python source with Bandit
+        run: uvx --python 3.12 bandit==1.9.4 -r backend/metis backend/migrations -ll -iii
+      - name: Check the locked Python runtime graph
+        run: |
+          uv export --project backend --frozen --no-dev --no-emit-project -o "$RUNNER_TEMP/python-runtime.txt"
+          uvx --python 3.12 pip-audit==2.10.1 --require-hashes --disable-pip -r "$RUNNER_TEMP/python-runtime.txt"
+      - name: Check the locked Python development graph
+        run: |
+          uv export --project backend --frozen --extra dev --no-emit-project -o "$RUNNER_TEMP/python-dev.txt"
+          uvx --python 3.12 pip-audit==2.10.1 --require-hashes --disable-pip -r "$RUNNER_TEMP/python-dev.txt"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Check npm runtime dependencies
+        working-directory: frontend
+        run: npm audit --omit=dev --audit-level=high
+      - name: Check the complete npm dependency graph
+        working-directory: frontend
+        run: npm audit --audit-level=high
+      - name: Review Dockerfile and Terraform configuration
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -w /repo \
+            ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb \
+            config --exit-code 1 --severity CRITICAL /repo
+
+  docker:
+    name: Docker Build, Image Scan, and Passive Baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: [backend, frontend, failure-recovery, source-security]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build production image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
-          push: false
+          load: true
+          pull: true
+          tags: metis:ci
+          no-cache-filters: runtime
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Scan release images and generate CycloneDX SBOM
+        env:
+          METIS_ENFORCE_IMAGE_POLICY: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && 'app' || 'none' }}
+        run: bash .github/security/scan-images.sh "$RUNNER_TEMP/metis-images"
+      - name: Run OWASP ZAP passive baseline
+        run: bash .github/security/zap-baseline.sh
+      - name: Save the scanned image for protected publication
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+        run: docker image save -o "$RUNNER_TEMP/metis-images/metis.tar" metis:ci
+      - name: Retain the SBOM
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: metis-sbom
+          path: ${{ runner.temp }}/metis-images/metis.cdx.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Retain the exact image for publication
+        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: metis-scanned-image
+          path: ${{ runner.temp }}/metis-images/metis.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-image:
+    name: Publish and Attest Metis
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    needs: [docker]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: metis-release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: metis-*
+          path: ${{ runner.temp }}/metis-release
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the scanned image digest
+        id: image
+        run: |
+          docker image load -i "$RUNNER_TEMP/metis-release/metis-scanned-image/metis.tar"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          ref="$image:sha-$GITHUB_SHA"
+          docker image tag metis:ci "$ref"
+          docker push "$ref"
+          digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" \
+            | awk -v prefix="$image@" 'index($0, prefix) == 1 {print substr($0, length(prefix) + 1); exit}')
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf 'name=%s\ndigest=%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+      - name: Attest the CycloneDX SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          sbom-path: ${{ runner.temp }}/metis-release/metis-sbom/metis.cdx.json
+          push-to-registry: true

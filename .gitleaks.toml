@@ -1,0 +1,23 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "metis-ingest-key"
+description = "Metis generated ingest key"
+regex = '''(?:^|[^A-Za-z0-9_-])(mt_live_[A-Za-z0-9_-]{32})(?:[^A-Za-z0-9_-]|$)'''
+secretGroup = 1
+keywords = ["mt_live_"]
+
+[[rules]]
+id = "generic-api-key"
+  [[rules.allowlists]]
+  description = "Reviewed Metis synthetic prefixes used in test fixtures"
+  condition = "AND"
+  paths = ['''(?:^|/)backend/tests/(?:test_ingest_key_stats|test_ingest_security)\.py$''']
+  regexes = ['''^mt_live_(?:abc123|1234567890abcdef12345678)$''']
+
+  [[rules.allowlists]]
+  description = "Reviewed metric and tooltip identifiers in the frontend"
+  condition = "AND"
+  paths = ['''(?:^|/)frontend/src/pages/(?:Mcp|DeepInsights)\.tsx$''']
+  regexes = ['''^(?:p95_duration_ms|hotspot_p95_duration)$''']

@@ -1,6 +1,24 @@
+x-metis-runtime: &metis-runtime
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  read_only: true
+  init: true
+  pids_limit: 256
+  mem_limit: 1g
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=64m
+
+x-metis-retention: &metis-retention
+  RETENTION_DAYS: ${RETENTION_DAYS:-90}
+  PLATFORM_TELEMETRY_RETENTION_DAYS: ${PLATFORM_TELEMETRY_RETENTION_DAYS:-90}
+  SECURITY_EVENT_RETENTION_DAYS: ${SECURITY_EVENT_RETENTION_DAYS:-30}
+  AUDIT_LOG_RETENTION_DAYS: ${AUDIT_LOG_RETENTION_DAYS:-365}
+  STREAM_REPLAY_RETENTION_DAYS: ${STREAM_REPLAY_RETENTION_DAYS:-30}
+
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    security_opt: [no-new-privileges:true]
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-metis}
@@ -9,29 +27,26 @@ services:
     volumes:
       - metis_pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-metis} -d ${POSTGRES_DB:-metis}"]
+      test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
       interval: 5s
       timeout: 5s
       retries: 10
 
   redpanda:
-    image: docker.redpanda.com/redpandadata/redpanda:v24.3.6
+    # REDPANDA_IMAGE is available for supported stepwise upgrades of existing volumes.
+    image: ${REDPANDA_IMAGE:-docker.redpanda.com/redpandadata/redpanda:v26.3.1@sha256:260532f70fd840bf2159106bd4ef900f199c1f5ca2a23cb362642320513b90f5}
+    security_opt: [no-new-privileges:true]
     restart: unless-stopped
     command:
       - redpanda
       - start
-      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
-      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
-      - --pandaproxy-addr internal://0.0.0.0:8082,external://0.0.0.0:18082
-      - --advertise-pandaproxy-addr internal://redpanda:8082,external://localhost:18082
-      - --schema-registry-addr internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --kafka-addr internal://0.0.0.0:9092
+      - --advertise-kafka-addr internal://redpanda:9092
       - --rpc-addr redpanda:33145
       - --advertise-rpc-addr redpanda:33145
       - --mode dev-container
       - --smp 1
       - --default-log-level=warn
-    ports:
-      - "${REDPANDA_BIND_ADDR:-127.0.0.1}:${REDPANDA_KAFKA_PORT:-19092}:19092"
     volumes:
       - metis_redpanda:/var/lib/redpanda/data
     healthcheck:
@@ -41,19 +56,21 @@ services:
       retries: 15
 
   redpanda-console:
-    image: docker.redpanda.com/redpandadata/console:v2.8.4
+    <<: *metis-runtime
+    image: docker.redpanda.com/redpandadata/console:v3.15.0@sha256:aa055a971965606f89c00cc2367e38c95f93f0cb3a4ff96701cbb117af8e23f8
+    profiles: [diagnostics]
     restart: unless-stopped
     depends_on:
       redpanda:
         condition: service_healthy
     ports:
-      - "${REDPANDA_BIND_ADDR:-127.0.0.1}:${REDPANDA_CONSOLE_PORT:-8080}:8080"
+      - "127.0.0.1:${REDPANDA_CONSOLE_PORT:-8080}:8080"
     environment:
       KAFKA_BROKERS: redpanda:9092
-      REDPANDA_ADMINAPI_ENABLED: "true"
-      REDPANDA_ADMINAPI_URLS: http://redpanda:9644
+      REDPANDA_ADMINAPI_ENABLED: "false"
 
   metis:
+    <<: *metis-runtime
     image: metis-app:latest
     build:
       context: .
@@ -65,15 +82,19 @@ services:
       redpanda:
         condition: service_healthy
     ports:
-      - "${METIS_PORT:-8000}:8000"
+      - "127.0.0.1:${METIS_PORT:-8000}:8000"
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-metis}:${POSTGRES_PASSWORD:-metis}@postgres:5432/${POSTGRES_DB:-metis}
+      <<: *metis-retention
+      DATABASE_URL: ${METIS_EDGE_DATABASE_URL:-postgresql://${POSTGRES_USER:-metis}:${POSTGRES_PASSWORD:-metis}@postgres:5432/${POSTGRES_DB:-metis}}
+      DEPLOYMENT_MODE: local
+      METIS_MANAGE_SCHEMA: ${METIS_MANAGE_SCHEMA:-true}
       INGEST_BACKEND: ${INGEST_BACKEND:-redpanda}
       METIS_RUN_MODE: ${METIS_RUN_MODE:-edge}
       KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS:-redpanda:9092}
       KAFKA_EVENTS_TOPIC: ${KAFKA_EVENTS_TOPIC:-metis.otlp.events}
       KAFKA_DLQ_TOPIC: ${KAFKA_DLQ_TOPIC:-metis.otlp.dlq}
       KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP:-metis-ingest-workers}
+      KAFKA_STREAM_ID: ${KAFKA_STREAM_ID:-default}
       KAFKA_SECURITY_PROTOCOL: ${KAFKA_SECURITY_PROTOCOL:-PLAINTEXT}
       KAFKA_SASL_MECHANISM: ${KAFKA_SASL_MECHANISM:-}
       KAFKA_SASL_USERNAME: ${KAFKA_SASL_USERNAME:-}
@@ -86,12 +107,22 @@ services:
       INITIAL_INGEST_KEY: ${INITIAL_INGEST_KEY:-}
       AUTH_MODE: ${AUTH_MODE:-none}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
-      SESSION_SECRET: ${SESSION_SECRET:-metis-local-dev-secret-change-me}
-      RETENTION_DAYS: ${RETENTION_DAYS:-90}
-      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8000}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      DASHBOARD_VIEWER_PASSWORD: ${DASHBOARD_VIEWER_PASSWORD:-}
+      DASHBOARD_SESSION_TTL_SECONDS: ${DASHBOARD_SESSION_TTL_SECONDS:-28800}
+      INGEST_KEY_CACHE_TTL_SECONDS: ${INGEST_KEY_CACHE_TTL_SECONDS:-10}
+      INGEST_KEY_LIFETIME_DAYS: ${INGEST_KEY_LIFETIME_DAYS:-90}
+      INGEST_LOCK_KEY_TEAM: ${INGEST_LOCK_KEY_TEAM:-false}
+      INGEST_RATE_LIMIT_PER_MIN: ${INGEST_RATE_LIMIT_PER_MIN:-300}
+      INGEST_KEY_RATE_LIMIT_PER_MIN: ${INGEST_KEY_RATE_LIMIT_PER_MIN:-1200}
+      INGEST_GLOBAL_RATE_LIMIT_PER_MIN: ${INGEST_GLOBAL_RATE_LIMIT_PER_MIN:-6000}
+      INGEST_MAX_CONCURRENT_REQUESTS: ${INGEST_MAX_CONCURRENT_REQUESTS:-16}
+      INGEST_MAX_EVENTS_PER_REQUEST: ${INGEST_MAX_EVENTS_PER_REQUEST:-5000}
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:${METIS_PORT:-8000}}
       METIS_DEMO_MODE: ${METIS_DEMO_MODE:-false}
 
   metis-worker:
+    <<: *metis-runtime
     image: metis-app:latest
     restart: unless-stopped
     depends_on:
@@ -109,7 +140,9 @@ services:
       retries: 3
       start_period: 15s
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-metis}:${POSTGRES_PASSWORD:-metis}@postgres:5432/${POSTGRES_DB:-metis}
+      DATABASE_URL: ${METIS_WORKER_DATABASE_URL:-postgresql://${POSTGRES_USER:-metis}:${POSTGRES_PASSWORD:-metis}@postgres:5432/${POSTGRES_DB:-metis}}
+      DEPLOYMENT_MODE: local
+      METIS_MANAGE_SCHEMA: ${METIS_MANAGE_SCHEMA:-true}
       INGEST_BACKEND: ${INGEST_BACKEND:-redpanda}
       METIS_RUN_MODE: worker
       WORKER_HEALTH_PORT: 8001
@@ -125,6 +158,21 @@ services:
       STREAM_MAX_RETRIES: ${STREAM_MAX_RETRIES:-3}
       KAFKA_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-1}
       KAFKA_AUTO_CREATE_TOPICS: ${KAFKA_AUTO_CREATE_TOPICS:-true}
+
+  metis-db-admin:
+    <<: *metis-runtime
+    image: metis-app:latest
+    profiles: [db-maintenance]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["python", "-m", "metis.db_admin", "migrate"]
+    healthcheck:
+      disable: true
+    environment:
+      <<: *metis-retention
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:-}
+      MAINTENANCE_DATABASE_URL: ${MAINTENANCE_DATABASE_URL:-}
 
 volumes:
   metis_pgdata:

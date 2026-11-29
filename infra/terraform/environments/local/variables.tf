@@ -8,6 +8,10 @@ variable "bind_address" {
   description = "Host IP address to bind published container ports to (default 127.0.0.1 for local-only access)"
   type        = string
   default     = "127.0.0.1"
+  validation {
+    condition     = var.bind_address == "127.0.0.1"
+    error_message = "The unauthenticated local environment must bind to loopback."
+  }
 }
 
 variable "metis_port" {
@@ -22,10 +26,20 @@ variable "redpanda_console_port" {
   default     = 8080
 }
 
-variable "redpanda_external_port" {
-  description = "Host port exposed for external Kafka/Redpanda clients"
-  type        = number
-  default     = 19092
+variable "enable_console" {
+  description = "Enable the local-only Redpanda Console for diagnostics"
+  type        = bool
+  default     = false
+}
+
+variable "redpanda_image" {
+  description = "Redpanda image pinned by digest. Override only during supported stepwise upgrades."
+  type        = string
+  default     = "docker.redpanda.com/redpandadata/redpanda:v26.3.1@sha256:260532f70fd840bf2159106bd4ef900f199c1f5ca2a23cb362642320513b90f5"
+  validation {
+    condition     = can(regex("@sha256:[a-f0-9]{64}$", var.redpanda_image))
+    error_message = "Redpanda images must be pinned by digest."
+  }
 }
 
 variable "postgres_user" {

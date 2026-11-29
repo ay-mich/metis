@@ -13,7 +13,8 @@ frontend/tsconfig.tsbuildinfo
 
 # Environment & Local
 .env
-.env.local
+.env.*
+!.env.example
 *.log
 .DS_Store
 
@@ -25,3 +26,5 @@ crash.log
 crash.*.log
 *.tfvars
 !*.tfvars.example
+*.tfplan
+infra/terraform/environments/aws-saas/backend.hcl
