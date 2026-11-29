@@ -204,6 +204,28 @@ def _ingest_rejection(worker: IngestWorker) -> tuple[int, str, dict[str, str]]:
     )
 
 
+def _record_otlp_dlq(
+    request: Request,
+    resolved: ResolvedKey,
+    *,
+    signal: str,
+    error_type: str,
+    payload_bytes: int,
+) -> None:
+    collector = getattr(request.app.state, "platform_telemetry", None)
+    if collector is None:
+        return
+    collector.record_pipeline(org_id=resolved.org_id, dlq_count=1)
+    collector.record_dlq_event(
+        org_id=resolved.org_id,
+        error_type=error_type,
+        signal=signal,
+        source_topic=f"otlp.{signal}",
+        payload_bytes=payload_bytes,
+        payload_omitted=True,
+    )
+
+
 def _record_key_usage(
     request: Request,
     resolved: ResolvedKey,
@@ -261,6 +283,9 @@ async def ingest_logs(request: Request) -> Response:
             body, content_type, org_id=resolved.org_id, default_team=resolved.default_team
         )
     except PayloadTooLargeError as exc:
+        _record_otlp_dlq(
+            request, resolved, signal="logs", error_type="PayloadTooLargeError", payload_bytes=raw_len
+        )
         _record_key_usage(
             request,
             resolved,
@@ -276,6 +301,9 @@ async def ingest_logs(request: Request) -> Response:
         ) from exc
     except Exception as exc:
         logger.warning("Failed to parse OTLP logs payload: %s", type(exc).__name__)
+        _record_otlp_dlq(
+            request, resolved, signal="logs", error_type=type(exc).__name__, payload_bytes=raw_len
+        )
         _record_key_usage(
             request,
             resolved,
@@ -352,6 +380,9 @@ async def ingest_metrics(request: Request) -> Response:
         )
         items = parsed.items
     except PayloadTooLargeError as exc:
+        _record_otlp_dlq(
+            request, resolved, signal="metrics", error_type="PayloadTooLargeError", payload_bytes=raw_len
+        )
         _record_key_usage(
             request,
             resolved,
@@ -367,6 +398,9 @@ async def ingest_metrics(request: Request) -> Response:
         ) from exc
     except Exception as exc:
         logger.warning("Failed to parse OTLP metrics payload: %s", type(exc).__name__)
+        _record_otlp_dlq(
+            request, resolved, signal="metrics", error_type=type(exc).__name__, payload_bytes=raw_len
+        )
         _record_key_usage(
             request,
             resolved,
@@ -451,6 +485,9 @@ async def ingest_traces(request: Request) -> Response:
                 body, content_type, org_id=resolved.org_id, default_team=resolved.default_team
             )
         except PayloadTooLargeError as exc:
+            _record_otlp_dlq(
+                request, resolved, signal="traces", error_type="PayloadTooLargeError", payload_bytes=raw_len
+            )
             _record_key_usage(
                 request,
                 resolved,
@@ -466,6 +503,9 @@ async def ingest_traces(request: Request) -> Response:
             ) from exc
         except Exception as exc:
             logger.warning("Failed to parse OTLP traces payload: %s", type(exc).__name__)
+            _record_otlp_dlq(
+                request, resolved, signal="traces", error_type=type(exc).__name__, payload_bytes=raw_len
+            )
             _record_key_usage(
                 request,
                 resolved,

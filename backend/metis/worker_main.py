@@ -17,8 +17,9 @@ import sys
 import asyncpg
 
 from metis.config import settings
-from metis.db import PartitionManager, run_alembic_migrations
+from metis.db import PartitionManager, bootstrap_default_org, run_alembic_migrations
 from metis.ingest.worker import IngestWorker
+from metis.platform_telemetry import PlatformTelemetryCollector
 
 logging.basicConfig(
     level=logging.INFO,
@@ -90,8 +91,16 @@ async def _run_worker() -> int:
     partition_mgr = PartitionManager(pool)
     await partition_mgr.ensure_partitions()
 
-    worker = IngestWorker(pool)
+    default_org_id = await bootstrap_default_org(pool)
+    platform_telemetry = PlatformTelemetryCollector(
+        pool,
+        default_org_id,
+        snapshot_interval_sec=86400.0 * 365,
+    )
+    worker = IngestWorker(pool, telemetry=platform_telemetry)
+    platform_telemetry.worker = worker
     await worker.start()
+    await platform_telemetry.start()
     health_server = await _start_worker_health_server(worker, settings.worker_health_port)
 
     logger.info(
@@ -137,6 +146,10 @@ async def _run_worker() -> int:
             await asyncio.wait_for(worker.stop(), timeout=timeout)
         except TimeoutError:
             logger.error("Bounded worker shutdown timed out after %.1fs", timeout)
+        try:
+            await asyncio.wait_for(platform_telemetry.stop(), timeout=5.0)
+        except TimeoutError:
+            logger.error("Bounded telemetry flush timed out")
         try:
             await asyncio.wait_for(pool.close(), timeout=min(5.0, timeout))
         except TimeoutError:

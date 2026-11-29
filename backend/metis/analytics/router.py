@@ -45,6 +45,8 @@ from metis.auth import (
 from metis.config import settings
 from metis.db import hash_api_key
 from metis.ingest.providers import PROVIDER_SPECS, run_provider_test_scenario
+from metis.ingest.router import _client_ip
+from metis.platform_telemetry import collect_live_runtime
 
 router = APIRouter(prefix="/api/v1", tags=["analytics"])
 
@@ -144,6 +146,7 @@ class BulkDeveloperUpdateRequest(BaseModel):
 class UpdateAppSettingsRequest(BaseModel):
     org_name: str | None = Field(default=None, min_length=1, max_length=120)
     timezone: str | None = None
+    locale: Literal["auto", "en-US", "en-AU", "en-GB"] | None = None
     date_format: Literal["iso", "dmy", "mdy", "medium"] | None = None
     time_format: Literal["24h", "12h"] | None = None
     display_currency: Literal["auto", "USD", "AUD"] | None = None
@@ -191,12 +194,32 @@ async def auth_status(request: Request) -> dict:
 
 
 @router.post("/auth/login")
-async def login(payload: LoginRequest, response: Response) -> dict:
+async def login(request: Request, payload: LoginRequest, response: Response) -> dict:
+    collector = getattr(request.app.state, "platform_telemetry", None)
+    client_ip = _client_ip(request)
+    user_agent = request.headers.get("user-agent")
     if settings.auth_mode.lower() != "password":
+        if collector is not None:
+            await collector.record_auth_event(
+                event_type="login_success",
+                actor="admin",
+                client_ip=client_ip,
+                user_agent=user_agent,
+                auth_mode=settings.auth_mode,
+            )
         return {"authenticated": True}
     if not settings.admin_password or not secrets.compare_digest(
         payload.password, settings.admin_password
     ):
+        if collector is not None:
+            await collector.record_auth_event(
+                event_type="login_failure",
+                actor="admin",
+                client_ip=client_ip,
+                user_agent=user_agent,
+                auth_mode=settings.auth_mode,
+                failure_reason="invalid_password",
+            )
         raise HTTPException(status_code=401, detail="Invalid password")
     response.set_cookie(
         key="metis_session",
@@ -205,11 +228,29 @@ async def login(payload: LoginRequest, response: Response) -> dict:
         samesite="lax",
         max_age=7 * 24 * 3600,
     )
+    if collector is not None:
+        await collector.record_auth_event(
+            event_type="login_success",
+            actor="admin",
+            client_ip=client_ip,
+            user_agent=user_agent,
+            auth_mode=settings.auth_mode,
+        )
     return {"authenticated": True}
 
 
 @router.post("/auth/logout")
-async def logout(response: Response) -> dict:
+async def logout(request: Request, response: Response) -> dict:
+    actor = get_current_actor(request)
+    collector = getattr(request.app.state, "platform_telemetry", None)
+    if collector is not None:
+        await collector.record_auth_event(
+            event_type="logout",
+            actor=actor,
+            client_ip=_client_ip(request),
+            user_agent=request.headers.get("user-agent"),
+            auth_mode=settings.auth_mode,
+        )
     response.delete_cookie("metis_session")
     return {"authenticated": False}
 
@@ -699,6 +740,7 @@ async def update_app_settings(
     if tz_candidate is not None:
         updates["timezone"] = tz_candidate
     for field_name in (
+        "locale",
         "display_currency",
         "date_format",
         "time_format",
@@ -1129,6 +1171,106 @@ async def revoke_ingest_key(request: Request, key_id: UUID) -> dict:
             changes={"status": {"from": "active", "to": "revoked"}},
         )
     return {"revoked": True}
+
+
+class UpdateDlqStatusRequest(BaseModel):
+    status: Literal["quarantined", "acknowledged", "resolved"]
+
+
+@router.get("/system/health", dependencies=[Depends(require_dashboard_auth)])
+async def get_system_health(
+    request: Request,
+    days: int = Query(30, ge=1, le=365),
+    start_date: Annotated[date | None, Query()] = None,
+    end_date: Annotated[date | None, Query()] = None,
+) -> dict:
+    _validate_date_range(start_date, end_date)
+    org_id = _get_org_id(request)
+    repo = _get_repo(request)
+
+    is_demo = org_id == getattr(request.app.state, "demo_org_id", None)
+    if is_demo:
+        runtime = {
+            "status": "healthy",
+            "version": __version__,
+            "python_version": "3.12",
+            "started_at": datetime.now(UTC).isoformat(),
+            "process_uptime_sec": 14 * 86400 + 6 * 3600 + 42 * 60,
+            "memory_rss_mb": 184.6,
+            "cpu_user_sec": 4218.4,
+            "cpu_sys_sec": 512.8,
+            "ingest_backend": "redpanda",
+            "run_mode": "all",
+            "auth_mode": "password",
+            "retention_days": 90,
+            "db_ok": True,
+            "db_ping_ms": 2.4,
+            "db_size_bytes": 486_539_264,
+            "db_pool_size": 8,
+            "db_pool_in_use": 3,
+            "db_pool_free": 5,
+            "db_pool_max": 15,
+            "queue_depth": 12,
+            "queue_capacity": 10000,
+            "uses_stream": True,
+            "stream_connected": True,
+            "worker_state": "idle",
+            "oldest_unprocessed_event_age_sec": 0.4,
+            "events_topic": "metis.otlp.events",
+            "dlq_topic": "metis.otlp.dlq",
+            "table_storage": [
+                {"table_name": "api_events", "total_bytes": 248_512_000, "approx_rows": 412_800},
+                {"table_name": "tool_events", "total_bytes": 114_294_784, "approx_rows": 286_400},
+                {"table_name": "activity_metrics", "total_bytes": 62_914_560, "approx_rows": 198_200},
+                {"table_name": "daily_user_stats", "total_bytes": 28_311_552, "approx_rows": 34_100},
+                {"table_name": "ingest_event_identities", "total_bytes": 19_922_944, "approx_rows": 524_000},
+                {"table_name": "platform_http_hourly", "total_bytes": 4_194_304, "approx_rows": 4_320},
+            ],
+        }
+    else:
+        worker = getattr(request.app.state, "ingest_worker", None)
+        runtime = await collect_live_runtime(request.app.state.pool, worker)
+
+    return await repo.get_platform_health(
+        org_id,
+        days=days,
+        start_date=start_date,
+        end_date=end_date,
+        runtime=runtime,
+    )
+
+
+@router.patch("/system/dlq/{event_id}", dependencies=[Depends(require_dashboard_auth)])
+async def update_dlq_event_status(
+    request: Request,
+    event_id: int,
+    payload: UpdateDlqStatusRequest,
+) -> dict:
+    org_id = _get_org_id(request)
+    repo = _get_repo(request)
+    updated = await repo.update_dlq_event_status(org_id, event_id, payload.status)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="DLQ event not found")
+
+    if updated["prev_status"] != updated["status"]:
+        await repo.record_audit_log(
+            org_id=org_id,
+            actor=get_current_actor(request),
+            category="system",
+            action="dlq.updated",
+            entity_type="dlq_event",
+            entity_id=f"dlq-{event_id}",
+            summary=(
+                f'Updated DLQ event #{event_id} ({updated["error_type"]}): '
+                f'status "{updated["prev_status"]}" → "{updated["status"]}"'
+            ),
+            changes={"status": {"from": updated["prev_status"], "to": updated["status"]}},
+        )
+
+    return {
+        "id": updated["id"],
+        "status": updated["status"],
+    }
 
 
 @router.get("/changes", dependencies=[Depends(require_dashboard_auth)])

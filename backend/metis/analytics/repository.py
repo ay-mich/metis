@@ -13,6 +13,7 @@ import asyncpg
 from metis.analytics.insights import (
     compute_adoption_insights,
     compute_cache_insights,
+    compute_platform_health_insights,
     compute_seat_insights,
     compute_spend_insights,
 )
@@ -22,6 +23,7 @@ InsightSection = Literal["spend", "adoption", "productivity", "mcp", "reliabilit
 
 DEFAULT_APP_SETTINGS: dict[str, Any] = {
     "timezone": "UTC",
+    "locale": "auto",
     "display_currency": "auto",
     "date_format": "iso",
     "time_format": "24h",
@@ -3419,3 +3421,459 @@ class AnalyticsRepository:
             "settings": next_settings,
         }
         return before, after
+
+    # ── Platform / Instance Self-Observability ────────────────────────────────
+
+    async def get_platform_health(
+        self,
+        org_id: UUID,
+        *,
+        days: int = 30,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        runtime: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Aggregate HTTP bandwidth, pipeline messages, DLQ, admin logins, and snapshots for Metis."""
+        since_day, until_day, since_ts, until_ts, window_days = _resolve_date_window(
+            days, start_date, end_date
+        )
+
+        async with self.pool.acquire() as conn:
+            http_summary_row = await conn.fetchrow(
+                """
+                SELECT
+                    COALESCE(SUM(request_count), 0)::bigint AS total_requests,
+                    COALESCE(SUM(status_2xx), 0)::bigint AS status_2xx,
+                    COALESCE(SUM(status_4xx), 0)::bigint AS status_4xx,
+                    COALESCE(SUM(status_5xx), 0)::bigint AS status_5xx,
+                    COALESCE(SUM(bytes_in), 0)::bigint AS bytes_in,
+                    COALESCE(SUM(bytes_out), 0)::bigint AS bytes_out,
+                    COALESCE(SUM(total_duration_ms), 0)::bigint AS total_duration_ms,
+                    COALESCE(MAX(max_duration_ms), 0)::int AS max_duration_ms,
+                    COALESCE(SUM(rate_limited_count), 0)::bigint AS rate_limited_count
+                FROM platform_http_hourly
+                WHERE org_id = $1 AND bucket_hour >= $2 AND bucket_hour < $3
+                """,
+                org_id,
+                since_ts,
+                until_ts,
+            )
+
+            pipeline_summary_row = await conn.fetchrow(
+                """
+                SELECT
+                    COALESCE(SUM(messages_received), 0)::bigint AS messages_received,
+                    COALESCE(SUM(messages_published), 0)::bigint AS messages_published,
+                    COALESCE(SUM(messages_consumed), 0)::bigint AS messages_consumed,
+                    COALESCE(SUM(messages_deduplicated), 0)::bigint AS messages_deduplicated,
+                    COALESCE(SUM(dlq_count), 0)::bigint AS dlq_count,
+                    COALESCE(SUM(publish_timeouts), 0)::bigint AS publish_timeouts,
+                    COALESCE(SUM(offset_commit_failures), 0)::bigint AS offset_commit_failures,
+                    COALESCE(SUM(flush_batches), 0)::bigint AS flush_batches,
+                    COALESCE(SUM(flush_errors), 0)::bigint AS flush_errors,
+                    COALESCE(SUM(total_flush_ms), 0)::bigint AS total_flush_ms,
+                    COALESCE(MAX(max_flush_ms), 0)::int AS max_flush_ms,
+                    COALESCE(MAX(max_queue_depth), 0)::int AS max_queue_depth,
+                    COALESCE(MAX(max_lag_sec), 0)::double precision AS max_lag_sec
+                FROM platform_pipeline_hourly
+                WHERE org_id = $1 AND bucket_hour >= $2 AND bucket_hour < $3
+                """,
+                org_id,
+                since_ts,
+                until_ts,
+            )
+
+            auth_summary_row = await conn.fetchrow(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE event_type = 'login_success')::bigint AS login_success_count,
+                    COUNT(*) FILTER (WHERE event_type = 'login_failure')::bigint AS login_failure_count,
+                    COUNT(*) FILTER (WHERE event_type = 'logout')::bigint AS logout_count,
+                    COUNT(DISTINCT client_ip) FILTER (WHERE event_type IN ('login_success', 'login_failure'))::bigint AS unique_login_ips
+                FROM platform_auth_events
+                WHERE org_id = $1 AND occurred_at >= $2 AND occurred_at < $3
+                """,
+                org_id,
+                since_ts,
+                until_ts,
+            )
+
+            daily_rows = await conn.fetch(
+                """
+                WITH days AS (
+                    SELECT generate_series($2::date, $3::date, interval '1 day')::date AS day
+                ),
+                h AS (
+                    SELECT
+                        (bucket_hour AT TIME ZONE 'UTC')::date AS day,
+                        SUM(request_count)::bigint AS requests,
+                        SUM(status_4xx + status_5xx)::bigint AS errors,
+                        SUM(status_5xx)::bigint AS errors_5xx,
+                        SUM(bytes_in)::bigint AS bytes_in,
+                        SUM(bytes_out)::bigint AS bytes_out,
+                        SUM(total_duration_ms)::bigint AS total_duration_ms,
+                        SUM(rate_limited_count)::bigint AS rate_limited
+                    FROM platform_http_hourly
+                    WHERE org_id = $1 AND bucket_hour >= $4 AND bucket_hour < $5
+                    GROUP BY 1
+                ),
+                p AS (
+                    SELECT
+                        (bucket_hour AT TIME ZONE 'UTC')::date AS day,
+                        SUM(messages_received)::bigint AS messages_received,
+                        SUM(messages_consumed)::bigint AS messages_consumed,
+                        SUM(messages_deduplicated)::bigint AS messages_deduplicated,
+                        SUM(dlq_count)::bigint AS dlq_count,
+                        MAX(max_queue_depth)::int AS max_queue_depth
+                    FROM platform_pipeline_hourly
+                    WHERE org_id = $1 AND bucket_hour >= $4 AND bucket_hour < $5
+                    GROUP BY 1
+                ),
+                a AS (
+                    SELECT
+                        (occurred_at AT TIME ZONE 'UTC')::date AS day,
+                        COUNT(*) FILTER (WHERE event_type = 'login_success')::bigint AS login_success,
+                        COUNT(*) FILTER (WHERE event_type = 'login_failure')::bigint AS login_failure
+                    FROM platform_auth_events
+                    WHERE org_id = $1 AND occurred_at >= $4 AND occurred_at < $5
+                    GROUP BY 1
+                )
+                SELECT
+                    d.day,
+                    COALESCE(h.requests, 0)::bigint AS requests,
+                    COALESCE(h.errors, 0)::bigint AS errors,
+                    COALESCE(h.errors_5xx, 0)::bigint AS errors_5xx,
+                    COALESCE(h.bytes_in, 0)::bigint AS bytes_in,
+                    COALESCE(h.bytes_out, 0)::bigint AS bytes_out,
+                    COALESCE(h.total_duration_ms, 0)::bigint AS total_duration_ms,
+                    COALESCE(h.rate_limited, 0)::bigint AS rate_limited,
+                    COALESCE(p.messages_received, 0)::bigint AS messages_received,
+                    COALESCE(p.messages_consumed, 0)::bigint AS messages_consumed,
+                    COALESCE(p.messages_deduplicated, 0)::bigint AS messages_deduplicated,
+                    COALESCE(p.dlq_count, 0)::bigint AS dlq_count,
+                    COALESCE(p.max_queue_depth, 0)::int AS max_queue_depth,
+                    COALESCE(a.login_success, 0)::bigint AS login_success,
+                    COALESCE(a.login_failure, 0)::bigint AS login_failure
+                FROM days d
+                LEFT JOIN h ON h.day = d.day
+                LEFT JOIN p ON p.day = d.day
+                LEFT JOIN a ON a.day = d.day
+                ORDER BY d.day ASC
+                """,
+                org_id,
+                since_day,
+                until_day,
+                since_ts,
+                until_ts,
+            )
+
+            route_rows = await conn.fetch(
+                """
+                SELECT
+                    route_group,
+                    SUM(request_count)::bigint AS requests,
+                    SUM(status_2xx)::bigint AS status_2xx,
+                    SUM(status_4xx)::bigint AS status_4xx,
+                    SUM(status_5xx)::bigint AS status_5xx,
+                    SUM(bytes_in)::bigint AS bytes_in,
+                    SUM(bytes_out)::bigint AS bytes_out,
+                    SUM(total_duration_ms)::bigint AS total_duration_ms,
+                    MAX(max_duration_ms)::int AS max_duration_ms,
+                    SUM(rate_limited_count)::bigint AS rate_limited_count
+                FROM platform_http_hourly
+                WHERE org_id = $1 AND bucket_hour >= $2 AND bucket_hour < $3
+                GROUP BY route_group
+                ORDER BY requests DESC
+                """,
+                org_id,
+                since_ts,
+                until_ts,
+            )
+
+            dlq_status_row = await conn.fetchrow(
+                """
+                SELECT
+                    COUNT(*)::bigint AS total,
+                    COUNT(*) FILTER (WHERE status = 'quarantined')::bigint AS quarantined,
+                    COUNT(*) FILTER (WHERE status = 'acknowledged')::bigint AS acknowledged,
+                    COUNT(*) FILTER (WHERE status = 'resolved')::bigint AS resolved
+                FROM platform_dlq_events
+                WHERE org_id = $1 AND occurred_at >= $2 AND occurred_at < $3
+                """,
+                org_id,
+                since_ts,
+                until_ts,
+            )
+
+            dlq_by_error_rows = await conn.fetch(
+                """
+                SELECT error_type, signal, COUNT(*)::bigint AS count
+                FROM platform_dlq_events
+                WHERE org_id = $1 AND occurred_at >= $2 AND occurred_at < $3
+                GROUP BY error_type, signal
+                ORDER BY count DESC
+                LIMIT 20
+                """,
+                org_id,
+                since_ts,
+                until_ts,
+            )
+
+            dlq_event_rows = await conn.fetch(
+                """
+                SELECT
+                    id, occurred_at, source_topic, source_partition, source_offset,
+                    error_type, signal, payload_bytes, payload_omitted, status
+                FROM platform_dlq_events
+                WHERE org_id = $1 AND occurred_at >= $2 AND occurred_at < $3
+                ORDER BY occurred_at DESC
+                LIMIT 100
+                """,
+                org_id,
+                since_ts,
+                until_ts,
+            )
+
+            auth_event_rows = await conn.fetch(
+                """
+                SELECT
+                    id, occurred_at, event_type, actor, client_ip,
+                    user_agent, auth_mode, failure_reason
+                FROM platform_auth_events
+                WHERE org_id = $1 AND occurred_at >= $2 AND occurred_at < $3
+                ORDER BY occurred_at DESC
+                LIMIT 100
+                """,
+                org_id,
+                since_ts,
+                until_ts,
+            )
+
+            snapshot_rows = await conn.fetch(
+                """
+                SELECT
+                    captured_at, process_uptime_sec, memory_rss_mb,
+                    cpu_user_sec, cpu_sys_sec, db_pool_size, db_pool_free,
+                    db_pool_max, db_ping_ms, queue_depth, queue_capacity,
+                    stream_connected, worker_state, db_size_bytes
+                FROM (
+                    SELECT *
+                    FROM platform_instance_snapshots
+                    WHERE org_id = $1 AND captured_at >= $2 AND captured_at < $3
+                    ORDER BY captured_at DESC
+                    LIMIT 96
+                ) sub
+                ORDER BY captured_at ASC
+                """,
+                org_id,
+                since_ts,
+                until_ts,
+            )
+
+        total_reqs = int(http_summary_row["total_requests"] or 0)
+        s4 = int(http_summary_row["status_4xx"] or 0)
+        s5 = int(http_summary_row["status_5xx"] or 0)
+        bytes_in = int(http_summary_row["bytes_in"] or 0)
+        bytes_out = int(http_summary_row["bytes_out"] or 0)
+        total_dur_ms = int(http_summary_row["total_duration_ms"] or 0)
+        avg_lat_ms = round(total_dur_ms / total_reqs, 1) if total_reqs > 0 else 0.0
+        err_rate_pct = round(((s4 + s5) / total_reqs) * 100.0, 2) if total_reqs > 0 else 0.0
+
+        flush_batches = int(pipeline_summary_row["flush_batches"] or 0)
+        total_flush_ms = int(pipeline_summary_row["total_flush_ms"] or 0)
+        avg_flush_ms = round(total_flush_ms / flush_batches, 1) if flush_batches > 0 else 0.0
+
+        summary = {
+            "total_requests": total_reqs,
+            "status_2xx": int(http_summary_row["status_2xx"] or 0),
+            "error_4xx": s4,
+            "error_5xx": s5,
+            "error_rate_pct": err_rate_pct,
+            "rate_limited_count": int(http_summary_row["rate_limited_count"] or 0),
+            "avg_latency_ms": avg_lat_ms,
+            "max_latency_ms": int(http_summary_row["max_duration_ms"] or 0),
+            "bytes_in": bytes_in,
+            "bytes_out": bytes_out,
+            "total_bandwidth_bytes": bytes_in + bytes_out,
+            "messages_received": int(pipeline_summary_row["messages_received"] or 0),
+            "messages_published": int(pipeline_summary_row["messages_published"] or 0),
+            "messages_consumed": int(pipeline_summary_row["messages_consumed"] or 0),
+            "messages_deduplicated": int(pipeline_summary_row["messages_deduplicated"] or 0),
+            "dlq_count": int(pipeline_summary_row["dlq_count"] or 0),
+            "publish_timeouts": int(pipeline_summary_row["publish_timeouts"] or 0),
+            "offset_commit_failures": int(pipeline_summary_row["offset_commit_failures"] or 0),
+            "flush_batches": flush_batches,
+            "flush_errors": int(pipeline_summary_row["flush_errors"] or 0),
+            "avg_flush_ms": avg_flush_ms,
+            "max_flush_ms": int(pipeline_summary_row["max_flush_ms"] or 0),
+            "max_queue_depth": int(pipeline_summary_row["max_queue_depth"] or 0),
+            "max_lag_sec": round(float(pipeline_summary_row["max_lag_sec"] or 0.0), 2),
+            "login_success_count": int(auth_summary_row["login_success_count"] or 0),
+            "login_failure_count": int(auth_summary_row["login_failure_count"] or 0),
+            "logout_count": int(auth_summary_row["logout_count"] or 0),
+            "unique_login_ips": int(auth_summary_row["unique_login_ips"] or 0),
+        }
+
+        daily_list = []
+        for r in daily_rows:
+            reqs = int(r["requests"] or 0)
+            dur = int(r["total_duration_ms"] or 0)
+            daily_list.append(
+                {
+                    "day": r["day"].isoformat(),
+                    "requests": reqs,
+                    "errors": int(r["errors"] or 0),
+                    "errors_5xx": int(r["errors_5xx"] or 0),
+                    "bytes_in": int(r["bytes_in"] or 0),
+                    "bytes_out": int(r["bytes_out"] or 0),
+                    "avg_latency_ms": round(dur / reqs, 1) if reqs > 0 else 0.0,
+                    "rate_limited": int(r["rate_limited"] or 0),
+                    "messages_received": int(r["messages_received"] or 0),
+                    "messages_consumed": int(r["messages_consumed"] or 0),
+                    "messages_deduplicated": int(r["messages_deduplicated"] or 0),
+                    "dlq_count": int(r["dlq_count"] or 0),
+                    "max_queue_depth": int(r["max_queue_depth"] or 0),
+                    "login_success": int(r["login_success"] or 0),
+                    "login_failure": int(r["login_failure"] or 0),
+                }
+            )
+
+        by_route = []
+        for r in route_rows:
+            reqs = int(r["requests"] or 0)
+            r4 = int(r["status_4xx"] or 0)
+            r5 = int(r["status_5xx"] or 0)
+            dur = int(r["total_duration_ms"] or 0)
+            by_route.append(
+                {
+                    "route_group": str(r["route_group"]),
+                    "requests": reqs,
+                    "status_2xx": int(r["status_2xx"] or 0),
+                    "status_4xx": r4,
+                    "status_5xx": r5,
+                    "error_rate_pct": round(((r4 + r5) / reqs) * 100.0, 2) if reqs > 0 else 0.0,
+                    "bytes_in": int(r["bytes_in"] or 0),
+                    "bytes_out": int(r["bytes_out"] or 0),
+                    "avg_latency_ms": round(dur / reqs, 1) if reqs > 0 else 0.0,
+                    "max_latency_ms": int(r["max_duration_ms"] or 0),
+                    "rate_limited_count": int(r["rate_limited_count"] or 0),
+                }
+            )
+
+        dlq_summary = {
+            "total": int(dlq_status_row["total"] or 0),
+            "quarantined": int(dlq_status_row["quarantined"] or 0),
+            "acknowledged": int(dlq_status_row["acknowledged"] or 0),
+            "resolved": int(dlq_status_row["resolved"] or 0),
+            "by_error_type": [
+                {
+                    "error_type": str(r["error_type"]),
+                    "signal": str(r["signal"]),
+                    "count": int(r["count"] or 0),
+                }
+                for r in dlq_by_error_rows
+            ],
+        }
+
+        dlq_events = [
+            {
+                "id": int(r["id"]),
+                "occurred_at": r["occurred_at"].isoformat(),
+                "source_topic": str(r["source_topic"]),
+                "source_partition": int(r["source_partition"]),
+                "source_offset": int(r["source_offset"]),
+                "error_type": str(r["error_type"]),
+                "signal": str(r["signal"]),
+                "payload_bytes": int(r["payload_bytes"]),
+                "payload_omitted": bool(r["payload_omitted"]),
+                "status": str(r["status"]),
+            }
+            for r in dlq_event_rows
+        ]
+
+        auth_events = [
+            {
+                "id": int(r["id"]),
+                "occurred_at": r["occurred_at"].isoformat(),
+                "event_type": str(r["event_type"]),
+                "actor": str(r["actor"]),
+                "client_ip": str(r["client_ip"]),
+                "user_agent": r["user_agent"],
+                "auth_mode": str(r["auth_mode"]),
+                "failure_reason": r["failure_reason"],
+            }
+            for r in auth_event_rows
+        ]
+
+        snapshots = [
+            {
+                "captured_at": r["captured_at"].isoformat(),
+                "process_uptime_sec": int(r["process_uptime_sec"] or 0),
+                "memory_rss_mb": round(float(r["memory_rss_mb"] or 0.0), 1),
+                "cpu_user_sec": round(float(r["cpu_user_sec"] or 0.0), 2),
+                "cpu_sys_sec": round(float(r["cpu_sys_sec"] or 0.0), 2),
+                "db_pool_size": int(r["db_pool_size"] or 0),
+                "db_pool_free": int(r["db_pool_free"] or 0),
+                "db_pool_in_use": max(0, int(r["db_pool_size"] or 0) - int(r["db_pool_free"] or 0)),
+                "db_pool_max": int(r["db_pool_max"] or 0),
+                "db_ping_ms": round(float(r["db_ping_ms"] or 0.0), 2),
+                "queue_depth": int(r["queue_depth"] or 0),
+                "queue_capacity": int(r["queue_capacity"] or 0),
+                "stream_connected": bool(r["stream_connected"]),
+                "worker_state": str(r["worker_state"]),
+                "db_size_bytes": int(r["db_size_bytes"] or 0),
+            }
+            for r in snapshot_rows
+        ]
+
+        payload: dict[str, Any] = {
+            "window_days": window_days,
+            "runtime": runtime or {},
+            "summary": summary,
+            "daily": daily_list,
+            "by_route": by_route,
+            "dlq_summary": dlq_summary,
+            "dlq_events": dlq_events,
+            "auth_events": auth_events,
+            "snapshots": snapshots,
+        }
+        payload["insights"] = compute_platform_health_insights(payload, window_days)
+        return payload
+
+    async def update_dlq_event_status(
+        self,
+        org_id: UUID,
+        event_id: int,
+        new_status: str,
+    ) -> dict[str, Any] | None:
+        """Update the triage status of a DLQ event scoped by org_id; returns before/after dict or None."""
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                WITH prev AS (
+                    SELECT id, status, error_type, signal, source_topic
+                    FROM platform_dlq_events
+                    WHERE id = $1 AND org_id = $2
+                )
+                UPDATE platform_dlq_events e
+                SET status = $3
+                FROM prev
+                WHERE e.id = prev.id AND e.org_id = $2
+                RETURNING
+                    e.id, e.status, e.error_type, e.signal, e.source_topic,
+                    prev.status AS prev_status
+                """,
+                event_id,
+                org_id,
+                new_status,
+            )
+        if row is None:
+            return None
+        return {
+            "id": int(row["id"]),
+            "status": str(row["status"]),
+            "prev_status": str(row["prev_status"]),
+            "error_type": str(row["error_type"]),
+            "signal": str(row["signal"]),
+            "source_topic": str(row["source_topic"]),
+        }

@@ -568,6 +568,16 @@ async def seed_demo_audit_logs(pool: asyncpg.Pool, org_id: UUID) -> None:
                 {"provider": {"from": None, "to": "OpenAI Codex"}},
             ),
             (
+                now - timedelta(days=2, hours=3),
+                "admin",
+                "system",
+                "dlq.updated",
+                "dlq_event",
+                "dlq-104",
+                'Updated DLQ event #104 (InvalidOtlpPayload): status "quarantined" → "resolved"',
+                {"status": {"from": "quarantined", "to": "resolved"}},
+            ),
+            (
                 now - timedelta(days=8, hours=5),
                 "admin",
                 "provider",
@@ -624,6 +634,255 @@ async def seed_demo_audit_logs(pool: asyncpg.Pool, org_id: UUID) -> None:
         )
 
 
+async def seed_demo_platform_telemetry(
+    pool: asyncpg.Pool,
+    org_id: UUID,
+    days: int = 30,
+) -> None:
+    """Seed realistic 30-day Metis instance self-observability data into the Demo Workspace."""
+    async with pool.acquire() as conn:
+        exists = await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM platform_http_hourly WHERE org_id = $1 LIMIT 1)",
+            org_id,
+        )
+        if exists:
+            return
+
+        rng = random.Random(2026)
+        now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+
+        http_rows: list[tuple] = []
+        pipeline_rows: list[tuple] = []
+        dlq_rows: list[tuple] = []
+        auth_rows: list[tuple] = []
+        snapshot_rows: list[tuple] = []
+
+        route_profiles = [
+            # (route_group, base_reqs_per_day, avg_in_bytes, avg_out_bytes, avg_ms, err4_rate, err5_rate)
+            ("otlp_logs", 4200, 18500, 240, 14, 0.004, 0.0005),
+            ("otlp_metrics", 2900, 9200, 220, 11, 0.002, 0.0003),
+            ("otlp_traces", 1450, 22400, 240, 18, 0.005, 0.0004),
+            ("analytics_api", 680, 620, 46500, 42, 0.008, 0.001),
+            ("auth_api", 45, 320, 480, 19, 0.06, 0.0),
+            ("health", 1440, 120, 340, 3, 0.0, 0.0),
+            ("static_ui", 310, 180, 84000, 8, 0.002, 0.0),
+        ]
+
+        dlq_error_types = [
+            ("InvalidOtlpPayload", "logs", "otlp.logs"),
+            ("DeserializationError", "stream", "metis.otlp.events"),
+            ("NumericValueOutOfRangeError", "stream", "metis.otlp.events"),
+            ("PayloadTooLargeError", "traces", "otlp.traces"),
+            ("ValueError", "metrics", "otlp.metrics"),
+        ]
+
+        admin_ips = ["10.24.18.42", "10.24.18.91", "10.24.19.15", "198.51.100.77"]
+        user_agents = [
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) Chrome/134.0",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) Safari/605.1",
+            "Mozilla/5.0 (X11; Linux x86_64) Firefox/135.0",
+        ]
+
+        for day_offset in range(days - 1, -1, -1):
+            day_base = now - timedelta(days=day_offset)
+            is_weekend = day_base.weekday() >= 5
+            load_factor = 0.28 if is_weekend else rng.uniform(0.88, 1.18)
+            # Inject one clear bandwidth spike 5 days ago for anomaly insight demo
+            if day_offset == 5:
+                load_factor = 2.15
+
+            for hour in (9, 13, 17, 21):
+                bucket = day_base.replace(hour=hour)
+                if bucket > now:
+                    continue
+                for rg, base_reqs, avg_in, avg_out, avg_ms, e4_rate, e5_rate in route_profiles:
+                    reqs = max(1, int((base_reqs / 4.0) * load_factor * rng.uniform(0.85, 1.15)))
+                    s4 = int(reqs * e4_rate * rng.uniform(0.5, 1.6))
+                    s5 = int(reqs * e5_rate * rng.uniform(0.0, 2.0))
+                    s2 = max(0, reqs - s4 - s5)
+                    rl = int(s4 * 0.25) if rg.startswith("otlp_") and day_offset == 5 else 0
+                    b_in = int(reqs * avg_in * rng.uniform(0.85, 1.2))
+                    b_out = int(reqs * avg_out * rng.uniform(0.85, 1.2))
+                    dur_total = int(reqs * avg_ms * rng.uniform(0.8, 1.3))
+                    max_dur = int(avg_ms * rng.uniform(3.5, 9.0))
+                    http_rows.append(
+                        (org_id, bucket, rg, reqs, s2, s4, s5, b_in, b_out, dur_total, max_dur, rl)
+                    )
+
+                msgs_recv = int(3800 * load_factor * rng.uniform(0.88, 1.15))
+                deduped = int(msgs_recv * rng.uniform(0.012, 0.032))
+                dlq_c = 1 if (not is_weekend and rng.random() < 0.09) else 0
+                msgs_cons = max(0, msgs_recv - deduped - dlq_c)
+                batches = max(1, msgs_cons // 250)
+                flush_ms_total = batches * rng.randint(14, 38)
+                pipeline_rows.append(
+                    (
+                        org_id,
+                        bucket,
+                        "redpanda",
+                        msgs_recv,
+                        msgs_recv,
+                        msgs_cons,
+                        deduped,
+                        dlq_c,
+                        1 if (day_offset == 5 and hour == 13) else 0,
+                        0,
+                        batches,
+                        0,
+                        flush_ms_total,
+                        rng.randint(45, 140),
+                        rng.randint(18, 220),
+                        round(rng.uniform(0.15, 2.4), 2),
+                    )
+                )
+
+                if dlq_c > 0:
+                    err_type, sig, topic = rng.choice(dlq_error_types)
+                    dlq_status = (
+                        "quarantined"
+                        if day_offset <= 3
+                        else ("acknowledged" if day_offset <= 8 else "resolved")
+                    )
+                    dlq_rows.append(
+                        (
+                            org_id,
+                            bucket + timedelta(minutes=rng.randint(2, 55)),
+                            topic,
+                            rng.randint(0, 5),
+                            rng.randint(10_000, 450_000),
+                            err_type,
+                            sig,
+                            rng.randint(420, 48_000),
+                            True,
+                            dlq_status,
+                        )
+                    )
+
+            # Admin logins: 1-3 per weekday, occasional failed login from external IP
+            if not is_weekend or rng.random() < 0.3:
+                for _ in range(rng.randint(1, 3)):
+                    ts = day_base.replace(hour=rng.randint(8, 18), minute=rng.randint(0, 59))
+                    if ts <= now:
+                        auth_rows.append(
+                            (
+                                org_id,
+                                ts,
+                                "login_success",
+                                "admin",
+                                rng.choice(admin_ips[:3]),
+                                rng.choice(user_agents),
+                                "password",
+                                None,
+                            )
+                        )
+            if day_offset in (2, 6, 14):
+                for attempt in range(2):
+                    ts = day_base.replace(hour=3, minute=10 + attempt * 2)
+                    if ts <= now:
+                        auth_rows.append(
+                            (
+                                org_id,
+                                ts,
+                                "login_failure",
+                                "admin",
+                                admin_ips[3],
+                                "curl/8.7.1",
+                                "password",
+                                "invalid_password",
+                            )
+                        )
+
+        # Instance snapshots over last 48 hours (every 1 hour)
+        base_db_bytes = 410_000_000
+        for h_offset in range(47, -1, -1):
+            snap_ts = now - timedelta(hours=h_offset)
+            rss = round(162.0 + (48 - h_offset) * 0.45 + rng.uniform(-6.0, 8.0), 1)
+            pool_used = rng.randint(2, 6)
+            pool_size = max(pool_used + 2, 8)
+            snapshot_rows.append(
+                (
+                    org_id,
+                    snap_ts,
+                    (12 * 86400) + ((48 - h_offset) * 3600),
+                    rss,
+                    round(3800.0 + (48 - h_offset) * 8.5, 2),
+                    round(460.0 + (48 - h_offset) * 1.1, 2),
+                    pool_size,
+                    pool_size - pool_used,
+                    15,
+                    round(rng.uniform(1.4, 5.8), 2),
+                    rng.randint(0, 48),
+                    10000,
+                    True,
+                    "idle",
+                    base_db_bytes + (48 - h_offset) * 1_600_000,
+                )
+            )
+
+        async with conn.transaction():
+            await conn.executemany(
+                """
+                INSERT INTO platform_http_hourly (
+                    org_id, bucket_hour, route_group,
+                    request_count, status_2xx, status_4xx, status_5xx,
+                    bytes_in, bytes_out, total_duration_ms, max_duration_ms, rate_limited_count
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                ON CONFLICT DO NOTHING
+                """,
+                http_rows,
+            )
+            await conn.executemany(
+                """
+                INSERT INTO platform_pipeline_hourly (
+                    org_id, bucket_hour, ingest_backend,
+                    messages_received, messages_published, messages_consumed,
+                    messages_deduplicated, dlq_count, publish_timeouts,
+                    offset_commit_failures, flush_batches, flush_errors,
+                    total_flush_ms, max_flush_ms, max_queue_depth, max_lag_sec
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                ON CONFLICT DO NOTHING
+                """,
+                pipeline_rows,
+            )
+            if dlq_rows:
+                await conn.executemany(
+                    """
+                    INSERT INTO platform_dlq_events (
+                        org_id, occurred_at, source_topic, source_partition, source_offset,
+                        error_type, signal, payload_bytes, payload_omitted, status
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                    """,
+                    dlq_rows,
+                )
+            if auth_rows:
+                await conn.executemany(
+                    """
+                    INSERT INTO platform_auth_events (
+                        org_id, occurred_at, event_type, actor, client_ip,
+                        user_agent, auth_mode, failure_reason
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    """,
+                    auth_rows,
+                )
+            if snapshot_rows:
+                await conn.executemany(
+                    """
+                    INSERT INTO platform_instance_snapshots (
+                        org_id, captured_at, process_uptime_sec, memory_rss_mb,
+                        cpu_user_sec, cpu_sys_sec, db_pool_size, db_pool_free,
+                        db_pool_max, db_ping_ms, queue_depth, queue_capacity,
+                        stream_connected, worker_state, db_size_bytes
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                    """,
+                    snapshot_rows,
+                )
+
+
 async def seed_demo_data(
     pool: asyncpg.Pool,
     worker: IngestWorker,
@@ -637,6 +896,7 @@ async def seed_demo_data(
     """Seed 30 days of synthetic 120-seat telemetry directly when DB is empty (METIS_DEMO_MODE=true)."""
     await seed_demo_ingest_keys(pool, org_id, days=days)
     await seed_demo_audit_logs(pool, org_id)
+    await seed_demo_platform_telemetry(pool, org_id, days=days)
 
     async with pool.acquire() as conn:
         has_data = await conn.fetchval(

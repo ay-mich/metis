@@ -858,3 +858,238 @@ def compute_adoption_insights(data: dict[str, Any]) -> dict[str, Any]:
         },
         "anomalies": anomalies,
     }
+
+
+def _fmt_bytes(num_bytes: float) -> str:
+    val = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.1f} TB"
+
+
+def compute_platform_health_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
+    """Compute operational insights, anomalies, and health benchmarks for Metis itself."""
+    summary = data.get("summary", {})
+    runtime = data.get("runtime", {})
+    daily = data.get("daily", [])
+    dlq_summary = data.get("dlq_summary", {})
+    snapshots = data.get("snapshots", [])
+
+    total_requests = int(summary.get("total_requests", 0) or 0)
+    error_5xx = int(summary.get("error_5xx", 0) or 0)
+    error_rate_pct = float(summary.get("error_rate_pct", 0.0) or 0.0)
+    rate_limited = int(summary.get("rate_limited_count", 0) or 0)
+    avg_latency_ms = float(summary.get("avg_latency_ms", 0.0) or 0.0)
+    total_bw = int(summary.get("total_bandwidth_bytes", 0) or 0)
+
+    messages_received = int(summary.get("messages_received", 0) or 0)
+    messages_consumed = int(summary.get("messages_consumed", 0) or 0)
+    messages_deduped = int(summary.get("messages_deduplicated", 0) or 0)
+    dlq_count = int(summary.get("dlq_count", 0) or 0)
+    flush_errors = int(summary.get("flush_errors", 0) or 0)
+    publish_timeouts = int(summary.get("publish_timeouts", 0) or 0)
+
+    login_success = int(summary.get("login_success_count", 0) or 0)
+    login_failures = int(summary.get("login_failure_count", 0) or 0)
+    quarantined_dlq = int(dlq_summary.get("quarantined", 0) or 0)
+
+    highlights: list[dict[str, Any]] = []
+    anomalies: list[dict[str, Any]] = []
+
+    # 1. Dead-letter queue status
+    if quarantined_dlq > 0:
+        sev = "critical" if quarantined_dlq >= 10 else "warning"
+        highlights.append(
+            {
+                "id": "platform_dlq_quarantined",
+                "kind": "anomaly",
+                "severity": sev,
+                "title": "Unresolved Dead-Letter Queue Events",
+                "metric": f"{quarantined_dlq:,} quarantined",
+                "detail": (
+                    f"{dlq_count:,} total DLQ event{'s' if dlq_count != 1 else ''} recorded in the "
+                    f"last {days}d ({quarantined_dlq:,} still quarantined). Quarantine preserves "
+                    "pipeline throughput while isolating malformed or out-of-range payloads."
+                ),
+                "action": "Inspect the DLQ table below and acknowledge or resolve items once root-caused.",
+            }
+        )
+    elif dlq_count == 0 and messages_consumed > 0:
+        highlights.append(
+            {
+                "id": "platform_dlq_clean",
+                "kind": "benchmark",
+                "severity": "positive",
+                "title": "Zero Dead-Letter Queue Failures",
+                "metric": f"{messages_consumed:,} msgs clean",
+                "detail": (
+                    f"All {messages_consumed:,} processed telemetry messages cleared validation "
+                    "and database ingestion without any DLQ quarantines."
+                ),
+            }
+        )
+
+    # 2. Admin login security signal
+    total_auth = login_success + login_failures
+    fail_ratio = (login_failures / total_auth * 100.0) if total_auth > 0 else 0.0
+    if login_failures >= 5 or (login_failures >= 2 and fail_ratio >= 25.0):
+        highlights.append(
+            {
+                "id": "platform_auth_failures",
+                "kind": "anomaly",
+                "severity": "critical" if login_failures >= 10 else "warning",
+                "title": "Elevated Failed Admin Logins",
+                "metric": f"{login_failures:,} failed ({fail_ratio:.0f}%)",
+                "detail": (
+                    f"{login_failures:,} failed login attempt{'s' if login_failures != 1 else ''} "
+                    f"against {login_success:,} successful admin sign-in{'s' if login_success != 1 else ''}."
+                ),
+                "action": "Review source IPs in the Admin Login Activity table and restrict dashboard exposure.",
+            }
+        )
+
+    # 3. Server error rate / rate limiting / stream issues
+    if error_5xx > 0 or error_rate_pct >= 2.0:
+        highlights.append(
+            {
+                "id": "platform_http_errors",
+                "kind": "anomaly",
+                "severity": "critical" if (error_5xx >= 10 or error_rate_pct >= 5.0) else "warning",
+                "title": "Elevated Metis HTTP Error Rate",
+                "metric": f"{error_rate_pct:.2f}% ({error_5xx:,} 5xx)",
+                "detail": (
+                    f"Metis returned {error_5xx:,} 5xx server error{'s' if error_5xx != 1 else ''} "
+                    f"across {total_requests:,} total requests (avg latency {avg_latency_ms:.0f} ms)."
+                ),
+                "action": "Check Endpoint Group breakdown below to isolate failing OTLP or dashboard routes.",
+            }
+        )
+    elif rate_limited > 0:
+        highlights.append(
+            {
+                "id": "platform_rate_limits",
+                "kind": "outlier",
+                "severity": "warning",
+                "title": "Ingest Rate Limit Triggered",
+                "metric": f"{rate_limited:,} throttled (429)",
+                "detail": (
+                    f"Per-IP OTLP rate limiting rejected {rate_limited:,} request{'s' if rate_limited != 1 else ''}. "
+                    "This typically happens when many developers share a NAT gateway or corporate proxy."
+                ),
+                "action": "Consider increasing INGEST_RATE_LIMIT_PER_MIN if legitimate exporters are sharing an egress IP.",
+            }
+        )
+
+    # 4. Pipeline flush health & deduplication efficiency
+    if flush_errors > 0 or publish_timeouts > 0:
+        highlights.append(
+            {
+                "id": "platform_pipeline_errors",
+                "kind": "anomaly",
+                "severity": "warning",
+                "title": "Ingest Pipeline Backpressure",
+                "metric": f"{flush_errors + publish_timeouts:,} incidents",
+                "detail": (
+                    f"Recorded {flush_errors:,} database batch flush error{'s' if flush_errors != 1 else ''} "
+                    f"and {publish_timeouts:,} stream publish timeout{'s' if publish_timeouts != 1 else ''}."
+                ),
+                "action": "Check PostgreSQL connection pool sizing and Redpanda broker latency.",
+            }
+        )
+    elif messages_received > 0 and messages_deduped > 0:
+        dedup_pct = round((messages_deduped / max(1, messages_consumed + messages_deduped)) * 100.0, 1)
+        if dedup_pct >= 1.0:
+            highlights.append(
+                {
+                    "id": "platform_dedup_savings",
+                    "kind": "benchmark",
+                    "severity": "info",
+                    "title": "Replay & Retry Deduplication Active",
+                    "metric": f"{messages_deduped:,} dupes ({dedup_pct:.1f}%)",
+                    "detail": (
+                        f"Idempotent ingest prevented {messages_deduped:,} duplicate telemetry "
+                        "records from inflating spend or request counts."
+                    ),
+                }
+            )
+
+    # 5. Daily bandwidth anomaly detection (z-score >= 1.8)
+    daily_bw = [float((d.get("bytes_in", 0) or 0) + (d.get("bytes_out", 0) or 0)) for d in daily]
+    avg_daily_bw = _mean(daily_bw)
+    std_daily_bw = _stddev(daily_bw, avg_daily_bw)
+    if len(daily_bw) >= 5 and std_daily_bw > 0:
+        for d, bw in zip(daily, daily_bw, strict=False):
+            z = (bw - avg_daily_bw) / std_daily_bw
+            if z >= 1.8 and bw >= avg_daily_bw * 1.3:
+                delta_pct = round(((bw - avg_daily_bw) / avg_daily_bw) * 100.0, 0) if avg_daily_bw > 0 else 0.0
+                anomalies.append(
+                    {
+                        "day": d["day"],
+                        "value": int(bw),
+                        "baseline": int(avg_daily_bw),
+                        "z_score": round(z, 2),
+                        "direction": "spike",
+                        "delta_pct": delta_pct,
+                    }
+                )
+        if anomalies:
+            top_anom = max(anomalies, key=lambda a: a["z_score"])
+            highlights.append(
+                {
+                    "id": "platform_bandwidth_spike",
+                    "kind": "anomaly",
+                    "severity": "info",
+                    "title": f"{len(anomalies)} Bandwidth Spike{'s' if len(anomalies) != 1 else ''} Detected",
+                    "metric": f"+{top_anom['delta_pct']:.0f}% on {top_anom['day'][5:]}",
+                    "detail": (
+                        f"Peak day transferred {_fmt_bytes(top_anom['value'])} vs. the "
+                        f"{_fmt_bytes(top_anom['baseline'])}/day baseline ({top_anom['z_score']:.1f}σ)."
+                    ),
+                }
+            )
+
+    # 6. Instance resource & DB pool utilization check
+    pool_max = int(runtime.get("db_pool_max", 0) or 0)
+    pool_in_use = int(runtime.get("db_pool_in_use", 0) or 0)
+    pool_util_pct = round((pool_in_use / pool_max) * 100.0, 1) if pool_max > 0 else 0.0
+    db_ping_ms = float(runtime.get("db_ping_ms", 0.0) or 0.0)
+    if pool_util_pct >= 75.0 or db_ping_ms >= 50.0:
+        highlights.append(
+            {
+                "id": "platform_db_pressure",
+                "kind": "outlier",
+                "severity": "warning",
+                "title": "Database Pool or Latency Pressure",
+                "metric": f"{pool_in_use}/{pool_max} pool · {db_ping_ms:.1f} ms",
+                "detail": (
+                    f"PostgreSQL pool is at {pool_util_pct:.0f}% utilization with {db_ping_ms:.1f} ms ping latency."
+                ),
+                "action": "Check long-running analytics queries or increase pool max_size.",
+            }
+        )
+
+    peak_rss_mb = max((float(s.get("memory_rss_mb", 0.0) or 0.0) for s in snapshots), default=float(runtime.get("memory_rss_mb", 0.0) or 0.0))
+
+    if total_requests == 0 and messages_consumed == 0:
+        headline = "Metis instance is online and ready — telemetry will populate as requests arrive."
+    else:
+        status_label = str(runtime.get("status", "healthy")).capitalize()
+        headline = (
+            f"Instance {status_label}: {total_requests:,} HTTP requests ({_fmt_bytes(total_bw)} total bandwidth), "
+            f"{messages_consumed:,} messages processed, {quarantined_dlq:,} quarantined DLQ events."
+        )
+
+    return {
+        "headline": headline,
+        "highlights": highlights,
+        "metrics": {
+            "avg_daily_bandwidth_bytes": round(avg_daily_bw),
+            "pool_utilization_pct": pool_util_pct,
+            "peak_memory_rss_mb": round(peak_rss_mb, 1),
+            "login_failure_rate_pct": round(fail_ratio, 1),
+            "anomaly_count": len(anomalies),
+        },
+        "anomalies": anomalies,
+    }

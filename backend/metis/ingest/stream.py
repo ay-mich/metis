@@ -466,9 +466,10 @@ async def ensure_redpanda_topics() -> None:
 class RedpandaProducer:
     """Durable Kafka-protocol producer that publishes sanitized OTLP items to Redpanda."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, on_dlq: Callable[..., None] | None = None) -> None:
         self._producer: AIOKafkaProducer | None = None
         self._inflight = asyncio.Semaphore(max(1, settings.stream_max_inflight_publishes))
+        self._on_dlq = on_dlq
         self.connected: bool = False
         self.messages_published: int = 0
         self.dlq_published: int = 0
@@ -633,6 +634,18 @@ class RedpandaProducer:
                 timeout=timeout_sec,
             )
             self.dlq_published += 1
+            if self._on_dlq is not None:
+                try:
+                    self._on_dlq(
+                        error_type=error_type,
+                        source_topic=source_topic,
+                        source_partition=source_partition,
+                        source_offset=source_offset,
+                        payload_bytes=len(raw_value),
+                        payload_omitted=payload_omitted,
+                    )
+                except Exception as cb_exc:  # noqa: BLE001
+                    logger.debug("DLQ telemetry callback failed (%s)", type(cb_exc).__name__)
             return True
         except Exception as exc:  # noqa: BLE001
             self.connected = False

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from metis.ingest.installer import router as installer_router
 from metis.ingest.router import SlidingWindowRateLimiter
 from metis.ingest.router import router as otlp_router
 from metis.ingest.worker import IngestWorker
+from metis.platform_telemetry import PlatformTelemetryCollector, classify_route_group
 from metis.sim import seed_demo_data
 
 logging.basicConfig(
@@ -69,9 +71,13 @@ async def lifespan(app: FastAPI):
         window_seconds=60.0,
     )
     app.state.analytics_repo = AnalyticsRepository(pool)
-    worker = IngestWorker(pool)
+    platform_telemetry = PlatformTelemetryCollector(pool, org_id)
+    worker = IngestWorker(pool, telemetry=platform_telemetry)
+    platform_telemetry.worker = worker
     await worker.start()
+    await platform_telemetry.start()
     app.state.ingest_worker = worker
+    app.state.platform_telemetry = platform_telemetry
 
     # 6. Optional Demo Mode auto-seeding into the isolated Demo Workspace
     if settings.metis_demo_mode:
@@ -80,6 +86,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await platform_telemetry.stop()
         await worker.stop()
         await partition_mgr.stop()
         await pool.close()
@@ -99,6 +106,52 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def record_platform_http_metrics(request: Request, call_next):
+    """Capture low-cardinality HTTP traffic, latency, and bandwidth (bytes in/out) for Metis."""
+    t0 = time.perf_counter()
+    bytes_in = 0
+    raw_cl = request.headers.get("content-length")
+    if raw_cl:
+        try:
+            bytes_in = max(0, int(raw_cl))
+        except ValueError:
+            bytes_in = 0
+
+    status_code = 500
+    bytes_out = 0
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        resp_cl = response.headers.get("content-length")
+        if resp_cl:
+            try:
+                bytes_out = max(0, int(resp_cl))
+            except ValueError:
+                bytes_out = 0
+        elif hasattr(response, "body") and isinstance(response.body, (bytes, bytearray)):
+            bytes_out = len(response.body)
+        return response
+    finally:
+        collector = getattr(request.app.state, "platform_telemetry", None)
+        if collector is not None:
+            # Attribute to Live org (demo workspace browsing is not live instance load)
+            ws = (
+                request.headers.get("x-metis-workspace")
+                or request.query_params.get("workspace")
+                or "live"
+            ).strip().lower()
+            if ws != "demo":
+                duration_ms = max(0, int((time.perf_counter() - t0) * 1000))
+                collector.record_http(
+                    route_group=classify_route_group(request.url.path),
+                    status_code=status_code,
+                    bytes_in=bytes_in,
+                    bytes_out=bytes_out,
+                    duration_ms=duration_ms,
+                )
 
 
 @app.middleware("http")

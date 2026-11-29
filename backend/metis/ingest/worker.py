@@ -5,9 +5,11 @@ import fnmatch
 import json
 import logging
 import math
+import time
 from collections import defaultdict
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from typing import Any
 from uuid import UUID
 
 import asyncpg
@@ -33,8 +35,9 @@ _MAX_COST_USD = Decimal("999999.999998")
 class IngestWorker:
     """Ingest transport coordinator supporting Redpanda/Kafka streaming or in-memory batching."""
 
-    def __init__(self, pool: asyncpg.Pool) -> None:
+    def __init__(self, pool: asyncpg.Pool, *, telemetry: Any | None = None) -> None:
         self.pool = pool
+        self._telemetry = telemetry
         self.queue: asyncio.Queue[IngestItem] = asyncio.Queue(
             maxsize=settings.ingest_queue_size
         )
@@ -114,17 +117,63 @@ class IngestWorker:
         """Publish sanitized items to Redpanda when streaming is enabled, else enqueue in memory."""
         if not items:
             return True
+        org_id = items[0].org_id
         if self.uses_stream:
             if self._producer is None:
                 return False
-            return await self._producer.publish_many(items)
-        return self.enqueue_many(items)
+            before_timeouts = self._producer.publish_timeouts
+            ok = await self._producer.publish_many(items)
+            if self._telemetry is not None:
+                self._telemetry.record_pipeline(
+                    org_id=org_id,
+                    ingest_backend=self._backend,
+                    messages_received=len(items),
+                    messages_published=len(items) if ok else 0,
+                    publish_timeouts=max(0, self._producer.publish_timeouts - before_timeouts),
+                )
+            return ok
+        ok = self.enqueue_many(items)
+        if self._telemetry is not None:
+            self._telemetry.record_pipeline(
+                org_id=org_id,
+                ingest_backend=self._backend,
+                messages_received=len(items),
+                messages_published=len(items) if ok else 0,
+                queue_depth=self.queue.qsize(),
+            )
+        return ok
+
+    def _on_stream_dlq(
+        self,
+        *,
+        error_type: str,
+        source_topic: str,
+        source_partition: int,
+        source_offset: int,
+        payload_bytes: int,
+        payload_omitted: bool,
+    ) -> None:
+        if self._telemetry is None:
+            return
+        self._telemetry.record_pipeline(
+            ingest_backend=self._backend,
+            dlq_count=1,
+        )
+        self._telemetry.record_dlq_event(
+            error_type=error_type,
+            signal="stream",
+            source_topic=source_topic,
+            source_partition=source_partition,
+            source_offset=source_offset,
+            payload_bytes=payload_bytes,
+            payload_omitted=payload_omitted,
+        )
 
     async def start(self) -> None:
         await self.refresh_pricing_cache()
         self._stop_event.clear()
         if self.uses_stream:
-            self._producer = RedpandaProducer()
+            self._producer = RedpandaProducer(on_dlq=self._on_stream_dlq)
             await self._producer.start()
             if self._run_mode in ("all", "worker"):
                 self._consumer = RedpandaConsumerWorker(
@@ -210,6 +259,13 @@ class IngestWorker:
                 try:
                     await self.flush_batch(batch)
                 except Exception as exc:  # noqa: BLE001
+                    if self._telemetry is not None:
+                        self._telemetry.record_pipeline(
+                            org_id=batch[0].org_id,
+                            ingest_backend=self._backend,
+                            flush_errors=1,
+                            queue_depth=self.queue.qsize(),
+                        )
                     logger.error(
                         "Failed to flush ingest batch of %d items (%s)", len(batch), type(exc).__name__
                     )
@@ -389,6 +445,10 @@ class IngestWorker:
             raise ValueError("stream_sources length must match batch length")
         if not self._pricing_cache and not self._pricing_loaded:
             await self.refresh_pricing_cache()
+        t0 = time.perf_counter()
+        initial_count = len(batch)
+        first_org_id = batch[0].org_id
+        accepted_count = 0
         async with self.pool.acquire() as conn, conn.transaction():
             # 1. Claim Kafka/Redpanda stream offsets atomically in the same DB transaction
             #    so replays after a pre-commit crash never double-apply logs, metrics, seats, or audits.
@@ -467,6 +527,26 @@ class IngestWorker:
 
             if accepted:
                 await self._write_batch(conn, accepted)
+                accepted_count = len(accepted)
+
+        if self._telemetry is not None:
+            flush_ms = max(0, int((time.perf_counter() - t0) * 1000))
+            deduped = max(0, initial_count - accepted_count)
+            lag_sec = (
+                (self._consumer.oldest_unprocessed_event_age_sec or 0.0)
+                if self._consumer is not None
+                else 0.0
+            )
+            self._telemetry.record_pipeline(
+                org_id=first_org_id,
+                ingest_backend=self._backend,
+                messages_consumed=accepted_count,
+                messages_deduplicated=deduped,
+                flush_batches=1,
+                flush_duration_ms=flush_ms,
+                queue_depth=self.queue.qsize(),
+                lag_sec=lag_sec,
+            )
 
     async def _write_batch(self, conn: asyncpg.Connection, batch: list[IngestItem]) -> None:
         api_rows: list[tuple] = []
