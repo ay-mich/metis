@@ -15,6 +15,7 @@ from alembic.config import Config as AlembicConfig
 
 from metis.analytics.repository import AnalyticsRepository
 from metis.config import settings
+from metis.tenant import control_connection
 
 logger = logging.getLogger("metis.db")
 
@@ -133,9 +134,10 @@ async def create_runtime_pool(process: Literal["edge", "worker"]) -> asyncpg.Poo
 async def get_default_org_id(pool: asyncpg.Pool) -> UUID:
     # A separately deployed worker may start before the edge bootstraps the workspace.
     for attempt in range(15):
-        org_id = await pool.fetchval(
-            "SELECT id FROM organizations WHERE slug = $1", settings.default_org_slug
-        )
+        async with control_connection(pool) as conn:
+            org_id = await conn.fetchval(
+                "SELECT id FROM organizations WHERE slug = $1", settings.default_org_slug
+            )
         if org_id is not None:
             return org_id
         if attempt < 14:
@@ -325,7 +327,7 @@ class PartitionManager:
 
 async def bootstrap_default_org(pool: asyncpg.Pool) -> UUID:
     """Ensure the default org exists and register an optional operator-supplied key."""
-    async with pool.acquire() as conn, conn.transaction():
+    async with control_connection(pool, transaction=True) as conn:
         org_row = await conn.fetchrow(
             """
             INSERT INTO organizations (name, slug, plan_tier)
@@ -378,6 +380,8 @@ async def bootstrap_default_org(pool: asyncpg.Pool) -> UUID:
             settings.ingest_key_lifetime_days,
         )
         if key_id is not None:
+            if settings.deployment_mode == "shared":
+                await conn.execute("SELECT set_config('metis.tenant_id', $1, true)", str(org_id))
             await AnalyticsRepository(pool).record_audit_log(
                 org_id=org_id,
                 actor="system",
@@ -394,7 +398,7 @@ async def bootstrap_default_org(pool: asyncpg.Pool) -> UUID:
 
 async def bootstrap_demo_org(pool: asyncpg.Pool) -> UUID:
     """Ensure the isolated Demo Workspace organization exists (slug='demo')."""
-    async with pool.acquire() as conn:
+    async with control_connection(pool) as conn:
         row = await conn.fetchrow(
             """
             INSERT INTO organizations (name, slug, plan_tier, onboarding_completed)
