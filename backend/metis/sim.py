@@ -33,6 +33,7 @@ from opentelemetry.proto.resource.v1.resource_pb2 import Resource
 
 from metis.db import hash_api_key
 from metis.models import ActivityMetric, ApiEvent, IngestItem, ToolEvent
+from metis.tenant import tenant_connection
 
 if TYPE_CHECKING:
     from uuid import UUID
@@ -317,7 +318,7 @@ def simulate(
 
 async def seed_demo_ingest_keys(pool: asyncpg.Pool, org_id: UUID, days: int = 30) -> None:
     """Seed realistic synthetic ingest keys and daily key performance stats for Demo Workspace."""
-    async with pool.acquire() as conn:
+    async with tenant_connection(pool, org_id) as conn:
         has_keys = await conn.fetchval(
             "SELECT EXISTS (SELECT 1 FROM ingest_keys WHERE org_id = $1 LIMIT 1)",
             org_id,
@@ -467,7 +468,7 @@ async def seed_demo_ingest_keys(pool: asyncpg.Pool, org_id: UUID, days: int = 30
 
 async def seed_demo_audit_logs(pool: asyncpg.Pool, org_id: UUID) -> None:
     """Seed realistic in-app change history for the Demo Workspace."""
-    async with pool.acquire() as conn:
+    async with tenant_connection(pool, org_id) as conn:
         has_logs = await conn.fetchval(
             "SELECT EXISTS (SELECT 1 FROM audit_logs WHERE org_id = $1 LIMIT 1)",
             org_id,
@@ -640,7 +641,7 @@ async def seed_demo_platform_telemetry(
     days: int = 30,
 ) -> None:
     """Seed realistic 30-day Metis instance self-observability data into the Demo Workspace."""
-    async with pool.acquire() as conn:
+    async with tenant_connection(pool, org_id) as conn:
         exists = await conn.fetchval(
             "SELECT EXISTS (SELECT 1 FROM platform_http_hourly WHERE org_id = $1 LIMIT 1)",
             org_id,
@@ -898,7 +899,7 @@ async def seed_demo_data(
     await seed_demo_audit_logs(pool, org_id)
     await seed_demo_platform_telemetry(pool, org_id, days=days)
 
-    async with pool.acquire() as conn:
+    async with tenant_connection(pool, org_id) as conn:
         has_data = await conn.fetchval(
             "SELECT EXISTS (SELECT 1 FROM api_events WHERE org_id = $1 LIMIT 1)",
             org_id,

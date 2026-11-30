@@ -15,6 +15,7 @@ from fastapi import Request
 
 from metis.config import settings
 from metis.db import hash_api_key
+from metis.tenant import control_connection
 
 
 class IngestKeyLookupBusy(Exception):
@@ -67,7 +68,7 @@ class IngestKeyCache:
             raise IngestKeyLookupBusy
 
         generation = self._generation
-        async with self._lookup_slots, asyncio.timeout(3), self.pool.acquire() as conn:
+        async with self._lookup_slots, asyncio.timeout(3), control_connection(self.pool) as conn:
             row = await conn.fetchrow(
                 """
                 SELECT id, org_id, default_team,
@@ -119,8 +120,19 @@ def extract_bearer_token(request: Request) -> str | None:
 
 
 DashboardRole = Literal["admin", "viewer"]
+WorkspaceRole = Literal["owner", "admin", "viewer"]
 DASHBOARD_SESSION_COOKIE = "metis_session"
 _SESSION_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
+
+
+@dataclass(slots=True)
+class DashboardPrincipal:
+    role: DashboardRole
+    auth_method: Literal["none", "password", "oidc"]
+    user_id: UUID | None = None
+    email: str | None = None
+    display_name: str | None = None
+    workspace_role: WorkspaceRole | None = None
 
 
 def _session_hash(request: Request) -> str | None:
@@ -131,6 +143,10 @@ def _session_hash(request: Request) -> str | None:
 def _session_generation(role: DashboardRole) -> str:
     password = settings.admin_password if role == "admin" else settings.dashboard_viewer_password
     return hmac.digest(settings.session_secret.encode(), f"{role}\0{password}".encode(), "sha256").hex()
+
+
+def _user_session_generation(user_id: UUID) -> str:
+    return hmac.digest(settings.session_secret.encode(), f"oidc\0{user_id}".encode(), "sha256").hex()
 
 
 def check_dashboard_password(password: str) -> DashboardRole | None:
@@ -146,10 +162,10 @@ def check_dashboard_password(password: str) -> DashboardRole | None:
     return None
 
 
-async def resolve_dashboard_role(request: Request) -> DashboardRole | None:
+async def resolve_dashboard_principal(request: Request) -> DashboardPrincipal | None:
     if settings.auth_mode == "none" and settings.deployment_mode == "local":
-        return "admin"
-    if settings.auth_mode != "password":
+        return DashboardPrincipal(role="admin", auth_method="none", workspace_role="owner")
+    if settings.auth_mode not in ("password", "oidc", "hybrid"):
         return None
 
     token_hash = _session_hash(request)
@@ -158,9 +174,11 @@ async def resolve_dashboard_role(request: Request) -> DashboardRole | None:
     async with asyncio.timeout(3), request.app.state.pool.acquire() as conn:
         row = await conn.fetchrow(
             """
-            SELECT role, credential_generation
-            FROM dashboard_sessions
-            WHERE org_id = $1 AND token_hash = $2 AND expires_at > NOW()
+            SELECT ds.role, ds.credential_generation, ds.user_id, ds.auth_method,
+                   u.email, u.display_name
+            FROM dashboard_sessions ds
+            LEFT JOIN users u ON u.id = ds.user_id
+            WHERE ds.org_id = $1 AND ds.token_hash = $2 AND ds.expires_at > NOW()
             """,
             request.app.state.default_org_id,
             token_hash,
@@ -168,7 +186,31 @@ async def resolve_dashboard_role(request: Request) -> DashboardRole | None:
     if row is None:
         return None
     role = row["role"]
-    return role if hmac.compare_digest(row["credential_generation"], _session_generation(role)) else None
+    user_id = row.get("user_id") if hasattr(row, "get") else None
+    auth_method = (row.get("auth_method") if hasattr(row, "get") else None) or "password"
+    if user_id is not None and auth_method == "oidc":
+        if settings.auth_mode not in ("oidc", "hybrid"):
+            return None
+        if not hmac.compare_digest(row["credential_generation"], _user_session_generation(user_id)):
+            return None
+        return DashboardPrincipal(
+            role=role,
+            auth_method="oidc",
+            user_id=user_id,
+            email=row.get("email"),
+            display_name=row.get("display_name") or row.get("email"),
+        )
+    if settings.auth_mode not in ("password", "hybrid"):
+        return None
+    if not hmac.compare_digest(row["credential_generation"], _session_generation(role)):
+        return None
+    return DashboardPrincipal(role=role, auth_method="password")
+
+
+async def resolve_dashboard_role(request: Request) -> DashboardRole | None:
+    principal = await resolve_dashboard_principal(request)
+    request.state.dashboard_principal = principal
+    return principal.role if principal is not None else None
 
 
 async def create_dashboard_session(request: Request, role: DashboardRole) -> str:
@@ -193,9 +235,36 @@ async def create_dashboard_session(request: Request, role: DashboardRole) -> str
     return token
 
 
+async def create_user_dashboard_session(
+    request: Request, user_id: UUID, role: DashboardRole = "admin"
+) -> str:
+    token = secrets.token_urlsafe(32)
+    async with asyncio.timeout(3), request.app.state.pool.acquire() as conn:
+        await conn.execute(
+            """
+            WITH expired AS (
+                DELETE FROM dashboard_sessions
+                WHERE org_id = $1 AND (expires_at <= NOW() OR token_hash = $2)
+            )
+            INSERT INTO dashboard_sessions (
+                org_id, token_hash, role, credential_generation, expires_at, user_id, auth_method
+            )
+            VALUES ($1, $3, $4, $5, NOW() + make_interval(secs => $6::int), $7, 'oidc')
+            """,
+            request.app.state.default_org_id,
+            _session_hash(request),
+            hash_api_key(token),
+            role,
+            _user_session_generation(user_id),
+            settings.dashboard_session_ttl_seconds,
+            user_id,
+        )
+    return token
+
+
 async def revoke_dashboard_session(request: Request) -> None:
     token_hash = _session_hash(request)
-    if token_hash is None or settings.auth_mode != "password":
+    if token_hash is None or settings.auth_mode == "none":
         return
     async with asyncio.timeout(3), request.app.state.pool.acquire() as conn:
         await conn.execute(
@@ -205,5 +274,12 @@ async def revoke_dashboard_session(request: Request) -> None:
         )
 
 
+def get_current_principal(request: Request) -> DashboardPrincipal | None:
+    return getattr(request.state, "dashboard_principal", None)
+
+
 def get_current_actor(request: Request) -> str:
+    principal = get_current_principal(request)
+    if principal is not None and principal.email:
+        return principal.email
     return getattr(request.state, "dashboard_role", None) or "anonymous"

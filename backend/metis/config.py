@@ -23,11 +23,27 @@ class Settings(BaseSettings):
     initial_ingest_key: str = Field(default="", repr=False)
 
     deployment_mode: Literal["local", "shared"] = "local"
-    auth_mode: Literal["none", "password"] = "none"
+    auth_mode: Literal["none", "password", "oidc", "hybrid"] = "none"
     admin_password: str = Field(default="", repr=False)
     dashboard_viewer_password: str = Field(default="", repr=False)
     session_secret: str = Field(default="", repr=False)
     dashboard_session_ttl_seconds: Annotated[int, Field(ge=300, le=86400)] = 28_800
+
+    # OIDC / Google SSO (used when auth_mode is "oidc" or "hybrid")
+    oidc_provider_name: str = "Google"
+    oidc_issuer_url: str = "https://accounts.google.com"
+    oidc_client_id: str = ""
+    oidc_client_secret: str = Field(default="", repr=False)
+    oidc_allowed_domains: str = ""
+    oidc_bootstrap_owner_email: str = ""
+
+    # Independent hosted/cloud toggles (both off by default for self-hosters)
+    public_signup_enabled: bool = False
+    billing_enabled: bool = False
+    stripe_secret_key: str = Field(default="", repr=False)
+    stripe_webhook_secret: str = Field(default="", repr=False)
+    stripe_price_id_pro: str = ""
+    stripe_price_id_team: str = ""
 
     # Ingestion, streaming broker (Redpanda/Kafka), abuse protection & retention
     ingest_backend: Literal["memory", "redpanda", "kafka"] = "memory"
@@ -138,23 +154,36 @@ class Settings(BaseSettings):
         if self.metis_run_mode == "worker":
             return self
         if self.deployment_mode == "shared" and (
-            self.auth_mode != "password" or not self.public_url.startswith("https://")
+            self.auth_mode not in ("password", "oidc", "hybrid")
+            or not self.public_url.startswith("https://")
         ):
-            raise ValueError("Shared deployment requires password authentication and HTTPS PUBLIC_URL")
-        if self.auth_mode == "password":
-            passwords = [self.admin_password]
+            raise ValueError("Shared deployment requires authentication and HTTPS PUBLIC_URL")
+        passwords: list[str] = []
+        if self.auth_mode in ("password", "hybrid"):
+            passwords.append(self.admin_password)
             if self.dashboard_viewer_password:
                 passwords.append(self.dashboard_viewer_password)
             for password in passwords:
                 if len(password.encode()) < 16 or len(password) > 1024 or len(set(password)) < 8:
                     raise ValueError("Dashboard passwords must be varied, at least 16 bytes and at most 1,024 characters")
-            if (
-                len(self.session_secret.encode()) < 32
-                or len(set(self.session_secret)) < 16
-                or self.session_secret == "metis-local-dev-secret-change-me"
-                or len({self.session_secret, *passwords}) != len(passwords) + 1
-            ):
-                raise ValueError("SESSION_SECRET must be random and different from dashboard passwords")
+        if self.auth_mode in ("oidc", "hybrid"):
+            if not self.oidc_client_id.strip() or not self.oidc_client_secret.strip():
+                raise ValueError("OIDC authentication requires OIDC_CLIENT_ID and OIDC_CLIENT_SECRET")
+            if not self.oidc_issuer_url.startswith("https://"):
+                raise ValueError("OIDC_ISSUER_URL must use HTTPS")
+        if self.public_signup_enabled and self.auth_mode not in ("oidc", "hybrid"):
+            raise ValueError("PUBLIC_SIGNUP_ENABLED requires OIDC authentication")
+        if self.auth_mode in ("password", "oidc", "hybrid") and (
+            len(self.session_secret.encode()) < 32
+            or len(set(self.session_secret)) < 16
+            or self.session_secret == "metis-local-dev-secret-change-me"
+            or len({self.session_secret, *passwords}) != len(passwords) + 1
+        ):
+            raise ValueError("SESSION_SECRET must be random and different from dashboard passwords")
+        if self.billing_enabled and (
+            not self.stripe_secret_key.strip() or not self.stripe_webhook_secret.strip()
+        ):
+            raise ValueError("BILLING_ENABLED requires STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET")
         return self
 
     @model_validator(mode="after")

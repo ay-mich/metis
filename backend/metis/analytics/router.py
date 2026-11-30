@@ -45,6 +45,7 @@ from metis.auth import (
     check_dashboard_password,
     create_dashboard_session,
     get_current_actor,
+    get_current_principal,
     revoke_dashboard_session,
 )
 from metis.config import settings
@@ -53,6 +54,7 @@ from metis.db import hash_api_key
 from metis.ingest.providers import PROVIDER_SPECS, run_provider_test_scenario
 from metis.ingest.router import SlidingWindowRateLimiter, _client_ip
 from metis.platform_telemetry import collect_live_runtime
+from metis.tenant import tenant_connection
 
 router = APIRouter(
     prefix="/api/v1", tags=["analytics"], dependencies=[Depends(require_dashboard_access)]
@@ -64,6 +66,9 @@ def _get_repo(request: Request) -> AnalyticsRepository:
 
 
 def _get_org_id(request: Request) -> UUID:
+    resolved = getattr(request.state, "resolved_org_id", None)
+    if resolved is not None:
+        return resolved
     requested = [
         value.strip().lower()
         for value in request.headers.getlist("x-metis-workspace")
@@ -197,11 +202,29 @@ async def health(request: Request) -> dict:
 @router.get("/auth/status")
 async def auth_status(request: Request) -> dict:
     role = getattr(request.state, "dashboard_role", None)
+    principal = get_current_principal(request)
+    oidc_enabled = settings.auth_mode in ("oidc", "hybrid")
+    password_enabled = settings.auth_mode in ("password", "hybrid")
+    user_payload = (
+        {
+            "id": str(principal.user_id),
+            "email": principal.email,
+            "display_name": principal.display_name or principal.email,
+        }
+        if role and principal is not None and principal.user_id is not None
+        else None
+    )
     return {
         "auth_mode": settings.auth_mode,
         "authenticated": role is not None,
         "role": role,
+        "oidc_enabled": oidc_enabled,
+        "oidc_provider_name": settings.oidc_provider_name if oidc_enabled else None,
+        "password_enabled": password_enabled,
+        "public_signup_enabled": settings.public_signup_enabled,
+        "billing_enabled": settings.billing_enabled,
         "demo_mode": settings.metis_demo_mode if role else False,
+        **({"user": user_payload} if user_payload is not None else {}),
         **({"version": __version__} if role else {}),
     }
 
@@ -210,8 +233,8 @@ async def auth_status(request: Request) -> dict:
 async def login(request: Request, payload: LoginRequest, response: Response) -> dict:
     if settings.auth_mode == "none" and settings.deployment_mode == "local":
         return {"authenticated": True, "role": "admin"}
-    if settings.auth_mode != "password":
-        raise HTTPException(status_code=503, detail="Dashboard authentication is unavailable")
+    if settings.auth_mode not in ("password", "hybrid"):
+        raise HTTPException(status_code=503, detail="Password authentication is unavailable")
 
     client_ip = _client_ip(request)
     state = request.app.state
@@ -281,7 +304,7 @@ async def logout(request: Request, response: Response) -> dict:
             headers={"Retry-After": "5"},
         ) from exc
     collector = getattr(request.app.state, "platform_telemetry", None)
-    if collector is not None and settings.auth_mode == "password" and actor != "anonymous":
+    if collector is not None and settings.auth_mode != "none" and actor != "anonymous":
         await collector.record_auth_event(
             event_type="logout",
             actor=actor,
@@ -599,7 +622,7 @@ async def get_setup(request: Request) -> dict:
     org_id = _get_org_id(request)
     repo = _get_repo(request)
     keys = await repo.list_ingest_keys(org_id) if get_current_actor(request) == "admin" else []
-    async with request.app.state.pool.acquire() as conn:
+    async with tenant_connection(request.app.state.pool, org_id) as conn:
         org = await conn.fetchrow(
             "SELECT name, enabled_agents, onboarding_completed FROM organizations WHERE id = $1",
             org_id,
@@ -634,7 +657,7 @@ async def update_setup_preferences(
             detail=f"Select at least one supported agent ({', '.join(sorted(VALID_AGENTS))})",
         )
 
-    async with request.app.state.pool.acquire() as conn, conn.transaction():
+    async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
         prev_org = await conn.fetchrow(
             "SELECT enabled_agents, onboarding_completed FROM organizations WHERE id = $1 FOR UPDATE",
             org_id,
@@ -800,7 +823,7 @@ async def update_app_settings(
 
     org_id = _get_org_id(request)
     repo = _get_repo(request)
-    async with request.app.state.pool.acquire() as conn, conn.transaction():
+    async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
         before, after = await repo.update_app_settings(
             org_id,
             updates=updates,
@@ -841,7 +864,7 @@ async def get_provider_detail(request: Request, agent_id: str) -> dict:
     org_id = _get_org_id(request)
     spec = PROVIDER_SPECS[agent_id]
 
-    async with request.app.state.pool.acquire() as conn:
+    async with tenant_connection(request.app.state.pool, org_id) as conn:
         org = await conn.fetchrow(
             "SELECT enabled_agents, created_at FROM organizations WHERE id = $1",
             org_id,
@@ -1066,7 +1089,7 @@ async def create_ingest_key(request: Request, payload: CreateKeyRequest) -> dict
     key_name = payload.name.strip() or "Ingest Key"
     key_team = (payload.default_team or "").strip() or None
 
-    async with request.app.state.pool.acquire() as conn, conn.transaction():
+    async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
         row = await conn.fetchrow(
             """
             INSERT INTO ingest_keys (org_id, name, key_prefix, key_hash, default_team, expires_at)
@@ -1123,7 +1146,7 @@ async def update_ingest_key(
         else None
     )
 
-    async with request.app.state.pool.acquire() as conn, conn.transaction():
+    async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
         row = await conn.fetchrow(
             """
             WITH prev AS (
@@ -1194,7 +1217,7 @@ async def update_ingest_key(
 @router.delete("/keys/{key_id}")
 async def revoke_ingest_key(request: Request, key_id: UUID) -> dict:
     org_id = _get_org_id(request)
-    async with request.app.state.pool.acquire() as conn, conn.transaction():
+    async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
         row = await conn.fetchrow(
             """
             UPDATE ingest_keys
@@ -1298,7 +1321,7 @@ async def update_dlq_event_status(
 ) -> dict:
     org_id = _get_org_id(request)
     repo = _get_repo(request)
-    async with request.app.state.pool.acquire() as conn, conn.transaction():
+    async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
         updated = await repo.update_dlq_event_status(
             org_id, event_id, payload.status, connection=conn
         )

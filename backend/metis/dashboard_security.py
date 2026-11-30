@@ -19,12 +19,22 @@ _PUBLIC_API = frozenset({
     ("GET", "/api/v1/auth/status"),
     ("POST", "/api/v1/auth/login"),
     ("POST", "/api/v1/auth/logout"),
+    ("GET", "/api/v1/auth/oidc/start"),
+    ("GET", "/api/v1/auth/oidc/callback"),
+})
+_WEBHOOK_API = frozenset({
+    ("POST", "/api/v1/billing/webhook"),
 })
 _VIEWER_API = frozenset({
     "/api/v1/teams", "/api/v1/seats", "/api/v1/spend", "/api/v1/cache", "/api/v1/adoption",
-    "/api/v1/deep-insights", "/api/v1/setup", "/api/v1/settings",
+    "/api/v1/deep-insights", "/api/v1/setup", "/api/v1/settings", "/api/v1/workspaces",
+    "/api/v1/billing/status",
 })
 _VIEWER_API_PREFIXES = ("/api/v1/users/", "/api/v1/providers/")
+_USER_MUTATION_API = frozenset({
+    ("POST", "/api/v1/workspaces"),
+    ("POST", "/api/v1/workspaces/invitations/accept"),
+})
 _PUBLIC_PROBES = frozenset({"/livez", "/healthz", "/readyz/ingest", "/readyz/dashboard"})
 _DEVELOPMENT_DOCS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"})
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -82,6 +92,8 @@ async def require_dashboard_access(request: Request) -> None:
 
 async def _check_dashboard_access(request: Request) -> None:
     path, method = request.url.path, request.method
+    if (method, path) in _WEBHOOK_API:
+        return
     if extract_bearer_token(request) is not None:
         raise HTTPException(status_code=403, detail="Ingest keys are write-only")
 
@@ -93,12 +105,15 @@ async def _check_dashboard_access(request: Request) -> None:
         ):
             raise HTTPException(status_code=403, detail="Request origin is not allowed")
         if (
-            settings.auth_mode == "password" or origin or "sec-fetch-site" in request.headers
+            settings.auth_mode != "none" or origin or "sec-fetch-site" in request.headers
         ) and request.headers.getlist("x-metis-csrf") != ["1"]:
             raise HTTPException(status_code=403, detail="Dashboard CSRF header is required")
 
     if method == "OPTIONS" or (method, path) in {
-        ("GET", "/api/v1/health"), ("POST", "/api/v1/auth/login"),
+        ("GET", "/api/v1/health"),
+        ("POST", "/api/v1/auth/login"),
+        ("GET", "/api/v1/auth/oidc/start"),
+        ("GET", "/api/v1/auth/oidc/callback"),
     }:
         return
 
@@ -115,8 +130,35 @@ async def _check_dashboard_access(request: Request) -> None:
         return
     if role is None:
         raise HTTPException(status_code=401, detail="Authentication required")
-    viewer_allowed = method in _SAFE_METHODS and (
-        path in _VIEWER_API or path.startswith(_VIEWER_API_PREFIXES)
+
+    # For named users (OIDC), resolve their membership & role in the requested workspace.
+    principal = getattr(request.state, "dashboard_principal", None)
+    if (
+        principal is not None
+        and principal.user_id is not None
+        and (method, path) not in _USER_MUTATION_API
+        and not (method == "GET" and path == "/api/v1/workspaces")
+    ):
+        from metis.workspaces import resolve_user_workspace
+
+        try:
+            ws_org_id, ws_role = await resolve_user_workspace(request, principal.user_id)
+        except HTTPException:
+            raise
+        except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Workspace access check is unavailable",
+                headers={"Retry-After": "5"},
+            ) from exc
+        request.state.resolved_org_id = ws_org_id
+        principal.workspace_role = ws_role
+        role = "admin" if ws_role in ("owner", "admin") else "viewer"
+        request.state.dashboard_role = role
+
+    viewer_allowed = (method, path) in _USER_MUTATION_API or (
+        method in _SAFE_METHODS
+        and (path in _VIEWER_API or path.startswith(_VIEWER_API_PREFIXES))
     )
     if role != "admin" and not viewer_allowed:
         raise HTTPException(status_code=403, detail="Administrator access required")

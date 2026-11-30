@@ -18,6 +18,7 @@ from metis.analytics.insights import (
     compute_spend_insights,
 )
 from metis.platform_telemetry import sanitize_client_network, sanitize_user_agent
+from metis.tenant import tenant_connection
 
 AdoptionInterval = Literal["day", "week", "month"]
 InsightSection = Literal["spend", "adoption", "productivity", "mcp", "reliability"]
@@ -178,7 +179,7 @@ class AnalyticsRepository:
         self.pool = pool
 
     async def get_teams(self, org_id: UUID) -> list[str]:
-        async with self.pool.acquire() as conn:
+        async with tenant_connection(self.pool, org_id) as conn:
             rows = await conn.fetch(
                 """
                 SELECT DISTINCT team_name
@@ -211,7 +212,7 @@ class AnalyticsRepository:
         team_vals = _normalize_filter_values(team)
         agent_vals = _normalize_filter_values(agent)
 
-        async with self.pool.acquire() as conn:
+        async with tenant_connection(self.pool, org_id) as conn:
             params: list[Any] = [org_id, since_day, cutoff_dormant]
             team_filter = _sql_in_clause("s.team_name", team_vals, params)
             agent_filter = _sql_in_clause("agent_type", agent_vals, params)
@@ -374,7 +375,7 @@ class AnalyticsRepository:
             return 0
 
         names, teams, costs = zip(*records.values(), strict=True)
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with tenant_connection(self.pool, org_id, transaction=True) as conn:
             command = await conn.execute(
                 """
                 INSERT INTO seats (
@@ -440,7 +441,7 @@ class AnalyticsRepository:
             params.append(until_day)
             until_d_clause = f"AND d.day <= ${len(params)}"
 
-        async with self.pool.acquire() as conn:
+        async with tenant_connection(self.pool, org_id) as conn:
             totals = await conn.fetchrow(
                 f"""
                 SELECT
@@ -647,7 +648,7 @@ class AnalyticsRepository:
             params.append(until_day)
             until_clause = f"AND d.day <= ${len(params)}"
 
-        async with self.pool.acquire() as conn:
+        async with tenant_connection(self.pool, org_id) as conn:
             # Estimate the value of cache reads using the matching catalog rate:
             # cache_read_tokens * (input_per_1m - cache_read_per_1m) / 1e6
             summary_row = await conn.fetchrow(
@@ -843,7 +844,7 @@ class AnalyticsRepository:
                 "date_trunc('month', d.day::timestamp)::date",
             ),
         }[interval]
-        async with self.pool.acquire() as conn:
+        async with tenant_connection(self.pool, org_id) as conn:
             # Weekly active users + distinct sessions from api_events (guaranteed zero double-counting)
             period_rows = await conn.fetch(
                 f"""
@@ -1050,7 +1051,7 @@ class AnalyticsRepository:
         ut_4 = f"AND occurred_at < ${4 + len(agent_extra)}" if until_ts is not None else ""
         ut_5 = f"AND occurred_at < ${5 + len(agent_extra)}" if until_ts is not None else ""
 
-        async with self.pool.acquire() as conn:
+        async with tenant_connection(self.pool, org_id) as conn:
             seat_row = await conn.fetchrow(
                 """
                 SELECT
@@ -1654,7 +1655,7 @@ class AnalyticsRepository:
         params.append(offset)
         offset_idx = len(params)
 
-        async with self.pool.acquire() as conn:
+        async with tenant_connection(self.pool, org_id) as conn:
             rows = await conn.fetch(
                 f"""
                 WITH combined AS (
@@ -1729,7 +1730,7 @@ class AnalyticsRepository:
         )
 
         created_seat = False
-        async with self.pool.acquire() as conn:
+        async with tenant_connection(self.pool, org_id) as conn:
             row = await conn.fetchrow(
                 """
                 WITH prev AS (
@@ -1925,7 +1926,7 @@ class AnalyticsRepository:
     ) -> int | None:
         """Patch existing seats atomically and audit changed fields once per batch."""
         unique_ids = list(dict.fromkeys(identifiers))
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with tenant_connection(self.pool, org_id, transaction=True) as conn:
             existing = await conn.fetch(
                 """
                 SELECT user_identifier, team_name, monthly_seat_cost FROM seats
@@ -2000,7 +2001,7 @@ class AnalyticsRepository:
         day_30d = (now - timedelta(days=30)).date()
         revoked_clause = "" if include_revoked else "AND k.revoked_at IS NULL"
 
-        async with self.pool.acquire() as conn:
+        async with tenant_connection(self.pool, org_id) as conn:
             rows = await conn.fetch(
                 f"""
                 WITH recent AS (
@@ -2179,7 +2180,7 @@ class AnalyticsRepository:
         now = datetime.now(UTC)
         since_day, *_ = _resolve_date_window(days)
 
-        async with self.pool.acquire() as conn:
+        async with tenant_connection(self.pool, org_id) as conn:
             key_row = await conn.fetchrow(
                 """
                 SELECT
@@ -2360,7 +2361,7 @@ class AnalyticsRepository:
     ) -> None:
         """Persist an in-app audit log entry."""
         payload = json.dumps(changes or {})
-        async with (self.pool.acquire() if connection is None else nullcontext(connection)) as conn:
+        async with (tenant_connection(self.pool, org_id) if connection is None else nullcontext(connection)) as conn:
             execute_fn = getattr(conn, "execute", None)
             if execute_fn is None:
                 return
@@ -2444,7 +2445,7 @@ class AnalyticsRepository:
         params.append(limit)
         limit_idx = len(params)
 
-        async with self.pool.acquire() as conn:
+        async with tenant_connection(self.pool, org_id) as conn:
             rows = await conn.fetch(
                 f"""
                 SELECT
@@ -2583,7 +2584,7 @@ class AnalyticsRepository:
             event_until_f = f"AND e.occurred_at < ${len(event_params)}"
 
         result: dict[str, Any] = {"days": span_days}
-        async with self.pool.acquire() as conn:
+        async with tenant_connection(self.pool, org_id) as conn:
             if section in (None, "productivity"):
                 # 1. Productivity metrics (loc_added, loc_removed, commits, prs) from activity_metrics
                 prod_daily_rows = await conn.fetch(
@@ -3389,7 +3390,7 @@ class AnalyticsRepository:
 
     async def get_app_settings(self, org_id: UUID) -> dict[str, Any]:
         """Return workspace-scoped application settings (localization & defaults)."""
-        async with self.pool.acquire() as conn:
+        async with tenant_connection(self.pool, org_id) as conn:
             row = await conn.fetchrow(
                 "SELECT name, app_settings FROM organizations WHERE id = $1",
                 org_id,
@@ -3411,7 +3412,7 @@ class AnalyticsRepository:
         connection: asyncpg.Connection | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Persist validated application settings for an organization and return (before, after)."""
-        async with (self.pool.acquire() if connection is None else nullcontext(connection)) as conn:
+        async with (tenant_connection(self.pool, org_id) if connection is None else nullcontext(connection)) as conn:
             prev_row = await conn.fetchrow(
                 "SELECT name, app_settings FROM organizations WHERE id = $1 FOR UPDATE",
                 org_id,
@@ -3470,7 +3471,7 @@ class AnalyticsRepository:
             days, start_date, end_date
         )
 
-        async with self.pool.acquire() as conn:
+        async with tenant_connection(self.pool, org_id) as conn:
             http_summary_row = await conn.fetchrow(
                 """
                 SELECT
@@ -3881,7 +3882,7 @@ class AnalyticsRepository:
         connection: asyncpg.Connection | None = None,
     ) -> dict[str, Any] | None:
         """Update the triage status of a DLQ event scoped by org_id; returns before/after dict or None."""
-        async with (self.pool.acquire() if connection is None else nullcontext(connection)) as conn:
+        async with (tenant_connection(self.pool, org_id) if connection is None else nullcontext(connection)) as conn:
             row = await conn.fetchrow(
                 """
                 WITH prev AS (

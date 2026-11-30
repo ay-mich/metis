@@ -295,12 +295,16 @@ class IngestWorker:
 
         # Per-key lifetime deltas:
         # (key_id, org_id) -> [min_ts, max_ts, req, err, events, bytes, latency, signal totals, last status/signal]
-        key_totals: dict[tuple[UUID, UUID], list] = {}
         # Per-key daily deltas:
         # (key_id, org_id, day) -> [req, err, ev_cnt, bytes, lat_ms, max_lat, logs, metrics, traces]
-        daily_totals: dict[tuple[UUID, UUID, date], list] = {}
+        totals_by_scope: dict[UUID | None, tuple[
+            dict[tuple[UUID, UUID], list], dict[tuple[UUID, UUID, date], list],
+        ]] = defaultdict(lambda: ({}, {}))
+        shared = settings.deployment_mode == "shared"
 
         for ev in events:
+            scope = ev.org_id if shared else None
+            key_totals, daily_totals = totals_by_scope[scope]
             is_logs = 1 if ev.signal == "logs" else 0
             is_metrics = 1 if ev.signal == "metrics" else 0
             is_traces = 1 if ev.signal == "traces" else 0
@@ -364,87 +368,90 @@ class IngestWorker:
                 dt[8] += is_traces
 
         async with self.pool.acquire() as conn, conn.transaction():
-            await conn.executemany(
-                """
-                UPDATE ingest_keys
-                SET
-                    first_used_at    = LEAST(COALESCE(first_used_at, $2), $2),
-                    last_used_at     = GREATEST(COALESCE(last_used_at, $3), $3),
-                    request_count    = request_count + $4,
-                    error_count      = error_count + $5,
-                    events_ingested  = events_ingested + $6,
-                    bytes_ingested   = bytes_ingested + $7,
-                    total_latency_ms = total_latency_ms + $8,
-                    logs_requests    = logs_requests + $9,
-                    metrics_requests = metrics_requests + $10,
-                    traces_requests  = traces_requests + $11,
-                    last_status_code = $12,
-                    last_signal      = $13
-                WHERE id = $1 AND org_id = $14
-                """,
-                [
-                    (
-                        key_id,
-                        vals[0],
-                        vals[1],
-                        vals[2],
-                        vals[3],
-                        vals[4],
-                        vals[5],
-                        vals[6],
-                        vals[7],
-                        vals[8],
-                        vals[9],
-                        vals[10],
-                        vals[11],
-                        org_id,
-                    )
-                    for (key_id, org_id), vals in key_totals.items()
-                ],
-            )
-
-            await conn.executemany(
-                """
-                INSERT INTO ingest_key_daily_stats (
-                    key_id, org_id, day,
-                    request_count, error_count, events_ingested, bytes_ingested,
-                    total_latency_ms, max_latency_ms,
-                    logs_requests, metrics_requests, traces_requests
+            for scope, (key_totals, daily_totals) in totals_by_scope.items():
+                if scope is not None:
+                    await conn.execute("SELECT set_config('metis.tenant_id', $1, true)", str(scope))
+                await conn.executemany(
+                    """
+                    UPDATE ingest_keys
+                    SET
+                        first_used_at    = LEAST(COALESCE(first_used_at, $2), $2),
+                        last_used_at     = GREATEST(COALESCE(last_used_at, $3), $3),
+                        request_count    = request_count + $4,
+                        error_count      = error_count + $5,
+                        events_ingested  = events_ingested + $6,
+                        bytes_ingested   = bytes_ingested + $7,
+                        total_latency_ms = total_latency_ms + $8,
+                        logs_requests    = logs_requests + $9,
+                        metrics_requests = metrics_requests + $10,
+                        traces_requests  = traces_requests + $11,
+                        last_status_code = $12,
+                        last_signal      = $13
+                    WHERE id = $1 AND org_id = $14
+                    """,
+                    [
+                        (
+                            key_id,
+                            vals[0],
+                            vals[1],
+                            vals[2],
+                            vals[3],
+                            vals[4],
+                            vals[5],
+                            vals[6],
+                            vals[7],
+                            vals[8],
+                            vals[9],
+                            vals[10],
+                            vals[11],
+                            org_id,
+                        )
+                        for (key_id, org_id), vals in key_totals.items()
+                    ],
                 )
-                SELECT id, org_id, $3::date, $4::bigint, $5::bigint, $6::bigint,
-                       $7::bigint, $8::bigint, $9::int, $10::bigint, $11::bigint, $12::bigint
-                FROM ingest_keys
-                WHERE id = $1 AND org_id = $2
-                ON CONFLICT (key_id, day) DO UPDATE SET
-                    request_count    = ingest_key_daily_stats.request_count + EXCLUDED.request_count,
-                    error_count      = ingest_key_daily_stats.error_count + EXCLUDED.error_count,
-                    events_ingested  = ingest_key_daily_stats.events_ingested + EXCLUDED.events_ingested,
-                    bytes_ingested   = ingest_key_daily_stats.bytes_ingested + EXCLUDED.bytes_ingested,
-                    total_latency_ms = ingest_key_daily_stats.total_latency_ms + EXCLUDED.total_latency_ms,
-                    max_latency_ms   = GREATEST(ingest_key_daily_stats.max_latency_ms, EXCLUDED.max_latency_ms),
-                    logs_requests    = ingest_key_daily_stats.logs_requests + EXCLUDED.logs_requests,
-                    metrics_requests = ingest_key_daily_stats.metrics_requests + EXCLUDED.metrics_requests,
-                    traces_requests  = ingest_key_daily_stats.traces_requests + EXCLUDED.traces_requests
-                WHERE ingest_key_daily_stats.org_id = EXCLUDED.org_id
-                """,
-                [
-                    (
-                        key_id,
-                        org_id,
-                        day,
-                        vals[0],
-                        vals[1],
-                        vals[2],
-                        vals[3],
-                        vals[4],
-                        vals[5],
-                        vals[6],
-                        vals[7],
-                        vals[8],
+
+                await conn.executemany(
+                    """
+                    INSERT INTO ingest_key_daily_stats (
+                        key_id, org_id, day,
+                        request_count, error_count, events_ingested, bytes_ingested,
+                        total_latency_ms, max_latency_ms,
+                        logs_requests, metrics_requests, traces_requests
                     )
-                    for (key_id, org_id, day), vals in daily_totals.items()
-                ],
-            )
+                    SELECT id, org_id, $3::date, $4::bigint, $5::bigint, $6::bigint,
+                           $7::bigint, $8::bigint, $9::int, $10::bigint, $11::bigint, $12::bigint
+                    FROM ingest_keys
+                    WHERE id = $1 AND org_id = $2
+                    ON CONFLICT (key_id, day) DO UPDATE SET
+                        request_count    = ingest_key_daily_stats.request_count + EXCLUDED.request_count,
+                        error_count      = ingest_key_daily_stats.error_count + EXCLUDED.error_count,
+                        events_ingested  = ingest_key_daily_stats.events_ingested + EXCLUDED.events_ingested,
+                        bytes_ingested   = ingest_key_daily_stats.bytes_ingested + EXCLUDED.bytes_ingested,
+                        total_latency_ms = ingest_key_daily_stats.total_latency_ms + EXCLUDED.total_latency_ms,
+                        max_latency_ms   = GREATEST(ingest_key_daily_stats.max_latency_ms, EXCLUDED.max_latency_ms),
+                        logs_requests    = ingest_key_daily_stats.logs_requests + EXCLUDED.logs_requests,
+                        metrics_requests = ingest_key_daily_stats.metrics_requests + EXCLUDED.metrics_requests,
+                        traces_requests  = ingest_key_daily_stats.traces_requests + EXCLUDED.traces_requests
+                    WHERE ingest_key_daily_stats.org_id = EXCLUDED.org_id
+                    """,
+                    [
+                        (
+                            key_id,
+                            org_id,
+                            day,
+                            vals[0],
+                            vals[1],
+                            vals[2],
+                            vals[3],
+                            vals[4],
+                            vals[5],
+                            vals[6],
+                            vals[7],
+                            vals[8],
+                        )
+                        for (key_id, org_id, day), vals in daily_totals.items()
+                    ],
+                )
 
     async def flush_batch(
         self,

@@ -17,6 +17,8 @@ from metis import __version__
 from metis.analytics.repository import AnalyticsRepository
 from metis.analytics.router import router as analytics_router
 from metis.auth import IngestKeyCache
+from metis.cloud.billing import router as billing_router
+from metis.cloud.billing import webhook_router as billing_webhook_router
 from metis.config import settings
 from metis.dashboard_security import (
     DashboardSecurityMiddleware,
@@ -34,8 +36,10 @@ from metis.ingest.installer import router as installer_router
 from metis.ingest.router import SlidingWindowRateLimiter
 from metis.ingest.router import router as otlp_router
 from metis.ingest.worker import IngestWorker
+from metis.oidc import router as oidc_router
 from metis.platform_telemetry import PlatformTelemetryCollector, classify_route_group
 from metis.sim import seed_demo_data
+from metis.workspaces import router as workspaces_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -284,10 +288,14 @@ def _minimal_readiness(ready: bool) -> JSONResponse:
     )
 
 
-# Mount OTLP/HTTP receiver, 1-line installer script, and Dashboard API
+# Mount OTLP/HTTP receiver, 1-line installer script, Dashboard API, OIDC, Workspaces & optional Billing
 app.include_router(otlp_router)
 app.include_router(installer_router)
 app.include_router(analytics_router)
+app.include_router(oidc_router)
+app.include_router(workspaces_router)
+app.include_router(billing_router)
+app.include_router(billing_webhook_router)
 
 def _resolve_spa_file(static_dir: Path, full_path: str) -> Path:
     """Resolve a requested SPA path safely within static_dir, preventing path traversal."""
