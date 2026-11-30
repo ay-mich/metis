@@ -30,7 +30,13 @@ class SessionPool:
     async def acquire(self):
         yield self
 
+    @asynccontextmanager
+    async def transaction(self):
+        yield self
+
     async def execute(self, sql, org, *args):
+        if "set_config" in sql:
+            return
         if "INSERT INTO dashboard_sessions" in sql:
             previous, token_hash, role, generation, seconds = args
             self.rows.pop((org, previous), None)
@@ -101,7 +107,7 @@ def test_deployment_settings_reject_unsafe_configuration() -> None:
     with pytest.raises(ValidationError, match="PUBLIC_URL must be") as err:
         Settings(_env_file=None, public_url="https://metis.example.test:wrong")
     assert "wrong" not in str(err.value)
-    with pytest.raises(ValidationError, match="Input should be 'none' or 'password'"):
+    with pytest.raises(ValidationError, match="Input should be 'none', 'password', 'oidc' or 'hybrid'"):
         Settings(_env_file=None, auth_mode="typo")
     with pytest.raises(ValidationError, match="SESSION_SECRET must be random"):
         Settings(
