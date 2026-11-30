@@ -48,7 +48,7 @@ Supply the strong `ADMIN_PASSWORD` and `SESSION_SECRET`, the shared `METIS_STREA
 
 ## AWS shared workspace
 
-[The AWS configuration](environments/aws-saas) deploys an ECS edge and worker, private encrypted RDS, and an internal HTTPS ALB by default. If a public ingest listener is required, set `enable_public_ingest` and use the appropriate public subnets and allowed `ingest_cidrs`. The ALB forwards dashboard traffic only from `dashboard_cidrs` and forwards approved OTLP methods and paths from ingest sources. Existing security groups with unrestricted egress are replaced by the restricted groups in the plan. An existing AWS deployment needs a reviewed transition plan for the ALB, database master credential, secrets, and ECS services.
+[The AWS configuration](environments/aws-saas) deploys an ECS edge and worker, private encrypted RDS, and an internal HTTPS ALB by default. For externally reachable ingest, set `enable_public_ingest` and use public ALB subnets with allowed `ingest_cidrs`. The ALB forwards dashboard traffic from `dashboard_cidrs` and OTLP POSTs from explicitly permitted ingest and dashboard source CIDRs. Existing security groups with unrestricted egress are replaced by the restricted groups in the plan. Review the ALB, database credential, secrets, and ECS changes before applying to an existing environment.
 
 1. Set up a private, versioned S3 state bucket with a scoped state IAM policy. Initialize the encrypted backend with S3 locking. Configure required private subnets, routes, endpoints, their HTTPS destinations, the Kafka endpoint CIDRs and port, the approved dashboard CIDRs, and the security group of the private migration runner in a copy of `terraform.tfvars.example`.
 2. Set `enable_application = false` for a **new** environment's first apply. Provision the network and RDS. RDS manages the master password in Secrets Manager. Reach the database from the private migration runner and apply the schema and database roles using the separate migration credentials. Schedule the maintenance task there. Set `enable_application = true` for an existing environment whose services must stay deployed.
@@ -58,11 +58,15 @@ Supply the strong `ADMIN_PASSWORD` and `SESSION_SECRET`, the shared `METIS_STREA
 
 | Secret | JSON keys |
 |---|---|
-| Edge | `DATABASE_URL`, `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD`, `ADMIN_PASSWORD`, `SESSION_SECRET`, and `DASHBOARD_VIEWER_PASSWORD` when viewer login is enabled |
+| Edge | `DATABASE_URL`, `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD`, `SESSION_SECRET`, and the optional keys below |
 | Worker | `DATABASE_URL`, `KAFKA_SASL_USERNAME`, `KAFKA_SASL_PASSWORD` |
 | Stream | `METIS_STREAM_SIGNING_SECRET` and `METIS_STREAM_PREVIOUS_SIGNING_SECRET` when the rotation key is enabled |
 
 Store the administrator, session, and stream secrets independently. Rotate the streaming key in phases. First make the new verifier available as the previous key to every consumer, while the old key remains active. Then switch publishers and readers to the new active key and keep the old verifier during the backlog and retention window. Remove the old verifier after all known retained events signed with it have drained.
+
+For password or hybrid login, add `ADMIN_PASSWORD` to the edge secret. For viewer access add `DASHBOARD_VIEWER_PASSWORD` and set `enable_viewer_login`. To enable named sign-in, set `dashboard_auth_mode` to `oidc` or `hybrid`, add `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET` to the edge secret, and register `<public_url>/api/v1/auth/oidc/callback` with the identity provider. Set `oidc_bootstrap_owner_email` to the verified identity you approve as the first owner, then clear the setting after bootstrap. Migration `0015` revokes early OIDC sessions. If you tested the unreleased `0014` OIDC flow, confirm the original issuer for those accounts and backfill their `users.provider_issuer` through the migration operator before asking them to sign in again.
+
+Public browser access requires `enable_public_dashboard` and `dashboard_auth_mode = "oidc"`. You can leave `public_signup_enabled` off for an invite-only deployment. For Stripe, set `billing_enabled`, add `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` and both Stripe price IDs to the edge secret, and configure `stripe_webhook_cidrs` from Stripe's published IPv4 delivery ranges. Register `<public_url>/api/v1/billing/webhook` for Checkout completion and subscription creation, update, and deletion. Supply public ALB subnets and allow the approved outbound identity-provider and Stripe HTTPS destinations in the ECS egress configuration. Keep ALB request logs disabled for OIDC because callback query strings carry credentials.
 
 ```bash
 cd infra/terraform/environments/aws-saas

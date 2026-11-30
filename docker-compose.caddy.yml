@@ -25,8 +25,8 @@ services:
       METIS_MANAGE_SCHEMA: "false"
       DATABASE_URL: ${METIS_EDGE_DATABASE_URL:?Set the edge runtime PostgreSQL DSN}
       PUBLIC_URL: https://${METIS_DOMAIN:?Set the shared HTTPS hostname}
-      AUTH_MODE: password
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set a strong dashboard password}
+      AUTH_MODE: ${AUTH_MODE:-password}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       SESSION_SECRET: ${SESSION_SECRET:?Set a unique random session secret}
       TRUSTED_PROXY_CIDRS: ${METIS_CADDY_ADDRESS:-172.30.246.2}/32
       INGEST_BACKEND: redpanda

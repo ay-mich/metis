@@ -72,6 +72,34 @@ Select rows in **Developer Spend** or the **Developer Roster** and choose **Edit
 
 Run `npm test` from `frontend` for browser-client and reporting regression tests. Set `METIS_TEST_DATABASE_URL` to a disposable PostgreSQL instance and run `python -m pytest` in `backend` to include migration, database-role, and ingestion tests.
 
+## Upgrading & Backups
+
+Back up PostgreSQL before upgrading Metis or changing retention settings:
+
+```bash
+# Create a logical backup from a local Compose deployment
+docker compose exec -T postgres pg_dump -U "${POSTGRES_USER:-metis}" "${POSTGRES_DB:-metis}" > metis-backup.sql
+
+# Check out the release so Compose and migrations match the application
+git fetch --tags
+git checkout v0.5.0
+
+# Rebuild the API and worker from that exact source checkout
+docker compose up -d --build --wait
+```
+
+To use a published image, set `METIS_IMAGE` in `.env` to the exact GHCR image reference from the GitHub Release. Run `docker compose pull metis metis-worker` and then `docker compose up -d --no-build --wait` from the matching checkout.
+
+In shared deployments (`DEPLOYMENT_MODE=shared`), run schema migrations first with `python -m metis.db_admin migrate` before rolling the edge and worker containers. See [SECURITY.md](./SECURITY.md) and [infra/terraform/README.md](./infra/terraform/README.md) for Redpanda upgrade steps and daily maintenance scheduling.
+
+Schedule a brief maintenance window for shared deployments upgrading through migration `0015`. Pause the edge before applying the migration and start the new edge once it completes so requests use the new database tenant scope. Keep the database backup for recovery.
+
+## Contributing & Support
+
+- See [CONTRIBUTING.md](./CONTRIBUTING.md) for local setup, testing, and pull-request guidelines.
+- Report bugs or request features via GitHub Issues (never include raw ingest keys, passwords, or private telemetry).
+- Report security vulnerabilities privately following [SECURITY.md](./SECURITY.md).
+
 ## License
 
 Apache-2.0 — see [LICENSE](./LICENSE).

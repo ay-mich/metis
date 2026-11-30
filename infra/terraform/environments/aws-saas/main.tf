@@ -8,6 +8,11 @@ locals {
     worker = var.worker_secret_arn
   }
   application_secret_arns = var.enable_application ? local.execution_secrets : {}
+  oidc_enabled            = contains(["oidc", "hybrid"], var.dashboard_auth_mode)
+  password_enabled        = contains(["password", "hybrid"], var.dashboard_auth_mode)
+  dashboard_sources       = var.enable_public_dashboard ? ["0.0.0.0/0"] : var.dashboard_cidrs
+  ingest_sources          = distinct(concat(var.dashboard_cidrs, var.ingest_cidrs))
+  webhook_sources         = var.billing_enabled ? distinct(var.stripe_webhook_cidrs) : []
 }
 
 data "aws_subnet" "alb" {
@@ -24,7 +29,7 @@ resource "aws_security_group" "alb" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "alb_https" {
-  for_each          = toset(concat(var.dashboard_cidrs, var.ingest_cidrs))
+  for_each          = toset(concat(local.dashboard_sources, local.ingest_sources, local.webhook_sources))
   security_group_id = aws_security_group.alb.id
   description       = "Dashboard networks and allowed telemetry sources"
   from_port         = 443
@@ -250,7 +255,7 @@ resource "aws_iam_role_policy" "ecs_secrets" {
 
 resource "aws_lb" "metis" {
   name                       = "${local.name_prefix}-alb"
-  internal                   = !var.enable_public_ingest
+  internal                   = !(var.enable_public_ingest || var.enable_public_dashboard || var.billing_enabled)
   load_balancer_type         = "application"
   security_groups            = [aws_security_group.alb.id]
   subnets                    = var.alb_subnet_ids
@@ -265,6 +270,25 @@ resource "aws_lb" "metis" {
       enabled = true
       bucket  = access_logs.value
       prefix  = local.name_prefix
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = !var.enable_public_dashboard || var.dashboard_auth_mode == "oidc"
+      error_message = "Public dashboard access requires named OIDC authentication."
+    }
+    precondition {
+      condition     = !var.billing_enabled || (local.oidc_enabled && length(local.webhook_sources) > 0)
+      error_message = "Hosted billing requires OIDC and Stripe webhook delivery CIDRs."
+    }
+    precondition {
+      condition     = !var.public_signup_enabled || local.oidc_enabled
+      error_message = "Public signup requires OIDC."
+    }
+    precondition {
+      condition     = !local.oidc_enabled || var.alb_access_logs_bucket == null
+      error_message = "ALB access logs include OIDC callback and invitation query credentials. Disable these logs for OIDC."
     }
   }
 }
@@ -308,9 +332,15 @@ resource "aws_lb_listener" "https" {
   }
 }
 
+moved {
+  from = aws_lb_listener_rule.ingest
+  to   = aws_lb_listener_rule.ingest["0"]
+}
+
 resource "aws_lb_listener_rule" "ingest" {
+  for_each     = { for i, group in chunklist(local.ingest_sources, 1) : tostring(i) => group }
   listener_arn = aws_lb_listener.https.arn
-  priority     = 10
+  priority     = 10 + tonumber(each.key)
 
   action {
     type             = "forward"
@@ -324,13 +354,51 @@ resource "aws_lb_listener_rule" "ingest" {
   condition {
     http_request_method { values = ["POST"] }
   }
+
+  condition {
+    source_ip { values = each.value }
+  }
+}
+
+resource "aws_lb_listener_rule" "stripe_webhook" {
+  for_each     = { for i, group in chunklist(local.webhook_sources, 3) : tostring(i) => group }
+  listener_arn = aws_lb_listener.https.arn
+  priority     = 1000 + tonumber(each.key)
+  action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.edge.arn
+  }
+  condition {
+    path_pattern { values = ["/api/v1/billing/webhook"] }
+  }
+  condition {
+    http_request_method { values = ["POST"] }
+  }
+  condition {
+    source_ip { values = each.value }
+  }
+}
+
+resource "aws_lb_listener_rule" "reject_unapproved_ingest" {
+  listener_arn = aws_lb_listener.https.arn
+  priority     = 2000
+  action {
+    type = "fixed-response"
+    fixed_response {
+      content_type = "text/plain"
+      status_code  = "404"
+    }
+  }
+  condition {
+    path_pattern { values = ["/v1/*", "/api/v1/billing/webhook"] }
+  }
 }
 
 resource "aws_lb_listener_rule" "dashboard" {
   # ALB supports up to three matches per source-IP condition.
-  for_each     = { for i, group in chunklist(var.dashboard_cidrs, 3) : tostring(i) => group }
+  for_each     = { for i, group in chunklist(local.dashboard_sources, 3) : tostring(i) => group }
   listener_arn = aws_lb_listener.https.arn
-  priority     = 100 + tonumber(each.key)
+  priority     = 3000 + tonumber(each.key)
 
   action {
     type             = "forward"
@@ -369,15 +437,24 @@ locals {
   edge_env = concat(local.common_env, [
     { name = "METIS_RUN_MODE", value = "edge" },
     { name = "PUBLIC_URL", value = var.public_url },
-    { name = "AUTH_MODE", value = "password" },
+    { name = "AUTH_MODE", value = var.dashboard_auth_mode },
+    { name = "OIDC_ISSUER_URL", value = var.oidc_issuer_url },
+    { name = "OIDC_PROVIDER_NAME", value = var.oidc_provider_name },
+    { name = "OIDC_ALLOWED_DOMAINS", value = var.oidc_allowed_domains },
+    { name = "OIDC_BOOTSTRAP_OWNER_EMAIL", value = var.oidc_bootstrap_owner_email },
+    { name = "PUBLIC_SIGNUP_ENABLED", value = tostring(var.public_signup_enabled) },
+    { name = "BILLING_ENABLED", value = tostring(var.billing_enabled) },
     { name = "TRUSTED_PROXY_CIDRS", value = join(",", local.trusted_proxy_cidrs) },
   ])
 
   common_secret_names = ["DATABASE_URL", "KAFKA_SASL_USERNAME", "KAFKA_SASL_PASSWORD"]
   edge_secret_names = concat(
     local.common_secret_names,
-    ["SESSION_SECRET", "ADMIN_PASSWORD"],
-    var.enable_viewer_login ? ["DASHBOARD_VIEWER_PASSWORD"] : [],
+    ["SESSION_SECRET"],
+    local.password_enabled ? ["ADMIN_PASSWORD"] : [],
+    local.password_enabled && var.enable_viewer_login ? ["DASHBOARD_VIEWER_PASSWORD"] : [],
+    local.oidc_enabled ? ["OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET"] : [],
+    var.billing_enabled ? ["STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "STRIPE_PRICE_ID_PRO", "STRIPE_PRICE_ID_TEAM"] : [],
   )
   stream_secret_names = concat(
     ["METIS_STREAM_SIGNING_SECRET"],
@@ -514,6 +591,8 @@ resource "aws_ecs_service" "edge" {
   depends_on = [
     aws_lb_listener_rule.dashboard,
     aws_lb_listener_rule.ingest,
+    aws_lb_listener_rule.stripe_webhook,
+    aws_lb_listener_rule.reject_unapproved_ingest,
     aws_iam_role_policy.ecs_secrets,
     aws_iam_role_policy_attachment.ecs_execution_managed,
     aws_db_instance.postgres,

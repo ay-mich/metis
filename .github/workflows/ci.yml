@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ['v*.*.*']
   pull_request:
   schedule:
     - cron: '24 3 * * 1'
@@ -203,12 +204,12 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Scan release images and generate CycloneDX SBOM
         env:
-          METIS_ENFORCE_IMAGE_POLICY: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch && 'app' || 'none' }}
+          METIS_ENFORCE_IMAGE_POLICY: ${{ ((github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))) && 'app' || 'none' }}
         run: bash .github/security/scan-images.sh "$RUNNER_TEMP/metis-images"
       - name: Run OWASP ZAP passive baseline
         run: bash .github/security/zap-baseline.sh
       - name: Save the scanned image for protected publication
-        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+        if: (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
         run: docker image save -o "$RUNNER_TEMP/metis-images/metis.tar" metis:ci
       - name: Retain the SBOM
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -218,7 +219,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Retain the exact image for publication
-        if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+        if: (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: metis-scanned-image
@@ -228,17 +229,24 @@ jobs:
 
   publish-image:
     name: Publish and Attest Metis
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    if: (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
     needs: [docker]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: metis-release
+    concurrency:
+      group: metis-image-publication
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: metis-*
@@ -250,26 +258,72 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Publish the scanned image digest
         id: image
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          docker image load -i "$RUNNER_TEMP/metis-release/metis-scanned-image/metis.tar"
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          ref="$image:sha-$GITHUB_SHA"
-          docker image tag metis:ci "$ref"
-          docker push "$ref"
-          digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" \
-            | awk -v prefix="$image@" 'index($0, prefix) == 1 {print substr($0, length(prefix) + 1); exit}')
+          commit=$(git rev-parse HEAD)
+          ref="$image:sha-$commit"
+          if [[ -n "$RELEASE_TAG" ]]; then
+            [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+            [[ $(git rev-parse "$RELEASE_TAG^{commit}") == "$commit" ]]
+            git merge-base --is-ancestor "$commit" "origin/$DEFAULT_BRANCH"
+            version=$(python3 -c 'import tomllib; print(tomllib.load(open("backend/pyproject.toml", "rb"))["project"]["version"])')
+            [[ "$RELEASE_TAG" == "v$version" ]]
+          fi
+          if result=$(docker buildx imagetools inspect "$ref" 2>&1); then
+            digest=$(awk '/^Digest:/ {print $2; exit}' <<<"$result")
+          elif [[ "$result" == *"manifest unknown"* || "$result" == *"not found"* ]]; then
+            docker image load -i "$RUNNER_TEMP/metis-release/metis-scanned-image/metis.tar"
+            docker image tag metis:ci "$ref"
+            docker push "$ref"
+            result=$(docker buildx imagetools inspect "$ref")
+            digest=$(awk '/^Digest:/ {print $2; exit}' <<<"$result")
+            printf 'new_image=true\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'Could not verify the commit image in GHCR\n' >&2
+            exit 1
+          fi
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           printf 'name=%s\ndigest=%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
       - name: Attest build provenance
+        if: steps.image.outputs.new_image == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-name: ${{ steps.image.outputs.name }}
           subject-digest: ${{ steps.image.outputs.digest }}
           push-to-registry: true
       - name: Attest the CycloneDX SBOM
+        if: steps.image.outputs.new_image == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-name: ${{ steps.image.outputs.name }}
           subject-digest: ${{ steps.image.outputs.digest }}
           sbom-path: ${{ runner.temp }}/metis-release/metis-sbom/metis.cdx.json
           push-to-registry: true
+      - name: Publish the immutable release reference
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY"
+          target="$IMAGE:$RELEASE_TAG"
+          if result=$(docker buildx imagetools inspect "$target" 2>&1); then
+            [[ $(awk '/^Digest:/ {print $2; exit}' <<<"$result") == "$DIGEST" ]] || {
+              printf 'Release %s already points to a different digest\n' "$RELEASE_TAG" >&2
+              exit 1
+            }
+          elif [[ "$result" == *"manifest unknown"* || "$result" == *"not found"* ]]; then
+            docker buildx imagetools create --prefer-index=false --tag "$target" "$IMAGE@$DIGEST"
+          else
+            printf 'Could not verify existing release %s\n' "$RELEASE_TAG" >&2
+            exit 1
+          fi
+          latest=$(git tag --list --sort=-version:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !seen++ {print}')
+          if [[ "$RELEASE_TAG" == "$latest" ]]; then
+            docker buildx imagetools create --prefer-index=false --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          fi

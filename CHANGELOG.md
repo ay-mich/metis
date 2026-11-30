@@ -13,6 +13,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Named Accounts, Google/OIDC SSO & Multi-Tenant Workspaces (`0014_accounts_workspaces_rls`)**:
+  - Added `users`, `org_memberships` (`owner`/`admin`/`viewer`), `workspace_invitations`, `oidc_auth_states`, and `org_subscriptions` tables, plus PostgreSQL Row-Level Security (`metis.tenant_id`) on tenant-scoped tables.
+  - Added standards-compliant OIDC / Google SSO login (`AUTH_MODE=oidc` or `hybrid`) with PKCE (`S256`), single-use `state`/`nonce`, optional `OIDC_ALLOWED_DOMAINS`, and revocable named sessions.
+  - Added multi-tenant workspace routing, workspace creation/deletion, team invitations, and member RBAC management (`/api/v1/workspaces/*`) with audit logging, a frontend Google Sign-In button, Workspace Switcher, `?invite=` link acceptance, and a Workspace Members & Invitations panel in Application Settings.
+- **Optional Hosted Cloud Flags & Stripe Billing (`backend/metis/cloud/billing.py`)**:
+  - Added independent `PUBLIC_SIGNUP_ENABLED` and `BILLING_ENABLED` flags (both `false` by default so self-hosted deployments require zero Stripe credentials or plan limits).
+  - Added optional Stripe Checkout, Customer Portal, HMAC-verified webhook sync (`/api/v1/billing/*`), and a Hosted Plan & Billing panel in Application Settings when `BILLING_ENABLED=true`.
+- **Open-Source Release Packaging & Community Docs**:
+  - Updated `.github/workflows/ci.yml` to publish semver-tagged (`vX.Y.Z`, `latest`) GHCR images on release tags alongside attested `sha-<commit>` digests.
+  - Added `CONTRIBUTING.md`, GitHub Issue templates, and Upgrading & Backups documentation in `README.md`.
+
+### Fixed
+- Bound shared dashboard queries to the authorized workspace and rejected unscoped tenant queries under the dashboard database role.
+- Required browser-bound OIDC sign-in, verified issuer-specific identity, and explicit approval for the first default workspace owner.
+- Protected workspace ownership changes and reset in-flight reporting and settings state on workspace switches.
+- Made Stripe checkout retry-safe per workspace and reconciled webhook deliveries against current subscription state.
+- Wired optional OIDC and Stripe settings into AWS and tied versioned images and upgrade instructions to an exact release.
+
 ---
 
 ## [0.5.0] - 2026-11-29

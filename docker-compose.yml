@@ -71,7 +71,7 @@ services:
 
   metis:
     <<: *metis-runtime
-    image: metis-app:latest
+    image: ${METIS_IMAGE:-metis-app:latest}
     build:
       context: .
       dockerfile: Dockerfile
@@ -106,6 +106,18 @@ services:
       DEFAULT_ORG_SLUG: ${DEFAULT_ORG_SLUG:-default}
       INITIAL_INGEST_KEY: ${INITIAL_INGEST_KEY:-}
       AUTH_MODE: ${AUTH_MODE:-none}
+      OIDC_PROVIDER_NAME: ${OIDC_PROVIDER_NAME:-Google}
+      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-https://accounts.google.com}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_ALLOWED_DOMAINS: ${OIDC_ALLOWED_DOMAINS:-}
+      OIDC_BOOTSTRAP_OWNER_EMAIL: ${OIDC_BOOTSTRAP_OWNER_EMAIL:-}
+      PUBLIC_SIGNUP_ENABLED: ${PUBLIC_SIGNUP_ENABLED:-false}
+      BILLING_ENABLED: ${BILLING_ENABLED:-false}
+      STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
+      STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
+      STRIPE_PRICE_ID_PRO: ${STRIPE_PRICE_ID_PRO:-}
+      STRIPE_PRICE_ID_TEAM: ${STRIPE_PRICE_ID_TEAM:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       SESSION_SECRET: ${SESSION_SECRET:-}
       DASHBOARD_VIEWER_PASSWORD: ${DASHBOARD_VIEWER_PASSWORD:-}
@@ -123,7 +135,7 @@ services:
 
   metis-worker:
     <<: *metis-runtime
-    image: metis-app:latest
+    image: ${METIS_IMAGE:-metis-app:latest}
     restart: unless-stopped
     depends_on:
       postgres:
@@ -161,7 +173,7 @@ services:
 
   metis-db-admin:
     <<: *metis-runtime
-    image: metis-app:latest
+    image: ${METIS_IMAGE:-metis-app:latest}
     profiles: [db-maintenance]
     depends_on:
       postgres:

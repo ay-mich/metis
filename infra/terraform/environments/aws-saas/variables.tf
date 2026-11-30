@@ -30,6 +30,63 @@ variable "enable_public_ingest" {
   default     = false
 }
 
+variable "enable_public_dashboard" {
+  description = "Permit browser access from the internet through named OIDC authentication"
+  type        = bool
+  default     = false
+}
+
+variable "dashboard_auth_mode" {
+  description = "Dashboard authentication mode"
+  type        = string
+  default     = "password"
+  validation {
+    condition     = contains(["password", "oidc", "hybrid"], var.dashboard_auth_mode)
+    error_message = "Choose password, oidc, or hybrid."
+  }
+}
+
+variable "oidc_issuer_url" {
+  type    = string
+  default = "https://accounts.google.com"
+}
+
+variable "oidc_provider_name" {
+  type    = string
+  default = "Google"
+}
+
+variable "oidc_allowed_domains" {
+  type    = string
+  default = ""
+}
+
+variable "oidc_bootstrap_owner_email" {
+  description = "Verified email explicitly permitted to become the default workspace's first owner"
+  type        = string
+  default     = ""
+}
+
+variable "public_signup_enabled" {
+  type    = bool
+  default = false
+}
+
+variable "billing_enabled" {
+  type    = bool
+  default = false
+}
+
+variable "stripe_webhook_cidrs" {
+  description = "Stripe's published IPv4 webhook delivery ranges"
+  type        = list(string)
+  default     = []
+  validation {
+    condition     = alltrue([for cidr in var.stripe_webhook_cidrs : can(regex("^[0-9.]+/([1-9]|[12][0-9]|3[0-2])$", cidr)) && can(cidrhost(cidr, 0))])
+    error_message = "Provide specific IPv4 webhook CIDRs and exclude the global default route."
+  }
+}
+
 variable "dashboard_cidrs" {
   description = "Specific IPv4 networks permitted to reach the dashboard and its API"
   type        = list(string)
