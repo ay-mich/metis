@@ -829,6 +829,7 @@ export class ApiError extends Error {
 }
 
 let currentWorkspace: WorkspaceMode = "live";
+let currentWorkspaceSlug: string | null = null;
 let sessionGeneration = 0;
 const sessionEvents = new EventTarget();
 
@@ -841,6 +842,14 @@ export function setApiWorkspace(ws: WorkspaceMode): void {
   currentWorkspace = ws;
 }
 
+export function setApiWorkspaceSlug(slug: string | null): void {
+  currentWorkspaceSlug = slug;
+}
+
+export function getApiWorkspaceSlug(): string | null {
+  return currentWorkspaceSlug;
+}
+
 export function getApiWorkspace(): WorkspaceMode {
   return currentWorkspace;
 }
@@ -848,7 +857,10 @@ export function getApiWorkspace(): WorkspaceMode {
 async function fetchResponse(url: string, init?: RequestInit): Promise<Response> {
   const requestSession = sessionGeneration;
   const headers = new Headers(init?.headers);
-  headers.set("X-Metis-Workspace", currentWorkspace);
+  headers.set(
+    "X-Metis-Workspace",
+    currentWorkspace === "demo" ? "demo" : currentWorkspaceSlug || "live"
+  );
   if (init?.method && !["GET", "HEAD", "OPTIONS"].includes(init.method.toUpperCase())) {
     headers.set("X-Metis-CSRF", "1");
   }
@@ -888,9 +900,65 @@ function buildQuery(params: Record<string, string | number | undefined | null>):
 
 export const api = {
   authStatus: () =>
-    fetchJson<DashboardSession & { auth_mode: string; demo_mode: boolean; version?: string }>(
-      "/api/v1/auth/status"
+    fetchJson<AuthStatusResponse>("/api/v1/auth/status"),
+  workspaces: () =>
+    fetchJson<{ workspaces: WorkspaceSummary[] }>("/api/v1/workspaces"),
+  createWorkspace: (name: string, slug?: string) =>
+    fetchJson<WorkspaceSummary>("/api/v1/workspaces", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, ...(slug ? { slug } : {}) }),
+    }),
+  deleteWorkspace: (workspaceId: string) =>
+    fetchJson<{ deleted: boolean; id: string; slug: string }>(
+      `/api/v1/workspaces/${encodeURIComponent(workspaceId)}`,
+      { method: "DELETE" }
     ),
+  workspaceMembers: () =>
+    fetchJson<{ members: WorkspaceMember[]; invitations: WorkspaceInvitation[] }>(
+      "/api/v1/workspaces/members"
+    ),
+  inviteWorkspaceMember: (email: string, role: "admin" | "viewer") =>
+    fetchJson<WorkspaceInvitation & { invite_token: string; invite_url: string }>(
+      "/api/v1/workspaces/invitations",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, role }),
+      }
+    ),
+  acceptWorkspaceInvitation: (token: string) =>
+    fetchJson<{ accepted: boolean; workspace: Omit<WorkspaceSummary, "created_at"> }>(
+      "/api/v1/workspaces/invitations/accept",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      }
+    ),
+  updateWorkspaceMember: (userId: string, role: "owner" | "admin" | "viewer") =>
+    fetchJson<{ user_id: string; role: string }>(
+      `/api/v1/workspaces/members/${encodeURIComponent(userId)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ role }),
+      }
+    ),
+  removeWorkspaceMember: (userId: string) =>
+    fetchJson<{ removed: boolean; user_id: string }>(
+      `/api/v1/workspaces/members/${encodeURIComponent(userId)}`,
+      { method: "DELETE" }
+    ),
+  billingStatus: () => fetchJson<BillingStatusResponse>("/api/v1/billing/status"),
+  createCheckout: (plan: "pro" | "team") =>
+    fetchJson<{ checkout_url: string }>("/api/v1/billing/checkout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ plan }),
+    }),
+  createBillingPortal: () =>
+    fetchJson<{ portal_url: string }>("/api/v1/billing/portal", { method: "POST" }),
   login: (password: string) =>
     fetchJson<DashboardSession>("/api/v1/auth/login", {
       method: "POST",
@@ -1192,6 +1260,59 @@ export interface PlatformRuntime {
   events_topic?: string | null;
   dlq_topic?: string | null;
   table_storage: PlatformTableStorage[];
+}
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  display_name: string;
+}
+
+export interface AuthStatusResponse extends DashboardSession {
+  auth_mode: string;
+  oidc_enabled?: boolean;
+  oidc_provider_name?: string | null;
+  password_enabled?: boolean;
+  public_signup_enabled?: boolean;
+  billing_enabled?: boolean;
+  demo_mode: boolean;
+  user?: AuthUser | null;
+  version?: string;
+}
+
+export interface WorkspaceSummary {
+  id: string;
+  name: string;
+  slug: string;
+  role: "owner" | "admin" | "viewer";
+  created_at: string;
+}
+
+export interface WorkspaceMember {
+  user_id: string;
+  email: string;
+  display_name: string;
+  avatar_url: string | null;
+  role: "owner" | "admin" | "viewer";
+  joined_at: string;
+  last_login_at: string | null;
+}
+
+export interface WorkspaceInvitation {
+  id: string;
+  email: string;
+  role: "admin" | "viewer";
+  expires_at: string;
+  created_at: string;
+}
+
+export interface BillingStatusResponse {
+  billing_enabled: boolean;
+  plan: string;
+  status: string;
+  seat_limit: number | null;
+  current_period_end: string | null;
+  has_customer?: boolean;
 }
 
 export interface PlatformHealthSummary {

@@ -878,6 +878,14 @@ export const TOOLTIPS = {
     title: "Auth Mode & Details",
     text: "Configured authentication mode, failure reason, and browser or client family when available.",
   },
+  workspace_members: {
+    title: "Workspace Members & Invitations",
+    text: "Manage named team members and pending invitations for the active workspace. Roles control read-only (Viewer) vs administrative access.",
+  },
+  workspace_billing: {
+    title: "Hosted Plan & Billing",
+    text: "Manage your hosted Metis Cloud subscription and seat tier via Stripe. Self-hosted deployments do not use billing or plan limits.",
+  },
 } as const satisfies Record<string, TooltipEntry>;
 
 export type TooltipKey = keyof typeof TOOLTIPS;

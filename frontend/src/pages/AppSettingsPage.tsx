@@ -4,8 +4,15 @@ import { useTranslation } from "react-i18next";
 import {
   AlertBanner, Button, SettingsRow, SettingsSection, settingsControlClass,
 } from "../components/ui";
+import { WorkspaceAccessSettings } from "../components/WorkspaceAccessSettings";
 import { resolveLocale } from "../i18n";
-import { api, type AppSettings, type AppSettingsResponse } from "../lib/api";
+import {
+  api,
+  type AppSettings,
+  type AppSettingsResponse,
+  type AuthUser,
+  type WorkspaceSummary,
+} from "../lib/api";
 import {
   DEFAULT_APP_SETTINGS, formatDateTime, getAllIanaTimezones, getBrowserTimezone,
 } from "../lib/localization";
@@ -14,11 +21,22 @@ import { applyColorScheme, getStoredColorScheme, subscribeColorScheme } from "..
 interface Props {
   initial: AppSettingsResponse;
   onSettingsSaved: (result: AppSettingsResponse) => void;
+  authUser?: AuthUser | null;
+  billingEnabled?: boolean;
+  isDemo?: boolean;
+  onWorkspacesChanged?: (workspaces: WorkspaceSummary[], selectSlug?: string) => void;
 }
 
 const TIMEZONES = getAllIanaTimezones().sort();
 
-export function AppSettingsPage({ initial, onSettingsSaved }: Props) {
+export function AppSettingsPage({
+  initial,
+  onSettingsSaved,
+  authUser = null,
+  billingEnabled = false,
+  isDemo = false,
+  onWorkspacesChanged,
+}: Props) {
   const { t } = useTranslation();
   const [orgName, setOrgName] = useState(initial.org_name);
   const [draft, setDraft] = useState(initial.settings);
@@ -49,6 +67,7 @@ export function AppSettingsPage({ initial, onSettingsSaved }: Props) {
   }
 
   return (
+    <div className="space-y-6">
     <form onSubmit={save} className="space-y-5">
       <SettingsSection title={t("settings.workspaceAndAnalytics")} tooltipKey="app_settings_defaults">
         <div className="divide-y divide-slate-200">
@@ -164,6 +183,13 @@ export function AppSettingsPage({ initial, onSettingsSaved }: Props) {
         </Button>
       </footer>
     </form>
+    <WorkspaceAccessSettings
+      authUser={authUser}
+      billingEnabled={billingEnabled}
+      isDemo={isDemo}
+      onWorkspacesChanged={onWorkspacesChanged}
+    />
+    </div>
   );
 }
 
