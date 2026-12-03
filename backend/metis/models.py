@@ -86,6 +86,58 @@ class KeyUsageEvent:
     is_error: bool
 
 
+@dataclass(slots=True)
+class SchemaObservation:
+    """Privacy-safe OTLP schema discovery record (names/keys only — never values)."""
+
+    org_id: UUID
+    signal: str  # 'logs' | 'metrics' | 'traces'
+    item_name: str
+    attr_key: str = ""
+    temporality: str = ""
+    status: str = "unmapped"  # 'unmapped' | 'cumulative_rejected' | 'zero_token_event'
+    count: int = 1
+    agent_type: str = "unknown"
+    unit: str = ""
+    point_kind: str = ""
+
+
+@dataclass(slots=True)
+class GenAiMetricPoint:
+    org_id: UUID
+    occurred_at: datetime
+    started_at: datetime
+    series_id: bytes
+    agent_type: str
+    team_name: str
+    model: str
+    metric_name: str
+    source_metric: str
+    cumulative: bool
+    total: float
+    bounds: tuple[float, ...]
+    bucket_counts: tuple[int, ...]
+    event_id: bytes | None = None
+
+
+@dataclass(slots=True)
+class ContentCapture:
+    org_id: UUID
+    occurred_at: datetime
+    session_id: str
+    user_identifier: str
+    team_name: str
+    agent_type: str
+    model: str
+    capture_type: str  # 'prompt' | 'response' | 'tool_call' | 'exchange'
+    tool_name: str | None = None
+    prompt_text: str | None = None
+    response_text: str | None = None
+    tool_arguments: str | None = None
+    content_bytes: int = 0
+    event_id: bytes | None = None
+
+
 @dataclass(slots=True, frozen=True)
 class StreamSource:
     stream_id: str
@@ -94,4 +146,4 @@ class StreamSource:
     offset: int
 
 
-IngestItem = ApiEvent | ToolEvent | ActivityMetric | SeatPing
+IngestItem = ApiEvent | ToolEvent | ActivityMetric | SeatPing | GenAiMetricPoint | ContentCapture

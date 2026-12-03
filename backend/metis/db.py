@@ -238,6 +238,15 @@ class PartitionManager:
 
         async with self.pool.acquire() as conn:
             await self._prune_platform_telemetry(conn, now)
+            await conn.execute(
+                """
+                DELETE FROM content_captures c
+                USING organizations o
+                WHERE c.org_id = o.id
+                  AND c.occurred_at < $1::timestamptz - make_interval(days => GREATEST(1, LEAST(90, o.content_retention_days)))
+                """,
+                now,
+            )
             if days <= 0:
                 return []
             for table in PARTITIONED_TABLES:
@@ -271,6 +280,8 @@ class PartitionManager:
                     cutoff_time,
                 )
             await conn.execute("DELETE FROM daily_user_stats WHERE day < $1", cutoff)
+            await conn.execute("DELETE FROM genai_metric_points WHERE occurred_at < $1", cutoff_time)
+            await conn.execute("DELETE FROM otlp_schema_observations WHERE last_seen_at < $1", cutoff_time)
             await conn.execute("DELETE FROM ingest_key_daily_stats WHERE day < $1", cutoff)
             await conn.execute(
                 "DELETE FROM ingest_event_identities WHERE received_at < $1",
@@ -404,7 +415,10 @@ async def bootstrap_demo_org(pool: asyncpg.Pool) -> UUID:
             INSERT INTO organizations (name, slug, plan_tier, onboarding_completed)
             VALUES ('Acme Corp (Demo)', 'demo', 'demo', TRUE)
             ON CONFLICT (slug) DO UPDATE SET name = organizations.name
+            WHERE organizations.plan_tier = 'demo'
             RETURNING id
             """
         )
+        if row is None:
+            raise RuntimeError("The reserved demo slug belongs to a non-demo organization")
         return row["id"]
