@@ -281,3 +281,77 @@ async def test_login_and_logout_return_503_on_session_db_timeout(shared_dashboar
         logout = await client.post("/api/v1/auth/logout", headers=CSRF_HEADER)
         assert logout.status_code == 503
         assert logout.headers["Retry-After"] == "5"
+
+
+async def test_setup_returns_ingest_keys_for_oidc_admin_principal() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    from starlette.requests import Request
+
+    from metis.analytics.router import get_setup
+    from metis.auth import DashboardPrincipal
+
+    org_id = uuid4()
+    sample_keys = [{"id": str(uuid4()), "name": "Prod Key", "key_prefix": "mt_live_abc"}]
+
+    class _Conn:
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+        async def execute(self, *_args):
+            return None
+
+        async def fetchrow(self, *_args):
+            return {
+                "name": "Acme",
+                "enabled_agents": ["claude_code"],
+                "onboarding_completed": True,
+                "privacy_mode": "privacy_first",
+                "content_retention_days": 14,
+            }
+
+        async def fetch(self, *_args):
+            return []
+
+    class _Pool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _Conn()
+
+    def _make_request(role: str) -> Request:
+        repo = SimpleNamespace(list_ingest_keys=AsyncMock(return_value=sample_keys))
+        req = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/api/v1/setup",
+                "headers": [],
+                "query_string": b"",
+                "app": SimpleNamespace(
+                    state=SimpleNamespace(
+                        pool=_Pool(),
+                        analytics_repo=repo,
+                        default_org_id=org_id,
+                        demo_org_id=None,
+                    )
+                ),
+            }
+        )
+        req.state.dashboard_role = role
+        req.state.dashboard_principal = DashboardPrincipal(
+            role=role,  # type: ignore[arg-type]
+            auth_method="oidc",
+            user_id=uuid4(),
+            email="alice@acme.com",
+            display_name="Alice",
+        )
+        return req
+
+    admin_res = await get_setup(_make_request("admin"))
+    assert admin_res["keys"] == sample_keys
+
+    viewer_res = await get_setup(_make_request("viewer"))
+    assert viewer_res["keys"] == []

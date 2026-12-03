@@ -2,17 +2,28 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import io
+import json
 import os
 import re
+import runpy
 import stat
 import subprocess
+import sys
+import threading
 import tomllib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
+from starlette.requests import Request
 
 from metis import __version__
+from metis.auth import ResolvedKey
 from metis.ingest.installer import get_install_script, render_install_script
+from metis.ingest.router import get_agent_config
 
 
 def _run_installer(home: Path, *args: str, key: str = "synthetic_test_key"):
@@ -68,7 +79,74 @@ def test_install_script_codex_writes_valid_toml_config(tmp_path: Path) -> None:
     content = codex_cfg.read_text(encoding="utf-8")
     assert 'endpoint = "http://localhost:8000/v1/logs"' in content
     assert 'endpoint = "http://localhost:8000/v1/metrics"' in content
+    assert 'endpoint = "http://localhost:8000/v1/traces"' in content
     assert 'headers = { Authorization = "Bearer mt_live_test_codex_key" }' in content
+    assert '"X-Metis-Codex-Timing" = "1"' in content
+
+
+def test_antigravity_invocation_hooks_emit_timing_without_content(tmp_path, monkeypatch) -> None:
+    proc = _run_installer(tmp_path, "--agent", "agy")
+    assert proc.returncode == 0, proc.stderr
+    config = tmp_path / ".gemini" / "config"
+    hooks = json.loads((config / "hooks.json").read_text())
+    assert hooks["metis-telemetry"]["PreInvocation"][0]["command"].endswith(" PreInvocation")
+    hook = config / "metis-agy-hook.py"
+    entry = runpy.run_path(str(hook))["main"]
+    messages = []
+    monkeypatch.setitem(entry.__globals__, "_post_json", lambda _, __, body: messages.append(body))
+    ticks = iter((1_000_000_000, 3_000_000_000, 4_000_000_000))
+    monkeypatch.setitem(entry.__globals__, "time", SimpleNamespace(monotonic_ns=lambda: next(ticks), time_ns=lambda: 0))
+    payload = {
+        "invocationNum": 0, "initialNumSteps": 10, "conversationId": "test",
+        "modelName": "test-model", "lastUserInput": "private-content-do-not-send",
+    }
+    for event in ("PreInvocation", "PostInvocation", "PostInvocation"):
+        monkeypatch.setattr(sys, "argv", [str(hook), event])
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+        entry()
+    first, unmatched = [body["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"] for body in messages]
+    assert {"key": "duration_ms", "value": {"intValue": "2000"}} in first
+    assert any(item["key"] == "log.record.uid" for item in first)
+    assert all(item["key"] != "duration_ms" for item in unmatched)
+    assert "private-content-do-not-send" not in str(messages)
+    timing = config / ".metis-agy-timing.sqlite3"
+    assert stat.S_IMODE(timing.stat().st_mode) == 0o600
+    assert "private-content-do-not-send" not in repr(timing.read_bytes())
+
+
+def test_opencode_setup_exports_reasoning_separately(tmp_path: Path) -> None:
+    proc = _run_installer(tmp_path, "--agent", "opencode")
+    assert proc.returncode == 0, proc.stderr
+    config = json.loads((tmp_path / ".config/opencode/opencode.json").read_text())
+    options = config["plugins"][0]["options"]
+    assert options["combineReasoningTokens"] is False
+    assert options["metricsTemporality"] == "delta"
+    assert options["metricsInterval"] == 15000
+
+
+def test_antigravity_tool_timing_and_stop_only_send_metadata(tmp_path, monkeypatch, capsys) -> None:
+    proc = _run_installer(tmp_path, "--agent", "agy")
+    assert proc.returncode == 0, proc.stderr
+    config = tmp_path / ".gemini" / "config"
+    hooks = json.loads((config / "hooks.json").read_text())["metis-telemetry"]
+    assert set(hooks) >= {"PreToolUse", "PostToolUse", "Stop"}
+    hook = config / "metis-agy-hook.py"
+    entry = runpy.run_path(str(hook))["main"]
+    sent = []
+    monkeypatch.setitem(entry.__globals__, "_post_json", lambda _, __, body: sent.append(body))
+    times = iter((1_000_000_000, 2_500_000_000))
+    monkeypatch.setitem(entry.__globals__, "time", SimpleNamespace(monotonic_ns=lambda: next(times), time_ns=lambda: 23))
+    payload = {"conversationId": "sample", "stepIdx": 7, "toolCall": {"name": "read_file", "args": {"path": "private-data"}},
+               "terminationReason": "max_steps_exceeded", "lastUserInput": "private-data"}
+    for event in ("PreToolUse", "PostToolUse", "Stop"):
+        monkeypatch.setattr(sys, "argv", [str(hook), event])
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+        entry()
+    assert json.loads(capsys.readouterr().out.splitlines()[0]) == {"decision": "allow"}
+    assert "private-data" not in repr(sent)
+    attrs = [body["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"] for body in sent]
+    assert {"key": "duration_ms", "value": {"intValue": "1500"}} in attrs[0]
+    assert {"key": "termination_reason", "value": {"stringValue": "max_steps_exceeded"}} in attrs[1]
 
 
 def test_installer_rotation_and_uninstall_keep_configs_and_backups_private(tmp_path: Path) -> None:
@@ -123,3 +201,245 @@ async def test_installer_response_identifies_exact_download() -> None:
     assert response.headers["X-Metis-Installer-SHA256"] == hashlib.sha256(response.body).hexdigest()
     assert response.headers["Content-Disposition"] == 'attachment; filename="install-metis.sh"'
     assert b"curl -fsSL" not in response.body
+
+
+def test_installer_capture_content_flag_toggles_client_prompt_logging(tmp_path: Path) -> None:
+    # Default (Privacy-First): prompt logging disabled
+    assert _run_installer(tmp_path, "--agent", "claude").returncode == 0
+    claude_cfg = json.loads((tmp_path / ".claude" / "settings.json").read_text())
+    assert "OTEL_LOG_USER_PROMPTS" not in claude_cfg["env"]
+
+    assert _run_installer(tmp_path, "--agent", "gemini").returncode == 0
+    gemini_cfg = json.loads((tmp_path / ".gemini" / "settings.json").read_text())
+    assert gemini_cfg["telemetry"]["logPrompts"] is False
+
+    assert _run_installer(tmp_path, "--agent", "codex").returncode == 0
+    assert "log_user_prompt = false" in (tmp_path / ".codex" / "config.toml").read_text()
+
+    assert _run_installer(tmp_path, "--agent", "opencode").returncode == 0
+    oc_cfg = json.loads((tmp_path / ".config" / "opencode" / "opencode.json").read_text())
+    oc_opts = next(
+        p["options"] for p in oc_cfg["plugins"] if p.get("package") == "@devtheops/opencode-plugin-otel"
+    )
+    assert oc_opts["capturePromptInLogs"] is False
+
+    # With --capture-content: prompt logging enabled across agents
+    assert _run_installer(tmp_path, "--agent", "claude", "--capture-content").returncode == 0
+    claude_cfg = json.loads((tmp_path / ".claude" / "settings.json").read_text())
+    assert claude_cfg["env"]["OTEL_LOG_USER_PROMPTS"] == "1"
+
+    assert _run_installer(tmp_path, "--agent", "gemini", "--capture-content").returncode == 0
+    gemini_cfg = json.loads((tmp_path / ".gemini" / "settings.json").read_text())
+    assert gemini_cfg["telemetry"]["logPrompts"] is True
+
+    assert _run_installer(tmp_path, "--agent", "codex", "--capture-content").returncode == 0
+    assert "log_user_prompt = true" in (tmp_path / ".codex" / "config.toml").read_text()
+
+    assert _run_installer(tmp_path, "--agent", "opencode", "--capture-content").returncode == 0
+    oc_cfg = json.loads((tmp_path / ".config" / "opencode" / "opencode.json").read_text())
+    oc_opts = next(
+        p["options"] for p in oc_cfg["plugins"] if p.get("package") == "@devtheops/opencode-plugin-otel"
+    )
+    assert oc_opts["capturePromptInLogs"] is True
+
+    # Re-running without --capture-content removes OTEL_LOG_USER_PROMPTS cleanly
+    assert _run_installer(tmp_path, "--agent", "claude").returncode == 0
+    claude_cfg = json.loads((tmp_path / ".claude" / "settings.json").read_text())
+    assert "OTEL_LOG_USER_PROMPTS" not in claude_cfg["env"]
+
+
+def test_antigravity_hook_captures_content_when_enabled(tmp_path: Path, monkeypatch) -> None:
+    proc = _run_installer(tmp_path, "--agent", "agy", "--capture-content")
+    assert proc.returncode == 0, proc.stderr
+    config = tmp_path / ".gemini" / "config"
+    cfg = json.loads((config / "metis-agy-config.json").read_text())
+    assert cfg["capture_content"] is True
+    hooks = json.loads((config / "hooks.json").read_text())["metis-telemetry"]
+    assert "UserPromptSubmit" in hooks
+
+    hook = config / "metis-agy-hook.py"
+    entry = runpy.run_path(str(hook))["main"]
+    sent = []
+    monkeypatch.setitem(entry.__globals__, "_post_json", lambda _, __, body: sent.append(body))
+    ticks = iter((1_000_000_000, 2_000_000_000, 3_000_000_000, 4_000_000_000))
+    monkeypatch.setitem(
+        entry.__globals__,
+        "time",
+        SimpleNamespace(monotonic_ns=lambda: next(ticks), time_ns=lambda: 99),
+    )
+
+    prompt_payload = {
+        "conversationId": "agy-sess-1",
+        "modelName": "gemini-3-pro",
+        "prompt": "Explain why Orca hooks work",
+    }
+    monkeypatch.setattr(sys, "argv", [str(hook), "UserPromptSubmit"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(prompt_payload)))
+    entry()
+
+    inv_payload = {
+        "invocationNum": 0,
+        "initialNumSteps": 4,
+        "conversationId": "agy-sess-1",
+        "modelName": "gemini-3-pro",
+        "lastUserInput": "Explain why Orca hooks work",
+        "response": "Because hooks fire per turn.",
+    }
+    for ev in ("PreInvocation", "PostInvocation"):
+        monkeypatch.setattr(sys, "argv", [str(hook), ev])
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(inv_payload)))
+        entry()
+
+    tool_payload = {
+        "conversationId": "agy-sess-1",
+        "stepIdx": 2,
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "ls -la"}},
+    }
+    for ev in ("PreToolUse", "PostToolUse"):
+        monkeypatch.setattr(sys, "argv", [str(hook), ev])
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(tool_payload)))
+        entry()
+
+    assert len(sent) == 3
+    prompt_attrs = {a["key"]: a["value"]["stringValue"] for a in sent[0]["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"] if "stringValue" in a["value"]}
+    assert prompt_attrs["event.name"] == "gemini_cli.user_prompt"
+    assert prompt_attrs["prompt"] == "Explain why Orca hooks work"
+
+    inv_attrs = {a["key"]: a["value"]["stringValue"] for a in sent[1]["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"] if "stringValue" in a["value"]}
+    assert inv_attrs["prompt"] == "Explain why Orca hooks work"
+    assert inv_attrs["assistant_response"] == "Because hooks fire per turn."
+
+    tool_attrs = {a["key"]: a["value"]["stringValue"] for a in sent[2]["resourceLogs"][0]["scopeLogs"][0]["logRecords"][0]["attributes"] if "stringValue" in a["value"]}
+    assert tool_attrs["event.name"] == "agy.tool_call"
+    assert json.loads(tool_attrs["tool_parameters"]) == {"CommandLine": "ls -la"}
+
+
+def test_installer_workspace_sync_and_unified_uninstall(tmp_path: Path) -> None:
+    # Seed an existing Codex config + non-Metis setting so sync pruning can be verified
+    codex_dir = tmp_path / ".codex"
+    codex_dir.mkdir()
+    (codex_dir / "config.toml").write_text('profile = "keep_me"\n')
+    assert _run_installer(tmp_path, "--agent", "codex", key="seed_key").returncode == 0
+    assert "[otel]" in (codex_dir / "config.toml").read_text()
+
+    captured_auth: list[str | None] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/v1/agent-config":
+                captured_auth.append(self.headers.get("Authorization"))
+                body = json.dumps(
+                    {
+                        "enabled_agents": ["claude_code", "opencode"],
+                        "privacy_mode": "full_capture",
+                        "capture_content": True,
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        endpoint = f"http://127.0.0.1:{port}"
+        proc = subprocess.run(
+            ["bash", "-s", "--"],
+            input=render_install_script(endpoint),
+            text=True,
+            capture_output=True,
+            env={**os.environ, "HOME": str(tmp_path), "METIS_KEY": "sync_key_123", "METIS_URL": endpoint},
+            check=False,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert proc.returncode == 0, proc.stderr
+    assert captured_auth == ["Bearer sync_key_123"]
+    assert "Full Content Capture" in proc.stdout
+
+    # Enabled local agents got full capture configured automatically
+    claude_cfg = json.loads((tmp_path / ".claude" / "settings.json").read_text())
+    assert claude_cfg["env"]["OTEL_LOG_USER_PROMPTS"] == "1"
+    oc_cfg = json.loads((tmp_path / ".config" / "opencode" / "opencode.json").read_text())
+    oc_opts = next(p["options"] for p in oc_cfg["plugins"] if p.get("package") == "@devtheops/opencode-plugin-otel")
+    assert oc_opts["capturePromptInLogs"] is True
+
+    # Disabled agent (codex) had its Metis block pruned while preserving user profile
+    assert tomllib.loads((codex_dir / "config.toml").read_text()) == {"profile": "keep_me"}
+    # Unconfigured agents (e.g. .gemini) were never created
+    assert not (tmp_path / ".gemini").exists()
+
+    # Unified --uninstall works with no API key and removes all Metis configs cleanly
+    uninstall_proc = subprocess.run(
+        ["bash", "-s", "--", "--uninstall"],
+        input=render_install_script("http://localhost:8000"),
+        text=True,
+        capture_output=True,
+        env={**os.environ, "HOME": str(tmp_path), "METIS_KEY": "", "METIS_URL": "http://localhost:8000"},
+        check=False,
+    )
+    assert uninstall_proc.returncode == 0, uninstall_proc.stderr
+    claude_after = json.loads((tmp_path / ".claude" / "settings.json").read_text())
+    assert "CLAUDE_CODE_ENABLE_TELEMETRY" not in claude_after["env"]
+    oc_after = json.loads((tmp_path / ".config" / "opencode" / "opencode.json").read_text())
+    assert oc_after["plugins"] == []
+
+
+async def test_get_agent_config_returns_org_agents_and_privacy_mode() -> None:
+    org_id = uuid4()
+
+    class _Conn:
+        async def execute(self, *_args):
+            return "SET"
+
+        async def fetchrow(self, _sql, query_org_id):
+            assert query_org_id == org_id
+            return {"enabled_agents": ["gemini_cli", "opencode"], "privacy_mode": "full_capture"}
+
+    class _Pool:
+        def acquire(self):
+            class _Ctx:
+                async def __aenter__(self):
+                    return _Conn()
+
+                async def __aexit__(self, *exc):
+                    return False
+
+            return _Ctx()
+
+    req = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/v1/agent-config",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "app": SimpleNamespace(state=SimpleNamespace(pool=_Pool())),
+        }
+    )
+    resolved = ResolvedKey(
+        key_id=uuid4(),
+        org_id=org_id,
+        default_team="Platform",
+        expires_at=9999999999.0,
+        privacy_mode="full_capture",
+    )
+    out = await get_agent_config(req, resolved=resolved)
+    assert out == {
+        "enabled_agents": ["gemini_cli", "opencode"],
+        "privacy_mode": "full_capture",
+        "capture_content": True,
+        "default_team": "Platform",
+    }

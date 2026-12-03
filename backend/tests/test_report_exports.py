@@ -77,7 +77,7 @@ async def test_report_bundle_is_scoped_and_uses_explicit_csv_columns():
         assert "raw_payload" not in row
 
 
-async def test_bulk_developer_patch_validates_fields_and_deduplicates_in_workspace():
+async def test_bulk_developer_patch_validates_fields_and_keeps_demo_read_only():
     app = FastAPI()
     app.include_router(router)
     demo = uuid4()
@@ -88,20 +88,21 @@ async def test_bulk_developer_patch_validates_fields_and_deduplicates_in_workspa
             calls.append((org, identifiers, patch))
             return 1
 
-    app.state.default_org_id = uuid4()
+    live = app.state.default_org_id = uuid4()
     app.state.demo_org_id = demo
     app.state.analytics_repo = Repo()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
         for fields in ({}, {"monthly_seat_cost": -1}, {"monthly_seat_cost": "Infinity"}):
             response = await client.patch("/api/v1/seats/bulk", json={"identifiers": ["fixture"], **fields})
             assert response.status_code == 422
-        response = await client.patch(
-            "/api/v1/seats/bulk", headers={"X-Metis-Workspace": "demo"},
-            json={"identifiers": ["fixture", "fixture"], "team_name": " ", "monthly_seat_cost": 0},
-        )
+        payload = {"identifiers": ["fixture", "fixture"], "team_name": " ", "monthly_seat_cost": 0}
+        rejected = await client.patch("/api/v1/seats/bulk", headers={"X-Metis-Workspace": "demo"}, json=payload)
+        assert rejected.status_code == 403
+        assert calls == []
+        response = await client.patch("/api/v1/seats/bulk", json=payload)
 
     assert response.json() == {"selected": 1, "updated": 1}
-    assert calls[0][:2] == (demo, ["fixture"])
+    assert calls[0][:2] == (live, ["fixture"])
     assert calls[0][2]["team_name"] == "Unassigned" and calls[0][2]["monthly_seat_cost"] == 0
 
 
@@ -226,6 +227,7 @@ async def test_report_exports_all_sections_user_limit_and_date_validation():
                     "latency_reliability": {
                         "summary": {"total_requests": 10, "total_errors": 1, "rate_limit_errors": 1, "error_rate_pct": 9.1, "p50_ms": 500, "p95_ms": 1200, "p99_ms": 1500},
                         "by_model": [{"agent_type": "claude_code", "model": "claude-sonnet-4", "requests": 10, "errors": 1, "rate_limit_errors": 1, "error_rate_pct": 9.1, "p50_ms": 500, "p95_ms": 1200, "p99_ms": 1500}],
+                        "daily": [{"day": "2026-11-27", "requests": 10, "errors": 1, "rate_limit_errors": 1, "timed_requests": 4, "p50_ms": 500, "p95_ms": 1200}],
                     },
                     "client_versions": [{"agent_type": "claude_code", "client_surface": "cli", "client_version": "1.0.50", "active_users": 2, "requests": 10, "last_seen_at": "2026-11-27T10:00:00+00:00"}],
                 }
@@ -304,7 +306,7 @@ async def test_report_exports_all_sections_user_limit_and_date_validation():
                 "productivity-summary.csv", "productivity-daily.csv", "productivity-teams.csv",
                 "session-depth.csv",
                 "mcp-summary.csv", "mcp-servers.csv", "tool-hotspots.csv",
-                "reliability-summary.csv", "reliability-models.csv", "client-versions.csv",
+                "reliability-summary.csv", "reliability-models.csv", "reliability-daily.csv", "client-versions.csv",
             }.issubset(names)
             depth_rows = list(csv.DictReader(io.StringIO(archive.read("session-depth.csv").decode("utf-8-sig"))))
             assert depth_rows[0]["avg_cost_usd"] == "0.25"
@@ -328,6 +330,9 @@ async def test_exports_blank_unpriced_right_sizing_and_cache_savings():
     app.include_router(router)
 
     class Repo:
+        async def get_app_settings(self, org):
+            return {"settings": {"timezone": "UTC"}}
+
         async def get_spend_and_tokens(self, org, *, user_limit=50, **filters):
             return {"summary": {}, "daily": [], "by_model": [], "by_team": [], "top_users": []}
 

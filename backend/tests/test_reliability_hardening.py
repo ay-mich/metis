@@ -38,11 +38,52 @@ from metis.ingest.router import router as otlp_router
 from metis.ingest.stream import (
     RedpandaConsumerWorker,
     RedpandaProducer,
+    StreamCheckpointAheadError,
     serialize_item,
 )
 from metis.ingest.worker import IngestWorker
 from metis.main import app as main_app
 from metis.models import ActivityMetric, ApiEvent, SeatPing
+
+
+async def test_stream_checkpoint_guard_fences_a_recreated_topic_before_flushing() -> None:
+    tp = TopicPartition("test-events", 0)
+    calls = []
+
+    async def checkpoint_lookup(stream, topic, partition):
+        calls.append((topic, partition))
+        return 500
+
+    async def flush(*args, **kwargs):
+        pytest.fail("A replaced topic must not be flushed or committed")
+
+    async def end_offsets(partitions):
+        return {p: 100 for p in partitions}
+
+    worker = RedpandaConsumerWorker(flush, RedpandaProducer(), checkpoint_lookup=checkpoint_lookup)
+    worker._consumer = SimpleNamespace(highwater=lambda _: 95, end_offsets=end_offsets)
+    await worker._rebalance_tracker.on_partitions_assigned([tp])
+    gen = worker._rebalance_tracker.partition_generation[tp]
+    with pytest.raises(StreamCheckpointAheadError):
+        await worker._process_partition_records(tp, [SimpleNamespace(offset=96)], max_retries=1, expected_gen=gen)
+    assert calls == [(tp.topic, tp.partition)]
+
+
+async def test_stream_checkpoint_guard_accepts_a_stale_fetch_watermark() -> None:
+    tp = TopicPartition("test-events", 0)
+
+    async def checkpoint_lookup(*args):
+        return 500
+
+    async def end_offsets(partitions):
+        return {p: 502 for p in partitions}
+
+    async def flush(*args, **kwargs):
+        return None
+
+    worker = RedpandaConsumerWorker(flush, RedpandaProducer(), checkpoint_lookup=checkpoint_lookup)
+    worker._consumer = SimpleNamespace(highwater=lambda _: 495, end_offsets=end_offsets)
+    await worker._verify_stream_checkpoint(tp, "test")
 
 
 def _kv(k: str, v: str) -> KeyValue:
@@ -855,8 +896,9 @@ async def test_real_rebalance_fences_pending_commit(
     tp = TopicPartition(topic, 0)
     monkeypatch.setattr(settings, "kafka_bootstrap_servers", bootstrap)
     monkeypatch.setattr(settings, "kafka_consumer_group", group)
-    monkeypatch.setattr(settings, "kafka_events_topic", topic)
-    monkeypatch.setattr(settings, "kafka_events_partitions", 2)
+    monkeypatch.setattr(settings, "kafka_usage_topic", topic)
+    monkeypatch.setattr(settings, "kafka_metrics_topic", f"{topic}.metrics")
+    monkeypatch.setattr(settings, "kafka_usage_partitions", 2)
     monkeypatch.setattr(settings, "kafka_dlq_topic", f"{topic}.dlq")
     monkeypatch.setattr(settings, "kafka_auto_create_topics", True)
     monkeypatch.setattr(settings, "ingest_flush_interval_sec", 0.3)
@@ -963,11 +1005,12 @@ async def test_real_redpanda_postgres_replay_safety_and_quarantine(
     monkeypatch.setattr(settings, "database_url", db_url)
     monkeypatch.setattr(settings, "ingest_backend", "redpanda")
     monkeypatch.setattr(settings, "kafka_bootstrap_servers", kafka_bootstrap)
-    monkeypatch.setattr(settings, "kafka_events_topic", events_topic)
+    monkeypatch.setattr(settings, "kafka_usage_topic", events_topic)
+    monkeypatch.setattr(settings, "kafka_metrics_topic", f"{events_topic}.metrics")
     monkeypatch.setattr(settings, "kafka_dlq_topic", dlq_topic)
     monkeypatch.setattr(settings, "kafka_consumer_group", group_id)
     monkeypatch.setattr(settings, "kafka_stream_id", f"test-{run_id}")
-    monkeypatch.setattr(settings, "kafka_events_partitions", 2)
+    monkeypatch.setattr(settings, "kafka_usage_partitions", 2)
     monkeypatch.setattr(settings, "kafka_dlq_partitions", 1)
     monkeypatch.setattr(settings, "kafka_auto_create_topics", True)
     monkeypatch.setattr(settings, "ingest_flush_interval_sec", 0.3)
@@ -1050,7 +1093,6 @@ async def test_real_redpanda_postgres_replay_safety_and_quarantine(
 
             # Consumer 1: crash after DB flush BEFORE committing Kafka offsets
             ingest_worker = IngestWorker(pool)
-            await ingest_worker.refresh_pricing_cache()
 
             c1 = RedpandaConsumerWorker(flush_fn=ingest_worker.flush_batch, producer=producer)
             c1._commit_partition_offset = lambda *_a, **_k: asyncio.sleep(0)  # type: ignore[method-assign]

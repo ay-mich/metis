@@ -15,7 +15,14 @@ from fastapi import FastAPI
 from metis.auth import IngestKeyCache, ResolvedKey
 from metis.config import settings
 from metis.db import hash_api_key
-from metis.ingest.otlp import PayloadTooLargeError, decompress_body, parse_otlp_logs
+from metis.ingest.otlp import (
+    InvalidEventTimestampError,
+    InvalidGzipPayloadError,
+    PayloadTooLargeError,
+    UnsupportedContentEncodingError,
+    decompress_body,
+    parse_otlp_logs,
+)
 from metis.ingest.router import SlidingWindowRateLimiter, _parse_payload, router
 from metis.ingest.stream import (
     _event_signature,
@@ -143,7 +150,7 @@ def test_signed_records_bind_payload_and_org_and_support_rotation(monkeypatch) -
         _verify_record(record)
     for accepted in (active, previous):
         record.headers = [(header, _event_signature(accepted, payload))]
-        assert _verify_record(record) == item
+        assert _verify_record(record) == [item]
     record.key = str(uuid4()).encode()
     with pytest.raises(ValueError, match="routing"):
         _verify_record(record)
@@ -183,7 +190,6 @@ async def test_worker_attributes_mixed_flush_metrics_to_each_org(monkeypatch) ->
     async def write_batch(_connection, _items):
         return None
 
-    monkeypatch.setattr(worker, "_pricing_loaded", True)
     monkeypatch.setattr(worker, "_write_batch", write_batch)
     first, second = uuid4(), uuid4()
     await worker.flush_batch(
@@ -300,3 +306,73 @@ def test_otlp_status_code_and_output_token_sum_align_with_stream_bounds() -> Non
     roundtripped = deserialize_item(serialize_item(item))
     assert roundtripped.output_tokens == max_i32
     assert roundtripped.status_code is None
+
+
+async def test_otlp_edge_rejections_record_specific_privacy_safe_error_types() -> None:
+    org_id, key_id = uuid4(), uuid4()
+    resolved = ResolvedKey(key_id, org_id, None, 0.0)
+    recorded_dlq: list[dict] = []
+
+    class _FakeCache:
+        async def resolve(self, _token: str) -> ResolvedKey:
+            return resolved
+
+    class _FakeTelemetry:
+        def record_pipeline(self, **_kwargs) -> None:
+            pass
+
+        def record_dlq_event(self, **kwargs) -> None:
+            recorded_dlq.append(kwargs)
+
+    class _FakeWorker:
+        uses_stream = False
+
+        def record_key_usage(self, _event) -> None:
+            pass
+
+        async def publish_edge_dlq(self, **_kwargs) -> bool:
+            return False
+
+    app = FastAPI()
+    app.include_router(router)
+    app.state.key_cache = _FakeCache()
+    app.state.platform_telemetry = _FakeTelemetry()
+    app.state.ingest_worker = _FakeWorker()
+
+    secret_canary = "CANARY_PROMPT_TEXT_MUST_NOT_LEAK"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        # 1. Unsupported Content-Encoding
+        r1 = await client.post(
+            "/v1/logs",
+            content=b'{"prompt":"' + secret_canary.encode() + b'"}',
+            headers={"X-Metis-Key": "k", "Content-Type": "application/json", "Content-Encoding": "br"},
+        )
+        assert r1.status_code == 400
+
+        # 2. Invalid/corrupt gzip payload
+        r2 = await client.post(
+            "/v1/metrics",
+            content=b"not-valid-gzip-" + secret_canary.encode(),
+            headers={"X-Metis-Key": "k", "Content-Type": "application/json", "Content-Encoding": "gzip"},
+        )
+        assert r2.status_code == 400
+
+        # 3. Out-of-window timestamp
+        stale_ts = datetime.now(UTC) - timedelta(days=300)
+        stale_payload = _otlp_logs(_otlp_log(("prompt", secret_canary), timestamp=stale_ts))
+        r3 = await client.post(
+            "/v1/logs",
+            content=stale_payload,
+            headers={"X-Metis-Key": "k", "Content-Type": "application/json"},
+        )
+        assert r3.status_code == 400
+
+    assert [e["error_type"] for e in recorded_dlq] == [
+        UnsupportedContentEncodingError.__name__,
+        InvalidGzipPayloadError.__name__,
+        InvalidEventTimestampError.__name__,
+    ]
+    assert [e["source_topic"] for e in recorded_dlq] == ["otlp.logs", "otlp.metrics", "otlp.logs"]
+    for entry in recorded_dlq:
+        assert entry["payload_omitted"] is True
+        assert secret_canary not in repr(entry)

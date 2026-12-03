@@ -79,6 +79,10 @@ async def test_get_user_detail_computes_stats_and_trends() -> None:
             },
         ],
         fetch_results=[
+            [
+                {"day": date(2026, 10, 29), "measured": 18_000.0, "estimated": 0.0},
+                {"day": date(2026, 11, 27), "measured": 36_000.0, "estimated": 0.0},
+            ],
             # daily_rows
             [
                 {
@@ -138,7 +142,7 @@ async def test_get_user_detail_computes_stats_and_trends() -> None:
     )
 
     repo = AnalyticsRepository(pool)  # type: ignore[arg-type]
-    detail = await repo.get_user_detail(uuid4(), "dev001@acme.dev", days=30)
+    detail = await repo.get_user_detail(uuid4(), "dev001@acme.dev", days=30, end_date=now.date())
 
     assert detail is not None
     assert detail["profile"]["display_name"] == "Engineer 001"
@@ -151,6 +155,7 @@ async def test_get_user_detail_computes_stats_and_trends() -> None:
     assert summary["sessions"] == 24
     assert summary["sessions_change_pct"] == 20.0
     assert summary["active_hours"] == 10.0
+    assert summary["active_time_source"] == "measured"
     assert summary["active_hours_change_pct"] == 100.0
     assert summary["cache_hit_ratio_pct"] == 80.0
     assert summary["prev_cache_hit_ratio_pct"] == 60.0
@@ -253,7 +258,7 @@ async def test_update_user_profile_rejects_negative_cost_and_missing_user() -> N
 async def test_user_events_endpoint_returns_paginated_activity_log() -> None:
     now = datetime(2026, 11, 28, 12, 30, tzinfo=UTC)
     pool = _FakePool(
-        fetchrow_results=[],
+        fetchrow_results=[None],
         fetch_results=[
             [
                 {

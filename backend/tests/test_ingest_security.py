@@ -101,12 +101,16 @@ class _FakeConn:
     async def transaction(self):
         yield
 
+    async def execute(self, query: str, *args):
+        assert "pg_advisory_xact_lock" in query
+
     async def fetch(self, query: str, *args):
         if "FROM model_pricing" in query:
             self.pricing_fetched += 1
             return [
                 {
-                    "model_pattern": "claude-sonnet%",
+                    "org_id": args[0][0], "agent_type": args[1][0], "model": args[2][0],
+                    "billing_mode": "per_token",
                     "input_per_1m": Decimal("3.0"),
                     "output_per_1m": Decimal("15.0"),
                     "cache_write_per_1m": Decimal("3.75"),
@@ -132,7 +136,7 @@ class _FakePool:
 
 
 @pytest.mark.asyncio
-async def test_ingest_worker_lazy_pricing_sorted_upserts_and_clamping() -> None:
+async def test_ingest_worker_batched_pricing_sorted_upserts_and_clamping() -> None:
     conn = _FakeConn()
     pool = _FakePool(conn)
     worker = IngestWorker(pool)  # type: ignore[arg-type]
@@ -228,7 +232,7 @@ async def test_ingest_worker_lazy_pricing_sorted_upserts_and_clamping() -> None:
 
     await worker.flush_batch(batch)
 
-    # 1. Lazy pricing cache loaded once and estimated cost for zoe@acme.dev
+    # 1. Pricing rules loaded once per batch and estimated cost for zoe@acme.dev
     assert conn.pricing_fetched == 1
     api_table, api_rows = conn.copy_calls[0]
     assert api_table == "api_events"

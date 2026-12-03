@@ -128,22 +128,18 @@ async def test_spend_and_tokens_filters_by_team_and_agent() -> None:
     conn = _RecordingConn(
         fetchrow_results=[
             {
-                "total_cost_usd": 42.5,
-                "total_requests": 10,
-                "input_tokens": 1000,
-                "output_tokens": 500,
-                "cache_read_tokens": 2000,
-                "cache_creation_tokens": 300,
+                "totals": json.dumps({"cost_usd": 42.5, "requests": 10, "input_tokens": 1000,
+                                      "output_tokens": 500, "cache_read_tokens": 2000, "cache_creation_tokens": 300}),
+                "daily": "[]", "by_model": "[]", "by_team": "[]", "by_user": "[]",
             }
         ],
-        fetch_results=[[], [], [], []],
     )
     repo = AnalyticsRepository(_RecordingPool(conn))  # type: ignore[arg-type]
     org_id = uuid4()
 
     res = await repo.get_spend_and_tokens(org_id, days=30, team="Platform", agent="opencode")
     assert res["summary"]["total_cost_usd"] == 42.5
-    assert len(conn.queries) == 5
+    assert len(conn.queries) == 1
     for sql, args in conn.queries:
         assert "agent_type = $4" in sql
         assert args[2] == "Platform"
@@ -168,6 +164,9 @@ async def test_analytics_endpoints_forward_agent_query_param() -> None:
     captured: dict[str, str | None] = {}
 
     class _StubRepo:
+        async def get_app_settings(self, org_id):
+            return {"settings": {"timezone": "UTC"}}
+
         async def get_seat_utilization(self, org_id, *, days, dormant_days, team, agent, **_):
             captured["seats"] = agent
             return {"summary": {}, "seats": []}
@@ -219,15 +218,11 @@ async def test_multi_select_agents_teams_and_custom_date_range() -> None:
     conn = _RecordingConn(
         fetchrow_results=[
             {
-                "total_cost_usd": 88.0,
-                "total_requests": 25,
-                "input_tokens": 5000,
-                "output_tokens": 2000,
-                "cache_read_tokens": 10000,
-                "cache_creation_tokens": 1000,
+                "totals": json.dumps({"cost_usd": 88.0, "requests": 25, "input_tokens": 5000,
+                                      "output_tokens": 2000, "cache_read_tokens": 10000, "cache_creation_tokens": 1000}),
+                "daily": "[]", "by_model": "[]", "by_team": "[]", "by_user": "[]",
             }
         ],
-        fetch_results=[[], [], [], []],
     )
     repo = AnalyticsRepository(_RecordingPool(conn))  # type: ignore[arg-type]
 
@@ -240,7 +235,7 @@ async def test_multi_select_agents_teams_and_custom_date_range() -> None:
         end_date=date(2026, 11, 15),
     )
     assert res["summary"]["total_cost_usd"] == 88.0
-    assert len(conn.queries) == 5
+    assert len(conn.queries) == 1
     for sql, args in conn.queries:
         assert "ANY($3::text[])" in sql
         assert "ANY($4::text[])" in sql

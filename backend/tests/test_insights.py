@@ -88,7 +88,7 @@ def test_seat_insights_stickiness_tiers_and_team_dormancy() -> None:
         ],
     }
 
-    res = compute_seat_insights(payload, days=30)
+    res = compute_seat_insights(payload)
     m = res["metrics"]
     assert m["stickiness_pct"] == round((5 / 7) * 100.0, 1)
     assert m["annual_reclaimable_usd"] == 1080.0
@@ -127,6 +127,7 @@ def test_cache_insights_multiplier_upside_and_drop_anomaly() -> None:
                 "team_name": "Core",
                 "cache_hit_ratio_pct": 30.0,
                 "estimated_savings_usd": 10.0,
+                "cache_upside_usd": 12.0,
                 "cache_read_tokens": 3_000_000,
                 "total_prompt_tokens": 10_000_000,
             },
@@ -136,16 +137,17 @@ def test_cache_insights_multiplier_upside_and_drop_anomaly() -> None:
                 "team_name": "Core",
                 "cache_hit_ratio_pct": 85.0,
                 "estimated_savings_usd": 260.0,
+                "cache_upside_usd": 0.0,
                 "cache_read_tokens": 97_000_000,
                 "total_prompt_tokens": 114_000_000,
             },
         ],
     }
 
-    res = compute_cache_insights(payload, days=30)
+    res = compute_cache_insights(payload, days=30, total_cache_upside_usd=12.0)
     assert res["metrics"]["reuse_multiplier"] == 5.0
     assert res["metrics"]["low_cache_user_count"] == 1
-    assert res["metrics"]["potential_extra_savings_usd"] > 0
+    assert res["metrics"]["potential_extra_savings_usd"] == 12.0
     assert res["metrics"]["anomaly_count"] == 1
     assert res["anomalies"][0]["day"] == (start + timedelta(days=6)).isoformat()
 
@@ -188,7 +190,6 @@ def test_insights_handle_empty_and_zero_denominators_cleanly() -> None:
 
     empty_seats = compute_seat_insights(
         {"summary": {"licensed_seats": 0, "active_7d": 0, "active_30d": 0, "dormant_seats": 0, "utilization_pct": 0.0, "reclaimable_monthly_usd": 0.0}, "seats": []},
-        days=30,
     )
     assert empty_seats["metrics"]["stickiness_pct"] == 0.0
 
@@ -225,13 +226,15 @@ def test_cache_insights_respect_the_workspace_target() -> None:
                 "uncached_input_tokens": 350_000, "estimated_savings_usd": 1.95,
             },
             "by_user": [{"cache_hit_ratio_pct": 65, "total_prompt_tokens": 1_000_000,
-                         "cache_read_tokens": 650_000}],
+                         "cache_read_tokens": 650_000, "cache_upside_usd": 0.0}],
         },
         days=7,
         target_ratio=60,
+        total_cache_upside_usd=0.0,
     )
     assert result["metrics"]["target_hit_ratio_pct"] == 60
     assert result["metrics"]["potential_extra_savings_usd"] == 0
+    assert result["metrics"]["potential_extra_savings_available"]
 
 
 def test_spend_insights_returns_early_when_cost_is_unavailable() -> None:
@@ -259,7 +262,7 @@ def test_spend_insights_returns_early_when_cost_is_unavailable() -> None:
     assert res["metrics"]["trend_pct"] is None
     assert len(res["highlights"]) == 1
     assert res["highlights"][0]["id"] == "spend_cost_coverage"
-    assert res["highlights"][0]["metric"] == "80 of 100 priced"
+    assert res["highlights"][0]["metric"] == "80 of 100 classified"
 
 
 def test_cost_coverage_helper_calculates_and_clamps_unavailable() -> None:
@@ -268,9 +271,10 @@ def test_cost_coverage_helper_calculates_and_clamps_unavailable() -> None:
         "reported_cost_count": 6,
         "estimated_cost_count": 2,
         "historical_cost_count": 1,
-    }) == {"reported": 6, "estimated": 2, "historical": 1, "unavailable": 1}
+        "subscription_cost_count": 1,
+    }) == {"reported": 6, "estimated": 2, "historical": 1, "subscription": 1, "unavailable": 0}
 
-    assert cost_coverage({}) == {"reported": 0, "estimated": 0, "historical": 0, "unavailable": 0}
+    assert cost_coverage({}) == {"reported": 0, "estimated": 0, "historical": 0, "subscription": 0, "unavailable": 0}
 
     # Clamps negative unavailable to 0 if priced counts exceed cost_requests
     assert cost_coverage({

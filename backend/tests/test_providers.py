@@ -19,7 +19,10 @@ def test_all_eight_providers_defined_with_signals_and_views() -> None:
         assert spec["id"] == pid
         assert len(spec["signals"]) >= 4
         for sig in spec["signals"]:
-            assert sig["endpoint"] in ("/v1/logs", "/v1/metrics", "/v1/traces")
+            assert all(
+                endpoint in ("/v1/logs", "/v1/metrics", "/v1/traces")
+                for endpoint in (sig["endpoint"], *sig.get("additional_endpoints", ()))
+            )
             assert len(sig["metis_views"]) >= 1
 
 

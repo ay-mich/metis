@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import ssl
+import zlib
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
@@ -14,14 +15,26 @@ from aiokafka.errors import KafkaError
 
 from metis.config import settings
 from metis.ingest.stream import (
+    _BATCH_MAGIC,
     RedpandaConsumerWorker,
     RedpandaProducer,
     _kafka_security_kwargs,
+    deserialize_batch,
     deserialize_item,
+    serialize_batch,
     serialize_item,
+    topic_for_item,
 )
 from metis.ingest.worker import IngestWorker
-from metis.models import ActivityMetric, ApiEvent, SeatPing, ToolEvent
+from metis.models import (
+    ActivityMetric,
+    ApiEvent,
+    ContentCapture,
+    GenAiMetricPoint,
+    SeatPing,
+    StreamSource,
+    ToolEvent,
+)
 
 
 def test_stream_roundtrip_all_ingest_item_types() -> None:
@@ -564,3 +577,239 @@ def test_ingest_rejection_status_distinguishes_stream_503_from_memory_429() -> N
     assert stream_headers.get("Retry-After") == "5"
     assert memory_status == 429
     assert memory_headers.get("Retry-After") == "5"
+
+
+def test_topic_for_item_and_batch_envelope_roundtrip(monkeypatch: pytest.MonkeyPatch) -> None:
+    org_id = uuid4()
+    ts = datetime.now(UTC)
+    ping = SeatPing(org_id=org_id, occurred_at=ts, user_identifier="dev@acme.dev", account_uuid=None, team_name="Core")
+    tool = ToolEvent(
+        org_id=org_id, occurred_at=ts, session_id="s1", user_identifier="dev@acme.dev",
+        account_uuid=None, team_name="Core", client_surface="cli", tool_name="bash",
+        decision="accept", success=True, duration_ms=10, agent_type="claude_code",
+    )
+    metric = ActivityMetric(
+        org_id=org_id, occurred_at=ts, session_id="s1", user_identifier="dev@acme.dev",
+        account_uuid=None, team_name="Core", client_surface="cli", metric_name="loc_added",
+        value=12.0, agent_type="claude_code",
+    )
+    genai_pt = GenAiMetricPoint(
+        org_id=org_id, occurred_at=ts, started_at=ts, series_id=b"\x01" * 32,
+        agent_type="codex", team_name="Core", model="gpt-5", metric_name="latency_turn",
+        source_metric="codex.turn.e2e_duration_ms", cumulative=False, total=100.0,
+        bounds=(50.0, 200.0), bucket_counts=(0, 1, 0), event_id=b"\x02" * 32,
+    )
+
+    assert topic_for_item(ping) == settings.kafka_usage_topic
+    assert topic_for_item(tool) == settings.kafka_usage_topic
+    assert topic_for_item(metric) == settings.kafka_metrics_topic
+    assert topic_for_item(genai_pt) == settings.kafka_metrics_topic
+
+    # v2 batch envelope is plain UTF-8 JSON (Kafka gzip handles wire compression) and round-trips
+    encoded_batch = serialize_batch([ping, tool], org_id=org_id)
+    decoded_json = json.loads(encoded_batch.decode("utf-8"))
+    assert decoded_json["v"] == 2
+    assert decoded_json["kind"] == "batch"
+    assert deserialize_batch(encoded_batch) == [ping, tool]
+
+    # Legacy MTB2 zlib-compressed batch envelope still deserializes cleanly
+    legacy_mtb2 = _BATCH_MAGIC + zlib.compress(encoded_batch)
+    assert deserialize_batch(legacy_mtb2) == [ping, tool]
+
+    # Legacy v1 single-item JSON still deserializes cleanly via deserialize_batch
+    assert deserialize_batch(serialize_item(ping)) == [ping]
+
+    monkeypatch.setattr(settings, "stream_batch_max_items", 2)
+    assert settings.stream_batch_max_items == 2
+
+
+async def test_redpanda_producer_routes_domain_topics_and_chunks_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "stream_batch_max_items", 2)
+    sent: list[tuple[str, bytes, bytes | None, list[tuple[str, bytes]]]] = []
+
+    class _FakeAioProducer:
+        async def send(self, topic: str, *, value: bytes, key: bytes | None = None, headers=None):
+            sent.append((topic, value, key, list(headers or [])))
+            fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            fut.set_result(None)
+            return fut
+
+    producer = RedpandaProducer()
+    producer._producer = _FakeAioProducer()  # type: ignore[assignment]
+    producer.connected = True
+
+    org_id = uuid4()
+    ts = datetime.now(UTC)
+    usage_items = [
+        SeatPing(org_id=org_id, occurred_at=ts, user_identifier=f"u{i}@acme.dev", account_uuid=None, team_name="Core")
+        for i in range(3)
+    ]
+    metric_items = [
+        ActivityMetric(
+            org_id=org_id, occurred_at=ts, session_id="s1", user_identifier="u0@acme.dev",
+            account_uuid=None, team_name="Core", client_surface="cli", metric_name="loc_added",
+            value=float(i + 1), agent_type="claude_code",
+        )
+        for i in range(2)
+    ]
+    assert await producer.publish_many([*usage_items, *metric_items]) is True
+    assert producer.messages_published == 5
+    # 3 usage items chunked with max=2 -> 2 records; 2 metric items -> 1 record
+    assert producer.batches_published == 3
+    assert len(sent) == 3
+    usage_msgs = [m for m in sent if m[0] == settings.kafka_usage_topic]
+    metric_msgs = [m for m in sent if m[0] == settings.kafka_metrics_topic]
+    assert len(usage_msgs) == 2
+    assert len(metric_msgs) == 1
+    assert deserialize_batch(usage_msgs[0][1]) + deserialize_batch(usage_msgs[1][1]) == usage_items
+    assert deserialize_batch(metric_msgs[0][1]) == metric_items
+
+
+async def test_flush_batch_persists_and_dedups_multi_item_batch_sharing_offset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    org_id = uuid4()
+    ts = datetime.now(UTC)
+    items = [
+        SeatPing(org_id=org_id, occurred_at=ts, user_identifier="a@acme.dev", account_uuid=None, team_name="Core"),
+        SeatPing(org_id=org_id, occurred_at=ts, user_identifier="b@acme.dev", account_uuid=None, team_name="Core"),
+        SeatPing(org_id=org_id, occurred_at=ts, user_identifier="c@acme.dev", account_uuid=None, team_name="Core"),
+    ]
+    shared_source = StreamSource(stream_id="default", topic="metis.usage.events", partition=0, offset=99)
+    claimed_offsets: set[tuple[str, str, int, int]] = set()
+    written_batches: list[list[str]] = []
+
+    class _FakeConn:
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+        async def fetch(self, query: str, *args):
+            if "INSERT INTO ingest_stream_offsets" in query:
+                rows = []
+                for sid, topic, part, off in zip(args[0], args[1], args[2], args[3], strict=True):
+                    key = (sid, topic, part, off)
+                    if key not in claimed_offsets:
+                        claimed_offsets.add(key)
+                        rows.append({"stream_id": sid, "topic": topic, "partition_id": part, "record_offset": off})
+                return rows
+            return []
+
+    fake_conn = _FakeConn()
+
+    class _Pool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield fake_conn
+
+    worker = IngestWorker(_Pool())  # type: ignore[arg-type]
+
+    async def _capture_write(_conn, batch) -> None:
+        written_batches.append([item.user_identifier for item in batch])
+
+    monkeypatch.setattr(worker, "_write_batch", _capture_write)
+
+    # First flush claims offset 99 and must persist ALL 3 users sharing that StreamSource
+    await worker.flush_batch(items, stream_sources=[shared_source] * 3)
+    assert written_batches == [["a@acme.dev", "b@acme.dev", "c@acme.dev"]]
+
+    # Replay at same offset 99 skips ALL 3 items without duplicating
+    written_batches.clear()
+    await worker.flush_batch(items, stream_sources=[shared_source] * 3)
+    assert written_batches == []
+
+
+async def test_publish_edge_dlq_routes_to_dlq_topic_without_double_counting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "ingest_backend", "redpanda")
+    dlq_sent: list[tuple[str, bytes, list[tuple[str, bytes]]]] = []
+    pipeline_calls: list[dict] = []
+    dlq_events: list[dict] = []
+
+    class _FakeAioProducer:
+        async def send_and_wait(self, topic: str, *, value: bytes, headers=None):
+            dlq_sent.append((topic, value, list(headers or [])))
+
+    class _FakeTelemetry:
+        def record_pipeline(self, **kwargs) -> None:
+            pipeline_calls.append(kwargs)
+
+        def record_dlq_event(self, **kwargs) -> None:
+            dlq_events.append(kwargs)
+
+    worker = IngestWorker(pool=None, telemetry=_FakeTelemetry())  # type: ignore[arg-type]
+    producer = RedpandaProducer(on_dlq=worker._on_stream_dlq)
+    producer._producer = _FakeAioProducer()  # type: ignore[assignment]
+    producer.connected = True
+    worker._producer = producer
+
+    org_id = uuid4()
+    ok = await worker.publish_edge_dlq(
+        org_id=org_id,
+        signal="metrics",
+        error_type="InvalidEventTimestampError",
+        payload_bytes=5483,
+    )
+    assert ok is True
+    assert len(dlq_sent) == 1
+    assert dlq_sent[0][0] == settings.kafka_dlq_topic
+    body = json.loads(dlq_sent[0][1])
+    assert body["stage"] == "edge"
+    assert body["signal"] == "metrics"
+    assert body["source_topic"] == "otlp.metrics"
+    assert body["reason"] == "InvalidEventTimestampError"
+    assert body["payload_bytes"] == 5483
+    assert body["payload_omitted"] is True
+    # Single telemetry emission via _on_stream_dlq
+    assert len(pipeline_calls) == 1
+    assert pipeline_calls[0]["dlq_count"] == 1
+    assert len(dlq_events) == 1
+    assert dlq_events[0]["signal"] == "metrics"
+
+
+async def test_content_capture_routes_to_content_topic_and_roundtrips() -> None:
+    sent: list[tuple[str, bytes, bytes | None]] = []
+
+    class _FakeAioProducer:
+        async def send(self, topic: str, *, value: bytes, key: bytes | None = None, headers=None):
+            sent.append((topic, value, key))
+            fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            fut.set_result(None)
+            return fut
+
+    producer = RedpandaProducer()
+    producer._producer = _FakeAioProducer()  # type: ignore[assignment]
+    producer.connected = True
+
+    org_id = uuid4()
+    ts = datetime.now(UTC)
+    ping = SeatPing(
+        org_id=org_id, occurred_at=ts, user_identifier="dev@acme.dev", account_uuid=None, team_name="Core"
+    )
+    capture = ContentCapture(
+        org_id=org_id,
+        occurred_at=ts,
+        session_id="sess-1",
+        user_identifier="dev@acme.dev",
+        team_name="Core",
+        agent_type="claude_code",
+        model="claude-sonnet-4-6",
+        capture_type="exchange",
+        tool_name=None,
+        prompt_text="Line 1\nLine 2: explain this",
+        response_text="Here is the explanation.",
+        tool_arguments=None,
+        content_bytes=48,
+        event_id=b"\x07" * 32,
+    )
+    assert topic_for_item(capture) == settings.kafka_content_topic
+    assert await producer.publish_many([ping, capture]) is True
+    assert len(sent) == 2
+    by_topic = {topic: deserialize_batch(val) for topic, val, _key in sent}
+    assert by_topic[settings.kafka_usage_topic] == [ping]
+    assert by_topic[settings.kafka_content_topic] == [capture]

@@ -5,6 +5,8 @@ import json
 from decimal import Decimal
 from uuid import uuid4
 
+import pytest
+from google.protobuf import json_format
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
 )
@@ -18,6 +20,9 @@ from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
 from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord, ResourceLogs, ScopeLogs
 from opentelemetry.proto.metrics.v1.metrics_pb2 import (
     AggregationTemporality,
+    Gauge,
+    Histogram,
+    HistogramDataPoint,
     Metric,
     NumberDataPoint,
     ResourceMetrics,
@@ -35,11 +40,22 @@ from opentelemetry.proto.trace.v1.trace_pb2 import (
 from metis.ingest.otlp import (
     decompress_body,
     parse_otlp_logs,
+    parse_otlp_logs_with_observations,
     parse_otlp_metrics,
+    parse_otlp_metrics_with_status,
     parse_otlp_traces,
+    parse_otlp_traces_with_observations,
     sanitize_error_type,
 )
-from metis.models import ActivityMetric, ApiEvent, SeatPing, ToolEvent
+from metis.ingest.stream import deserialize_item, serialize_item
+from metis.models import (
+    ActivityMetric,
+    ApiEvent,
+    ContentCapture,
+    GenAiMetricPoint,
+    SeatPing,
+    ToolEvent,
+)
 
 
 def _kv(key: str, val: str | float | bool) -> KeyValue:
@@ -53,6 +69,360 @@ def _kv(key: str, val: str | float | bool) -> KeyValue:
     else:
         av.string_value = str(val)
     return KeyValue(key=key, value=av)
+
+
+def test_copilot_standard_trace_keeps_calls_tools_errors_and_usage_separate() -> None:
+    private = "test-private-content-never-stored"
+    trace_id, root_id = b"t" * 16, b"r" * 8
+
+    def span(identifier: bytes, operation: str, attrs, *, parent=b"", error=False):
+        return Span(
+            trace_id=trace_id, span_id=identifier, parent_span_id=parent,
+            start_time_unix_nano=1_700_000_000_000_000_000,
+            end_time_unix_nano=1_700_000_001_000_000_000,
+            status=Status(code=Status.STATUS_CODE_ERROR if error else Status.STATUS_CODE_OK),
+            attributes=[_kv("gen_ai.operation.name", operation), _kv("gen_ai.response.model", "test-model"),
+                        _kv("gen_ai.conversation.id", "test-session"), *attrs],
+        )
+
+    request_attrs = [
+        _kv("gen_ai.usage.input_tokens", 1000), _kv("gen_ai.usage.output_tokens", 200),
+        _kv("gen_ai.usage.cache_read.input_tokens", 800), _kv("gen_ai.usage.cache_creation.input_tokens", 50),
+        _kv("gen_ai.usage.reasoning.output_tokens", 90), _kv("gen_ai.input.messages", private),
+    ]
+    request = ExportTraceServiceRequest(resource_spans=[ResourceSpans(
+        resource=Resource(attributes=[_kv("service.name", "copilot-chat")]),
+        scope_spans=[ScopeSpans(spans=[
+            span(root_id, "invoke_agent", [_kv("gen_ai.usage.input_tokens", 2000)]),
+            span(b"c" * 8, "chat", request_attrs, parent=root_id),
+            span(b"e" * 8, "chat", request_attrs, parent=root_id, error=True),
+            span(b"m" * 8, "execute_tool", [_kv("gen_ai.tool.name", "test_tool"),
+                _kv("gen_ai.tool.type", "extension"),
+                _kv("github.copilot.tool.parameters.mcp_server_name_hash", "a" * 64),
+                _kv("gen_ai.tool.call.arguments", private)], parent=root_id),
+        ])],
+    )])
+    items = parse_otlp_traces(request.SerializeToString(), "application/x-protobuf", uuid4())
+    assert [item.event_type for item in items if isinstance(item, ApiEvent)] == ["api_request", "api_error"]
+    ok, failure, tool = items
+    assert isinstance(ok, ApiEvent) and isinstance(failure, ApiEvent) and isinstance(tool, ToolEvent)
+    assert (ok.input_tokens, ok.output_tokens, ok.cache_read_tokens, ok.cache_creation_tokens, ok.reasoning_tokens) == (
+        150, 200, 800, 50, 90,
+    )
+    assert ok.duration_ms == failure.duration_ms == tool.duration_ms == 1000
+    assert failure.reasoning_tokens == ok.reasoning_tokens
+    assert tool.tool_name == "mcp__" + "a" * 64 + "__test_tool"
+    assert private not in repr(items)
+
+
+def test_observed_aggregate_metrics_validate_units_attribution_and_privacy() -> None:
+    private = "test-private-content-in-metadata"
+    start, end = 1_700_000_000_000_000_000, 1_700_000_001_000_000_000
+    metric = Metric(name="gen_ai.client.inference.duration", unit="s", histogram=Histogram(
+        aggregation_temporality=AggregationTemporality.AGGREGATION_TEMPORALITY_CUMULATIVE,
+        data_points=[HistogramDataPoint(
+            start_time_unix_nano=start, time_unix_nano=end, count=3, sum=1.2,
+            bucket_counts=[1, 2], explicit_bounds=[0.2], attributes=[_kv("prompt", private)],
+        )],
+    ))
+    req = ExportMetricsServiceRequest(resource_metrics=[ResourceMetrics(
+        resource=Resource(attributes=[_kv("service.name", "antigravity"), _kv("service.instance.id", private)]),
+        scope_metrics=[ScopeMetrics(metrics=[metric, Metric(name=private)])],
+    )])
+    result = parse_otlp_metrics_with_status(req.SerializeToString(), "application/x-protobuf", uuid4())
+    assert len(result.items) == 1
+    point = result.items[0]
+    assert isinstance(point, GenAiMetricPoint)
+    assert (point.agent_type, point.total, point.bounds, point.bucket_counts) == ("gemini_cli", 1200, (200,), (1, 2))
+    assert point.cumulative and point.event_id
+    assert deserialize_item(serialize_item(point)) == point
+    assert result.observations is not None
+    assert [(row.agent_type, row.item_name, row.status) for row in result.observations] == [
+        ("gemini_cli", "gen_ai.client.inference.duration", "captured"),
+        ("gemini_cli", "other", "unmapped"),
+    ]
+    assert private not in repr(result)
+
+
+def test_antigravity_missing_usage_is_visible_without_log_content() -> None:
+    private = "test-private-antigravity-content"
+    request = ExportLogsServiceRequest(resource_logs=[ResourceLogs(scope_logs=[ScopeLogs(log_records=[
+        LogRecord(attributes=[_kv("event.name", "agy.api_invocation"), _kv("model", "test-model"),
+                              _kv("prompt", private)])
+    ])])])
+    result = parse_otlp_logs_with_observations(request.SerializeToString(), "application/x-protobuf", uuid4())
+    assert result.observations is not None
+    assert [(row.agent_type, row.status) for row in result.observations] == [
+        ("gemini_cli", "zero_token_event"), ("gemini_cli", "zero_duration_event"), ("gemini_cli", "captured"),
+    ]
+    assert private not in repr(result)
+
+
+def test_resource_gauges_preserve_numeric_samples_and_zero_without_private_labels() -> None:
+    timestamp = 1_700_000_001_000_000_000
+    metric = Metric(name="gemini_cli.tool.queue.depth", unit="1", gauge=Gauge(data_points=[
+        NumberDataPoint(time_unix_nano=timestamp, as_int=0, attributes=[_kv("file.path", "private-fixture")]),
+    ]))
+    request = ExportMetricsServiceRequest(resource_metrics=[ResourceMetrics(scope_metrics=[ScopeMetrics(metrics=[metric])])])
+    result = parse_otlp_metrics_with_status(request.SerializeToString(), "application/x-protobuf", uuid4())
+    point, = result.items
+    assert isinstance(point, GenAiMetricPoint)
+    assert (point.metric_name, point.total, point.bucket_counts, point.cumulative) == ("gauge_tool_queue", 0, (1,), False)
+    assert deserialize_item(serialize_item(point)) == point
+    assert "private-fixture" not in repr(result)
+
+
+def test_open_code_session_snapshot_reports_three_distinct_metadata_values() -> None:
+    timestamp = 1_700_000_001_000_000_000
+    request = ExportLogsServiceRequest(resource_logs=[ResourceLogs(
+        resource=Resource(attributes=[_kv("service.name", "opencode")]),
+        scope_logs=[ScopeLogs(log_records=[LogRecord(time_unix_nano=timestamp, attributes=[
+            _kv("event.name", "session.idle"), _kv("log.record.uid", "fixture"),
+            _kv("total_messages", 2), _kv("total_tokens", 500), _kv("total_cost_usd", 0),
+            _kv("prompt", "private-fixture"),
+        ])])],
+    )])
+    result = parse_otlp_logs_with_observations(request.SerializeToString(), "application/x-protobuf", uuid4())
+    snapshots = [item for item in result.items if isinstance(item, GenAiMetricPoint)]
+    assert {row.metric_name: row.total for row in snapshots} == {
+        "opencode_idle_messages": 2, "session_tokens": 500, "reported_session_cost_usd": 0,
+    }
+    assert len({row.event_id for row in snapshots}) == 3
+    assert all(deserialize_item(serialize_item(row)) == row for row in snapshots)
+    assert "private-fixture" not in repr(result)
+
+
+def test_codex_timing_exporter_produces_histogram_without_duplicate_api_request() -> None:
+    started = 1_700_000_000_000_000_000
+    request = ExportTraceServiceRequest(resource_spans=[ResourceSpans(
+        resource=Resource(attributes=[_kv("service.name", "codex")]), scope_spans=[ScopeSpans(spans=[Span(
+            name="private-fixture-span-name", trace_id=b"t" * 16, span_id=b"s" * 8,
+            start_time_unix_nano=started, end_time_unix_nano=started + 400_000_000,
+            attributes=[_kv("gen_ai.operation.name", "chat"), _kv("gen_ai.usage.input_tokens", 50)],
+        )])],
+    )])
+    payload, org = request.SerializeToString(), uuid4()
+    assert isinstance(parse_otlp_traces(payload, "application/x-protobuf", org)[0], ApiEvent)
+    result = parse_otlp_traces_with_observations(payload, "application/x-protobuf", org, codex_timing_only=True)
+    point, = result.items
+    assert isinstance(point, GenAiMetricPoint)
+    assert point.metric_name == "latency_codex_model_span" and point.total == 400
+    assert result.observations and result.observations[0].item_name == "chat"
+    assert deserialize_item(serialize_item(point)) == point
+    assert "private-fixture" not in repr(result)
+    legacy_json = json_format.MessageToDict(request)
+    legacy = parse_otlp_traces_with_observations(json.dumps(legacy_json).encode(), "application/json", org,
+                                                codex_timing_only=True)
+    assert legacy.items == [point]
+    wire_span = legacy_json["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    wire_span.update(traceId=(b"t" * 16).hex().upper(), spanId=(b"s" * 8).hex())
+    compliant = parse_otlp_traces_with_observations(json.dumps(legacy_json).encode(), "application/json", org,
+                                                    codex_timing_only=True)
+    assert compliant.items == [point]
+
+
+def test_codex_tool_histograms_keep_distinct_series_without_storing_tool_labels() -> None:
+    start, end = 1_700_000_000_000_000_000, 1_700_000_001_000_000_000
+    names = ["sample-read", "sample-edit"]
+    metric = Metric(name="codex.tool.call.duration_ms", unit="ms", histogram=Histogram(
+        aggregation_temporality=AggregationTemporality.AGGREGATION_TEMPORALITY_DELTA,
+        data_points=[HistogramDataPoint(
+            start_time_unix_nano=start, time_unix_nano=end, count=1, sum=10,
+            bucket_counts=[1, 0], explicit_bounds=[100], attributes=[_kv("tool", name)],
+        ) for name in names],
+    ))
+    req = ExportMetricsServiceRequest(resource_metrics=[ResourceMetrics(
+        resource=Resource(attributes=[_kv("service.name", "codex")]),
+        scope_metrics=[ScopeMetrics(metrics=[metric])],
+    )])
+    result = parse_otlp_metrics_with_status(req.SerializeToString(), "application/x-protobuf", uuid4())
+    assert len(result.items) == 2
+    assert len({item.event_id for item in result.items}) == 2
+    assert not any(name in repr(result.items) for name in names)
+
+
+def test_vscode_visible_progress_uses_renderer_timing_and_separates_terminations() -> None:
+    started = 1_700_000_000_000_000_000
+    request = ExportTraceServiceRequest(resource_spans=[ResourceSpans(
+        resource=Resource(attributes=[_kv("service.name", "copilot-chat")]),
+        scope_spans=[ScopeSpans(spans=[Span(
+            name="vscode.chat.user_perceived_time_to_first_progress", trace_id=b"t" * 16, span_id=bytes([i]) * 8,
+            start_time_unix_nano=started, end_time_unix_nano=started + 1_000_000,
+            attributes=[_kv("vscode.chat.user_interaction.result", result),
+                        _kv("vscode.chat.user_interaction.timeToFirstProgress", progress),
+                        _kv("vscode.chat.user_interaction.timeToTermination", 275),
+                        _kv("gen_ai.input.messages", "private-progress-fixture")],
+        ) for i, (result, progress) in enumerate((("success", 435.5), ("cancelled", 0), ("success", -1)), 1)])],
+    )])
+    parsed = parse_otlp_traces_with_observations(request.SerializeToString(), "application/x-protobuf", uuid4())
+    assert all(isinstance(row, GenAiMetricPoint) for row in parsed.items)
+    assert [(row.metric_name, row.total) for row in parsed.items] == [
+        ("latency_vscode_first_progress", 435.5), ("latency_vscode_progress_termination", 275),
+    ]
+    assert [row.status for row in parsed.observations] == ["captured", "captured", "unmapped"]
+    assert "private-progress-fixture" not in repr(parsed)
+
+
+@pytest.mark.parametrize(
+    ("service", "source", "unit", "attributes", "histogram", "metric_name", "expected_total"),
+    [
+        ("codex", "codex.turn.e2e_duration_ms", "ms", {}, True, "latency_turn", 1200),
+        ("codex", "codex.turn.ttft.duration_ms", "ms", {}, True, "latency_first_token", 1200),
+        ("codex", "codex.turn.token_usage", "{token}", {"token_type": "cached_input"}, True, "cache_read_tokens", 1200),
+        ("codex", "codex.turn.cost_microusd", "1", {}, False, "estimated_turn_cost_usd", 0.0012),
+        ("codex", "codex.tool.call", "1", {"tool": "synthetic-tool"}, False, "tool_calls", 1200),
+        ("copilot-chat", "copilot_chat.time_to_first_token", "", {}, True, "latency_first_token", 1_200_000),
+        ("copilot-chat", "gen_ai.client.inference.time_to_first_chunk", "s", {}, True, "latency_first_chunk", 1_200_000),
+        ("copilot-chat", "gen_ai.invoke_agent.duration", "s", {}, True, "latency_agent_run", 1_200_000),
+        ("copilot-chat", "gen_ai.invoke_agent.tool_calls", "{tool_call}", {}, True, "agent_tool_calls", 1200),
+        ("copilot-chat", "github.copilot.mcp.server.connection.count", "{connection}", {}, False, "mcp_connections", 1200),
+        ("copilot-chat", "copilot_chat.lines_of_code.count", "1", {"type": "removed"},
+         False, "accepted_lines_removed", 1200),
+        ("copilot-chat", "copilot_chat.edit.acceptance.count", "1", {"copilot_chat.edit.outcome": "accepted"},
+         False, "edits_accepted", 1200),
+        ("copilot-chat", "copilot_chat.pull_request.count", "1", {}, False, "opened_prs", 1200),
+        ("gemini-cli", "gemini_cli.tool.call.latency", "ms", {}, True, "latency_tool", 1200),
+        ("gemini-cli", "gemini_cli.file.operation.count", "1", {"operation": "update"}, False, "files_updated", 1200),
+        ("gemini-cli", "gemini_cli.chat.content_retry.count", "1", {}, False, "retries", 1200),
+        ("opencode", "opencode.commit.count", "1", {}, False, "commit_commands", 1200),
+        ("opencode", "opencode.retry.count", "1", {}, False, "retries", 1200),
+        ("opencode", "opencode.session.duration", "ms", {}, True, "latency_session", 1200),
+        ("opencode", "opencode.subtask.count", "1", {}, False, "subagent_sessions", 1200),
+        ("opencode", "opencode.token.usage", "{token}", {"type": "reasoning"}, False, "reasoning_tokens", 1200),
+        ("opencode", "opencode.session.cost.total", "USD", {}, True, "reported_session_cost_usd", 1200),
+        ("codex", "codex.websocket.continuation", "1", {"mode": "full"}, False, "ws_full_context", 1200),
+        ("codex", "codex.mcp.call.duration_ms", "ms", {}, True, "latency_mcp_call", 1200),
+        ("codex", "codex.apps.installed.duration_ms", "ms", {}, True, "latency_app_discovery", 1200),
+        ("codex", "codex.apps.installed.tool_count", "1", {}, True, "app_tool_count", 1200),
+        ("codex", "codex.skills.shadow_selection.reduction_bps", "1", {}, True, "skill_selection_reduction_bps", 1200),
+        ("codex", "codex.turn.critical_path.component_ms", "ms", {}, True, "latency_critical_path_component", 1200),
+        ("codex", "codex.sqlite.logs.write.bytes", "By", {}, True, "sqlite_log_write_bytes", 1200),
+        ("codex", "codex.tools.registered", "1", {}, True, "tool_registrations", 1200),
+        ("copilot-chat", "copilot_chat.user.action.count", "1", {"action": "apply"}, False, "copilot_actions_apply", 1200),
+        ("gemini-cli", "gemini_cli.tool.execution.breakdown", "ms", {"phase": "execution"}, True, "latency_tool_phase", 1200),
+        ("gemini-cli", "gemini_cli.model_routing.failure.count", "{request}", {}, False, "routing_failures", 1200),
+        ("copilot-chat", "copilot_chat.user.feedback.count", "1", {"rating": "positive"}, False, "feedback_positive", 1200),
+    ],
+)
+def test_exporter_metrics_are_allowlisted_and_round_trip(service, source, unit, attributes, histogram,
+                                                         metric_name, expected_total):
+    private = "test-private-metric-dimension"
+    temporality = AggregationTemporality.AGGREGATION_TEMPORALITY_CUMULATIVE
+    point = {
+        "start_time_unix_nano": 1_700_000_000_000_000_000,
+        "time_unix_nano": 1_700_000_001_000_000_000,
+        "attributes": [_kv(key, value) for key, value in attributes.items()]
+        + [_kv("turn.id", private), _kv("gen_ai.tool.call.arguments", private), _kv("file.path", private)],
+    }
+    metric = Metric(name=source, unit=unit)
+    if histogram:
+        metric.histogram.CopyFrom(Histogram(aggregation_temporality=temporality, data_points=[
+            HistogramDataPoint(**point, count=1, sum=1200, bucket_counts=[1, 0], explicit_bounds=[2000]),
+        ]))
+    else:
+        metric.sum.CopyFrom(Sum(aggregation_temporality=temporality, is_monotonic=True, data_points=[
+            NumberDataPoint(**point, as_int=1200),
+        ]))
+    request = ExportMetricsServiceRequest(resource_metrics=[ResourceMetrics(
+        resource=Resource(attributes=[_kv("service.name", service)]),
+        scope_metrics=[ScopeMetrics(metrics=[metric])],
+    )])
+    parsed = parse_otlp_metrics_with_status(request.SerializeToString(), "application/x-protobuf", uuid4())
+    assert len(parsed.items) == 1
+    item = parsed.items[0]
+    assert isinstance(item, GenAiMetricPoint)
+    assert item.metric_name == metric_name and item.total == pytest.approx(expected_total)
+    assert item.source_metric == source and item.cumulative
+    assert deserialize_item(serialize_item(item)) == item
+    assert parsed.observations and parsed.observations[0].status == "captured"
+    assert parsed.observations[0].point_kind == ("histogram" if histogram else "sum")
+    assert private not in repr(parsed)
+
+
+def test_native_opencode_split_reasoning_keeps_total_output_inclusive() -> None:
+    request = ExportLogsServiceRequest(resource_logs=[ResourceLogs(
+        resource=Resource(attributes=[_kv("service.name", "opencode")]),
+        scope_logs=[ScopeLogs(log_records=[
+            LogRecord(attributes=[_kv("event.name", "api_request"), _kv("output_tokens", 120),
+                                  _kv("reasoning_tokens", 30)]),
+            LogRecord(attributes=[_kv("event.name", "api_request"), _kv("output_tokens", 150)]),
+            LogRecord(attributes=[_kv("event.name", "opencode.api_request"), _kv("output_tokens", 150),
+                                  _kv("reasoning_tokens", 30)]),
+        ])],
+    )])
+    items = parse_otlp_logs(request.SerializeToString(), "application/x-protobuf", uuid4())
+    assert [(item.output_tokens, item.reasoning_tokens) for item in items if isinstance(item, ApiEvent)] == [
+        (150, 30), (150, 0), (150, 30),
+    ]
+
+
+def test_gemini_compression_reports_numeric_metadata_without_content() -> None:
+    private = "private-compression-content"
+    metric = Metric(name="gemini_cli.chat_compression", unit="1", sum=Sum(
+        is_monotonic=True, aggregation_temporality=AggregationTemporality.AGGREGATION_TEMPORALITY_CUMULATIVE,
+        data_points=[NumberDataPoint(start_time_unix_nano=1_700_000_000_000_000_000,
+            time_unix_nano=1_700_000_001_000_000_000, as_int=2,
+            attributes=[_kv("tokens_before", 300), _kv("tokens_after", 50), _kv("prompt", private)])],
+    ))
+    request = ExportMetricsServiceRequest(resource_metrics=[ResourceMetrics(scope_metrics=[ScopeMetrics(metrics=[metric])])])
+    result = parse_otlp_metrics_with_status(request.SerializeToString(), "application/x-protobuf", uuid4())
+    assert {item.metric_name: item.total for item in result.items if isinstance(item, GenAiMetricPoint)} == {
+        "context_compressions": 2, "compression_input_tokens": 600, "compression_output_tokens": 100,
+    }
+    assert private not in repr(result)
+
+
+def test_copilot_ai_units_are_counted_at_root_and_hook_timing_stays_separate() -> None:
+    def span(code, operation, parent=b""):
+        return Span(trace_id=b"t" * 16, span_id=code * 8, parent_span_id=parent,
+                    start_time_unix_nano=1_700_000_000_000_000_000, end_time_unix_nano=1_700_000_001_000_000_000,
+                    attributes=[_kv("gen_ai.operation.name", operation), _kv("github.copilot.nano_aiu", 250_000_000),
+                                _kv("gen_ai.input.messages", "private-hook-prompt")])
+
+    request = ExportTraceServiceRequest(resource_spans=[ResourceSpans(
+        resource=Resource(attributes=[_kv("service.name", "copilot-chat")]),
+        scope_spans=[ScopeSpans(spans=[span(b"a", "invoke_agent"), span(b"b", "invoke_agent", b"a" * 8),
+                                      span(b"c", "execute_hook", b"a" * 8)])],
+    )])
+    items = parse_otlp_traces(request.SerializeToString(), "application/x-protobuf", uuid4())
+    assert {item.metric_name: item.total for item in items if isinstance(item, GenAiMetricPoint)} == {
+        "copilot_ai_units": 0.25, "latency_copilot_hook": 1000,
+    }
+    assert len(items) == 2 and all(deserialize_item(serialize_item(item)) == item for item in items)
+    assert "private-hook-prompt" not in repr(items)
+
+
+def test_stream_rate_uses_response_phase_and_excludes_reported_reasoning() -> None:
+    start = 1_700_000_000_000_000_000
+    first = Span(trace_id=b"t" * 16, span_id=b"a" * 8, start_time_unix_nano=start,
+                 end_time_unix_nano=start + 2_000_000_000, attributes=[
+                     _kv("gen_ai.operation.name", "chat"), _kv("gen_ai.usage.output_tokens", 200),
+                     _kv("gen_ai.usage.reasoning.output_tokens", 50), _kv("gen_ai.response.time_to_first_chunk", 0.5),
+                 ])
+    missing = Span(trace_id=b"t" * 16, span_id=b"b" * 8, start_time_unix_nano=start,
+                   end_time_unix_nano=first.end_time_unix_nano, attributes=list(first.attributes)[:-1])
+    request = ExportTraceServiceRequest(resource_spans=[ResourceSpans(
+        resource=Resource(attributes=[_kv("service.name", "copilot-chat")]),
+        scope_spans=[ScopeSpans(spans=[first, missing])],
+    )])
+    items = parse_otlp_traces(request.SerializeToString(), "application/x-protobuf", uuid4())
+    rates = [item for item in items if isinstance(item, GenAiMetricPoint)]
+    assert len(rates) == 1 and rates[0].metric_name == "stream_output_rate"
+    assert rates[0].total == 100 and rates[0].bucket_counts == (1,)
+
+
+def test_model_trace_without_usage_or_model_preserves_failure() -> None:
+    req = ExportTraceServiceRequest(resource_spans=[ResourceSpans(
+        resource=Resource(attributes=[_kv("service.name", "copilot-chat")]),
+        scope_spans=[ScopeSpans(spans=[Span(
+            status=Status(code=Status.STATUS_CODE_ERROR),
+            attributes=[_kv("gen_ai.operation.name", "chat")],
+        )])],
+    )])
+    items = parse_otlp_traces(req.SerializeToString(), "application/x-protobuf", uuid4())
+    assert len(items) == 1
+    assert isinstance(items[0], ApiEvent)
+    assert items[0].event_type == "api_error" and items[0].model == "unknown"
 
 
 def test_privacy_allowlist_strips_prompts_and_tool_args_protobuf() -> None:
@@ -363,7 +733,7 @@ def test_codex_cli_and_desktop_otlp_logs_and_privacy() -> None:
     assert api_req.agent_type == "codex"
     assert api_req.client_surface == "desktop"
     assert api_req.session_id == "conv-1"
-    assert api_req.input_tokens == 2000
+    assert api_req.input_tokens == 800
     assert api_req.output_tokens == 800  # 500 output + 300 reasoning
     assert api_req.cache_read_tokens == 1200
 
@@ -446,7 +816,7 @@ def test_gemini_cli_otlp_logs_metrics_and_privacy() -> None:
     assert isinstance(api_req, ApiEvent)
     assert api_req.agent_type == "gemini_cli"
     assert api_req.session_id == "gem-sess-1"
-    assert api_req.input_tokens == 3100
+    assert api_req.input_tokens == 1600
     assert api_req.output_tokens == 850  # 600 + 250 thoughts
     assert api_req.cache_read_tokens == 1500
 
@@ -818,3 +1188,143 @@ def test_parse_otlp_logs_truncates_unbounded_strings_and_rejects_bool_tokens() -
     assert len(ev.model) == 128
     assert ev.input_tokens == 0
     assert ev.output_tokens == 100
+
+
+def test_otlp_opt_in_content_capture_respects_privacy_mode_and_bounds() -> None:
+    org_id = uuid4()
+    prompt_canary = "CANARY_SECRET_PROMPT_" + ("x" * 20_000)
+    response_canary = "CANARY_SECRET_RESPONSE_BODY"
+    tool_args_canary = '{"command":"cat /etc/hosts"}'
+
+    req = ExportLogsServiceRequest(
+        resource_logs=[
+            ResourceLogs(
+                resource=Resource(attributes=[_kv("service.name", "claude-code")]),
+                scope_logs=[
+                    ScopeLogs(
+                        log_records=[
+                            LogRecord(
+                                attributes=[
+                                    _kv("event.name", "claude_code.user_prompt"),
+                                    _kv("user.email", "dev@acme.dev"),
+                                    _kv("session.id", "sess-capture"),
+                                    _kv("prompt", prompt_canary),
+                                    _kv("assistant_response", response_canary),
+                                    _kv("log.record.uid", "uid-cap-1"),
+                                ]
+                            )
+                        ]
+                    )
+                ],
+            )
+        ]
+    )
+    payload = req.SerializeToString()
+
+    # Default capture_content=False: strict privacy-first, zero ContentCapture items
+    default_items = parse_otlp_logs(payload, "application/x-protobuf", org_id=org_id)
+    assert all(not isinstance(item, ContentCapture) for item in default_items)
+    assert "CANARY_SECRET_PROMPT" not in repr(default_items)
+    assert response_canary not in repr(default_items)
+
+    # Opt-in capture_content=True: emits bounded ContentCapture
+    captured_items = parse_otlp_logs(
+        payload, "application/x-protobuf", org_id=org_id, capture_content=True
+    )
+    captures = [item for item in captured_items if isinstance(item, ContentCapture)]
+    assert len(captures) == 1
+    cap = captures[0]
+    assert cap.capture_type == "exchange"
+    assert cap.prompt_text is not None
+    assert len(cap.prompt_text) == 16_384
+    assert cap.response_text == response_canary
+    assert cap.content_bytes > len(response_canary)
+    assert cap.event_id is not None
+
+    # Trace spans: tool call arguments captured only when capture_content=True
+    trace_req = ExportTraceServiceRequest(
+        resource_spans=[
+            ResourceSpans(
+                resource=Resource(attributes=[_kv("service.name", "copilot-chat")]),
+                scope_spans=[
+                    ScopeSpans(
+                        spans=[
+                            Span(
+                                trace_id=b"t" * 16,
+                                span_id=b"s" * 8,
+                                start_time_unix_nano=1_700_000_000_000_000_000,
+                                end_time_unix_nano=1_700_000_001_000_000_000,
+                                status=Status(code=Status.STATUS_CODE_OK),
+                                attributes=[
+                                    _kv("gen_ai.operation.name", "execute_tool"),
+                                    _kv("gen_ai.tool.name", "run_shell"),
+                                    _kv("gen_ai.tool.call.arguments", tool_args_canary),
+                                ],
+                            )
+                        ]
+                    )
+                ],
+            )
+        ]
+    )
+    trace_payload = trace_req.SerializeToString()
+    assert all(
+        not isinstance(item, ContentCapture)
+        for item in parse_otlp_traces(trace_payload, "application/x-protobuf", org_id=org_id)
+    )
+    trace_captures = [
+        item
+        for item in parse_otlp_traces(
+            trace_payload, "application/x-protobuf", org_id=org_id, capture_content=True
+        )
+        if isinstance(item, ContentCapture)
+    ]
+    assert len(trace_captures) == 1
+    assert trace_captures[0].capture_type == "tool_call"
+    assert trace_captures[0].tool_name == "run_shell"
+    assert trace_captures[0].tool_arguments == tool_args_canary
+
+
+def test_opencode_user_prompt_ignores_literal_event_name_body() -> None:
+    """Regression: OpenCode user_prompt events without prompt attrs emit body='user_prompt'."""
+    org_id = uuid4()
+    req = ExportLogsServiceRequest(
+        resource_logs=[
+            ResourceLogs(
+                resource=Resource(attributes=[_kv("service.name", "opencode")]),
+                scope_logs=[
+                    ScopeLogs(
+                        log_records=[
+                            LogRecord(
+                                time_unix_nano=1_700_000_000_000_000_000,
+                                body=AnyValue(string_value="user_prompt"),
+                                attributes=[
+                                    _kv("event.name", "user_prompt"),
+                                    _kv("session.id", "sess-oc-1"),
+                                    _kv("user.email", "dev@acme.dev"),
+                                ],
+                            ),
+                            LogRecord(
+                                time_unix_nano=1_700_000_001_000_000_000,
+                                body=AnyValue(string_value="user_prompt"),
+                                attributes=[
+                                    _kv("event.name", "user_prompt"),
+                                    _kv("session.id", "sess-oc-2"),
+                                    _kv("user.email", "dev@acme.dev"),
+                                    _kv("prompt", "Refactor auth middleware"),
+                                ],
+                            ),
+                        ]
+                    )
+                ],
+            )
+        ]
+    )
+    items = parse_otlp_logs(
+        req.SerializeToString(), "application/x-protobuf", org_id=org_id, capture_content=True
+    )
+    captures = [item for item in items if isinstance(item, ContentCapture)]
+    assert len(captures) == 1
+    assert captures[0].agent_type == "opencode"
+    assert captures[0].session_id == "sess-oc-2"
+    assert captures[0].prompt_text == "Refactor auth middleware"
