@@ -16,7 +16,7 @@ function getMeta(): HTMLMetaElement | null {
   return document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
 }
 
-export function getSystemColorScheme(): ResolvedColorScheme {
+function getSystemColorScheme(): ResolvedColorScheme {
   if (typeof window === "undefined" || !window.matchMedia) return "light";
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }

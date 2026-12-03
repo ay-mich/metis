@@ -1,8 +1,8 @@
 import type { ReactNode } from "react";
 
-export type AlertVariant = "emerald" | "amber" | "rose" | "indigo" | "slate";
+type AlertVariant = "emerald" | "amber" | "rose" | "indigo" | "slate";
 
-export interface AlertBannerProps {
+interface AlertBannerProps {
   variant?: AlertVariant;
   icon?: ReactNode;
   title?: ReactNode;

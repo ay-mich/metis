@@ -11,21 +11,23 @@ import {
   Trash2,
 } from "lucide-react";
 import type { AgentDefinition } from "../lib/agents";
+import type { PrivacyMode } from "../lib/api";
 import { downloadBlob } from "../lib/csv";
 import { AlertBanner } from "./ui";
 
 interface Props {
   agent: AgentDefinition;
   publicUrl: string;
+  privacyMode?: PrivacyMode;
 }
 
-interface VerifiedInstaller {
+export interface VerifiedInstaller {
   text: string;
   version: string;
   checksum: string;
 }
 
-async function loadInstaller(): Promise<VerifiedInstaller> {
+export async function loadVerifiedInstaller(): Promise<VerifiedInstaller> {
   const response = await fetch("/setup/install.sh", {
     cache: "no-store",
     credentials: "same-origin",
@@ -45,7 +47,7 @@ async function loadInstaller(): Promise<VerifiedInstaller> {
   return { text: new TextDecoder("utf-8", { fatal: true }).decode(bytes), version, checksum: expected };
 }
 
-export function AgentInstallCard({ agent, publicUrl }: Props) {
+export function AgentInstallCard({ agent, publicUrl, privacyMode = "privacy_first" }: Props) {
   const [mode, setMode] = useState<"quick" | "mdm">("quick");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showManual, setShowManual] = useState(false);
@@ -54,6 +56,7 @@ export function AgentInstallCard({ agent, publicUrl }: Props) {
   const [installer, setInstaller] = useState<VerifiedInstaller | null>(null);
   const [scriptError, setScriptError] = useState<string | null>(null);
   const [loadingScript, setLoadingScript] = useState(false);
+  const [downloadingScript, setDownloadingScript] = useState(false);
 
   const copyText = async (id: string, text: string) => {
     try {
@@ -72,13 +75,34 @@ export function AgentInstallCard({ agent, publicUrl }: Props) {
       setLoadingScript(true);
       setScriptError(null);
       try {
-        setInstaller(await loadInstaller());
+        setInstaller(await loadVerifiedInstaller());
       } catch {
         setScriptError("Could not verify the installer. Open Metis over HTTPS or on localhost.");
       } finally {
         setLoadingScript(false);
       }
     }
+  };
+
+  const handleDownloadInstaller = async () => {
+    setScriptError(null);
+    let verified = installer;
+    if (!verified) {
+      setDownloadingScript(true);
+      try {
+        verified = await loadVerifiedInstaller();
+        setInstaller(verified);
+      } catch {
+        setScriptError("Could not verify the installer. Open Metis over HTTPS or on localhost.");
+        return;
+      } finally {
+        setDownloadingScript(false);
+      }
+    }
+    downloadBlob(
+      new Blob([verified.text], { type: "text/x-shellscript" }),
+      "install-metis.sh"
+    );
   };
 
   const handleDownloadConfig = () => {
@@ -140,10 +164,13 @@ export function AgentInstallCard({ agent, publicUrl }: Props) {
 
   const managedCfg = agent.getManagedConfig!(publicUrl);
   const agentCliArg = agent.id === "gemini_cli" ? "gemini" : agent.id;
-  const quickCmd = `bash ./install-metis.sh --agent ${agentCliArg}`;
+  const captureArg = privacyMode === "full_capture" ? " --capture-content" : "";
+  const baseQuickCmd = `bash ./install-metis.sh --agent ${agentCliArg}`;
   const managedArg = agent.id === "opencode" || agent.id === "cline" ? "" : " --mdm";
-  const mdmCmd = quickCmd + managedArg;
-  const uninstallCmd = (mode === "mdm" ? mdmCmd : quickCmd) + " --uninstall";
+  const baseMdmCmd = baseQuickCmd + managedArg;
+  const quickCmd = `cd ~/Downloads && ${baseQuickCmd}${captureArg}`;
+  const mdmCmd = `${baseMdmCmd}${captureArg}`;
+  const uninstallCmd = (mode === "mdm" ? baseMdmCmd : baseQuickCmd) + " --uninstall";
 
   return (
     <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
@@ -190,29 +217,42 @@ export function AgentInstallCard({ agent, publicUrl }: Props) {
 
       {mode === "quick" ? (
         <div className="space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h3 className="text-sm font-semibold text-slate-900">
                 Install {agent.name} telemetry automatically
               </h3>
               <p className="text-xs text-slate-500">
-                Download and review the installer, then run it from your download folder. Enter the
-                ingest key when prompted.
+                Download <code className="rounded bg-slate-100 px-1">install-metis.sh</code>, then run the command below from your Downloads folder. Enter the ingest key when prompted.
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => copyText("quick-cmd", quickCmd)}
-              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700"
-            >
-              {copiedId === "quick-cmd" ? (
-                <Check className="h-3.5 w-3.5" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
-              )}
-              {copiedId === "quick-cmd" ? "Copied" : "Copy Command"}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleDownloadInstaller}
+                disabled={downloadingScript}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+              >
+                <Download className="h-3.5 w-3.5 text-indigo-600" />
+                {downloadingScript ? "Downloading…" : "Download install-metis.sh"}
+              </button>
+              <button
+                type="button"
+                onClick={() => copyText("quick-cmd", quickCmd)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700"
+              >
+                {copiedId === "quick-cmd" ? (
+                  <Check className="h-3.5 w-3.5" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copiedId === "quick-cmd" ? "Copied" : "Copy Command"}
+              </button>
+            </div>
           </div>
+          {scriptError && !showScript && (
+            <p role="alert" className="text-xs text-rose-600">{scriptError}</p>
+          )}
           <pre className="overflow-x-auto rounded-lg bg-slate-900 p-3.5 text-[11px] leading-relaxed text-slate-100">
             {quickCmd}
           </pre>

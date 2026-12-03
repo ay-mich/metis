@@ -8,7 +8,7 @@ export type AgentId =
   | "cursor"
   | "cline";
 
-export interface DashboardSetupInfo {
+interface DashboardSetupInfo {
   badge: string;
   heading: string;
   instructions: string;
@@ -16,7 +16,7 @@ export interface DashboardSetupInfo {
   footerNote?: string;
 }
 
-export interface AgentSnippet {
+interface AgentSnippet {
   id: string;
   title: string;
   filename?: string;
@@ -24,7 +24,7 @@ export interface AgentSnippet {
   note?: string;
 }
 
-export interface ManagedConfigDownload {
+interface ManagedConfigDownload {
   filename: string;
   mimeType: string;
   macPath: string;
@@ -109,7 +109,7 @@ export const AGENT_CATALOG: AgentDefinition[] = [
     provider: "OpenAI",
     tagline: "Codex CLI & ChatGPT Desktop local Codex runs via ~/.codex/config.toml.",
     surfaces: "CLI & Desktop Codex",
-    protocol: "OTLP Logs + Metrics",
+    protocol: "OTLP Logs + Metrics + Trace Timing",
     supportsInstallerScript: true,
     getManagedConfig: (publicUrl) => ({
       filename: "config.toml",
@@ -130,6 +130,11 @@ headers = { Authorization = "Bearer ${INGEST_KEY_PLACEHOLDER}" }
 endpoint = "${publicUrl}/v1/metrics"
 protocol = "json"
 headers = { Authorization = "Bearer ${INGEST_KEY_PLACEHOLDER}" }
+
+[otel.trace_exporter.otlp-http]
+endpoint = "${publicUrl}/v1/traces"
+protocol = "json"
+headers = { Authorization = "Bearer ${INGEST_KEY_PLACEHOLDER}", "X-Metis-Codex-Timing" = "1" }
 `,
     }),
     getSnippets: (publicUrl) => [
@@ -149,7 +154,12 @@ headers = { Authorization = "Bearer ${INGEST_KEY_PLACEHOLDER}" }
 [otel.metrics_exporter.otlp-http]
 endpoint = "${publicUrl}/v1/metrics"
 protocol = "json"
-headers = { Authorization = "Bearer ${INGEST_KEY_PLACEHOLDER}" }`,
+headers = { Authorization = "Bearer ${INGEST_KEY_PLACEHOLDER}" }
+
+[otel.trace_exporter.otlp-http]
+endpoint = "${publicUrl}/v1/traces"
+protocol = "json"
+headers = { Authorization = "Bearer ${INGEST_KEY_PLACEHOLDER}", "X-Metis-Codex-Timing" = "1" }`,
         note: "Applies to both Codex CLI and local Codex runs in the ChatGPT Desktop app.",
       },
     ],
@@ -331,7 +341,8 @@ Privacy Mode:     ON (Metis also strips prompts & completions server-side)`,
                 otlpHeaders: `Authorization=Bearer ${INGEST_KEY_PLACEHOLDER}`,
                 resourceAttributes: "service.name=opencode",
                 metricsTemporality: "delta",
-                combineReasoningTokens: true,
+                metricsInterval: 15000,
+                combineReasoningTokens: false,
                 disabledTraces: ["all"],
               },
             },
@@ -357,7 +368,8 @@ Privacy Mode:     ON (Metis also strips prompts & completions server-side)`,
                   otlpHeaders: `Authorization=Bearer ${INGEST_KEY_PLACEHOLDER}`,
                   resourceAttributes: "service.name=opencode",
                   metricsTemporality: "delta",
-                  combineReasoningTokens: true,
+                  metricsInterval: 15000,
+                  combineReasoningTokens: false,
                   disabledTraces: ["all"],
                 },
               },

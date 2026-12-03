@@ -28,6 +28,8 @@ export function useAnalyticsData<T>(load: () => Promise<T>, revision = 0) {
   return {
     data: sameQuery ? result.data : null,
     failed: isCurrent && result.failed,
+    loading: !isCurrent,
+    refreshing: sameQuery && !isCurrent,
     retry,
   };
 }

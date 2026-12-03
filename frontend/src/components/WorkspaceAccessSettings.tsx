@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Check, Copy, CreditCard, Plus, Trash2, UserPlus } from "lucide-react";
 import { AlertBanner, Button, SettingsSection, settingsControlClass } from "./ui";
 import {
@@ -15,14 +15,18 @@ interface Props {
   authUser: AuthUser | null;
   billingEnabled: boolean;
   isDemo: boolean;
+  activeWorkspace: WorkspaceSummary | null;
   onWorkspacesChanged?: (workspaces: WorkspaceSummary[], selectSlug?: string) => void;
+  onWorkspaceDeleted?: (id: string) => void;
 }
 
 export function WorkspaceAccessSettings({
   authUser,
   billingEnabled,
   isDemo,
+  activeWorkspace,
   onWorkspacesChanged,
+  onWorkspaceDeleted,
 }: Props) {
   const [members, setMembers] = useState<WorkspaceMember[]>([]);
   const [invitations, setInvitations] = useState<WorkspaceInvitation[]>([]);
@@ -37,14 +41,19 @@ export function WorkspaceAccessSettings({
 
   const [newWsName, setNewWsName] = useState("");
   const [creatingWs, setCreatingWs] = useState(false);
-  const [wsNotice, setWsNotice] = useState<string | null>(null);
+  const [memberNotice, setMemberNotice] = useState<string | null>(null);
+  const [createWorkspaceError, setCreateWorkspaceError] = useState<string | null>(null);
+  const deleteDialog = useRef<HTMLDialogElement>(null);
+  const [deleteConfirmation, setDeleteConfirmation] = useState("");
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deletingWs, setDeletingWs] = useState(false);
 
   const [billing, setBilling] = useState<BillingStatusResponse | null>(null);
   const [billingBusy, setBillingBusy] = useState(false);
   const [billingError, setBillingError] = useState<string | null>(null);
 
   const loadMembers = useCallback(async () => {
-    if (!authUser || isDemo) return;
+    if (!authUser || !activeWorkspace || isDemo) return;
     setMembersLoading(true);
     setMembersError(null);
     try {
@@ -56,19 +65,19 @@ export function WorkspaceAccessSettings({
     } finally {
       setMembersLoading(false);
     }
-  }, [authUser, isDemo]);
+  }, [activeWorkspace, authUser, isDemo]);
 
   useEffect(() => {
     void loadMembers();
   }, [loadMembers]);
 
   useEffect(() => {
-    if (!billingEnabled || isDemo) return;
+    if (!billingEnabled || (authUser && !activeWorkspace) || isDemo) return;
     api
       .billingStatus()
       .then(setBilling)
       .catch(() => setBillingError("Could not load billing status."));
-  }, [billingEnabled, isDemo]);
+  }, [activeWorkspace, authUser, billingEnabled, isDemo]);
 
   if (isDemo) return null;
   if (!authUser && !billingEnabled) return null;
@@ -105,7 +114,7 @@ export function WorkspaceAccessSettings({
     setMembersError(null);
     try {
       await api.removeWorkspaceMember(userId);
-      setWsNotice(`Removed ${email} from workspace.`);
+      setMemberNotice(`Removed ${email} from workspace.`);
       await loadMembers();
     } catch (err) {
       setMembersError(err instanceof ApiError ? err.message : "Could not remove member.");
@@ -116,18 +125,32 @@ export function WorkspaceAccessSettings({
     event.preventDefault();
     if (newWsName.trim().length < 2) return;
     setCreatingWs(true);
-    setMembersError(null);
-    setWsNotice(null);
+    setCreateWorkspaceError(null);
     try {
       const created = await api.createWorkspace(newWsName.trim());
       setNewWsName("");
       const list = await api.workspaces();
       onWorkspacesChanged?.(list.workspaces, created.slug);
-      setWsNotice(`Created workspace "${created.name}".`);
     } catch (err) {
-      setMembersError(err instanceof ApiError ? err.message : "Could not create workspace.");
+      setCreateWorkspaceError(err instanceof ApiError ? err.message : "Could not create workspace.");
     } finally {
       setCreatingWs(false);
+    }
+  }
+
+  async function handleDeleteWorkspace(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!activeWorkspace?.can_delete || !onWorkspaceDeleted || deletingWs || deleteConfirmation.trim() !== activeWorkspace.slug) return;
+    setDeletingWs(true);
+    setDeleteError(null);
+    try {
+      await api.deleteWorkspace(activeWorkspace.id);
+      deleteDialog.current?.close();
+      onWorkspaceDeleted(activeWorkspace.id);
+    } catch (err) {
+      setDeleteError(err instanceof ApiError ? err.message : "Could not delete this workspace.");
+    } finally {
+      setDeletingWs(false);
     }
   }
 
@@ -166,13 +189,35 @@ export function WorkspaceAccessSettings({
     }
   }
 
+  const createWorkspaceSection = (
+    <SettingsSection title="Create a workspace" tooltipKey="workspace_create"
+      description="Start a separate workspace with its own telemetry, members, and settings.">
+      <div className="space-y-3">
+        {createWorkspaceError && <AlertBanner variant="rose"><span role="alert">{createWorkspaceError}</span></AlertBanner>}
+        <form onSubmit={handleCreateWorkspace} className="flex max-w-lg flex-wrap items-end gap-2">
+          <div className="min-w-0 flex-1 basis-52">
+            <label htmlFor="new-workspace-name" className="block text-xs font-medium text-slate-700">Workspace name</label>
+            <input id="new-workspace-name" type="text" minLength={2} maxLength={120} placeholder="e.g. Platform Engineering"
+              value={newWsName} onChange={(e) => setNewWsName(e.target.value)} className={`mt-1 ${settingsControlClass}`} />
+          </div>
+          <Button type="submit" disabled={creatingWs || newWsName.trim().length < 2}>
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            {creatingWs ? "Creating…" : "Create workspace"}
+          </Button>
+        </form>
+      </div>
+    </SettingsSection>
+  );
+
+  if (authUser && !activeWorkspace) return createWorkspaceSection;
+
   return (
     <div className="space-y-5">
-      {authUser && (
+      {authUser && activeWorkspace && (
         <SettingsSection
           title="Workspace Members & Invitations"
           tooltipKey="workspace_members"
-          description="Invite teammates with read-only (Viewer) or Admin access, or create additional isolated workspaces."
+          description={`Invite teammates to ${activeWorkspace.name} and manage their roles.`}
         >
           <div className="space-y-5">
             {membersError && (
@@ -180,9 +225,9 @@ export function WorkspaceAccessSettings({
                 <span role="alert">{membersError}</span>
               </AlertBanner>
             )}
-            {wsNotice && (
+            {memberNotice && (
               <p role="status" className="text-xs font-medium text-emerald-700">
-                {wsNotice}
+                {memberNotice}
               </p>
             )}
 
@@ -309,34 +354,11 @@ export function WorkspaceAccessSettings({
                 </ul>
               </div>
             )}
-
-            <form
-              onSubmit={handleCreateWorkspace}
-              className="flex flex-wrap items-end gap-2 border-t border-slate-200 pt-4"
-            >
-              <div className="min-w-[14rem] flex-1">
-                <label htmlFor="new-workspace-name" className="block text-xs font-medium text-slate-700">
-                  Create another workspace
-                </label>
-                <input
-                  id="new-workspace-name"
-                  type="text"
-                  minLength={2}
-                  maxLength={120}
-                  placeholder="e.g. Platform Engineering"
-                  value={newWsName}
-                  onChange={(e) => setNewWsName(e.target.value)}
-                  className={`mt-1 ${settingsControlClass}`}
-                />
-              </div>
-              <Button type="submit" disabled={creatingWs || newWsName.trim().length < 2}>
-                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                {creatingWs ? "Creating…" : "New Workspace"}
-              </Button>
-            </form>
           </div>
         </SettingsSection>
       )}
+
+      {authUser && createWorkspaceSection}
 
       {billingEnabled && (
         <SettingsSection
@@ -395,6 +417,45 @@ export function WorkspaceAccessSettings({
               )}
             </div>
           </div>
+        </SettingsSection>
+      )}
+
+      {activeWorkspace?.can_delete && onWorkspaceDeleted && (
+        <SettingsSection title="Delete workspace" tooltipKey="workspace_delete"
+          description="Permanently delete the current workspace and its data.">
+          <Button className="border-rose-300 text-rose-700 hover:bg-rose-50" onClick={() => {
+            setDeleteConfirmation("");
+            setDeleteError(null);
+            deleteDialog.current?.showModal();
+          }}>
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> Delete workspace
+          </Button>
+          <dialog ref={deleteDialog} aria-labelledby="delete-workspace-heading" aria-describedby="delete-workspace-description"
+            onCancel={(event) => { if (deletingWs) event.preventDefault(); }}
+            className="m-auto w-[calc(100%-2rem)] max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-xl backdrop:bg-slate-950/60">
+            <form onSubmit={handleDeleteWorkspace} className="space-y-4">
+              <h2 id="delete-workspace-heading" className="text-sm font-semibold text-slate-900">Delete {activeWorkspace.name}?</h2>
+              <p id="delete-workspace-description" className="text-xs text-slate-600">
+                This permanently removes the workspace, its telemetry, settings, and members’ access.
+              </p>
+              <div>
+                <label htmlFor="delete-workspace-confirmation" className="block text-xs font-medium text-slate-700">
+                  Type <span className="font-mono">{activeWorkspace.slug}</span> to confirm
+                </label>
+                <input id="delete-workspace-confirmation" value={deleteConfirmation} disabled={deletingWs}
+                  onChange={(event) => setDeleteConfirmation(event.target.value)} autoComplete="off" spellCheck={false}
+                  className={`mt-1 ${settingsControlClass}`} />
+              </div>
+              {deleteError && <AlertBanner variant="rose"><span role="alert">{deleteError}</span></AlertBanner>}
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button type="button" disabled={deletingWs} onClick={() => deleteDialog.current?.close()}>Cancel</Button>
+                <Button type="submit" className="border-rose-700 bg-rose-700 text-white hover:bg-rose-800"
+                  disabled={deletingWs || deleteConfirmation.trim() !== activeWorkspace.slug}>
+                  {deletingWs ? "Deleting…" : "Permanently delete workspace"}
+                </Button>
+              </div>
+            </form>
+          </dialog>
         </SettingsSection>
       )}
     </div>

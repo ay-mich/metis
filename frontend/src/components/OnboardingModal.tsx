@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { ArrowLeft, ArrowRight, Check, KeyRound, Shield, Sparkles, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, Eye, KeyRound, Shield, ShieldCheck, Sparkles, X } from "lucide-react";
 import { AGENT_BY_ID, AGENT_CATALOG, isAgentId, type AgentId } from "../lib/agents";
-import { api, type SetupResponse } from "../lib/api";
+import { api, type PrivacyMode, type SetupResponse } from "../lib/api";
 import { AgentInstallCard } from "./AgentInstallCard";
+import { WorkspaceInstallCard } from "./WorkspaceInstallCard";
 import { SelectableCard } from "./ui";
 
 interface Props {
@@ -13,12 +14,12 @@ interface Props {
 
 export function OnboardingModal({ setup, onComplete, onClose }: Props) {
   const initialSelected = setup.enabled_agents.filter(isAgentId);
-  const [step, setStep] = useState<1 | 2>(1);
+  const [step, setStep] = useState<1 | 2 | 3>(1);
   const [selected, setSelected] = useState<AgentId[]>(
     initialSelected.length > 0 ? initialSelected : ["claude_code"]
   );
-  const [activeAgent, setActiveAgent] = useState<AgentId>(
-    initialSelected[0] || "claude_code"
+  const [privacyMode, setPrivacyMode] = useState<PrivacyMode>(
+    setup.privacy_mode === "full_capture" ? "full_capture" : "privacy_first"
   );
   const [generatedKey, setGeneratedKey] = useState<string | null>(null);
   const [generatedKeyExpiresAt, setGeneratedKeyExpiresAt] = useState<string | null>(null);
@@ -38,15 +39,27 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
     });
   };
 
-  const handleNext = () => {
-    if (selected.length === 0) {
-      setError("Select at least one coding agent or provider.");
+  const handleNext = async () => {
+    if (step === 1) {
+      if (selected.length === 0) {
+        setError("Select at least one coding agent or provider.");
+        return;
+      }
+      setStep(2);
       return;
     }
-    if (!selected.includes(activeAgent)) {
-      setActiveAgent(selected[0]);
+    if (step === 2) {
+      setSaving(true);
+      setError(null);
+      try {
+        await api.updatePreferences(selected, undefined, privacyMode);
+        setStep(3);
+      } catch {
+        setError("Failed to save workspace preferences.");
+      } finally {
+        setSaving(false);
+      }
     }
-    setStep(2);
   };
 
   const handleGenerateKey = async () => {
@@ -66,7 +79,7 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
     setSaving(true);
     setError(null);
     try {
-      await api.updatePreferences(selected, true);
+      await api.updatePreferences(selected, true, privacyMode);
       onComplete(selected);
     } catch {
       setError("Failed to save onboarding preferences.");
@@ -78,7 +91,7 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
   const handleSkip = async () => {
     setSaving(true);
     try {
-      await api.updatePreferences(selected, true);
+      await api.updatePreferences(selected, true, privacyMode);
       onComplete(selected);
     } catch {
       onClose();
@@ -87,7 +100,10 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
     }
   };
 
-  const currentDef = AGENT_BY_ID[activeAgent] || AGENT_CATALOG[0];
+  const hasLocalSelected = selected.some((id) => AGENT_BY_ID[id]?.supportsInstallerScript);
+  const dashboardSelected = selected
+    .map((id) => AGENT_BY_ID[id])
+    .filter((def): def is (typeof AGENT_CATALOG)[number] => Boolean(def && !def.supportsInstallerScript));
 
   return (
     <div
@@ -108,10 +124,12 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
                 Welcome to Metis
               </h2>
               <p className="text-xs text-slate-500">
-                Step {step} of 2 ·{" "}
+                Step {step} of 3 ·{" "}
                 {step === 1
                   ? "Choose your coding agents"
-                  : "Install telemetry or distribute it through MDM"}
+                  : step === 2
+                    ? "Choose your telemetry privacy mode"
+                    : "Install telemetry or distribute it through MDM"}
               </p>
             </div>
           </div>
@@ -178,6 +196,83 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
                 })}
               </div>
             </div>
+          ) : step === 2 ? (
+            <div className="space-y-4">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">
+                  How should Metis handle prompts and responses?
+                </h3>
+                <p className="mt-1 text-xs text-slate-500">
+                  Choose whether Metis strips prompt/response content in memory at the edge or captures it into an isolated stream and table. You can change this anytime in Workspace Settings.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <SelectableCard selected={privacyMode === "privacy_first"} className="p-4">
+                  <button
+                    type="button"
+                    onClick={() => setPrivacyMode("privacy_first")}
+                    className="flex flex-1 flex-col text-left"
+                  >
+                    <div className="flex w-full items-start justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <ShieldCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+                        <div>
+                          <span className="text-[11px] font-medium uppercase tracking-wide text-emerald-700">
+                            Recommended
+                          </span>
+                          <div className="text-sm font-semibold text-slate-900">Privacy-First</div>
+                        </div>
+                      </div>
+                      <span
+                        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
+                          privacyMode === "privacy_first"
+                            ? "border-indigo-600 bg-indigo-600 text-white"
+                            : "border-slate-300 bg-white"
+                        }`}
+                      >
+                        {privacyMode === "privacy_first" && <Check className="h-3 w-3" />}
+                      </span>
+                    </div>
+                    <p className="mt-2 text-xs text-slate-600">
+                      Prompts, assistant responses, code snippets, and tool arguments are dropped in memory at the HTTP edge and never hit Redpanda or PostgreSQL.
+                    </p>
+                  </button>
+                </SelectableCard>
+
+                <SelectableCard selected={privacyMode === "full_capture"} className="p-4">
+                  <button
+                    type="button"
+                    onClick={() => setPrivacyMode("full_capture")}
+                    className="flex flex-1 flex-col text-left"
+                  >
+                    <div className="flex w-full items-start justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Eye className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+                        <div>
+                          <span className="text-[11px] font-medium uppercase tracking-wide text-indigo-600">
+                            Opt-in Inspection
+                          </span>
+                          <div className="text-sm font-semibold text-slate-900">Full Content Capture</div>
+                        </div>
+                      </div>
+                      <span
+                        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
+                          privacyMode === "full_capture"
+                            ? "border-indigo-600 bg-indigo-600 text-white"
+                            : "border-slate-300 bg-white"
+                        }`}
+                      >
+                        {privacyMode === "full_capture" && <Check className="h-3 w-3" />}
+                      </span>
+                    </div>
+                    <p className="mt-2 text-xs text-slate-600">
+                      Routes prompt, response, and tool-argument payloads to the isolated <code className="text-[11px]">metis.content.captures</code> topic and <code className="text-[11px]">content_captures</code> table with shorter retention (14d default).
+                    </p>
+                  </button>
+                </SelectableCard>
+              </div>
+            </div>
           ) : (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
@@ -185,11 +280,11 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
                   <KeyRound className="h-4 w-4 text-indigo-600" />
                   {generatedKey ? (
                     <span>
-                      Save this ingest key now. Enter it when the installer prompts for it.
+                      Save this ingest key now. Enter it when <code className="text-[11px]">install-metis.sh</code> prompts for it.
                     </span>
                   ) : (
                     <span>
-                      Generate an ingest key to use in the installer or your deployment secret manager.
+                      Generate an ingest key to use once with <code className="text-[11px]">install-metis.sh</code> or your deployment secret manager.
                     </span>
                   )}
                 </div>
@@ -246,33 +341,22 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
                 </div>
               )}
 
-              {selected.length > 1 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {selected.map((id) => {
-                    const def = AGENT_BY_ID[id];
-                    const active = activeAgent === id;
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        onClick={() => setActiveAgent(id)}
-                        className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                          active
-                            ? "bg-slate-900 text-white"
-                            : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-                        }`}
-                      >
-                        {def.name}
-                      </button>
-                    );
-                  })}
-                </div>
+              {hasLocalSelected && (
+                <WorkspaceInstallCard
+                  publicUrl={setup.public_url}
+                  enabledAgents={selected}
+                  privacyMode={privacyMode}
+                />
               )}
 
-              <AgentInstallCard
-                agent={currentDef}
-                publicUrl={setup.public_url}
-              />
+              {dashboardSelected.map((def) => (
+                <AgentInstallCard
+                  key={def.id}
+                  agent={def}
+                  publicUrl={setup.public_url}
+                  privacyMode={privacyMode}
+                />
+              ))}
             </div>
           )}
 
@@ -293,7 +377,7 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
           ) : (
             <button
               type="button"
-              onClick={() => setStep(1)}
+              onClick={() => setStep(step === 3 ? 2 : 1)}
               className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900"
             >
               <ArrowLeft className="h-3.5 w-3.5" />
@@ -301,13 +385,13 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
             </button>
           )}
 
-          {step === 1 ? (
+          {step < 3 ? (
             <button
               type="button"
               onClick={handleNext}
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-700"
             >
-              Continue ({selected.length} selected)
+              {step === 1 ? `Continue (${selected.length} selected)` : "Continue"}
               <ArrowRight className="h-3.5 w-3.5" />
             </button>
           ) : (

@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Calendar, Check, ChevronDown } from "lucide-react";
-import { formatDate } from "../lib/localization";
-import { reportSpanDays, utcReportRange } from "../lib/reportDates";
+import { formatDate, useAppSettings } from "../lib/localization";
+import { reportRange, reportSpanDays } from "../lib/reportDates";
 
 export interface DateRangeValue {
   days: number;
@@ -13,6 +13,7 @@ interface DateRangePickerProps {
   value: DateRangeValue;
   onChange: (next: DateRangeValue) => void;
   defaultDays?: number;
+  today: string;
 }
 
 const RELATIVE_PRESETS: Array<{ days: number; label: string }> = [
@@ -24,7 +25,7 @@ const RELATIVE_PRESETS: Array<{ days: number; label: string }> = [
 
 export function formatDateRangeLabel(value: DateRangeValue): string {
   if (value.startDate && value.endDate) {
-    return `${formatDate(value.startDate)} – ${formatDate(value.endDate)} UTC`;
+    return `${formatDate(value.startDate)} – ${formatDate(value.endDate)}`;
   }
   const preset = RELATIVE_PRESETS.find((p) => p.days === value.days);
   return preset ? preset.label : `Last ${value.days} days`;
@@ -34,13 +35,14 @@ export function formatDateRangeLabel(value: DateRangeValue): string {
  * Date range picker supporting both relative presets (7d / 14d / 30d / 90d)
  * and custom Start Date / End Date selection via a native Popover panel.
  */
-export function DateRangePicker({ value, onChange, defaultDays = 30 }: DateRangePickerProps) {
+export function DateRangePicker({ value, onChange, today, defaultDays = 30 }: DateRangePickerProps) {
+  const { timezone } = useAppSettings();
   const popoverId = useId();
   const startId = useId();
   const endId = useId();
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
-  const presetRange = utcReportRange(value.days);
+  const presetRange = reportRange(value.days, today);
   const [draftStart, setDraftStart] = useState(
     value.startDate || presetRange.start
   );
@@ -125,8 +127,9 @@ export function DateRangePicker({ value, onChange, defaultDays = 30 }: DateRange
         className="metis-filter-popover w-72 rounded-xl border border-slate-200 bg-white p-3 text-xs text-slate-700 shadow-xl"
       >
         <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-          Relative Range (UTC)
+          Relative Range
         </div>
+        <p className="mt-0.5 text-slate-500">{timezone}</p>
         <div className="mt-1.5 grid grid-cols-2 gap-1.5">
           {RELATIVE_PRESETS.map((preset) => {
             const active = !isCustom && value.days === preset.days;
@@ -150,7 +153,7 @@ export function DateRangePicker({ value, onChange, defaultDays = 30 }: DateRange
 
         <form onSubmit={applyCustom} className="mt-3 border-t border-slate-100 pt-3">
           <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-            Custom Range (UTC)
+            Custom Range
           </div>
           <div className="mt-2 grid grid-cols-2 gap-2">
             <div>

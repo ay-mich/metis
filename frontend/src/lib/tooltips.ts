@@ -10,7 +10,221 @@ export interface TooltipEntry {
  * by key via `<InfoTooltip tooltipKey="..." />`, `KpiCard`, or `DataTable`.
  * Keep copy plain-English and concise (1–2 sentences).
  */
-export const TOOLTIPS = {
+const TOOLTIPS = {
+  exporter_chart: { title: "Exporter metric comparison", text: "Compares the selected instrument by provider and model using a consistent unit and aggregation. Separate source instruments may describe overlapping activity." },
+  exporter_chart_metric: { title: "Exporter metric", text: "Switch instruments to compare compatible values. Histograms and gauges are shown as averages per sample, and counters as totals." },
+  exporter_chart_results: { title: "Chart results", text: "Use Previous and Next to view every model or provider available for the selected instrument." },
+  mcp_exporter_calls: { title: "Exporter MCP calls", text: "Counts reported by MCP telemetry exporters. Some activity may also appear as individual tool events, so the event and exporter counts are displayed independently." },
+  provider_otlp_schema: { title: "Observed OTLP signals", text: "Retained diagnostic observations for this provider, including received and unmapped records. Counts describe observations and may include repeated reports of one instrument." },
+  provider_otlp_instrument: { title: "Instrument or operation", text: "Recognized telemetry name or operation. Unrecognized names appear as Other to avoid storing untrusted content." },
+  provider_otlp_signal: { title: "Signal type", text: "OTLP channel that carried this observation. Metric rows can include a temporality or point type." },
+  provider_otlp_status: { title: "Capture status", text: "How the receiver classified the observation. Received trace operations are distinct from confirmed stored metric values." },
+  provider_otlp_observations: { title: "Observations", text: "Retained diagnostic occurrences for this name and status. A batch can contain multiple measurements." },
+  provider_otlp_last_seen: { title: "Last observed", text: "Most recent receiver observation time in the workspace time zone." },
+  provider_exporter_metrics: { title: "Stored exporter metrics", text: "Distinct source instruments with measurements retained for this provider. Use the Insights pages to chart their reportable values." },
+  workspace_model_pricing: {
+    title: "Workspace model pricing",
+    text: "Add billing terms for a specific provider and model in this workspace. Metered prices are estimates and provider-reported charges take precedence.",
+  },
+  pricing_observed: {
+    title: "Observed unpriced models",
+    text: "Models with requests missing pricing. The token coverage count helps identify which requests a metered price can estimate.",
+  },
+  pricing_provider: {
+    title: "Provider",
+    text: "The coding agent whose telemetry this rate applies to.",
+  },
+  pricing_model: {
+    title: "Model ID",
+    text: "The exact model ID shown in the workspace's usage telemetry.",
+  },
+  pricing_billing_mode: {
+    title: "Billing mode",
+    text: "Choose metered rates for token-billed access, or subscription for requests included in an existing plan.",
+  },
+  pricing_rate: {
+    title: "Rate per million tokens",
+    text: "Use the USD rate for this token type from the provider or your contract. For any token type billed at the ordinary input rate, enter that same rate.",
+  },
+  pricing_recalculate: {
+    title: "Recalculate retained requests",
+    text: "Apply current billing rules where all requests for a daily total are still retained. Provider-reported charges and historical costs are preserved.",
+  },
+  right_sizing_alternative: {
+    title: "Alternative model",
+    text: "An exact model ID with a verified metered rate in this workspace for the same provider. Use a model you intend to evaluate for similar work.",
+  },
+  rel_timed_requests: {
+    title: "Timed requests",
+    text: "Number of individual API requests with a recorded duration in the selection.",
+  },
+  reliability_daily_activity: {
+    title: "Daily API activity",
+    text: "Requests and API errors are grouped by workspace calendar day. The error-rate line divides errors by requests plus errors and leaves days with no activity blank.",
+  },
+  reliability_daily_latency: {
+    title: "Daily request latency",
+    text: "P50 and P95 use recorded durations from individual API requests. The tooltip shows the timing sample count, and days without timings are left blank.",
+  },
+  exporter_timing_chart: {
+    title: "Exporter timing",
+    text: "Bars show finite P50 and P95 histogram bucket boundaries. Use the chart controls to see more models, or the detail table to see unbounded estimates.",
+  },
+  exporter_timing_instrument: {
+    title: "Timing instrument",
+    text: "Choose a provider and its exported metric. Each instrument measures a specific operation or stage.",
+  },
+  request_coverage_chart: {
+    title: "Request telemetry coverage",
+    text: "Each bar shows the share of a provider’s requests with the matching field. Known cost includes reported, estimated, or historical cost.",
+  },
+  mcp_recovery_chart: {
+    title: "Same-tool follow-up outcomes",
+    text: "Shows up to six tools with the most eligible failures. It counts the next recorded execution of the same tool in the same session within five minutes.",
+  },
+  retention_chart: {
+    title: "Retention by first-use week",
+    text: "The latest eight eligible first-use cohorts show the share that returned in week two or four. Follow-up periods still in progress are left out.",
+  },
+  cache_phase_chart: {
+    title: "Cache reads by session phase",
+    text: "Compares the share of input tokens read from cache on each session’s first observed request and its later requests, using measured prompt tokens.",
+  },
+  reasoning_chart: {
+    title: "Reported reasoning share by model",
+    text: "Shows the reasoning tokens reported as a share of all observed output tokens for up to eight provider and model pairs. Models without a usable reasoning breakdown are omitted.",
+  },
+  exporter_latency: {
+    title: "Exporter latency histograms",
+    text: "Aggregated timings reported by agents. Each metric can describe a different operation, so it is shown on its own and kept separate from per-request latency.",
+  },
+  coverage_table: {
+    title: "Telemetry coverage and freshness",
+    text: "Shows which retained request and tool records include each field. Exporter instruments are counted separately, and last seen follows the selected date range.",
+  },
+  provider_import_dataset: { title: "Report type", text: "Billing appears in Spend, provider adoption appears in Adoption, and PR and deployment outcomes appear in Productivity." },
+  provider_import_file: { title: "Normalized JSON file", text: "Choose a JSON array of up to 2,000 records or 1 MiB. Importing the same record updates its prior value." },
+  imported_billing: { title: "Imported billing and credits", text: "Totals from external reports in the selected date range. Sources, billing measures and units remain distinct from Metis request costs." },
+  imported_adoption: { title: "Imported provider adoption", text: "Provider-reported daily adoption records. Daily active user counts may include the same people on multiple days." },
+  imported_source: { title: "Report source", text: "Provider system or billing scope named in the import." },
+  imported_team: { title: "Team attribution", text: "The existing team specified in the import, or workspace-wide when the source has no team attribution." },
+  imported_measure: { title: "Imported measure", text: "The measure supplied by the provider, such as billed spend, consumed credits, or active users." },
+  imported_value: { title: "Imported value", text: "Reported value in its original currency, units, or count." },
+  imported_date: { title: "Imported reporting date", text: "Source date for adoption or latest covered source date for a billing total." },
+  imported_days: { title: "Covered days", text: "Number of distinct days with a matching import in the selected period." },
+  delivery_attribution: { title: "Delivery attribution", text: "Agent attribution supplied by the import. Unattributed includes outcomes whose agent involvement is unknown." },
+  delivery_pr_count: { title: "Imported pull requests", text: "Number of reported pull requests opened during the selected date range." },
+  delivery_pr_merge: { title: "Pull request merge rate", text: "Share of selected pull requests that merged among those with a recorded closed or merged outcome by the end of the period." },
+  delivery_pr_review: { title: "First review time", text: "Median time from PR opening to the first recorded review within the report period." },
+  delivery_pr_ci: { title: "First-pass CI", text: "Passed initial checks divided by selected pull requests with a known initial check outcome in the imported snapshot." },
+  delivery_deploy_count: { title: "Production deployment count", text: "Number of imported production deployments in the selected period." },
+  delivery_deploy_lead: { title: "Change lead time", text: "Median time from the associated commit to successful production deployment where both are known." },
+  delivery_deploy_failure: { title: "Change failure rate", text: "Share of deployments marked failed among deployments with an imported failure outcome." },
+  delivery_deploy_recovery: { title: "Failed deployment recovery time", text: "Median elapsed time from a failed deployment to a recorded recovery by the end of the report." },
+  delivery_deploy_rework: { title: "Deployment rework rate", text: "Share of deployments marked as unplanned incident rework among those with a known rework classification." },
+  retention_table: { title: "First-use retention", text: "Groups developers by their first recorded request for the selected providers. Rates count only developers whose entire return window has elapsed within the report." },
+  retention_cohort: { title: "First-use cohort", text: "Start of the workspace week containing the developer’s earliest retained request in scope." },
+  retention_week_two: { title: "Week-two return rate", text: "Share with any recorded activity seven to thirteen days after first use, among developers with a complete observation window." },
+  retention_week_four: { title: "Week-four return rate", text: "Share with any recorded activity twenty-one to twenty-seven days after first use, among developers with a complete observation window." },
+  adoption_provider_overlap: { title: "Multi-provider developers", text: "Developers with requests from two or more selected agents. Counts depend on a consistent developer identifier across providers." },
+  adoption_reactivation: { title: "Reactivated developers", text: "Developers whose first request in the selected dates followed the prior recorded request by at least 28 days. Requires earlier retained activity." },
+  coverage_usage: { title: "Token usage coverage", text: "Requests with positive token usage divided by recorded requests." },
+  coverage_request_timing: { title: "Request timing coverage", text: "Requests with measured duration divided by recorded requests." },
+  coverage_version: { title: "Client version coverage", text: "Requests with a known client version divided by recorded requests." },
+  coverage_cost: { title: "Request cost coverage", text: "Requests with reported, estimated or historical cost. Subscription-included requests are listed below the fraction." },
+  coverage_tool_outcome: { title: "Tool outcome coverage", text: "Tool events with an explicit success or failure divided by recorded tool events." },
+  coverage_tool_timing: { title: "Tool timing coverage", text: "Tool events with measured duration divided by recorded tool events." },
+  coverage_exporter_metrics: { title: "Exporter metrics", text: "Number of distinct instrument names with stored numeric measurements in this window." },
+  coverage_last_seen: { title: "Last seen in selection", text: "Latest timestamp across request events, tool events, and stored exporter measurements during the selected period." },
+  client_version_p95: { title: "Client version P95 latency", text: "95th-percentile duration for timed requests on this client version. The number in parentheses is the sample size." },
+  hotspot_tool_recovery: {
+    title: "Same-tool follow-up success",
+    text: "Failures followed by a successful next call to the same tool, by the same developer and agent in the same session, within five minutes. The denominator requires a known session and a complete follow-up window.",
+  },
+  productivity_multi_model_sessions: {
+    title: "Multi-model sessions",
+    text: "Share of sessions with two or more distinct known model IDs. The denominator includes sessions with at least one known model.",
+  },
+  cache_net_savings: {
+    title: "Net cache savings",
+    text: "Read savings minus any extra cache-write cost relative to ordinary input. Requires rates for the observed cache activity and excludes separate storage charges.",
+  },
+  cache_session_phase: { title: "Cache by session phase", text: "Compares the first observed request in each developer and provider session with later requests in the date range. A session can begin before the selected range." },
+  cache_phase_requests: { title: "Requests with token usage", text: "Session-linked requests with recorded prompt tokens in this phase." },
+  exporter_tokens: {
+    title: "Exporter token totals",
+    text: "Token counts reported as aggregate metrics. These may overlap with request telemetry and are therefore shown separately from request token totals and spend.",
+  },
+  exporter_cost: {
+    title: "Exporter cost and usage units",
+    text: "Contains Codex turn estimates, OpenCode costs, or Copilot AI units when emitted. Some values overlap request spend, and AI units have no automatic currency conversion.",
+  },
+  exporter_mcp_latency: { title: "MCP protocol and connection timing", text: "Duration distributions for MCP client and server operations, discovery, and sessions. Client and server observations can describe the same operation." },
+  exporter_reliability_activity: {
+    title: "Exporter agent activity and retries",
+    text: "Provider-reported retries and the number of model calls, tool calls, or turns in an agent run. Each metric is measured over its own population.",
+  },
+  exporter_productivity: {
+    title: "Exporter productivity metrics",
+    text: "Metrics from coding agents such as accepted changes, pull requests, sessions, and file operations. OpenCode counts successful Git commit commands without verifying repository history.",
+  },
+  exporter_mcp: {
+    title: "Exporter tool and connection counts",
+    text: "Aggregate tool calls and MCP connections reported by exporters. These signals can overlap with tool events and are shown separately from the per-tool totals.",
+  },
+  exporter_metric_cost: {
+    title: "Exporter cost or AI units",
+    text: "Monetary counters are shown in the workspace currency. Session histograms show average cost and sample count. Copilot AI units retain their own unit.",
+  },
+  exporter_metric_activity_value: {
+    title: "Reported value",
+    text: "Counters show totals over the selected dates. Histograms show the average per sample, in seconds for session duration.",
+  },
+  exporter_metric_activity_samples: {
+    title: "Samples",
+    text: "Number of observations in the histogram used to compute the average. Counters report totals without a sample count.",
+  },
+  exporter_metric_provider: {
+    title: "Provider",
+    text: "Coding agent identified from the exporter metadata.",
+  },
+  exporter_metric_model: {
+    title: "Model",
+    text: "Model associated with the aggregate metric, when the client identifies it.",
+  },
+  exporter_metric_source: {
+    title: "Metric",
+    text: "The label explains what is measured. The exporter’s instrument name appears below it, and overlapping instruments are shown individually.",
+  },
+  exporter_metric_tokens: {
+    title: "Exporter token total",
+    text: "Observed token volume from this metric in the report window. Histograms show the average and sample count. Token types and overlapping sources appear separately.",
+  },
+  exporter_metric_samples: {
+    title: "Histogram samples",
+    text: "Number of operations represented by the observed duration buckets.",
+  },
+  exporter_metric_p50: {
+    title: "P50 upper bound",
+    text: "Upper edge of the bucket containing the median. Unbounded means the median is above the highest finite bucket.",
+  },
+  exporter_metric_p95: {
+    title: "P95 upper bound",
+    text: "Upper edge of the bucket containing the 95th percentile. Unbounded means it is above the highest finite bucket.",
+  },
+  exporter_first_response_target: { title: "First response within one second", text: "Lower bound from histogram buckets ending at or before one second. Samples in a bucket that crosses one second are excluded from the lower bound." },
+  productivity_tool_activity: {
+    title: "Reported tool activity",
+    text: "Count of tool events and of events with a successful outcome. These are indicators of agent activity, while lines changed, commits, and pull requests require separate signals.",
+  },
+  workspace_exporter_observations: {
+    title: "Recent exporter signals",
+    text: "Observation counts for supported metric names and other metrics grouped by provider and temporality.",
+  },
+  pricing_rule_actions: {
+    title: "Pricing rule actions",
+    text: "Edit or remove a workspace pricing rule. Recalculate retained requests to refresh historical totals.",
+  },
   report_export_link: {
     title: "Export report data",
     text: "Opens Data Exports in Application Settings with the current report and filters prefilled.",
@@ -37,7 +251,7 @@ export const TOOLTIPS = {
   },
   adoption_interval: {
     title: "Adoption interval",
-    text: "Group activity by UTC day, week, or calendar month. Each period counts distinct developers instead of adding daily totals.",
+    text: "Group activity by day, week, or month in the workspace time zone. Each period counts distinct developers instead of adding daily totals.",
   },
   spend_team_developers: {
     title: "Active developers",
@@ -69,7 +283,7 @@ export const TOOLTIPS = {
   },
   cache_savings_upside: {
     title: "Potential additional cache savings",
-    text: "Estimated savings for the listed developers if they reached your cache hit target. The estimate requires pricing coverage for the cache reads.",
+    text: "Estimated savings across the selected filters if each model reached the target. Every below-target model with additional metered reads needs a rate.",
   },
   cache_below_target: {
     title: "Developers below 50% cache hits",
@@ -77,7 +291,7 @@ export const TOOLTIPS = {
   },
   cache_reuse_multiplier: {
     title: "Cache reuse",
-    text: "Cache-read tokens per cache-write token during the selected period.",
+    text: "For explicit caching, this is cache-read tokens per write token. For implicit caching, this is the share of prompt tokens served from cache.",
   },
   mcp_servers_used: {
     title: "MCP servers used",
@@ -98,7 +312,7 @@ export const TOOLTIPS = {
   },
   provider_filter: {
     title: "Provider Filter",
-    text: "Select one or more coding agent providers to compare or isolate their metrics, or click All Providers to view combined activity.",
+    text: "Choose one or more coding agent providers to compare or isolate their metrics, or pick All Providers to see combined activity. Green dots mark providers already sending telemetry.",
   },
   team_filter: {
     title: "Team Filter",
@@ -106,18 +320,14 @@ export const TOOLTIPS = {
   },
   date_range_filter: {
     title: "Date Range",
-    text: "Report dates use UTC. Relative ranges include the current UTC day, and custom ranges include both dates.",
+    text: "Report dates use the workspace time zone. Relative ranges include today, and custom ranges include both dates.",
   },
   theme_toggle: {
     title: "Appearance",
-    text: "Switch between Light and Dark mode. Defaults to your system color scheme and remembers your override across sessions.",
+    text: "Choose System, Light, or Dark mode. Saved in your browser so your preference never affects other users in your workspace.",
   },
 
   // ── Home Overview ────────────────────────────────────────────────────────
-  connected_providers: {
-    title: "Connected Agents & Providers",
-    text: "Shows coding agents enabled in Settings. Green means telemetry has been received; click any provider chip to filter reports to it.",
-  },
   active_seats_overview: {
     title: "Active Seats",
     text: "Developers who ran at least one session in the last 30 days compared to total licensed seats in your roster.",
@@ -134,15 +344,15 @@ export const TOOLTIPS = {
   },
   active_seats_7d_30d: {
     title: "Active Seats (7d / 30d)",
-    text: "Count of developers with at least one recorded request in the past 7 days versus the past 30 days.",
+    text: "Current standing: count of licensed developers with at least one recorded request in the past 7 days versus the past 30 days as of today (independent of historical custom date ranges).",
   },
   dormant_seats: {
     title: "Dormant Seats",
-    text: "Licensed seats with zero recorded activity longer than your dormant threshold (e.g., 14 days). Strong candidates for license reclamation.",
+    text: "Current standing: licensed seats with zero recorded activity longer than your dormant threshold as of today. Strong candidates for license reclamation.",
   },
   reclaimable_spend: {
     title: "Reclaimable Spend",
-    text: "Estimated monthly subscription spend tied to dormant seats, calculated from the monthly seat cost in your imported roster.",
+    text: "Current standing: estimated monthly subscription spend tied to currently dormant seats, calculated from the monthly seat cost in your imported roster.",
   },
   dormant_threshold: {
     title: "Dormant Threshold",
@@ -150,11 +360,11 @@ export const TOOLTIPS = {
   },
   seat_status: {
     title: "Seat Status",
-    text: "Active means the developer used a coding agent within the dormant threshold; Dormant means no activity in that window.",
+    text: "Current standing as of today: Active means the developer used a coding agent within the dormant threshold; Dormant means no activity in that window.",
   },
   seat_last_seen: {
     title: "Last Seen",
-    text: "Most recent date telemetry was received for this developer (scoped to the selected provider if filtered).",
+    text: "Most recent date telemetry was received for this developer across all time (scoped to the selected provider if filtered).",
   },
   seat_sessions: {
     title: "Sessions",
@@ -268,13 +478,13 @@ export const TOOLTIPS = {
   },
   tool_avg_duration: {
     title: "Average Duration",
-    text: "Mean execution time in milliseconds for this tool to complete.",
+    text: "Mean execution time in milliseconds. Only events with a recorded duration contribute.",
   },
 
   // ── User Detail ──────────────────────────────────────────────────────────
   user_sessions_active_time: {
     title: "Sessions & Active Time",
-    text: "Distinct coding sessions and total active agent hours for this developer, compared against the prior period of equal length.",
+    text: "Distinct sessions and active hours. Where a provider reports no measured time, Metis estimates hours from nearby events within known sessions.",
   },
   user_daily_spend_requests: {
     title: "Daily Spend & Requests",
@@ -408,7 +618,7 @@ export const TOOLTIPS = {
   },
   cache_est_upside: {
     title: "Est. Savings Upside",
-    text: "Additional amount that could be saved in this period if this developer's prompt cache hit ratio reached the configured workspace target.",
+    text: "Estimated value of converting this developer's uncached input to cache reads up to the target for each model, using that model's metered rate.",
   },
   adoption_depth_reliability_chart: {
     title: "Engagement Depth & API Reliability",
@@ -444,6 +654,10 @@ export const TOOLTIPS = {
     title: "Adoption Maturity Cohorts",
     text: "Segments seats into Power (≥10 active days or ≥50 requests), Regular (3–9 active days), Casual (1–2 active days), and Dormant (0 activity).",
   },
+  team_cohort_distribution: {
+    title: "Team Cohort Distribution",
+    text: "Each bar shows the share of that team’s seats in each maturity cohort for the selected filters.",
+  },
   session_depth_chart: {
     title: "Session Depth Distribution",
     text: "Histogram of how many LLM turns developers run per session, distinguishing quick one-off questions from deep multi-step agent loops.",
@@ -470,11 +684,11 @@ export const TOOLTIPS = {
   },
   right_sizing_savings: {
     title: "Model Right-Sizing Savings",
-    text: "Estimated monthly savings from routing fully priced short sessions to cheaper models, assuming a 70% cost reduction.",
+    text: "Compares known costs for short sessions with the same token volumes at a configured alternative model rate. The estimate assumes all alternative prompt tokens are billable at its uncached input rate.",
   },
   latency_p95: {
     title: "Model P95 Latency",
-    text: "95th-percentile API response duration across all model calls, alongside P50 median and P99 tail latency.",
+    text: "95th-percentile response duration among requests with measured timing. The sample count shows coverage.",
   },
   rate_limit_errors: {
     title: "Rate-Limit & Overload Errors",
@@ -486,7 +700,7 @@ export const TOOLTIPS = {
   },
   right_sizing_table: {
     title: "Model Right-Sizing Candidates",
-    text: "Frontier models used on quick 1–2 turn sessions where a mid-tier model (e.g. Sonnet, Flash, Mini) would likely deliver similar quality at ~70% lower cost.",
+    text: "Models used for single-model sessions with one or two requests in this date range. These are candidates for evaluation, with savings shown where a comparison rate is configured.",
   },
   latency_reliability_table: {
     title: "Model Latency (P50 / P95 / P99) & Reliability",
@@ -504,11 +718,11 @@ export const TOOLTIPS = {
   // ── Application Settings ──────────────────────────────────────────────────
   app_settings_localization: {
     title: "Localization & Timezone",
-    text: "Controls how timestamps and the hourly heatmap are displayed. Report date filters and daily and weekly buckets use UTC.",
+    text: "Controls how timestamps are displayed and sets the calendar for date filters, charts, and exports.",
   },
   app_settings_timezone: {
-    title: "Display Timezone",
-    text: "IANA timezone (e.g. Australia/Sydney) used to convert stored UTC timestamps for display and to align the Activity Cadence Heatmap.",
+    title: "Workspace time zone",
+    text: "An IANA time zone such as Australia/Sydney. Metis uses it for displayed timestamps and calendar-day report boundaries.",
   },
   app_settings_locale: {
     title: "Language & Spelling",
@@ -527,7 +741,7 @@ export const TOOLTIPS = {
     text: "Sets the first day of the week in weekly cadence visualizations such as the Activity Cadence Heatmap.",
   },
   app_settings_defaults: {
-    title: "Workspace & Analytics Defaults",
+    title: "Reporting Defaults",
     text: "Organization-wide default thresholds and reporting windows applied across Metis views.",
   },
   app_settings_org_name: {
@@ -549,6 +763,70 @@ export const TOOLTIPS = {
   app_settings_seat_cost: {
     title: "Default Monthly Seat Cost",
     text: "Default per-seat monthly license cost in USD used as the baseline for seat cost tracking.",
+  },
+
+  // ── User Profile ──────────────────────────────────────────────────────────
+  profile_account: {
+    title: "Account Details",
+    text: "Your Metis account identity, sign-in provider, creation date, and most recent login timestamp.",
+  },
+  profile_workspaces: {
+    title: "Workspace Memberships",
+    text: "Workspaces your account belongs to and your assigned permission role in each workspace.",
+  },
+  profile_sessions: {
+    title: "Active Sessions",
+    text: "Shows your current session expiry and total active sessions across browsers. Signing out of all sessions revokes every active browser cookie.",
+  },
+
+  // ── Entity Drill-Downs (Tool, Model, Client Version) ──────────────────────
+  tool_detail_daily_calls: {
+    title: "Daily Tool Calls & Failures",
+    text: "Daily execution volume (bars) alongside failed tool invocations (line) for this tool.",
+  },
+  tool_detail_accept_latency: {
+    title: "Daily Accept Rate & Avg Latency",
+    text: "Tracks developer acceptance percentage and average execution duration in milliseconds over time.",
+  },
+  tool_detail_by_user: {
+    title: "Tool Usage by Developer",
+    text: "Per-developer call volume, accept rate, failure count, and average latency for this tool. Click a row to open that developer's profile.",
+  },
+  tool_detail_by_provider: {
+    title: "Tool Breakdown by Provider & Team",
+    text: "Shows which coding agent providers and teams invoke this tool most frequently.",
+  },
+  model_detail_daily_spend: {
+    title: "Daily Spend & Requests",
+    text: "Daily estimated API spend alongside total API request volume for this model.",
+  },
+  model_detail_daily_latency: {
+    title: "Daily Latency (P50 / P95) & Errors",
+    text: "Tracks median (P50) and 95th-percentile (P95) response duration in milliseconds alongside daily API error counts.",
+  },
+  model_detail_token_mix: {
+    title: "Daily Token Mix",
+    text: "Stacked breakdown of cache reads, cache writes, uncached input, output, and reasoning/thinking tokens for this model.",
+  },
+  model_detail_by_user: {
+    title: "Model Usage by Developer",
+    text: "Per-developer request volume, spend, token totals, and reasoning tokens on this model. Click a row to open that developer's profile.",
+  },
+  model_detail_errors: {
+    title: "API Errors by Category",
+    text: "Breakdown of recorded API error types and providers for this model during the selected date window.",
+  },
+  client_detail_daily_usage: {
+    title: "Daily Active Developers & Requests",
+    text: "Daily request volume (bars) and distinct active developers (line) running this client version.",
+  },
+  client_detail_daily_reliability: {
+    title: "Daily Latency & Error Rate",
+    text: "Daily average response latency in milliseconds alongside API error rate percentage for this client version.",
+  },
+  client_detail_by_user: {
+    title: "Developers on This Client Version",
+    text: "Developers observed using this coding agent client version, their surface, request count, errors, and last-seen timestamp.",
   },
 
   // ── MCP & Tool Hotspots Columns ──────────────────────────────────────────
@@ -636,7 +914,7 @@ export const TOOLTIPS = {
   },
   rightsize_est_savings: {
     title: "Estimated Monthly Savings",
-    text: "Projected monthly savings if fully priced short sessions were routed to a mid-tier model at ~70% lower cost.",
+    text: "Estimated monthly savings using a configured alternative model for comparable short sessions.",
   },
 
   // ── Productivity by Team Columns ─────────────────────────────────────────
@@ -725,9 +1003,26 @@ export const TOOLTIPS = {
 
   // ── Provider Detail & API Keys Overview KPIs ─────────────────────────────
   provider_signals_capturing: {
-    title: "Signals Capturing",
-    text: "Count of supported OpenTelemetry signals for this provider that have been observed in live telemetry.",
+    title: "Core Signals Seen",
+    text: "Supported categories in the provider catalog with at least one matching record in this workspace. The receiver’s instrument inventory is shown separately.",
   },
+  provider_catalog: { title: "OpenTelemetry Signals & Endpoints", text: "Core adapter capabilities and corresponding retained data in this workspace." },
+  provider_catalog_signal: { title: "OTLP signal or metric", text: "Registered event, metric, or trace operation linked to this core capability." },
+  provider_catalog_endpoint: { title: "Transport and endpoint", text: "How the client sends telemetry and the Metis receiver path it uses." },
+  provider_catalog_category: { title: "Category", text: "The reporting capability associated with this signal." },
+  provider_catalog_support: { title: "Provider support", text: "Whether the adapter receives the signal natively, collects it through hooks, or derives it in Metis." },
+  provider_catalog_status: { title: "Capture status", text: "Shows whether matching data is retained. The count and timestamp describe that capability across all retained history." },
+  provider_catalog_views: { title: "Where in Metis", text: "Open the matching report filtered to this provider." },
+  provider_overview: { title: "Provider coverage", text: "Compares available adapters and their capture status in the selected workspace." },
+  provider_overview_provider: { title: "Provider", text: "Open the provider’s setup and telemetry details." },
+  provider_overview_enabled: { title: "Workspace status", text: "Enabled providers are selected in Agent Setup. All available adapters appear in this table." },
+  provider_registered_metrics: { title: "Registered OTLP metrics", text: "Metric names the receiver recognizes. Each point still needs a supported data type, unit, and producer metadata." },
+  provider_registered_instrument: { title: "Instrument", text: "The exact metric name accepted by the receiver." },
+  provider_registered_source: { title: "Provider", text: "An instrument namespace can identify the provider. Shared names use resource metadata for attribution." },
+  provider_request_surfaces: { title: "Request coverage by surface", text: "Shows which client surfaces supplied retained requests and how many of those requests included token usage or cache reuse." },
+  provider_request_surface: { title: "Client surface", text: "The desktop app, CLI, IDE, or other client recorded on the request." },
+  provider_request_tokens: { title: "With token usage", text: "Requests with a positive input, output, cache, or reasoning token count." },
+  provider_request_cache: { title: "With cache reuse", text: "Requests that reported a positive count of input tokens read from cache." },
   provider_api_requests: {
     title: "API Requests",
     text: "Total model API requests and errors recorded from this coding agent provider.",
@@ -844,7 +1139,11 @@ export const TOOLTIPS = {
   },
   sys_dlq_source: {
     title: "Source & Offset",
-    text: "Originating OTLP signal or Redpanda topic, partition, and offset for the quarantined message.",
+    text: "Originating stage (Edge HTTP rejection on otlp.* or Stream worker quarantine on metis.*), signal, topic, partition, and offset.",
+  },
+  sys_stream_topics: {
+    title: "Redpanda Stream Topics",
+    text: "Domain-partitioned Kafka/Redpanda topics: usage (API/tool events), metrics (high-volume telemetry), content (opt-in captures), and dlq (quarantined metadata).",
   },
   sys_dlq_bytes: {
     title: "Payload Size",
@@ -882,9 +1181,113 @@ export const TOOLTIPS = {
     title: "Workspace Members & Invitations",
     text: "Manage named team members and pending invitations for the active workspace. Roles control read-only (Viewer) vs administrative access.",
   },
+  workspace_create: {
+    title: "Create a workspace",
+    text: "Creates a separate workspace that you own. Metis switches to it when creation succeeds.",
+  },
+  workspace_delete: {
+    title: "Delete workspace",
+    text: "Workspace owners can permanently delete an additional workspace and its data. The confirmation shows exactly which workspace will be removed.",
+  },
   workspace_billing: {
     title: "Hosted Plan & Billing",
     text: "Manage your hosted Metis Cloud subscription and seat tier via Stripe. Self-hosted deployments do not use billing or plan limits.",
+  },
+  privacy_mode: {
+    title: "Telemetry Privacy Mode",
+    text: "Privacy-First strips prompts, responses, and tool arguments in memory at the edge. Full Content Capture routes them to the isolated metis.content.captures Redpanda topic and database table.",
+  },
+  content_retention_days: {
+    title: "Content Capture Retention",
+    text: "Number of days (1–90) captured prompts, responses, and tool arguments are kept in PostgreSQL before automatic pruning.",
+  },
+  purge_content_captures: {
+    title: "Purge Stored Captures",
+    text: "Immediately delete all captured prompt, response, and tool-argument rows for this workspace without affecting aggregated usage or cost metrics.",
+  },
+  content_captures_table: {
+    title: "Captured Content Payloads",
+    text: "Recent prompt, response, and tool-argument payloads stored when Full Content Capture is enabled for this workspace.",
+  },
+  captures_total: {
+    title: "Captured Payloads",
+    text: "Total number of prompt, response, exchange, and tool-argument records matching the active date range and filters.",
+  },
+  captures_volume: {
+    title: "Captured Volume",
+    text: "Combined UTF-8 payload byte size across the loaded content capture entries.",
+  },
+  captures_retention: {
+    title: "Content Retention",
+    text: "Workspace retention period (1–90 days) after which stored content captures are automatically deleted.",
+  },
+  captures_filter_type: {
+    title: "Filter by Capture Type",
+    text: "Narrow captured payloads to user prompts, assistant responses, paired exchanges, or tool call arguments.",
+  },
+  captures_avg_prompt_chars: {
+    title: "Average Prompt Length",
+    text: "Mean character length of captured prompts alongside median and 95th-percentile prompt sizes.",
+  },
+  captures_retry_rate: {
+    title: "Repeat / Retry Prompt Rate",
+    text: "Share of analyzed prompts that match an earlier prompt in the same window verbatim or near-verbatim.",
+  },
+  captures_code_context: {
+    title: "Code & Trace Context Share",
+    text: "Share of captured prompts containing fenced code blocks, stack traces, or inline source definitions.",
+  },
+  captures_correlated_spend: {
+    title: "Correlated Session Spend",
+    text: "Known API spend and token consumption from API events matching the same session IDs as captured payloads.",
+  },
+  captures_daily_chart: {
+    title: "Daily Captures & Prompt Length",
+    text: "Daily captured payload volume paired with average prompt character length in the workspace time zone.",
+  },
+  captures_intent_chart: {
+    title: "Prompt Intent Breakdown",
+    text: "Automatic workflow classification of captured prompts (debugging, code generation, testing, refactoring, review, and Q&A).",
+  },
+  captures_length_efficiency_chart: {
+    title: "Prompt Length vs. Session Efficiency",
+    text: "Compares average correlated session tokens across prompt size buckets so oversized-context overhead is easy to spot.",
+  },
+  captures_top_sessions: {
+    title: "Top Correlated Sessions",
+    text: "Sessions with captured prompts linked to API usage metrics. Click a row to filter the payload inspector to that session.",
+  },
+  captures_top_users: {
+    title: "Top Prompting Developers",
+    text: "Developers ranked by captured payload volume alongside distinct sessions, prompt length, and correlated API spend.",
+  },
+  captures_search: {
+    title: "Search Captured Payloads",
+    text: "Filter captured records by prompt text, assistant response, tool name/arguments, model ID, developer, or session ID.",
+  },
+  captures_session_cost: {
+    title: "Correlated Session Cost",
+    text: "Total known API spend recorded in the same session ID and reporting window.",
+  },
+  captures_session_tokens: {
+    title: "Correlated Session Tokens",
+    text: "Combined input, output, cache read, and cache creation tokens recorded for the same session ID.",
+  },
+  home_prompt_intelligence: {
+    title: "Prompt Intelligence Summary",
+    text: "High-level summary of opt-in captured prompts, leading developer workflow, and retry signals in this Full Content Capture workspace.",
+  },
+  user_prompt_profile: {
+    title: "Developer Prompt & Capture Profile",
+    text: "Prompt workflows, average length, retry signals, and recent opt-in captures recorded for this developer.",
+  },
+  setup_unified_sync: {
+    title: "Workspace-Synced Installer",
+    text: "Runs one script with one ingest key. It reads this workspace's selected agents and privacy mode from /v1/agent-config and configures your machine automatically.",
+  },
+  setup_unified_uninstall: {
+    title: "Local Uninstall",
+    text: "Removes only Metis's telemetry keys, TOML blocks, hooks, and shell env markers from local config files. Provider accounts are never modified, and no API key is required.",
   },
 } as const satisfies Record<string, TooltipEntry>;
 

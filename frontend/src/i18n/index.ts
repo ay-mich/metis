@@ -92,5 +92,3 @@ export function localizeCopy(text: string, lng?: string): string {
   }
   return out;
 }
-
-export default i18n;

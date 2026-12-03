@@ -78,6 +78,7 @@ export function UserActivityTable({ userIdentifier, days, startDate, endDate, ag
     setOffset(0);
   } else if (filterKey !== prevFilterKey) {
     setPrevFilterKey(filterKey);
+    setData(null);
     setOffset(0);
   }
 
@@ -190,10 +191,11 @@ export function UserActivityTable({ userIdentifier, days, startDate, endDate, ag
 
   const total = data?.total ?? 0;
   const events = data?.events ?? [];
-  const startRow = total === 0 ? 0 : offset + 1;
-  const endRow = Math.min(offset + events.length, total);
-  const canPrev = offset > 0;
-  const canNext = offset + pageSize < total;
+  const displayedOffset = data?.offset ?? offset;
+  const startRow = total === 0 || events.length === 0 ? 0 : displayedOffset + 1;
+  const endRow = Math.min(displayedOffset + events.length, total);
+  const canPrev = !loading && displayedOffset > 0;
+  const canNext = !loading && displayedOffset + pageSize < total;
 
   return (
     <section className="rounded-xl border border-slate-200 bg-white shadow-xs">
@@ -445,7 +447,8 @@ export function UserActivityTable({ userIdentifier, days, startDate, endDate, ag
                         <td className="whitespace-nowrap px-4 py-2.5 text-right font-medium tabular-nums text-slate-900">
                           {ev.kind === "api" && ev.event_type === "api_request" ? (
                             <span title={ev.cost_source ?? undefined}>
-                              {ev.cost_source === "unavailable" ? "Unavailable" : formatMoney(ev.cost_usd)}
+                              {ev.cost_source === "subscription" ? "Subscription included"
+                                : ev.cost_source === "unavailable" ? "Unavailable" : formatMoney(ev.cost_usd)}
                             </span>
                           ) : (
                             <span className="font-normal text-slate-400">—</span>

@@ -1,9 +1,9 @@
 import type { ReactNode } from "react";
-import { isPlainLeftClick } from "../lib/router";
+import { isPlainLeftClick, type SettingsTab } from "../lib/router";
 import { PageHeading } from "./ui";
 
 interface SettingsLink {
-  id: "settings" | "exports";
+  id: SettingsTab;
   label: string;
   href: string;
 }
@@ -16,7 +16,7 @@ export function SettingsLayout({ children, links, current, onNavigate }: {
 }) {
   return (
     <div className="mx-auto max-w-4xl space-y-6">
-      <PageHeading title="Application Settings" description="Manage workspace preferences and download reports." />
+      <PageHeading title="Application Settings" description="Manage workspace access, reporting, display preferences, and data." />
       <nav aria-label="Application settings" className="flex flex-wrap gap-1 border-b border-slate-200">
         {links.map(({ id, label, href }) => (
           <a key={id} href={href} aria-current={current === id ? "page" : undefined}

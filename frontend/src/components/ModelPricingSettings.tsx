@@ -1,0 +1,175 @@
+import { useState, type FormEvent } from "react";
+import { getAgentLabel, AGENT_CATALOG } from "../lib/agents";
+import { api, type ModelPricingRule } from "../lib/api";
+import { useLocalization } from "../lib/localization";
+import { useAnalyticsData } from "../lib/useAnalyticsData";
+import { AnalyticsError } from "./AnalyticsError";
+import { Button, InfoTooltip, SettingsRow, SettingsSection, settingsControlClass } from "./ui";
+
+const rates = [
+  ["input_per_1m", "Uncached input"],
+  ["output_per_1m", "Output"],
+  ["cache_read_per_1m", "Cache read"],
+  ["cache_write_per_1m", "Cache write"],
+] as const;
+type RateKey = (typeof rates)[number][0];
+type RateFields = Record<RateKey, string>;
+const blankRates: RateFields = { input_per_1m: "", output_per_1m: "", cache_read_per_1m: "", cache_write_per_1m: "" };
+
+export function ModelPricingSettings() {
+  const { formatDateTime } = useLocalization();
+  const { data, failed, retry } = useAnalyticsData(api.modelPricing);
+  const [agent, setAgent] = useState("codex");
+  const [model, setModel] = useState("");
+  const [mode, setMode] = useState<ModelPricingRule["billing_mode"]>("per_token");
+  const [prices, setPrices] = useState<RateFields>(blankRates);
+  const [replacement, setReplacement] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+  const [error, setError] = useState("");
+
+  function edit(provider: string, name: string, rule?: ModelPricingRule) {
+    setAgent(provider);
+    setModel(name);
+    setMode(rule?.billing_mode ?? "per_token");
+    setPrices(rule ? {
+      input_per_1m: String(rule.input_per_1m), output_per_1m: String(rule.output_per_1m),
+      cache_read_per_1m: String(rule.cache_read_per_1m), cache_write_per_1m: String(rule.cache_write_per_1m),
+    } : blankRates);
+    setReplacement(rule?.replacement_model ?? "");
+  }
+
+  async function mutate(action: () => Promise<string>) {
+    setBusy(true);
+    setStatus("");
+    setError("");
+    try {
+      setStatus(await action());
+      retry();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not update model pricing.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void mutate(async () => {
+      await api.saveModelPricing({
+        agent_type: agent, model_pattern: model.trim(), billing_mode: mode,
+        input_per_1m: Number(prices.input_per_1m), output_per_1m: Number(prices.output_per_1m),
+        cache_read_per_1m: Number(prices.cache_read_per_1m), cache_write_per_1m: Number(prices.cache_write_per_1m),
+        replacement_model: mode === "per_token" ? replacement.trim() || null : null,
+      });
+      return "Model pricing saved. Recalculate retained requests to apply it to past usage.";
+    });
+  }
+
+  return (
+    <SettingsSection title="Model Pricing" tooltipKey="workspace_model_pricing"
+      description="These rules apply to model cost estimates in Spend and Cache Efficiency. Use the terms for the billing method you actually use.">
+      {failed && <AnalyticsError retry={retry}>Could not load model pricing.</AnalyticsError>}
+      {!data && !failed && <p role="status" className="text-xs text-slate-500">Loading model pricing…</p>}
+      {data && <>
+        {data.unpriced_models.length > 0 && (
+          <SettingsRow label="Observed models" htmlFor="pricing-observed" tooltipKey="pricing_observed">
+            <select id="pricing-observed" className={settingsControlClass} value="" disabled={busy}
+              onChange={(event) => {
+                const selected = data.unpriced_models[Number(event.target.value)];
+                if (selected) edit(selected.agent_type, selected.model,
+                  data.rules.find((r) => r.agent_type === selected.agent_type && r.model_pattern === selected.model.toLowerCase()));
+              }}>
+              <option value="" disabled>Choose an unpriced model</option>
+              {data.unpriced_models.map((row, index) => (
+                <option key={JSON.stringify([row.agent_type, row.model])} value={index}>
+                  {getAgentLabel(row.agent_type)} · {row.model} · {row.requests_with_usage}/{row.requests} with token usage
+                </option>
+              ))}
+            </select>
+          </SettingsRow>
+        )}
+        <form onSubmit={save} className="space-y-3">
+          <fieldset disabled={busy} className="space-y-2">
+            <SettingsRow label="Provider" htmlFor="pricing-provider" tooltipKey="pricing_provider">
+              <select id="pricing-provider" className={settingsControlClass} value={agent} onChange={(e) => setAgent(e.target.value)}>
+                {AGENT_CATALOG.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+              </select>
+            </SettingsRow>
+            <SettingsRow label="Model ID" htmlFor="pricing-model" tooltipKey="pricing_model">
+              <input id="pricing-model" className={settingsControlClass} value={model} required maxLength={128}
+                onChange={(e) => setModel(e.target.value)} />
+            </SettingsRow>
+            <SettingsRow label="Billing mode" htmlFor="pricing-mode" tooltipKey="pricing_billing_mode">
+              <select id="pricing-mode" className={settingsControlClass} value={mode}
+                onChange={(e) => setMode(e.target.value === "subscription" ? "subscription" : "per_token")}>
+                <option value="per_token">Metered API</option>
+                <option value="subscription">Included in subscription</option>
+              </select>
+            </SettingsRow>
+            {mode === "per_token" && <>
+              {rates.map(([name, label]) => (
+                <SettingsRow key={name} label={`${label} (USD per million tokens)`} htmlFor={name} tooltipKey="pricing_rate">
+                  <input id={name} type="number" required min="0" max="10000" step="0.0001"
+                    className={settingsControlClass} value={prices[name]}
+                    onChange={(e) => setPrices((previous) => ({ ...previous, [name]: e.target.value }))} />
+                </SettingsRow>
+              ))}
+              <SettingsRow label="Alternative model (optional)" htmlFor="pricing-alternative" tooltipKey="right_sizing_alternative">
+                <input id="pricing-alternative" className={settingsControlClass} value={replacement} maxLength={128}
+                  onChange={(e) => setReplacement(e.target.value)} />
+              </SettingsRow>
+            </>}
+          </fieldset>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button type="submit" disabled={busy}>Save pricing</Button>
+            <Button type="button" variant="secondary" disabled={busy} onClick={() => void mutate(async () => {
+              const result = await api.recalculatePricing();
+              return `Updated ${result.events_updated.toLocaleString()} requests and ${result.daily_rows_updated.toLocaleString()} daily totals.`;
+            })}>Recalculate retained requests</Button>
+            <InfoTooltip tooltipKey="pricing_recalculate" />
+          </div>
+        </form>
+        {data.rules.length > 0 && (
+          <div>
+            <div className="flex items-center gap-1 text-xs font-semibold">
+              Workspace pricing rules <InfoTooltip tooltipKey="pricing_rule_actions" />
+            </div>
+            <ul aria-label="Workspace pricing rules" className="divide-y divide-slate-200">
+            {data.rules.map((rule) => (
+              <li key={JSON.stringify([rule.agent_type, rule.model_pattern])} className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs">
+                <span className="break-all">{getAgentLabel(rule.agent_type)} · {rule.model_pattern}
+                  {" · "}{rule.billing_mode === "subscription" ? "Subscription included" : "Metered API"}</span>
+                <div className="flex gap-2">
+                  <Button variant="secondary" disabled={busy} onClick={() => edit(rule.agent_type, rule.model_pattern, rule)}>Edit</Button>
+                  <Button variant="secondary" disabled={busy} onClick={() => void mutate(async () => {
+                    await api.deleteModelPricing(rule.agent_type, rule.model_pattern);
+                    return "Pricing rule removed.";
+                  })}>Remove</Button>
+                </div>
+              </li>
+            ))}
+            </ul>
+          </div>
+        )}
+        {data.schema_observations.length > 0 && (
+          <details className="text-xs">
+            <summary className="cursor-pointer font-medium">Recent exporter signals</summary>
+            <InfoTooltip tooltipKey="workspace_exporter_observations" />
+            <ul className="mt-2 space-y-1">
+              {data.schema_observations.map((row) => (
+                <li key={JSON.stringify(row)} className="break-all">
+                  {getAgentLabel(row.agent_type)} · {row.item_name} · {row.point_kind || "—"} · {row.unit || "—"}
+                  {" · "}{row.temporality || "unspecified"} · {row.status.replaceAll("_", " ")}
+                  {row.last_seen_at ? ` · ${formatDateTime(row.last_seen_at)}` : ""}
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+      </>}
+      {status && <p role="status" className="text-xs text-emerald-700">{status}</p>}
+      {error && <p role="alert" className="text-xs text-rose-700">{error}</p>}
+    </SettingsSection>
+  );
+}

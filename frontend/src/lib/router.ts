@@ -6,17 +6,26 @@ export type Tab =
   | "home"
   | "changes"
   | InsightTab
+  | "captures"
   | "system"
   | "keys"
   | "setup"
+  | "telemetry"
   | "settings"
-  | "exports";
+  | "exports"
+  | "profile";
+
+export type SettingsTab = "preferences" | "workspace" | "analytics" | "imports" | "exports";
 
 export interface RouteState {
   tab: Tab;
   selectedUser: string | null;
+  selectedTool: string | null;
+  selectedModel: string | null;
+  selectedClient: { agent: string; version: string } | null;
   selectedProvider: string | null;
   selectedKeyId: string | null;
+  settingsSection?: Exclude<SettingsTab, "exports" | "preferences">;
   exportReport?: ReportSection;
   exportDeveloper?: string;
   adoptionInterval?: AdoptionInterval;
@@ -29,7 +38,7 @@ export interface RouteState {
   workspace: WorkspaceMode;
 }
 
-export const TAB_PATHS: Record<Tab, string> = {
+const TAB_PATHS: Record<Tab, string> = {
   home: "/",
   changes: "/changes",
   seats: "/seats",
@@ -39,11 +48,14 @@ export const TAB_PATHS: Record<Tab, string> = {
   productivity: "/productivity",
   mcp: "/mcp",
   reliability: "/reliability",
+  captures: "/captures",
   system: "/system",
   keys: "/keys",
   setup: "/setup",
+  telemetry: "/setup/telemetry",
   settings: "/settings",
   exports: "/settings/exports",
+  profile: "/profile",
 };
 
 const PATH_TO_TAB = new Map<string, Tab>([
@@ -51,6 +63,12 @@ const PATH_TO_TAB = new Map<string, Tab>([
   ["/home", "home"],
   ["/insights", "productivity"],
   ["/deep-insights", "productivity"],
+]);
+
+const SETTINGS_SECTIONS = new Map<string, NonNullable<RouteState["settingsSection"]>>([
+  ["/settings/workspace", "workspace"],
+  ["/settings/analytics", "analytics"],
+  ["/settings/imports", "imports"],
 ]);
 
 const VALID_DAYS = new Set([7, 14, 30, 90]);
@@ -120,16 +138,24 @@ export function parseRouteFromLocation(
   const agents = parseListParam(params.get("agent"));
 
   // Detail routes
+  const resolveFromTab = (fallback: Tab): Tab => {
+    const rawFrom = params.get("from");
+    return rawFrom === "insights"
+      ? "productivity"
+      : rawFrom && Object.hasOwn(TAB_PATHS, rawFrom)
+        ? (rawFrom as Tab)
+        : fallback;
+  };
+
   if (normPath.startsWith("/users/")) {
     const userId = safeDecode(normPath.slice("/users/".length)).trim();
     if (userId) {
-      const rawFrom = params.get("from");
-      const fromTab: Tab =
-        rawFrom === "insights" ? "productivity"
-          : rawFrom && Object.hasOwn(TAB_PATHS, rawFrom) ? (rawFrom as Tab) : "seats";
       return {
-        tab: fromTab,
+        tab: resolveFromTab("seats"),
         selectedUser: userId,
+        selectedTool: null,
+        selectedModel: null,
+        selectedClient: null,
         selectedProvider: null,
         selectedKeyId: null,
         adoptionInterval,
@@ -144,12 +170,89 @@ export function parseRouteFromLocation(
     }
   }
 
+  if (normPath.startsWith("/tools/")) {
+    const toolName = safeDecode(normPath.slice("/tools/".length)).trim();
+    if (toolName) {
+      return {
+        tab: resolveFromTab("adoption"),
+        selectedUser: null,
+        selectedTool: toolName,
+        selectedModel: null,
+        selectedClient: null,
+        selectedProvider: null,
+        selectedKeyId: null,
+        adoptionInterval,
+        hasExplicitDateRange,
+        days,
+        startDate,
+        endDate,
+        teams,
+        agents,
+        workspace,
+      };
+    }
+  }
+
+  if (normPath.startsWith("/models/")) {
+    const modelName = safeDecode(normPath.slice("/models/".length)).trim();
+    if (modelName) {
+      return {
+        tab: resolveFromTab("spend"),
+        selectedUser: null,
+        selectedTool: null,
+        selectedModel: modelName,
+        selectedClient: null,
+        selectedProvider: null,
+        selectedKeyId: null,
+        adoptionInterval,
+        hasExplicitDateRange,
+        days,
+        startDate,
+        endDate,
+        teams,
+        agents,
+        workspace,
+      };
+    }
+  }
+
+  if (normPath.startsWith("/clients/")) {
+    const rest = normPath.slice("/clients/".length);
+    const slashIdx = rest.indexOf("/");
+    if (slashIdx > 0) {
+      const agentType = safeDecode(rest.slice(0, slashIdx)).trim();
+      const clientVersion = safeDecode(rest.slice(slashIdx + 1)).trim();
+      if (agentType && clientVersion) {
+        return {
+          tab: resolveFromTab("reliability"),
+          selectedUser: null,
+          selectedTool: null,
+          selectedModel: null,
+          selectedClient: { agent: agentType, version: clientVersion },
+          selectedProvider: null,
+          selectedKeyId: null,
+          adoptionInterval,
+          hasExplicitDateRange,
+          days,
+          startDate,
+          endDate,
+          teams,
+          agents,
+          workspace,
+        };
+      }
+    }
+  }
+
   if (normPath.startsWith("/setup/providers/")) {
     const providerId = safeDecode(normPath.slice("/setup/providers/".length)).trim();
     if (providerId) {
       return {
         tab: "setup",
         selectedUser: null,
+        selectedTool: null,
+        selectedModel: null,
+        selectedClient: null,
         selectedProvider: providerId,
         selectedKeyId: null,
         adoptionInterval,
@@ -170,6 +273,9 @@ export function parseRouteFromLocation(
       return {
         tab: "keys",
         selectedUser: null,
+        selectedTool: null,
+        selectedModel: null,
+        selectedClient: null,
         selectedProvider: null,
         selectedKeyId: keyId,
         adoptionInterval,
@@ -184,7 +290,8 @@ export function parseRouteFromLocation(
     }
   }
 
-  const tab: Tab = PATH_TO_TAB.get(normPath) ?? "home";
+  const settingsSection = SETTINGS_SECTIONS.get(normPath);
+  const tab: Tab = settingsSection ? "settings" : PATH_TO_TAB.get(normPath) ?? "home";
   const rawReport = params.get("report");
   const exportDeveloper = tab === "exports" ? params.get("developer")?.trim() || undefined : undefined;
   const exportReport =
@@ -194,11 +301,15 @@ export function parseRouteFromLocation(
       ? rawReport as ReportSection : undefined;
   return {
     tab,
+    ...(settingsSection ? { settingsSection } : {}),
     exportReport,
     exportDeveloper,
     adoptionInterval,
     hasExplicitDateRange,
     selectedUser: null,
+    selectedTool: null,
+    selectedModel: null,
+    selectedClient: null,
     selectedProvider: null,
     selectedKeyId: null,
     days,
@@ -217,29 +328,48 @@ export function parseRouteFromLocation(
 export function buildUrlFromRoute(state: RouteState): string {
   let pathname: string;
   const params = new URLSearchParams();
+  const hasDetail = Boolean(
+    state.selectedUser || state.selectedTool || state.selectedModel || state.selectedClient
+  );
 
   if (state.selectedUser) {
     pathname = `/users/${encodeURIComponent(state.selectedUser)}`;
     if (state.tab !== "seats") {
       params.set("from", state.tab);
     }
+  } else if (state.selectedTool) {
+    pathname = `/tools/${encodeURIComponent(state.selectedTool)}`;
+    if (state.tab !== "adoption") {
+      params.set("from", state.tab);
+    }
+  } else if (state.selectedModel) {
+    pathname = `/models/${encodeURIComponent(state.selectedModel)}`;
+    if (state.tab !== "spend") {
+      params.set("from", state.tab);
+    }
+  } else if (state.selectedClient) {
+    pathname = `/clients/${encodeURIComponent(state.selectedClient.agent)}/${encodeURIComponent(state.selectedClient.version)}`;
+    if (state.tab !== "reliability") {
+      params.set("from", state.tab);
+    }
   } else if (state.selectedProvider) {
     pathname = `/setup/providers/${encodeURIComponent(state.selectedProvider)}`;
   } else if (state.tab === "keys" && state.selectedKeyId) {
     pathname = `/keys/${encodeURIComponent(state.selectedKeyId)}`;
+  } else if (state.tab === "settings" && state.settingsSection) {
+    pathname = `/settings/${state.settingsSection}`;
   } else {
     pathname = TAB_PATHS[state.tab];
   }
 
-  if (state.tab === "exports" && !state.selectedUser) {
+  if (state.tab === "exports" && !hasDetail) {
     if (state.exportReport) params.set("report", state.exportReport);
     if (state.exportDeveloper) params.set("developer", state.exportDeveloper);
   }
   if (
     state.adoptionInterval &&
     state.adoptionInterval !== "week" &&
-    (state.tab === "adoption" || state.tab === "exports") &&
-    !state.selectedUser
+    (state.tab === "adoption" || (state.tab === "exports" && !hasDetail))
   ) {
     params.set("interval", state.adoptionInterval);
   }

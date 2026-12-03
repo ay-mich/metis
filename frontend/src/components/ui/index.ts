@@ -1,6 +1,7 @@
-export { AlertBanner, type AlertBannerProps, type AlertVariant } from "./AlertBanner";
-export { ChartCard, type ChartCardProps } from "./ChartCard";
-export { SelectableCard, type SelectableCardProps } from "./SelectableCard";
+export { AlertBanner } from "./AlertBanner";
+export { ChartCard } from "./ChartCard";
+export { ChartLegend } from "./ChartLegend";
+export { SelectableCard } from "./SelectableCard";
 export { DataTable, type Column } from "../DataTable";
 export { InfoTooltip } from "../InfoTooltip";
 export { InsightsPanel } from "../InsightsPanel";

@@ -11,8 +11,18 @@ export function reportSpanDays(start: string, end: string): number | null {
   return Number.isFinite(days) && days >= 1 ? days : null;
 }
 
-export function utcReportRange(days: number, now = new Date()) {
-  const end = now.toISOString().slice(0, 10);
+export function reportToday(timeZone: string, now = new Date()): string {
+  try {
+    const parts = new Intl.DateTimeFormat("en", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" })
+      .formatToParts(now);
+    const value = (type: string) => parts.find((part) => part.type === type)?.value;
+    return `${value("year")}-${value("month")}-${value("day")}`;
+  } catch {
+    return now.toISOString().slice(0, 10);
+  }
+}
+
+export function reportRange(days: number, end: string) {
   const start = new Date(parseUtcDay(end) - (days - 1) * DAY_MS).toISOString().slice(0, 10);
   return { start, end };
 }

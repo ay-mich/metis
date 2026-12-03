@@ -54,7 +54,7 @@ export function getBrowserTimezone(): string {
   }
 }
 
-export const POPULAR_TIMEZONES: ReadonlyArray<{ value: string; label: string }> = [
+const POPULAR_TIMEZONES: ReadonlyArray<{ value: string; label: string }> = [
   { value: "UTC", label: "UTC — Coordinated Universal Time" },
   { value: "Australia/Sydney", label: "Australia/Sydney (AEST/AEDT)" },
   { value: "Australia/Melbourne", label: "Australia/Melbourne (AEST/AEDT)" },
@@ -140,7 +140,7 @@ export function formatDate(
   }
 }
 
-export function formatTime(
+function formatTime(
   iso: string | Date | null | undefined,
   override?: Partial<Pick<AppSettings, "timezone" | "time_format">>,
   includeSeconds = false
@@ -178,7 +178,7 @@ export function formatDateTime(
   return `${formatDate(d, override)} ${formatTime(d, override, includeSeconds)} ${getTimezoneShortName(timeZone, d)}`;
 }
 
-export function getTimezoneShortName(timeZone: string, date: Date = new Date()): string {
+function getTimezoneShortName(timeZone: string, date: Date = new Date()): string {
   return timezoneAbbreviation(timeZone, date);
 }
 

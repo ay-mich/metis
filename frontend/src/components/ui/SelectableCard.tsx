@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 
-export interface SelectableCardProps {
+interface SelectableCardProps {
   selected: boolean;
   children: ReactNode;
   className?: string;

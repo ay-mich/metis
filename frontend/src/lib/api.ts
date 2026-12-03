@@ -2,7 +2,7 @@ import type { InsightTab } from "./insightPages";
 import { formatMoney } from "./money.ts";
 
 export type InsightSeverity = "positive" | "info" | "warning" | "critical";
-export type InsightKind =
+type InsightKind =
   | "anomaly"
   | "forecast"
   | "opportunity"
@@ -18,10 +18,10 @@ export interface InsightCard {
   metric: string;
   detail: string;
   action?: string | null;
-  action_target?: "seats" | "spend" | "cache" | "adoption" | "setup";
+  action_target?: "seats" | "spend" | "cache" | "adoption" | "setup" | "captures";
 }
 
-export interface SeatInsights {
+interface SeatInsights {
   headline: string;
   highlights: InsightCard[];
   metrics: {
@@ -48,7 +48,7 @@ export interface SeatInsights {
   anomalies: Array<Record<string, unknown>>;
 }
 
-export interface SpendInsights {
+interface SpendInsights {
   headline: string;
   highlights: InsightCard[];
   metrics: {
@@ -77,14 +77,16 @@ export interface SpendInsights {
   }>;
 }
 
-export interface CacheInsights {
+interface CacheInsights {
   headline: string;
   highlights: InsightCard[];
   metrics: {
     reuse_multiplier: number;
+    reuse_mode?: "explicit" | "implicit" | "none";
     target_hit_ratio_pct: number;
     avg_daily_hit_ratio_pct: number;
     potential_extra_savings_usd: number;
+    potential_extra_savings_available?: boolean;
     low_cache_user_count: number;
     avg_savings_per_read_token: number;
     anomaly_count: number;
@@ -99,7 +101,7 @@ export interface CacheInsights {
   }>;
 }
 
-export interface AdoptionInsights {
+interface AdoptionInsights {
   headline: string;
   highlights: InsightCard[];
   metrics: {
@@ -117,7 +119,7 @@ export interface AdoptionInsights {
   }>;
 }
 
-export interface SeatSummary {
+interface SeatSummary {
   licensed_seats: number;
   active_7d: number;
   active_30d: number;
@@ -131,10 +133,11 @@ export interface CostCoverage {
   reported: number;
   estimated: number;
   historical: number;
+  subscription?: number;
   unavailable: number;
 }
 
-export type CostSource = "reported" | "estimated" | "historical" | "unavailable";
+type CostSource = "reported" | "estimated" | "historical" | "subscription" | "unavailable";
 
 export interface SeatRow {
   user_identifier: string;
@@ -212,11 +215,13 @@ export interface CacheResponse {
   summary: {
     cache_hit_ratio_pct: number;
     estimated_savings_usd: number;
+    net_cache_savings_usd?: number | null;
     priced_cache_reads?: number;
     cache_read_tokens: number;
     cache_creation_tokens: number;
     uncached_input_tokens: number;
   };
+  session_phases?: { phase: "first" | "later"; requests: number; cache_reads: number; prompt_tokens: number }[];
   daily: Array<{
     day: string;
     cache_hit_ratio_pct: number;
@@ -228,6 +233,7 @@ export interface CacheResponse {
     team_name: string;
     cache_hit_ratio_pct: number;
     estimated_savings_usd: number;
+    cache_upside_usd: number | null;
     priced_cache_reads?: number;
     cache_read_tokens: number;
     total_prompt_tokens: number;
@@ -236,14 +242,16 @@ export interface CacheResponse {
 }
 
 export type AdoptionInterval = "day" | "week" | "month";
+export type ActiveTimeSource = "measured" | "estimated" | "mixed" | "unavailable";
 
-export interface AdoptionPeriod {
+interface AdoptionPeriod {
   period_start: string;
   active_users: number;
   is_complete: boolean;
   sessions: number;
   sessions_per_user: number;
   active_hours: number;
+  active_time_source?: ActiveTimeSource;
   requests: number;
   errors: number;
   error_rate_pct: number;
@@ -299,6 +307,7 @@ export interface UserDetailResponse {
     active_hours: number;
     prev_active_hours: number;
     active_hours_change_pct: number | null;
+    active_time_source?: ActiveTimeSource;
     total_tokens: number;
     input_tokens: number;
     output_tokens: number;
@@ -364,7 +373,7 @@ export interface UserDetailResponse {
   }>;
 }
 
-export interface UserActivityEvent {
+interface UserActivityEvent {
   kind: "api" | "tool";
   occurred_at: string;
   session_id: string;
@@ -508,16 +517,166 @@ export interface IngestKeyDetailResponse {
   }>;
 }
 
+export type PrivacyMode = "privacy_first" | "full_capture";
+
 export interface SetupResponse {
   org_name: string;
   public_url: string;
   enabled_agents: string[];
   onboarding_completed: boolean;
+  privacy_mode: PrivacyMode;
+  content_retention_days: number;
   observed_agents: string[];
   keys: IngestKeyStats[];
 }
 
-export type AuditCategory = "account" | "provider" | "api_key" | "budget" | "system";
+export interface ContentCaptureRow {
+  id: number;
+  occurred_at: string;
+  session_id: string;
+  user_identifier: string;
+  display_name: string;
+  team_name: string;
+  agent_type: string;
+  model: string;
+  tool_name: string | null;
+  capture_type: "prompt" | "response" | "tool_call" | "exchange";
+  prompt_text: string | null;
+  response_text: string | null;
+  tool_arguments: string | null;
+  content_bytes: number;
+  intent: string;
+  intent_label: string;
+  prompt_chars: number;
+  has_code_context: boolean;
+  session_requests: number;
+  session_tokens: number;
+  session_cost_usd: number;
+}
+
+export interface ContentCaptureSummary {
+  total_captures: number;
+  unique_sessions: number;
+  unique_users: number;
+  total_bytes: number;
+  prompt_count: number;
+  avg_prompt_chars: number;
+  median_prompt_chars: number;
+  p95_prompt_chars: number;
+  prompts_with_code_count: number;
+  prompts_with_code_pct: number;
+  duplicate_prompt_count: number;
+  duplicate_prompt_rate_pct: number;
+  sensitive_pattern_count: number;
+  correlated_requests: number;
+  correlated_tokens: number;
+  correlated_cost_usd: number;
+}
+
+export interface ContentCaptureDailyPoint {
+  day: string;
+  captures: number;
+  unique_sessions: number;
+  avg_prompt_chars: number;
+  total_bytes: number;
+}
+
+export interface ContentCaptureIntentRow {
+  intent: string;
+  label: string;
+  captures: number;
+  share_pct: number;
+  avg_prompt_chars: number;
+  sessions: number;
+  avg_session_tokens: number;
+  avg_session_cost_usd: number;
+}
+
+export interface ContentCaptureLengthBucket {
+  bucket: string;
+  label: string;
+  captures: number;
+  share_pct: number;
+  avg_prompt_chars: number;
+  avg_session_tokens: number;
+  avg_session_cost_usd: number;
+}
+
+export interface ContentCaptureSessionRow {
+  session_id: string;
+  user_identifier: string;
+  display_name: string;
+  team_name: string;
+  agent_type: string;
+  model: string;
+  captures: number;
+  avg_prompt_chars: number;
+  total_bytes: number;
+  api_requests: number;
+  total_tokens: number;
+  cost_usd: number;
+  cost_per_capture: number;
+  last_occurred_at: string;
+}
+
+export interface ContentCaptureUserRow {
+  user_identifier: string;
+  display_name: string;
+  team_name: string;
+  captures: number;
+  unique_sessions: number;
+  avg_prompt_chars: number;
+  total_bytes: number;
+  api_requests: number;
+  total_tokens: number;
+  cost_usd: number;
+}
+
+export interface ContentCaptureModelRow {
+  agent_type: string;
+  model: string;
+  captures: number;
+  avg_prompt_chars: number;
+  total_bytes: number;
+}
+
+export interface ContentCaptureInsights {
+  headline: string;
+  highlights: InsightCard[];
+  metrics: {
+    dominant_intent: string | null;
+    dominant_intent_share_pct: number;
+    avg_prompt_chars: number;
+    p95_prompt_chars: number;
+    duplicate_prompt_rate_pct: number;
+    prompts_with_code_pct: number;
+    sensitive_pattern_count: number;
+  };
+}
+
+export interface ContentCapturesResponse {
+  privacy_mode: PrivacyMode;
+  content_retention_days: number;
+  total_count: number;
+  limit?: number;
+  offset?: number;
+  summary: ContentCaptureSummary;
+  by_type: Array<{
+    capture_type: ContentCaptureRow["capture_type"];
+    captures: number;
+    total_bytes: number;
+  }>;
+  daily: ContentCaptureDailyPoint[];
+  by_intent: ContentCaptureIntentRow[];
+  by_length_bucket: ContentCaptureLengthBucket[];
+  by_model: ContentCaptureModelRow[];
+  top_sessions: ContentCaptureSessionRow[];
+  top_users: ContentCaptureUserRow[];
+  captures: ContentCaptureRow[];
+  insights: ContentCaptureInsights;
+}
+
+type AuditCategory = "account" | "provider" | "api_key" | "budget" | "system";
 
 export interface AuditChangeEntry {
   id: string;
@@ -533,6 +692,9 @@ export interface AuditChangeEntry {
 
 export interface ChangesResponse {
   days: number;
+  total?: number;
+  limit?: number;
+  offset?: number;
   summary: {
     total_changes: number;
     by_category: Record<string, number>;
@@ -543,15 +705,18 @@ export interface ChangesResponse {
   changes: AuditChangeEntry[];
 }
 
+export type ProviderReportTab = "seats" | "spend" | "cache" | "adoption" | "productivity";
+
 export interface ProviderSignal {
   signal_name: string;
   endpoint: string;
+  additional_endpoints?: string[];
   signal_type: "log_event" | "metric" | "trace_span";
   category: string;
   support: "native" | "estimated" | "via_hooks" | "unsupported";
   capture_key: string;
   description: string;
-  metis_views: Array<{ tab: "seats" | "spend" | "cache" | "adoption"; label: string }>;
+  metis_views: Array<{ tab: ProviderReportTab; label: string }>;
   status: "capturing" | "not_seen" | "unsupported";
   observed_count: number;
   last_seen_at: string | null;
@@ -582,6 +747,41 @@ export interface ProviderDetailResponse {
     surfaces_seen: string[];
   };
   signals: ProviderSignal[];
+  exporter: { points: number; instruments: number; last_seen_at: string | null };
+  schema_observations: ProviderSchemaObservation[];
+  request_surfaces: ProviderRequestSurface[];
+}
+
+export interface ProviderRequestSurface {
+  client_surface: string;
+  requests: number;
+  with_tokens: number;
+  with_cache: number;
+  last_request_at: string | null;
+}
+
+export type ProviderOverviewEntry = Pick<ProviderDetailResponse,
+  "id" | "name" | "enabled" | "transport" | "endpoints" | "signals" | "exporter" | "schema_observations">;
+
+export interface ProviderMetricRegistration {
+  name: string;
+  provider: string;
+}
+
+export interface ProviderOverviewResponse {
+  providers: ProviderOverviewEntry[];
+  metrics: ProviderMetricRegistration[];
+  unattributed_observations: ProviderSchemaObservation[];
+}
+export interface ProviderSchemaObservation {
+  signal: string;
+  item_name: string;
+  temporality: string;
+  status: string;
+  unit: string;
+  point_kind: string;
+  observations: number;
+  last_seen_at: string;
 }
 
 export interface ProviderTestResult {
@@ -632,6 +832,8 @@ export interface ClientVersionRow {
   client_version: string;
   active_users: number;
   requests: number;
+  timed_requests?: number;
+  p95_ms?: number | null;
   last_seen_at: string | null;
 }
 
@@ -639,6 +841,7 @@ export interface LatencyReliabilityRow {
   model: string;
   agent_type: string;
   requests: number;
+  timed_requests: number;
   errors: number;
   rate_limit_errors: number;
   error_rate_pct: number;
@@ -654,22 +857,128 @@ export interface RightSizingCandidateRow {
   short_sessions: number;
   priced_short_sessions: number;
   short_cost_usd: number;
-  estimated_monthly_savings_usd: number;
+  estimated_monthly_savings_usd: number | null;
+  comparable_short_sessions: number;
+  replacement_model: string | null;
+}
+
+export interface ExporterMetricRow {
+  agent_type: string;
+  model: string;
+  metric_name: string;
+  source_metric: string;
+  total: number;
+  samples: number;
+  p50_upper_ms: number | null;
+  p95_upper_ms: number | null;
+  within_one_second?: number | null;
+}
+
+export interface ModelPricingRule {
+  agent_type: string;
+  model_pattern: string;
+  billing_mode: "per_token" | "subscription";
+  input_per_1m: number;
+  output_per_1m: number;
+  cache_read_per_1m: number;
+  cache_write_per_1m: number;
+  replacement_model: string | null;
+}
+
+export interface ModelPricingOverview {
+  rules: ModelPricingRule[];
+  unpriced_models: { agent_type: string; model: string; requests: number; requests_with_usage: number }[];
+  schema_observations: {
+    agent_type: string; item_name: string; temporality: string; status: string; seen_count: number;
+    unit?: string; point_kind?: string; last_seen_at?: string;
+  }[];
 }
 
 export interface ToolHotspotRow {
   tool_name: string;
   calls: number;
   failure_count: number;
-  failure_rate_pct: number;
+  failure_rate_pct: number | null;
   reject_count: number;
-  reject_rate_pct: number;
+  reject_rate_pct: number | null;
   avg_duration_ms: number;
   p95_duration_ms: number;
+  eligible_failures: number;
+  followups: number;
+  followed_by_success: number;
+  median_recovery_seconds: number | null;
 }
 
-export interface DeepInsightsResponse {
+export interface TelemetryCoverageRow {
+  agent_type: string;
+  requests: number;
+  with_usage: number;
+  with_duration: number;
+  with_version: number;
+  with_cost: number;
+  subscription_requests: number;
+  tool_events: number;
+  with_outcome: number;
+  with_tool_duration: number;
+  exporter_metrics: number;
+  last_seen_at: string | null;
+}
+
+export interface AdoptionRetentionRow {
+  cohort_week: string;
+  new_developers: number;
+  eligible_week_two: number;
+  retained_week_two: number;
+  eligible_week_four: number;
+  retained_week_four: number;
+}
+
+export type ReportImportDataset = "billing" | "adoption" | "delivery";
+
+export interface ImportedProviderRow {
+  source: string;
+  agent_type: string;
+  team_name: string;
+  measure: string;
+  unit: string;
+  day: string | null;
+  amount: number;
+  covered_days: number;
+  latest_day: string;
+}
+
+export interface DeliveryOutcomeRow {
+  agent_type: string;
+  pull_requests: number;
+  settled: number;
+  merged: number;
+  median_review_seconds: number | null;
+  ci_known: number;
+  ci_passed: number;
+  deployments: number;
+  failure_known: number;
+  failed: number;
+  rework_known: number;
+  rework: number;
+  median_lead_seconds: number | null;
+  median_recovery_seconds: number | null;
+}
+
+interface DeepInsightsResponse {
   days: number;
+  exporter_tokens?: ExporterMetricRow[];
+  exporter_latency?: ExporterMetricRow[];
+  exporter_cost?: ExporterMetricRow[];
+  exporter_reliability_activity?: ExporterMetricRow[];
+  exporter_productivity?: ExporterMetricRow[];
+  exporter_mcp?: ExporterMetricRow[];
+  exporter_mcp_latency?: ExporterMetricRow[];
+  telemetry_coverage?: TelemetryCoverageRow[];
+  adoption_retention?: AdoptionRetentionRow[];
+  adoption_mix?: { active_developers?: number; multi_provider_developers?: number; returning_developers?: number };
+  imported_billing?: ImportedProviderRow[];
+  imported_adoption?: ImportedProviderRow[];
+  delivery_outcomes?: DeliveryOutcomeRow[];
   productivity: {
     summary: {
       loc_added: number;
@@ -678,6 +987,8 @@ export interface DeepInsightsResponse {
       commits: number;
       prs: number;
       loc_per_commit: number;
+      tool_events: number;
+      successful_tools: number;
     };
     daily: Array<{
       day: string;
@@ -687,6 +998,7 @@ export interface DeepInsightsResponse {
       prs: number;
     }>;
     by_team: TeamProductivityRow[];
+    tool_activity: { day: string; tool_events: number; successful_tools: number }[];
   };
   mcp: {
     summary: {
@@ -700,6 +1012,8 @@ export interface DeepInsightsResponse {
   session_depth: {
     summary: {
       total_sessions: number;
+      model_observed_sessions?: number;
+      multi_model_sessions?: number;
       avg_turns: number;
       median_turns: number;
       p90_turns: number;
@@ -759,6 +1073,7 @@ export interface DeepInsightsResponse {
   latency_reliability: {
     summary: {
       total_requests: number;
+      timed_requests: number;
       total_errors: number;
       rate_limit_errors: number;
       error_rate_pct: number;
@@ -767,15 +1082,25 @@ export interface DeepInsightsResponse {
       p99_ms: number;
     };
     by_model: LatencyReliabilityRow[];
+    daily: Array<{
+      day: string;
+      requests: number;
+      errors: number;
+      timed_requests: number;
+      rate_limit_errors: number;
+      p50_ms: number | null;
+      p95_ms: number | null;
+    }>;
   };
   right_sizing: {
     summary: {
       frontier_total_sessions: number;
       frontier_short_sessions: number;
       priced_short_sessions: number;
+      comparable_short_sessions: number;
       short_session_pct: number;
       frontier_short_cost_usd: number;
-      estimated_monthly_savings_usd: number;
+      estimated_monthly_savings_usd: number | null;
     };
     candidates: RightSizingCandidateRow[];
   };
@@ -783,11 +1108,12 @@ export interface DeepInsightsResponse {
 }
 
 export interface DeepInsightSections {
-  spend: Pick<DeepInsightsResponse, "reasoning" | "right_sizing">;
-  adoption: Pick<DeepInsightsResponse, "heatmap" | "cohorts">;
-  productivity: Pick<DeepInsightsResponse, "productivity" | "session_depth">;
-  mcp: Pick<DeepInsightsResponse, "mcp" | "tool_hotspots">;
-  reliability: Pick<DeepInsightsResponse, "latency_reliability" | "client_versions">;
+  spend: Pick<DeepInsightsResponse, "reasoning" | "right_sizing" | "exporter_tokens" | "exporter_cost" | "imported_billing">;
+  adoption: Pick<DeepInsightsResponse, "heatmap" | "cohorts" | "adoption_retention" | "adoption_mix" | "imported_adoption">;
+  productivity: Pick<DeepInsightsResponse, "productivity" | "session_depth" | "exporter_productivity" | "delivery_outcomes">;
+  mcp: Pick<DeepInsightsResponse, "mcp" | "tool_hotspots" | "exporter_mcp" | "exporter_mcp_latency">;
+  reliability: Pick<DeepInsightsResponse,
+    "latency_reliability" | "client_versions" | "exporter_latency" | "exporter_reliability_activity" | "telemetry_coverage">;
 }
 
 export type ReportSection = InsightTab | "changes" | "developer";
@@ -966,6 +1292,17 @@ export const api = {
       body: JSON.stringify({ password }),
     }),
   logout: () => fetchJson<{ authenticated: boolean }>("/api/v1/auth/logout", { method: "POST" }),
+  logoutAll: () =>
+    fetchJson<{ authenticated: boolean; revoked_sessions: number }>("/api/v1/auth/logout-all", {
+      method: "POST",
+    }),
+  myProfile: () => fetchJson<UserProfileResponse>("/api/v1/auth/me"),
+  updateMyProfile: (displayName: string) =>
+    fetchJson<UserProfileResponse>("/api/v1/auth/me", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ display_name: displayName }),
+    }),
   teams: () => fetchJson<{ teams: string[] }>("/api/v1/teams"),
   seats: (
     days: number,
@@ -1044,6 +1381,56 @@ export const api = {
         dormant_days: dormantDays,
       })}`
     ),
+  toolDetail: (
+    toolName: string,
+    days: number,
+    team?: string,
+    agent?: string,
+    startDate?: string,
+    endDate?: string
+  ) =>
+    fetchJson<ToolDetailResponse>(
+      `/api/v1/tools/${encodeURIComponent(toolName)}${buildQuery({
+        days,
+        team,
+        agent,
+        start_date: startDate,
+        end_date: endDate,
+      })}`
+    ),
+  modelDetail: (
+    modelName: string,
+    days: number,
+    team?: string,
+    agent?: string,
+    startDate?: string,
+    endDate?: string
+  ) =>
+    fetchJson<ModelDetailResponse>(
+      `/api/v1/models/${encodeURIComponent(modelName)}${buildQuery({
+        days,
+        team,
+        agent,
+        start_date: startDate,
+        end_date: endDate,
+      })}`
+    ),
+  clientVersionDetail: (
+    agentType: string,
+    clientVersion: string,
+    days: number,
+    team?: string,
+    startDate?: string,
+    endDate?: string
+  ) =>
+    fetchJson<ClientVersionDetailResponse>(
+      `/api/v1/clients/${encodeURIComponent(agentType)}/${encodeURIComponent(clientVersion)}${buildQuery({
+        days,
+        team,
+        start_date: startDate,
+        end_date: endDate,
+      })}`
+    ),
   userEvents: (
     userIdentifier: string,
     params: {
@@ -1080,8 +1467,32 @@ export const api = {
       }
     ),
   setup: () => fetchJson<SetupResponse>("/api/v1/setup"),
-  updatePreferences: (enabledAgents: string[], onboardingCompleted?: boolean) =>
-    fetchJson<{ enabled_agents: string[]; onboarding_completed: boolean }>(
+  modelPricing: () => fetchJson<ModelPricingOverview>("/api/v1/pricing"),
+  importProviderReport: (dataset: ReportImportDataset, file: File) =>
+    fetchJson<{ processed: number; changed: number }>(`/api/v1/report-import/${dataset}`, {
+      method: "POST", body: file, headers: { "Content-Type": "application/json" },
+    }),
+  saveModelPricing: (rule: ModelPricingRule) => fetchJson<ModelPricingRule>("/api/v1/pricing", {
+    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(rule),
+  }),
+  deleteModelPricing: (agent: string, model: string) => fetchJson<{ deleted: boolean }>(
+    `/api/v1/pricing/${encodeURIComponent(model)}${buildQuery({ agent_type: agent })}`, { method: "DELETE" },
+  ),
+  recalculatePricing: () => fetchJson<{ events_updated: number; daily_rows_updated: number }>(
+    "/api/v1/pricing/recalculate", { method: "POST" },
+  ),
+  updatePreferences: (
+    enabledAgents: string[],
+    onboardingCompleted?: boolean,
+    privacyMode?: PrivacyMode,
+    contentRetentionDays?: number
+  ) =>
+    fetchJson<{
+      enabled_agents: string[];
+      onboarding_completed: boolean;
+      privacy_mode: PrivacyMode;
+      content_retention_days: number;
+    }>(
       "/api/v1/setup/preferences",
       {
         method: "PUT",
@@ -1091,9 +1502,35 @@ export const api = {
           ...(onboardingCompleted !== undefined
             ? { onboarding_completed: onboardingCompleted }
             : {}),
+          ...(privacyMode !== undefined ? { privacy_mode: privacyMode } : {}),
+          ...(contentRetentionDays !== undefined
+            ? { content_retention_days: contentRetentionDays }
+            : {}),
         }),
       }
     ),
+  contentCaptures: (
+    params: {
+      days?: number;
+      start_date?: string;
+      end_date?: string;
+      provider?: string;
+      team?: string;
+      capture_type?: string;
+      search?: string;
+      user_identifier?: string;
+      session_id?: string;
+      limit?: number;
+      offset?: number;
+    } = {}
+  ) =>
+    fetchJson<ContentCapturesResponse>(
+      `/api/v1/content-captures${buildQuery(params)}`
+    ),
+  purgeContentCaptures: () =>
+    fetchJson<{ deleted: number }>("/api/v1/content-captures", {
+      method: "DELETE",
+    }),
   keys: (days = 30, includeRevoked = true) =>
     fetchJson<IngestKeysOverviewResponse>(
       `/api/v1/keys${buildQuery({ days, include_revoked: includeRevoked ? "true" : "false" })}`
@@ -1120,7 +1557,9 @@ export const api = {
     actor?: string,
     search?: string,
     startDate?: string,
-    endDate?: string
+    endDate?: string,
+    limit?: number,
+    offset?: number
   ) =>
     fetchJson<ChangesResponse>(
       `/api/v1/changes${buildQuery({
@@ -1130,8 +1569,11 @@ export const api = {
         search,
         start_date: startDate,
         end_date: endDate,
+        limit,
+        offset,
       })}`
     ),
+  providerOverview: () => fetchJson<ProviderOverviewResponse>("/api/v1/providers/overview"),
   providerDetail: (agentId: string) =>
     fetchJson<ProviderDetailResponse>(`/api/v1/providers/${encodeURIComponent(agentId)}`),
   testProvider: (agentId: string) =>
@@ -1179,9 +1621,9 @@ export const api = {
 
 export type DateFormatOption = "iso" | "dmy" | "mdy" | "medium";
 export type TimeFormatOption = "24h" | "12h";
-export type WeekStartOption = "monday" | "sunday";
+type WeekStartOption = "monday" | "sunday";
 
-export type DisplayCurrency = "auto" | "USD" | "AUD";
+type DisplayCurrency = "auto" | "USD" | "AUD";
 export type LocaleOption = "auto" | "en-US" | "en-AU" | "en-GB";
 
 export interface DisplayExchangeRate {
@@ -1231,7 +1673,7 @@ export interface PlatformTableStorage {
   approx_rows: number;
 }
 
-export interface PlatformRuntime {
+interface PlatformRuntime {
   status: "healthy" | "degraded" | string;
   version: string;
   python_version: string;
@@ -1258,14 +1700,188 @@ export interface PlatformRuntime {
   worker_state: string;
   oldest_unprocessed_event_age_sec: number | null;
   events_topic?: string | null;
+  usage_topic?: string | null;
+  metrics_topic?: string | null;
+  content_topic?: string | null;
   dlq_topic?: string | null;
   table_storage: PlatformTableStorage[];
+}
+
+export interface ToolDetailUserRow {
+  user_identifier: string;
+  display_name: string;
+  team_name: string;
+  calls: number;
+  accepted: number;
+  rejected: number;
+  accept_rate_pct: number | null;
+  failed: number;
+  failure_rate_pct: number | null;
+  avg_duration_ms: number;
+}
+
+export interface ToolDetailProviderRow {
+  agent_type: string;
+  team_name: string;
+  calls: number;
+  unique_users: number;
+  accept_rate_pct: number | null;
+  failed: number;
+  avg_duration_ms: number;
+}
+
+export interface ToolDetailResponse {
+  tool_name: string;
+  days: number;
+  summary: {
+    calls: number;
+    unique_users: number;
+    accepted: number;
+    rejected: number;
+    accept_rate_pct: number | null;
+    succeeded: number;
+    failed: number;
+    success_rate_pct: number | null;
+    failure_rate_pct: number | null;
+    avg_duration_ms: number;
+    p95_duration_ms: number;
+  };
+  daily: Array<{
+    day: string;
+    calls: number;
+    failed: number;
+    accept_rate_pct: number | null;
+    avg_duration_ms: number;
+  }>;
+  by_user: ToolDetailUserRow[];
+  by_provider: ToolDetailProviderRow[];
+}
+
+export interface ModelDetailUserRow {
+  user_identifier: string;
+  display_name: string;
+  team_name: string;
+  requests: number;
+  errors: number;
+  cost_usd: number;
+  priced_requests: number;
+  total_tokens: number;
+  reasoning_tokens: number;
+}
+
+export interface ModelDetailErrorRow {
+  error_type: string;
+  agent_type: string;
+  count: number;
+}
+
+export interface ModelDetailResponse {
+  model: string;
+  days: number;
+  summary: {
+    requests: number;
+    errors: number;
+    rate_limit_errors: number;
+    error_rate_pct: number;
+    unique_users: number;
+    cost_usd: number;
+    priced_requests: number;
+    cost_coverage: CostCoverage;
+    total_tokens: number;
+    reasoning_tokens: number;
+    reasoning_share_pct: number;
+    cache_hit_ratio_pct: number;
+    p50_ms: number;
+    p95_ms: number;
+    p99_ms: number;
+  };
+  daily: Array<{
+    day: string;
+    requests: number;
+    errors: number;
+    cost_usd: number;
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    cache_creation_tokens: number;
+    reasoning_tokens: number;
+    p50_ms: number;
+    p95_ms: number;
+  }>;
+  by_user: ModelDetailUserRow[];
+  errors_by_type: ModelDetailErrorRow[];
+}
+
+export interface ClientVersionDetailUserRow {
+  user_identifier: string;
+  display_name: string;
+  team_name: string;
+  client_surface: string;
+  requests: number;
+  errors: number;
+  last_seen_at: string | null;
+}
+
+export interface ClientVersionDetailResponse {
+  agent_type: string;
+  client_version: string;
+  days: number;
+  summary: {
+    active_users: number;
+    requests: number;
+    errors: number;
+    rate_limit_errors: number;
+    error_rate_pct: number;
+    avg_ms: number;
+    p95_ms: number;
+    last_seen_at: string | null;
+  };
+  daily: Array<{
+    day: string;
+    active_users: number;
+    requests: number;
+    errors: number;
+    error_rate_pct: number;
+    avg_ms: number;
+  }>;
+  by_user: ClientVersionDetailUserRow[];
 }
 
 export interface AuthUser {
   id: string;
   email: string;
   display_name: string;
+}
+
+interface UserProfileWorkspace {
+  id: string;
+  name: string;
+  slug: string;
+  role: "owner" | "admin" | "viewer";
+  joined_at: string | null;
+}
+
+export interface UserProfileResponse {
+  authenticated: boolean;
+  auth_mode: string;
+  auth_method: string;
+  auth_provider_name: string;
+  role: "admin" | "viewer";
+  user: {
+    id: string;
+    email: string;
+    display_name: string;
+    avatar_url: string | null;
+    auth_provider: string;
+    email_verified: boolean;
+    created_at: string | null;
+    last_login_at: string | null;
+  } | null;
+  session: {
+    expires_at: string | null;
+    active_sessions: number;
+  };
+  workspaces: UserProfileWorkspace[];
 }
 
 export interface AuthStatusResponse extends DashboardSession {
@@ -1286,6 +1902,7 @@ export interface WorkspaceSummary {
   slug: string;
   role: "owner" | "admin" | "viewer";
   created_at: string;
+  can_delete: boolean;
 }
 
 export interface WorkspaceMember {
@@ -1315,7 +1932,7 @@ export interface BillingStatusResponse {
   has_customer?: boolean;
 }
 
-export interface PlatformHealthSummary {
+interface PlatformHealthSummary {
   total_requests: number;
   status_2xx: number;
   error_4xx: number;
@@ -1346,7 +1963,7 @@ export interface PlatformHealthSummary {
   unique_login_ips: number;
 }
 
-export interface PlatformDailyPoint {
+interface PlatformDailyPoint {
   day: string;
   requests: number;
   errors: number;
@@ -1402,7 +2019,7 @@ export interface PlatformAuthEvent {
   failure_reason: string | null;
 }
 
-export interface PlatformSnapshot {
+interface PlatformSnapshot {
   captured_at: string;
   process_uptime_sec: number;
   memory_rss_mb: number;
@@ -1464,7 +2081,7 @@ export function formatNumber(n: number): string {
   return n.toLocaleString();
 }
 
-export { formatMoney, formatMoneyAxis } from "./money.ts";
+export { formatMoney } from "./money.ts";
 
 export function knownCost(amount: number, coverage?: CostCoverage): number | null {
   if (coverage && amount === 0 && coverage.unavailable > 0 &&
@@ -1473,11 +2090,14 @@ export function knownCost(amount: number, coverage?: CostCoverage): number | nul
 }
 
 export function formatKnownCost(amount: number, coverage?: CostCoverage): string {
+  if (amount === 0 && coverage && !coverage.unavailable && coverage.subscription &&
+      coverage.reported + coverage.estimated + coverage.historical === 0) return "Subscription included";
   const known = knownCost(amount, coverage);
   return known === null ? "Unavailable" : formatMoney(known);
 }
 
 export function formatCacheSavings(amount: number, cacheReads: number, pricedReads = cacheReads): string {
+  if (cacheReads === 0) return "—";
   return cacheReads > 0 && pricedReads === 0 ? "Unavailable" : formatMoney(amount);
 }
 
@@ -1485,8 +2105,17 @@ export function formatCostCoverage(coverage?: CostCoverage): string | undefined 
   if (!coverage) return undefined;
   const entries = Object.entries(coverage).filter(([, count]) => count > 0);
   return entries.length > 0
-    ? entries.map(([source, count]) => `${count.toLocaleString()} ${source}`).join(" · ")
+    ? entries.map(([source, count]) => `${count.toLocaleString()} ${source === "subscription" ? "subscription included" : source}`).join(" · ")
     : "No API requests";
+}
+
+export function formatActiveTimeSource(source?: ActiveTimeSource): string {
+  switch (source) {
+    case "estimated": return "Estimated from session activity";
+    case "measured": return "Reported by agents";
+    case "mixed": return "Reported and estimated";
+    default: return "No active-time measurements";
+  }
 }
 
 

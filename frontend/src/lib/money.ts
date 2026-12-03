@@ -6,7 +6,7 @@ type CurrencyPreferences = Pick<AppSettings, "timezone" | "display_currency">;
 let requestedCurrency: Currency = "USD";
 let exchangeRate: DisplayExchangeRate | null = null;
 
-export function resolveCurrency(settings: CurrencyPreferences): Currency {
+function resolveCurrency(settings: CurrencyPreferences): Currency {
   if (settings.display_currency === "USD" || settings.display_currency === "AUD") {
     return settings.display_currency;
   }
