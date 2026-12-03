@@ -402,6 +402,11 @@ async def oidc_callback(
         )
         if membership_count == 0:
             if settings.public_signup_enabled:
+                if settings.max_workspaces_per_user <= 0:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Workspace creation is disabled",
+                    )
                 ws_name = f"{userinfo.display_name}'s Workspace"[:120]
                 ws_slug = f"ws-{secrets.token_hex(4)}"
                 new_org_id = await conn.fetchval(

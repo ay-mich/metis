@@ -258,3 +258,57 @@ async def test_ingest_worker_batched_pricing_sorted_upserts_and_clamping() -> No
     alice_metric_daily = next(r for r in daily_records if r[2] == "alice@acme.dev" and r[5] == "")
     assert alice_metric_daily[9] == 2_147_483_647
     assert alice_metric_daily[15] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_agent_config_enforces_rate_limit_once() -> None:
+    import httpx
+    from fastapi import FastAPI
+
+    from metis.auth import ResolvedKey
+    from metis.ingest.router import SlidingWindowRateLimiter
+    from metis.ingest.router import router as ingest_router
+
+    org_id = UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+
+    class _CfgConn:
+        async def fetchrow(self, query: str, *args):
+            return {"enabled_agents": ["claude_code"], "privacy_mode": "privacy_first"}
+
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+        async def execute(self, query: str, *args):
+            return "SET"
+
+    class _CfgPool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _CfgConn()
+
+    class _KeyCache:
+        async def resolve(self, raw_token: str) -> ResolvedKey | None:
+            if raw_token == "mt_live_rate_limit_check":
+                return ResolvedKey(
+                    key_id=UUID("11111111-1111-1111-1111-111111111111"),
+                    org_id=org_id,
+                    default_team="Core",
+                    expires_at=9e9,
+                )
+            return None
+
+    app = FastAPI()
+    app.include_router(ingest_router)
+    app.state.pool = _CfgPool()
+    app.state.key_cache = _KeyCache()
+    app.state.ingest_rate_limiter = SlidingWindowRateLimiter(1)
+
+    headers = {"Authorization": "Bearer mt_live_rate_limit_check"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+        first = await client.get("/v1/agent-config", headers=headers)
+        assert first.status_code == 200
+        assert first.json()["enabled_agents"] == ["claude_code"]
+
+        second = await client.get("/v1/agent-config", headers=headers)
+        assert second.status_code == 429

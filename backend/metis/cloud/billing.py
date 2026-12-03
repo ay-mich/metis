@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -27,6 +28,7 @@ router = APIRouter(
     dependencies=[Depends(require_dashboard_access)],
 )
 webhook_router = APIRouter(prefix="/api/v1/billing", tags=["billing"])
+logger = logging.getLogger("metis.cloud.billing")
 
 _STRIPE_API_BASE = "https://api.stripe.com/v1"
 _WEBHOOK_TOLERANCE_SECONDS = 300
@@ -203,12 +205,14 @@ async def _stripe_request(
         return resp.json()
 
 
-def _plan_from_price_id(price_id: str | None) -> str:
-    if price_id and price_id == settings.stripe_price_id_team:
+def _plan_from_price_id(price_id: str | None) -> str | None:
+    if not price_id:
+        return "free"
+    if price_id == settings.stripe_price_id_team:
         return "team"
-    if price_id and price_id == settings.stripe_price_id_pro:
+    if price_id == settings.stripe_price_id_pro:
         return "pro"
-    return "free"
+    return None
 
 
 async def _current_subscription(customer_id: str) -> dict[str, Any] | None:
@@ -512,6 +516,7 @@ async def stripe_webhook(request: Request) -> dict:
 
         status = "canceled"
         plan = "free"
+        seat_limit: int | None = _PLAN_SEAT_LIMITS["free"]
         period_end = None
         subscription_id = None
         if subscription is not None:
@@ -524,14 +529,24 @@ async def stripe_webhook(request: Request) -> dict:
             )
             item = next(iter(subscription.get("items", {}).get("data", [])), {})
             if stripe_status in {"active", "trialing"}:
-                plan = _plan_from_price_id(item.get("price", {}).get("id"))
+                resolved_plan = _plan_from_price_id(item.get("price", {}).get("id"))
+                if resolved_plan is None:
+                    logger.warning(
+                        "Unrecognized Stripe price ID on active subscription for org %s; preserving existing plan and seat limit",
+                        org_id,
+                    )
+                    plan = previous["plan"]
+                    seat_limit = previous["seat_limit"]
+                else:
+                    plan = resolved_plan
+                    seat_limit = _PLAN_SEAT_LIMITS[plan]
             timestamp = item.get("current_period_end") or subscription.get("current_period_end")
             if timestamp:
                 period_end = datetime.fromtimestamp(timestamp, tz=UTC)
         updated = {
             "plan": plan,
             "status": status,
-            "seat_limit": _PLAN_SEAT_LIMITS[plan],
+            "seat_limit": seat_limit,
             "current_period_end": period_end,
             "stripe_subscription_id": subscription_id,
         }

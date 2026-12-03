@@ -29,7 +29,7 @@ Optimized for **a solo developer**, **long-term Python maintainability**, **low 
 | **Migrations** | **Alembic** | Standard, versioned SQL schema migrations run automatically on container startup. |
 | **Frontend** | **React 19 + TypeScript + Vite** | Fast HMR in dev; compiled static bundle served directly by FastAPI (`StaticFiles`) in the same Docker container. |
 | **UI & Charts** | **Tailwind CSS + Recharts + Lucide Icons** | Clean, opinionated executive dashboard components with full light/dark theme support. |
-| **Packaging & IaC** | **Docker Compose (5 services)** & **Terraform (`infra/terraform/`)** | `postgres`, `redpanda`, `redpanda-console` (`:8080`), `metis` Edge (`:8000`), and `metis-worker`. Includes runnable local Docker Terraform and production AWS ECS Fargate + RDS + Redpanda Cloud Terraform environments. |
+| **Packaging & IaC** | **Docker Compose (6 services)** & **Terraform (`infra/terraform/`)** | `postgres`, `redpanda`, `redpanda-console` (`:8080`), `metis` Edge (`:8000`), `metis-worker`, and `metis-db-admin` (`db-maintenance` profile). Includes runnable local Docker Terraform and production AWS ECS Fargate + RDS + Redpanda Cloud Terraform environments. |
 | **License** | **AGPL-3.0** | Strong copyleft open-source license covering network and hosted SaaS use. |
 
 ### Why Not ClickHouse / Grafana?
@@ -401,12 +401,13 @@ Why Metis beats a DIY Grafana setup for engineering leaders:
 
 Local Compose publishes the dashboard and OTLP receiver on loopback and provisions local dependencies. Shared deployments require HTTPS and dashboard authentication. The dashboard uses expiring and revocable PostgreSQL sessions with administrator and optional viewer roles. Shared database migration and maintenance jobs use credentials separate from the runtime services. See [Security and deployment](./SECURITY.md).
 
-### Future Multi-Tenant Cloud SaaS (Clean Extension Path)
-Because every query and table is already `org_id`-scoped:
-- Add OIDC/SSO (WorkOS / Clerk / Auth0) mapping users to `organizations` via a `memberships` table.
-- Add Stripe webhook handler updating `organizations.plan_tier` and enforcing seat/retention limits.
-- Enforce PostgreSQL Row-Level Security (RLS) on `org_id` as an extra tenant-isolation guardrail.
-- Scale OTLP ingestion horizontally behind a load balancer (stateless FastAPI/Uvicorn workers writing to Postgres / future ClickHouse).
+### Multi-Tenant Cloud SaaS (Implemented Core & Future Extensions)
+
+Every query and table is `org_id`-scoped, with core multi-tenant SaaS capabilities already implemented:
+- **OIDC/SSO & Workspaces (Implemented)**: Standards-compliant OIDC authentication (`AUTH_MODE=oidc` or `hybrid`) with PKCE (`S256`), mapping verified `users` to `organizations` via `org_memberships` (`owner`/`admin`/`viewer`) and `workspace_invitations`.
+- **Stripe Billing (Implemented)**: Optional `BILLING_ENABLED=true` integration (`backend/metis/cloud/billing.py`) providing Checkout, Customer Portal, HMAC-verified `/api/v1/billing/webhook` handling, `org_subscriptions`, and transactional `seat_limit` enforcement.
+- **PostgreSQL Row-Level Security (Implemented)**: `FORCE ROW LEVEL SECURITY` policies (`metis.tenant_id` / `metis.control_plane`) enforced across tenant-scoped, content-capture, and platform telemetry tables under least-privilege runtime database roles.
+- **Future External Extensions**: High-volume ClickHouse/TimescaleDB event-store offloading behind `AnalyticsRepository`, enterprise SAML/SCIM directory sync, and multi-region active-active replication.
 
 ---
 

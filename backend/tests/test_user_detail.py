@@ -22,6 +22,13 @@ class _FakeConn:
     async def fetch(self, query: str, *args):
         return next(self._fetch_iter)
 
+    async def execute(self, query: str, *args):
+        return "SET"
+
+    @asynccontextmanager
+    async def transaction(self):
+        yield self
+
 
 class _FakePool:
     def __init__(self, fetchrow_results: list, fetch_results: list) -> None:
@@ -324,3 +331,80 @@ async def test_user_events_endpoint_returns_paginated_activity_log() -> None:
         assert body["events"][0]["cache_hit_ratio_pct"] == 88.0
         assert body["events"][1]["kind"] == "tool"
         assert body["events"][1]["decision"] == "accept"
+
+
+@pytest.mark.asyncio
+async def test_get_user_detail_weekly_active_hours_excludes_prior_utc_day_in_positive_timezone() -> None:
+    # End date 2026-11-28 with days=7 -> weeks=8 -> weekly_since_day = 2026-10-04.
+    # In Australia/Sydney (UTC+11), midnight 2026-10-04 is 2026-10-03 13:00Z,
+    # so weekly_since_ts.date() is 2026-10-03. Active time on 2026-10-03 must NOT be counted.
+    now = datetime(2026, 11, 28, 10, 0, tzinfo=UTC)
+    pool = _FakePool(
+        fetchrow_results=[
+            {
+                "user_identifier": "dev001@acme.dev",
+                "display_name": "Engineer 001",
+                "team_name": "Platform",
+                "is_licensed": True,
+                "monthly_seat_cost": 30.0,
+                "first_seen_at": now,
+                "last_seen_at": now,
+                "is_dormant": False,
+            },
+            {
+                "total_cost_usd": 10.0,
+                "total_requests": 10,
+                "errors": 0,
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "cache_read_tokens": 0,
+                "cache_creation_tokens": 0,
+                "active_time_seconds": 3600.0,
+                "tool_calls": 0,
+                "estimated_savings_usd": 0.0,
+            },
+            {
+                "total_cost_usd": 0.0,
+                "total_requests": 0,
+                "input_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_creation_tokens": 0,
+                "active_time_seconds": 0.0,
+            },
+            {"curr_sessions": 1, "prev_sessions": 0, "avg_latency_ms": 100.0},
+        ],
+        fetch_results=[
+            # time_rows: 10h on 2026-10-03 (before weekly_since_day), 1h on 2026-10-04
+            [
+                {"day": date(2026, 10, 3), "measured": 36_000.0, "estimated": 0.0},
+                {"day": date(2026, 10, 4), "measured": 3_600.0, "estimated": 0.0},
+            ],
+            [],
+            # weekly_rows: week starting Monday 2026-09-28 covers 2026-09-28..2026-10-04
+            [
+                {
+                    "week_start": date(2026, 9, 28),
+                    "sessions": 1,
+                    "requests": 5,
+                    "errors": 0,
+                    "cost_usd": 5.0,
+                    "active_seconds": 3_600.0,
+                }
+            ],
+            [],
+            [],
+            [],
+            [],
+        ],
+    )
+    repo = AnalyticsRepository(pool)  # type: ignore[arg-type]
+    detail = await repo.get_user_detail(
+        uuid4(),
+        "dev001@acme.dev",
+        days=7,
+        end_date=date(2026, 11, 28),
+        timezone="Australia/Sydney",
+    )
+    assert detail is not None
+    assert detail["weekly"][0]["week_start"] == "2026-09-28"
+    assert detail["weekly"][0]["active_hours"] == 1.0

@@ -263,6 +263,7 @@ export function ToolDetail({
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
+                  labelFormatter={(label) => formatChartDate(String(label))}
                   cursor={{ fill: chartTheme.cursorFill }}
                 />
                 <Bar yAxisId="left" dataKey="calls" name="Calls" fill={chartTheme.series.indigo} radius={[4, 4, 0, 0]} />
@@ -306,6 +307,7 @@ export function ToolDetail({
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
+                  labelFormatter={(label) => formatChartDate(String(label))}
                 />
                 <Area
                   yAxisId="right"

@@ -1241,3 +1241,99 @@ async def test_worker_effective_seat_limits_and_demo_import_bypass(
         enforce_seat_limit=False,
     )
     assert imported == 5
+
+
+async def test_plan_from_price_id_and_webhook_preserves_custom_enterprise_plan(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    wh_secret = "webhook_cloud_fixture_value"
+    monkeypatch.setattr(settings, "deployment_mode", "shared")
+    monkeypatch.setattr(settings, "auth_mode", "oidc")
+    monkeypatch.setattr(settings, "public_url", DASHBOARD)
+    monkeypatch.setattr(settings, "oidc_client_id", "cid")
+    monkeypatch.setattr(settings, "oidc_client_secret", "csecret")
+    monkeypatch.setattr(settings, "session_secret", SESSION_SECRET)
+    monkeypatch.setattr(settings, "billing_enabled", True)
+    monkeypatch.setattr(settings, "stripe_secret_key", "stripe_fixture_api_key")
+    monkeypatch.setattr(settings, "stripe_webhook_secret", wh_secret)
+    monkeypatch.setattr(settings, "stripe_price_id_pro", "price_pro_fixture")
+    monkeypatch.setattr(settings, "stripe_price_id_team", "price_team_fixture")
+    monkeypatch.setattr(settings, "billing_webhook_rate_limit_per_min", 100)
+
+    assert billing._plan_from_price_id("price_team_fixture") == "team"
+    assert billing._plan_from_price_id("price_pro_fixture") == "pro"
+    assert billing._plan_from_price_id(None) == "free"
+    assert billing._plan_from_price_id("") == "free"
+    assert billing._plan_from_price_id("price_enterprise_custom") is None
+
+    default_org, org_a, org_b = uuid4(), uuid4(), uuid4()
+    pool = _MultiTenantPool(default_org, org_a, org_b)
+    pool.subscriptions[org_a] = {
+        "plan": "enterprise",
+        "status": "active",
+        "stripe_customer_id": "cus_enterprise_1",
+        "stripe_subscription_id": None,
+        "seat_limit": None,
+        "current_period_end": None,
+        "has_customer": True,
+        "checkout_attempt": None,
+        "checkout_plan": None,
+        "checkout_expires_at": None,
+        "updated_at": datetime(2026, 12, 1, 9, 0, tzinfo=UTC),
+    }
+    pool.subscriptions[org_b] = {
+        "plan": "enterprise",
+        "status": "trialing",
+        "stripe_customer_id": "cus_custom_cap",
+        "stripe_subscription_id": "sub_custom_cap",
+        "seat_limit": 120,
+        "current_period_end": None,
+        "has_customer": True,
+        "checkout_attempt": None,
+        "checkout_plan": None,
+        "checkout_expires_at": None,
+        "updated_at": datetime(2026, 12, 1, 9, 0, tzinfo=UTC),
+    }
+    app = _make_app(pool, _RepoStub(), default_org)
+
+    async def fake_stripe(method, path, data, *, idempotency_key=None):
+        assert path == "/subscriptions"
+        cust = data["customer"]
+        return {
+            "data": [
+                {
+                    "id": f"sub_{cust}",
+                    "status": "active" if cust == "cus_enterprise_1" else "trialing",
+                    "items": {"data": [{"price": {"id": "price_enterprise_custom"}}]},
+                }
+            ]
+        }
+
+    monkeypatch.setattr(billing, "_stripe_request", fake_stripe)
+
+    def _signed(cust_id: str) -> tuple[bytes, dict[str, str]]:
+        raw = json.dumps(
+            {
+                "type": "customer.subscription.updated",
+                "data": {"object": {"id": f"sub_{cust_id}", "customer": cust_id}},
+            }
+        ).encode("utf-8")
+        ts = int(time.time())
+        sig = hmac.new(wh_secret.encode(), f"{ts}.".encode() + raw, hashlib.sha256).hexdigest()
+        return raw, {"Stripe-Signature": f"t={ts},v1={sig}", "Content-Type": "application/json"}
+
+    with caplog.at_level("WARNING", logger="metis.cloud.billing"):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=DASHBOARD) as client:
+            for cust in ("cus_enterprise_1", "cus_custom_cap"):
+                raw, headers = _signed(cust)
+                resp = await client.post("/api/v1/billing/webhook", content=raw, headers=headers)
+                assert resp.status_code == 200
+
+    assert pool.subscriptions[org_a]["plan"] == "enterprise"
+    assert pool.subscriptions[org_a]["seat_limit"] is None
+    assert pool.subscriptions[org_a]["stripe_subscription_id"] == "sub_cus_enterprise_1"
+    assert pool.subscriptions[org_b]["plan"] == "enterprise"
+    assert pool.subscriptions[org_b]["seat_limit"] == 120
+    assert any("Unrecognized Stripe price ID" in rec.message for rec in caplog.records)
+    assert all("cus_" not in rec.message and "price_enterprise_custom" not in rec.message for rec in caplog.records)

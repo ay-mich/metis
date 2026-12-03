@@ -30,7 +30,9 @@ function ReliabilityTrends({ daily }: { daily: DeepInsightSections["reliability"
   const data = Array.from({ length: (lastDay - firstDay) / dayMs + 1 }, (_, index) => {
     const day = new Date(firstDay + index * dayMs).toISOString().slice(0, 10);
     const row = byDay.get(day);
-    return row ? { ...row, errorRate: 100 * row.errors / (row.requests + row.errors) }
+    const totalCalls = row ? row.requests + row.errors : 0;
+    return row
+      ? { ...row, errorRate: totalCalls > 0 ? (100 * row.errors) / totalCalls : null }
       : { day, requests: 0, errors: 0, timed_requests: 0, errorRate: null, p50_ms: null, p95_ms: null };
   });
   const tick = { fontSize: 11, fill: theme.tickFill };

@@ -40,7 +40,7 @@ import {
 } from "../lib/api";
 import { downloadCsv } from "../lib/csv";
 
-import { formatDate, formatDateTime } from "../lib/localization";
+import { formatDate, formatDateTime, useLocalization } from "../lib/localization";
 
 interface Props {
   days?: number;
@@ -105,6 +105,7 @@ export function ApiKeysSettings({
   onKeysChanged,
 }: Props) {
   const chartTheme = useChartTheme();
+  const { formatChartDate } = useLocalization();
   const [days, setDays] = useState(externalDays ?? 30);
   const [includeRevoked, setIncludeRevoked] = useState(true);
   const [overview, setOverview] = useState<IngestKeysOverviewResponse | null>(null);
@@ -647,7 +648,7 @@ export function ApiKeysSettings({
                   dataKey="day"
                   tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                   stroke={chartTheme.axisStroke}
-                  tickFormatter={(d) => String(d).slice(5)}
+                  tickFormatter={(d) => formatChartDate(String(d))}
                 />
                 <YAxis
                   yAxisId="left"
@@ -664,6 +665,7 @@ export function ApiKeysSettings({
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
+                  labelFormatter={(label) => formatChartDate(String(label))}
                   cursor={{ fill: chartTheme.cursorFill }}
                 />
                 <Bar
@@ -715,7 +717,7 @@ export function ApiKeysSettings({
                   dataKey="day"
                   tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                   stroke={chartTheme.axisStroke}
-                  tickFormatter={(d) => String(d).slice(5)}
+                  tickFormatter={(d) => formatChartDate(String(d))}
                 />
                 <YAxis
                   tick={{ fontSize: 11, fill: chartTheme.tickFill }}
@@ -726,6 +728,7 @@ export function ApiKeysSettings({
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
+                  labelFormatter={(label) => formatChartDate(String(label))}
                 />
                 <Area
                   type="monotone"

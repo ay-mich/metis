@@ -103,3 +103,15 @@ test("tool, model and client links round-trip names and active report filters", 
     assert.deepEqual(parseRouteFromLocation(link.pathname, link.search), detail);
   }
 });
+
+test("canonical live URLs without ?workspace= parse as live when fallbackWorkspace is live", () => {
+  for (const [pathname, search] of [
+    ["/", ""],
+    ["/seats", "?days=14"],
+    ["/settings/workspace", ""],
+    ["/users/alice%40example.com", "?team=Core"],
+  ]) {
+    const route = parseRouteFromLocation(pathname, search, "live");
+    assert.equal(route.workspace, "live");
+  }
+});

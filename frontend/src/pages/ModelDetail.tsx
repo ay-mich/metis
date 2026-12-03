@@ -252,6 +252,7 @@ export function ModelDetail({
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
+                  labelFormatter={(label) => formatChartDate(String(label))}
                   formatter={(val: number, name: string) =>
                     name === "Spend" ? [formatMoney(val), name] : [val.toLocaleString(), name]
                   }
@@ -311,6 +312,7 @@ export function ModelDetail({
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
+                  labelFormatter={(label) => formatChartDate(String(label))}
                   cursor={{ fill: chartTheme.cursorFill }}
                 />
                 <Bar yAxisId="right" dataKey="errors" name="Errors" fill={chartTheme.series.rose} radius={[3, 3, 0, 0]} />
@@ -347,6 +349,7 @@ export function ModelDetail({
                 contentStyle={chartTheme.tooltipContentStyle}
                 labelStyle={chartTheme.tooltipLabelStyle}
                 itemStyle={chartTheme.tooltipItemStyle}
+                labelFormatter={(label) => formatChartDate(String(label))}
                 formatter={(val: number, name: string) => [formatNumber(val), name]}
               />
               <Area type="monotone" dataKey="cache_read_tokens" name="Cache Read" stackId="1" stroke={chartTheme.series.emerald} fill={chartTheme.areaFill.emerald} />

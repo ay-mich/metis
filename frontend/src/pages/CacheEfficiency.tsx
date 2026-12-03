@@ -38,8 +38,9 @@ const cachePhaseColumns: Column<CachePhaseRow>[] = [
   { key: "requests", label: "Requests", tooltipKey: "cache_phase_requests", align: "right",
     sortValue: (r) => r.requests, render: (r) => r.requests.toLocaleString() },
   { key: "rate", label: "Cache read share", tooltipKey: "cache_hit_ratio", align: "right",
-    cellClassName: "tabular-nums", sortValue: (r) => r.cache_reads / r.prompt_tokens,
-    render: (r) => `${(100 * r.cache_reads / r.prompt_tokens).toFixed(1)}%` },
+    cellClassName: "tabular-nums",
+    sortValue: (r) => (r.prompt_tokens > 0 ? r.cache_reads / r.prompt_tokens : null),
+    render: (r) => (r.prompt_tokens > 0 ? `${((100 * r.cache_reads) / r.prompt_tokens).toFixed(1)}%` : "—") },
 ];
 
 export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelectUser, getUserHref }: Props) {

@@ -20,7 +20,7 @@ variable "vpc_id" {
 }
 
 variable "alb_subnet_ids" {
-  description = "Private ALB subnet IDs, or public ALB subnet IDs when public ingest is enabled"
+  description = "Private ALB subnet IDs, or public ALB subnet IDs when any of enable_public_ingest, enable_public_dashboard, or billing_enabled is true"
   type        = list(string)
 }
 

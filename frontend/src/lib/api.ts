@@ -2059,9 +2059,9 @@ export interface PlatformRouteRow {
 export interface PlatformDlqEvent {
   id: number;
   occurred_at: string;
-  source_topic: string;
-  source_partition: number;
-  source_offset: number;
+  source_topic: string | null;
+  source_partition: number | null;
+  source_offset: number | null;
   error_type: string;
   signal: string;
   payload_bytes: number;

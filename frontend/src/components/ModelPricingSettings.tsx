@@ -162,23 +162,23 @@ export function ModelPricingSettings() {
           </div>
         )}
         {data.schema_observations.length > 0 && (
-          <details className="text-xs">
-            <summary className="cursor-pointer font-medium">
-              <span className="inline-flex items-center gap-1.5">
-                <span>Recent exporter signals</span>
-                <InfoTooltip tooltipKey="workspace_exporter_observations" />
-              </span>
-            </summary>
-            <ul className="mt-2 space-y-1">
-              {data.schema_observations.map((row) => (
-                <li key={JSON.stringify(row)} className="break-all">
-                  {getAgentLabel(row.agent_type)} · {row.item_name} · {row.point_kind || "—"} · {row.unit || "—"}
-                  {" · "}{row.temporality || "unspecified"} · {row.status.replaceAll("_", " ")}
-                  {row.last_seen_at ? ` · ${formatDateTime(row.last_seen_at)}` : ""}
-                </li>
-              ))}
-            </ul>
-          </details>
+          <div className="flex items-start gap-1.5 text-xs">
+            <details className="min-w-0">
+              <summary className="cursor-pointer font-medium">
+                Recent exporter signals
+              </summary>
+              <ul className="mt-2 space-y-1">
+                {data.schema_observations.map((row) => (
+                  <li key={JSON.stringify(row)} className="break-all">
+                    {getAgentLabel(row.agent_type)} · {row.item_name} · {row.point_kind || "—"} · {row.unit || "—"}
+                    {" · "}{row.temporality || "unspecified"} · {row.status.replaceAll("_", " ")}
+                    {row.last_seen_at ? ` · ${formatDateTime(row.last_seen_at)}` : ""}
+                  </li>
+                ))}
+              </ul>
+            </details>
+            <InfoTooltip tooltipKey="workspace_exporter_observations" />
+          </div>
         )}
       </>}
       {status && <p role="status" className="text-xs text-emerald-700">{status}</p>}

@@ -223,28 +223,40 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
         key: "source",
         label: "Source & Offset",
         tooltipKey: "sys_dlq_source",
-        sortValue: (r) => `${r.source_topic}:${r.source_partition}:${r.source_offset}`,
-        searchValue: (r) => `${r.signal} ${r.source_topic} ${r.error_type}`,
+        sortValue: (r) =>
+          r.source_topic
+            ? `${r.source_topic}:${r.source_partition ?? -1}:${r.source_offset ?? -1}`
+            : "",
+        searchValue: (r) => `${r.signal} ${r.source_topic ?? ""} ${r.error_type}`,
         cellClassName: "text-xs text-slate-600",
         render: (r) => {
-          const isEdge = r.source_topic.startsWith("otlp.");
+          const isEdge = r.source_topic?.startsWith("otlp.") ?? false;
+          const hasPartitionOffset = r.source_partition != null && r.source_offset != null;
           return (
             <div className="flex flex-wrap items-center gap-1.5">
-              <span
-                className={`rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide ${
-                  isEdge
-                    ? "bg-indigo-50 text-indigo-700"
-                    : "bg-amber-50 text-amber-800"
-                }`}
-              >
-                {isEdge ? "Edge" : "Stream"}
-              </span>
+              {r.source_topic && (
+                <span
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide ${
+                    isEdge
+                      ? "bg-indigo-50 text-indigo-700"
+                      : "bg-amber-50 text-amber-800"
+                  }`}
+                >
+                  {isEdge ? "Edge" : "Stream"}
+                </span>
+              )}
               <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700">
                 {r.signal}
               </span>
               <span className="font-mono text-[11px] text-slate-500">
-                {r.source_topic}
-                {r.source_offset > 0 ? ` [p${r.source_partition}@${r.source_offset}]` : ""}
+                {r.source_topic ?? "Redacted"}
+                {hasPartitionOffset
+                  ? r.source_offset! > 0
+                    ? ` [p${r.source_partition}@${r.source_offset}]`
+                    : ""
+                  : r.source_topic
+                    ? " —"
+                    : ""}
               </span>
             </div>
           );

@@ -347,7 +347,7 @@ export function SetupPage({
                 Copy this key now and enter it when the installer prompts for it.
                 {createdKeyExpiresAt && (
                   <span className="ml-1 font-normal opacity-90">
-                    Expires {new Date(createdKeyExpiresAt).toLocaleDateString()}.
+                    Expires {formatDate(createdKeyExpiresAt)}.
                   </span>
                 )}
               </div>

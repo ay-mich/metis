@@ -25,7 +25,7 @@ Before considering any feature or change complete, verify:
   - Frontend providers/labels: `frontend/src/lib/agents.ts`
   - Frontend API types & client: `frontend/src/lib/api.ts`
   - Frontend tooltips: `frontend/src/lib/tooltips.ts`
-- **Live & Demo parity**: New views or metrics must work in both Live Workspace and the isolated Demo dataset (`backend/metis/sim.py`) without ever mixing live and demo data.
+- **Live & Demo parity**: New views or metrics must work in both Live Workspace and the isolated Demo dataset (`backend/metis/demo.py`) without ever mixing live and demo data.
 
 ---
 
@@ -107,7 +107,7 @@ Guidelines:
 
 ### Keeping Frontend, Demo Data & Tests in Sync
 - If you add a new `category` or diff field key, register its label/icon in `CATEGORY_META`, `CATEGORY_TABS`, and `FIELD_LABELS` in `frontend/src/pages/ChangesPage.tsx`.
-- If you add a major new auditable feature, add a representative sample entry to `seed_demo_audit_logs()` in `backend/metis/sim.py`.
+- If you add a major new auditable feature, add a representative sample entry to `_seed_demo_audit_logs()` in `backend/metis/demo.py`.
 - Add or update tests in `backend/tests/test_audit_logs.py` verifying that the new mutation writes the expected audit entry.
 
 ---

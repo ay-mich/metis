@@ -20,6 +20,7 @@ interface Props {
   onDismissBillingBanner?: () => void;
   onWorkspacesChanged?: (workspaces: WorkspaceSummary[], selectSlug?: string) => void;
   onWorkspaceDeleted?: (id: string) => void;
+  onCurrentUserAccessChanged?: () => Promise<void> | void;
 }
 
 export function WorkspaceAccessSettings({
@@ -31,6 +32,7 @@ export function WorkspaceAccessSettings({
   onDismissBillingBanner,
   onWorkspacesChanged,
   onWorkspaceDeleted,
+  onCurrentUserAccessChanged,
 }: Props) {
   const [members, setMembers] = useState<WorkspaceMember[]>([]);
   const [invitations, setInvitations] = useState<WorkspaceInvitation[]>([]);
@@ -127,9 +129,17 @@ export function WorkspaceAccessSettings({
 
   async function handleRoleChange(userId: string, role: "owner" | "admin" | "viewer") {
     setMembersError(null);
+    const isSelf = userId === authUser?.id;
     try {
       await api.updateWorkspaceMember(userId, role);
-      await loadMembers();
+      if (isSelf) {
+        await onCurrentUserAccessChanged?.();
+        if (role !== "viewer" && !onCurrentUserAccessChanged) {
+          await loadMembers();
+        }
+      } else {
+        await loadMembers();
+      }
     } catch (err) {
       setMembersError(err instanceof ApiError ? err.message : "Could not update member role.");
     }
@@ -138,10 +148,15 @@ export function WorkspaceAccessSettings({
   async function handleRemoveMember(userId: string, email: string) {
     setMembersError(null);
     setMemberNotice(null);
+    const isSelf = userId === authUser?.id;
     try {
       await api.removeWorkspaceMember(userId);
-      setMemberNotice(`Removed ${email} from workspace.`);
-      await loadMembers();
+      if (isSelf) {
+        await onCurrentUserAccessChanged?.();
+      } else {
+        setMemberNotice(`Removed ${email} from workspace.`);
+        await loadMembers();
+      }
     } catch (err) {
       setMembersError(err instanceof ApiError ? err.message : "Could not remove member.");
     }
@@ -253,6 +268,7 @@ export function WorkspaceAccessSettings({
   if (authUser && !activeWorkspace) return createWorkspaceSection;
 
   const isOwner = activeWorkspace?.role === "owner";
+  const ownerCount = members.filter((member) => member.role === "owner").length;
 
   return (
     <div className="space-y-5">
@@ -345,6 +361,9 @@ export function WorkspaceAccessSettings({
               ) : (
                 members.map((member) => {
                   const disableOwnerControls = !isOwner && member.role === "owner";
+                  const isSoleOwnerSelf =
+                    authUser?.id === member.user_id && member.role === "owner" && ownerCount <= 1;
+                  const disableRoleControls = disableOwnerControls || isSoleOwnerSelf;
                   return (
                     <div
                       key={member.user_id}
@@ -358,11 +377,13 @@ export function WorkspaceAccessSettings({
                         <select
                           aria-label={`Role for ${member.email}`}
                           value={member.role}
-                          disabled={disableOwnerControls}
+                          disabled={disableRoleControls}
                           title={
                             disableOwnerControls
                               ? "Only workspace owners can change owner roles"
-                              : undefined
+                              : isSoleOwnerSelf
+                                ? "Assign another workspace owner before changing your role"
+                                : undefined
                           }
                           onChange={(e) =>
                             void handleRoleChange(
@@ -384,11 +405,13 @@ export function WorkspaceAccessSettings({
                         </select>
                         <button
                           type="button"
-                          disabled={disableOwnerControls}
+                          disabled={disableRoleControls}
                           title={
                             disableOwnerControls
                               ? "Only workspace owners can remove owners"
-                              : undefined
+                              : isSoleOwnerSelf
+                                ? "Assign another workspace owner before leaving this workspace"
+                                : undefined
                           }
                           onClick={() => void handleRemoveMember(member.user_id, member.email)}
                           aria-label={`Remove ${member.email} from workspace`}

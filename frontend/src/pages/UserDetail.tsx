@@ -677,13 +677,23 @@ export function UserDetail({
         <KpiCard
           label="Cache Hit Ratio"
           tooltipKey="cache_hit_ratio"
-          value={`${summary.cache_hit_ratio_pct}%`}
+          value={
+            summary.input_tokens + summary.cache_read_tokens + summary.cache_creation_tokens > 0
+              ? `${summary.cache_hit_ratio_pct}%`
+              : "—"
+          }
           subtext={
             cacheHitDelta !== null
               ? `${cacheHitDelta >= 0 ? "+" : ""}${cacheHitDelta}pp vs prior ${windowDays}d · ${cacheSavingsSubtext}`
               : cacheSavingsSubtext
           }
-          accent={summary.cache_hit_ratio_pct >= appSettings.cache_hit_target_pct ? "emerald" : "amber"}
+          accent={
+            summary.input_tokens + summary.cache_read_tokens + summary.cache_creation_tokens > 0
+              ? summary.cache_hit_ratio_pct >= appSettings.cache_hit_target_pct
+                ? "emerald"
+                : "amber"
+              : "default"
+          }
           icon={<Gauge className="h-4 w-4" aria-hidden="true" />}
         />
       </div>
@@ -733,10 +743,12 @@ export function UserDetail({
           </div>
           <div
             className={`mt-1 text-lg font-semibold tabular-nums ${
-              summary.error_rate_pct > 5 ? "text-amber-600" : "text-slate-900"
+              summary.total_requests + summary.errors > 0 && summary.error_rate_pct > 5
+                ? "text-amber-600"
+                : "text-slate-900"
             }`}
           >
-            {summary.error_rate_pct}%
+            {summary.total_requests + summary.errors > 0 ? `${summary.error_rate_pct}%` : "—"}
           </div>
           <div className="text-[11px] tabular-nums text-slate-500">{summary.errors.toLocaleString()} errors in window</div>
         </div>

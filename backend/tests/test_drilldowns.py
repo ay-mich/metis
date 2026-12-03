@@ -243,3 +243,30 @@ async def test_get_client_version_detail_populated_and_empty() -> None:
     empty = await empty_repo.get_client_version_detail(org_id, "claude_code", "0.0.1", days=7)
     assert empty["summary"]["active_users"] == 0
     assert empty["summary"]["error_rate_pct"] == 0.0
+
+
+async def test_drilldowns_coalesce_seat_and_event_team_name() -> None:
+    org_id = uuid4()
+    expected_expr = "COALESCE(NULLIF(s.team_name, ''), NULLIF(e.team_name, ''), 'Unassigned')"
+
+    tool_conn = _FakeConn([None, [], [], []])
+    await AnalyticsRepository(_FakePool(tool_conn)).get_tool_detail(org_id, "Bash", days=30, team="Core")  # type: ignore[arg-type]
+    assert len(tool_conn.queries) == 4
+    for sql, _ in tool_conn.queries:
+        assert f"AND {expected_expr} =" in sql
+    assert f"GROUP BY e.user_identifier, s.display_name, {expected_expr}" in tool_conn.queries[2][0]
+    assert f"GROUP BY e.agent_type, {expected_expr}" in tool_conn.queries[3][0]
+
+    model_conn = _FakeConn([None, [], [], []])
+    await AnalyticsRepository(_FakePool(model_conn)).get_model_detail(org_id, "claude-opus-4-6", days=30, team="Core")  # type: ignore[arg-type]
+    assert len(model_conn.queries) == 4
+    for sql, _ in model_conn.queries:
+        assert f"AND {expected_expr} =" in sql
+    assert f"GROUP BY e.user_identifier, s.display_name, {expected_expr}" in model_conn.queries[2][0]
+
+    ver_conn = _FakeConn([None, [], []])
+    await AnalyticsRepository(_FakePool(ver_conn)).get_client_version_detail(org_id, "claude_code", "1.0.50", days=30, team="Core")  # type: ignore[arg-type]
+    assert len(ver_conn.queries) == 3
+    for sql, _ in ver_conn.queries:
+        assert f"AND {expected_expr} =" in sql
+    assert f"GROUP BY e.user_identifier, s.display_name, {expected_expr}" in ver_conn.queries[2][0]

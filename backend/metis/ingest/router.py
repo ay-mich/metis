@@ -711,7 +711,6 @@ async def get_agent_config(
     resolved: Annotated[ResolvedKey, Depends(_authenticate_otlp)],
 ) -> dict:
     """Return workspace agent selections and privacy mode for installer sync."""
-    _enforce_rate_limit(request)
     async with control_connection(request.app.state.pool) as conn:
         row = await conn.fetchrow(
             "SELECT enabled_agents, privacy_mode FROM organizations WHERE id = $1",

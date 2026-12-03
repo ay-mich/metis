@@ -270,12 +270,10 @@ export default function App() {
   // Sync browser Back/Forward navigation via popstate
   useEffect(() => {
     const onPopState = () => {
-      const savedWs = window.localStorage.getItem("metis_workspace");
-      const fallbackWs: WorkspaceMode = savedWs === "demo" ? "demo" : "live";
       let next = parseRouteFromLocation(
         window.location.pathname,
         window.location.search,
-        fallbackWs
+        "live"
       );
       if (authenticated && next.workspace === "demo" && !demoModeRef.current) {
         next = { ...next, workspace: "live", agents: [], teams: [] };
@@ -632,6 +630,42 @@ export default function App() {
   useEffect(() => {
     checkAuth();
   }, [checkAuth]);
+
+  const refreshCurrentUserAccess = useCallback(async () => {
+    try {
+      const result = await api.workspaces();
+      setWorkspaces(result.workspaces);
+      const current = result.workspaces.find((item) => item.slug === activeWorkspaceSlug);
+      if (current) {
+        setRole(current.role === "viewer" ? "viewer" : "admin");
+        if (current.role === "viewer") {
+          setShowOnboarding(false);
+          navigateTab("home");
+        }
+        return;
+      }
+      const next = result.workspaces[0];
+      if (next) {
+        navigateTab("home");
+        selectNamedWorkspace(next);
+      } else {
+        ++teamsRequest.current;
+        ++setupRequest.current;
+        ++settingsRequest.current;
+        setApiWorkspaceSlug(null);
+        window.localStorage.removeItem("metis_workspace_slug");
+        setActiveWorkspaceSlug(null);
+        setRole("viewer");
+        setTeams([]);
+        setSetupData(null);
+        setSettingsData(null);
+        setAppSettings(DEFAULT_APP_SETTINGS);
+        navigateTab("home");
+      }
+    } catch {
+      checkAuth();
+    }
+  }, [activeWorkspaceSlug, checkAuth, navigateTab, selectNamedWorkspace]);
 
   const clearSession = useCallback(() => {
     ++teamsRequest.current;
@@ -1542,6 +1576,7 @@ export default function App() {
                       onDismissBillingBanner={() => setBillingBanner(null)}
                       onWorkspacesChanged={handleWorkspacesChanged}
                       onWorkspaceDeleted={handleWorkspaceDeleted}
+                      onCurrentUserAccessChanged={refreshCurrentUserAccess}
                       onPrivacyChanged={() => loadSetup(workspace === "demo" || !isAdmin)}
                       onSettingsSaved={(result) => {
                         if (workspace !== getApiWorkspace() || activeWorkspaceSlug !== getApiWorkspaceSlug()) return;

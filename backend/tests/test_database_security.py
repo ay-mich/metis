@@ -16,6 +16,7 @@ from psycopg import sql
 from metis import oidc
 from metis.analytics.repository import AnalyticsRepository
 from metis.analytics.router import router
+from metis.auth import _user_session_generation
 from metis.config import settings
 from metis.dashboard_security import DashboardSecurityMiddleware
 from metis.db import (
@@ -27,7 +28,7 @@ from metis.db import (
     validate_runtime_database,
 )
 from metis.ingest.worker import IngestWorker
-from metis.models import ApiEvent, KeyUsageEvent, SeatPing
+from metis.models import ApiEvent, KeyUsageEvent, SchemaObservation, SeatPing
 from metis.tenant import control_connection, tenant_connection
 
 
@@ -267,7 +268,7 @@ async def test_pg_migrations_0020_to_0024_rls_maintenance_and_worker_seat_discov
             # Verify migration 0024 applied & FORCE ROW LEVEL SECURITY remains active on content_captures
             async with asyncpg.create_pool(owner_url, min_size=1, max_size=2) as owner_pool:
                 async with owner_pool.acquire() as conn:
-                    assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0024_rls_maintenance_hardening"
+                    assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0025_edge_obs_rls_pruning"
                     rls_rows = await conn.fetch(
                         """
                         SELECT relname, relrowsecurity, relforcerowsecurity
@@ -276,6 +277,8 @@ async def test_pg_migrations_0020_to_0024_rls_maintenance_and_worker_seat_discov
                         """,
                         [
                             "content_captures",
+                            "genai_metric_points",
+                            "otlp_schema_observations",
                             "platform_auth_events",
                             "platform_http_hourly",
                             "platform_pipeline_hourly",
@@ -285,6 +288,8 @@ async def test_pg_migrations_0020_to_0024_rls_maintenance_and_worker_seat_discov
                     )
                     rls_by_table = {r["relname"]: (r["relrowsecurity"], r["relforcerowsecurity"]) for r in rls_rows}
                     assert rls_by_table["content_captures"] == (True, True)
+                    assert rls_by_table["genai_metric_points"] == (True, True)
+                    assert rls_by_table["otlp_schema_observations"] == (True, True)
                     for tbl in (
                         "platform_auth_events",
                         "platform_http_hourly",
@@ -316,9 +321,37 @@ async def test_pg_migrations_0020_to_0024_rls_maintenance_and_worker_seat_discov
                         )
 
                     old_ts = datetime.now(UTC) - timedelta(days=10)
+                    expired_metric_ts = datetime.now(UTC) - timedelta(days=120)
                     recent_ts = datetime.now(UTC) - timedelta(days=1)
                     async with conn.transaction():
                         await conn.execute("SELECT set_config('metis.control_plane', 'on', true)")
+                        await conn.execute(
+                            """
+                            INSERT INTO genai_metric_points (
+                                org_id, occurred_at, started_at, series_id, agent_type, team_name,
+                                model, metric_name, source_metric, cumulative, total, bounds, bucket_counts
+                            )
+                            VALUES
+                                ($1, $2, $2, '\\x01'::bytea, 'claude_code', 'Core', 'claude-sonnet-4', 'm.old', 'src.old', TRUE, 1.0, '{}', '{}'),
+                                ($1, $3, $3, '\\x02'::bytea, 'claude_code', 'Core', 'claude-sonnet-4', 'm.new', 'src.new', TRUE, 2.0, '{}', '{}')
+                            """,
+                            org_a,
+                            expired_metric_ts,
+                            recent_ts,
+                        )
+                        await conn.execute(
+                            """
+                            INSERT INTO otlp_schema_observations (
+                                org_id, agent_type, signal, item_name, attr_key, temporality, status, seen_count, last_seen_at
+                            )
+                            VALUES
+                                ($1, 'claude_code', 'metrics', 'obs.old', 'k', '', 'unmapped', 1, $2),
+                                ($1, 'claude_code', 'metrics', 'obs.new', 'k', '', 'unmapped', 1, $3)
+                            """,
+                            org_a,
+                            expired_metric_ts,
+                            recent_ts,
+                        )
                         await conn.executemany(
                             """
                             INSERT INTO content_captures (
@@ -391,6 +424,14 @@ async def test_pg_migrations_0020_to_0024_rls_maintenance_and_worker_seat_discov
                         "SELECT COUNT(*) FROM platform_auth_events WHERE org_id = $1", org_a
                     )
                     assert remaining_auth == 0
+                    remaining_metrics = await conn.fetch(
+                        "SELECT metric_name FROM genai_metric_points WHERE org_id = $1", org_a
+                    )
+                    assert [r["metric_name"] for r in remaining_metrics] == ["m.new"]
+                    remaining_obs = await conn.fetch(
+                        "SELECT item_name FROM otlp_schema_observations WHERE org_id = $1", org_a
+                    )
+                    assert [r["item_name"] for r in remaining_obs] == ["obs.new"]
 
             # Verify metis_edge_runtime RLS isolation across platform_* + content_captures + repository methods
             async with asyncpg.create_pool(runtime_urls[EDGE_RUNTIME_ROLE], min_size=1, max_size=2) as edge_pool:
@@ -555,16 +596,139 @@ async def test_pg_migrations_0020_to_0024_rls_maintenance_and_worker_seat_discov
                     assert seats_a["canceled-6@acme.dev"] is False
                     assert all(seats_b[f"ent-{i}@beta.dev"] is True for i in range(1, 7))
 
-            # Verify get_user_events keeps total accurate when offset >= total > 0
-            async with asyncpg.create_pool(runtime_urls[EDGE_RUNTIME_ROLE], min_size=1, max_size=1) as edge_pool:
+            # Verify get_user_events keeps total accurate when offset >= total > 0,
+            # metis_edge_runtime can flush otlp_schema_observations (migration 0025),
+            # and GET/PATCH /api/v1/auth/me obey metis_edge_runtime RLS in shared mode
+            async with asyncpg.create_pool(runtime_urls[EDGE_RUNTIME_ROLE], min_size=1, max_size=2) as edge_pool:
                 with monkeypatch.context() as configured:
                     configured.setattr(settings, "deployment_mode", "shared")
+                    configured.setattr(settings, "auth_mode", "oidc")
+                    configured.setattr(settings, "public_url", "https://metis.example.test")
+                    configured.setattr(settings, "session_secret", "test-dashboard-session-secret-481753")
+                    configured.setattr(settings, "metis_demo_mode", True)
+
                     repo = AnalyticsRepository(edge_pool)
                     paged = await repo.get_user_events(
                         org_a, "canceled-1@acme.dev", days=30, limit=10, offset=50
                     )
                     assert paged["total"] == 1
                     assert paged["events"] == []
+
+                    # Migration 0025: metis_edge_runtime writes & reads otlp_schema_observations under tenant RLS
+                    edge_worker = IngestWorker(edge_pool)
+                    await edge_worker.flush_schema_observations([
+                        SchemaObservation(
+                            org_id=org_a,
+                            signal="metrics",
+                            item_name="edge.custom.metric",
+                            attr_key="model",
+                            agent_type="claude_code",
+                        )
+                    ])
+                    async with tenant_connection(edge_pool, org_a) as conn:
+                        obs_a = await conn.fetch(
+                            "SELECT item_name FROM otlp_schema_observations WHERE item_name = 'edge.custom.metric'"
+                        )
+                        assert len(obs_a) == 1
+                    async with tenant_connection(edge_pool, org_b) as conn:
+                        obs_b = await conn.fetch(
+                            "SELECT item_name FROM otlp_schema_observations WHERE item_name = 'edge.custom.metric'"
+                        )
+                        assert obs_b == []
+
+                    # GET & PATCH /api/v1/auth/me under metis_edge_runtime RLS
+                    async with control_connection(edge_pool, transaction=True) as conn:
+                        multi_uid = await conn.fetchval(
+                            """
+                            INSERT INTO users (email, display_name, auth_provider, provider_issuer, provider_subject, email_verified)
+                            VALUES ('multi@acme.dev', 'Multi User', 'oidc', 'https://issuer.test', 'sub-multi', TRUE)
+                            RETURNING id
+                            """
+                        )
+                        await conn.execute(
+                            "INSERT INTO org_memberships (org_id, user_id, role) VALUES ($1, $2, 'owner'), ($3, $2, 'admin')",
+                            org_a, multi_uid, org_b,
+                        )
+                        solo_uid = await conn.fetchval(
+                            """
+                            INSERT INTO users (email, display_name, auth_provider, provider_issuer, provider_subject, email_verified)
+                            VALUES ('solo@acme.dev', 'Solo User', 'oidc', 'https://issuer.test', 'sub-solo', TRUE)
+                            RETURNING id
+                            """
+                        )
+
+                    app = FastAPI()
+                    app.add_middleware(DashboardSecurityMiddleware)
+                    app.include_router(router)
+                    app.state.pool = edge_pool
+                    app.state.analytics_repo = repo
+                    app.state.default_org_id = org_a
+                    app.state.demo_org_id = uuid4()
+
+                    multi_token = f"tok_{multi_uid.hex}_123456"
+                    solo_token = f"tok_{solo_uid.hex}_123456"
+                    async with control_connection(edge_pool, transaction=True) as conn:
+                        from metis.db import hash_api_key
+
+                        for uid, tok in ((multi_uid, multi_token), (solo_uid, solo_token)):
+                            await conn.execute(
+                                """
+                                INSERT INTO dashboard_sessions (
+                                    token_hash, org_id, role, credential_generation,
+                                    user_id, auth_method, expires_at
+                                )
+                                VALUES ($1, $2, 'admin', $3, $4, 'oidc', NOW() + INTERVAL '1 hour')
+                                """,
+                                hash_api_key(tok),
+                                org_a,
+                                _user_session_generation(uid),
+                                uid,
+                            )
+
+                    csrf_headers = {"Origin": "https://metis.example.test", "X-Metis-CSRF": "1"}
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app), base_url=settings.public_url,
+                    ) as client:
+                        me_res = await client.get("/api/v1/auth/me", cookies={"metis_session": multi_token})
+                        assert me_res.status_code == 200
+                        assert {w["slug"] for w in me_res.json()["workspaces"]} == {"org-a", "org-b"}
+
+                        patch_b = await client.patch(
+                            "/api/v1/auth/me",
+                            json={"display_name": "Multi B"},
+                            headers={**csrf_headers, "X-Metis-Workspace": "org-b"},
+                            cookies={"metis_session": multi_token},
+                        )
+                        assert patch_b.status_code == 200
+                        assert patch_b.json()["user"]["display_name"] == "Multi B"
+
+                        patch_demo = await client.patch(
+                            "/api/v1/auth/me",
+                            json={"display_name": "Multi Primary"},
+                            headers={**csrf_headers, "X-Metis-Workspace": "demo"},
+                            cookies={"metis_session": multi_token},
+                        )
+                        assert patch_demo.status_code == 200
+
+                        patch_solo = await client.patch(
+                            "/api/v1/auth/me",
+                            json={"display_name": "Solo Renamed"},
+                            headers={**csrf_headers, "X-Metis-Workspace": "org-b"},
+                            cookies={"metis_session": solo_token},
+                        )
+                        assert patch_solo.status_code == 200
+
+                    async with tenant_connection(edge_pool, org_b) as conn:
+                        logs_b = await conn.fetch(
+                            "SELECT entity_id, summary FROM audit_logs WHERE action = 'profile.updated'"
+                        )
+                        assert [r["entity_id"] for r in logs_b] == ["multi@acme.dev"]
+                    async with tenant_connection(edge_pool, org_a) as conn:
+                        logs_a = await conn.fetch(
+                            "SELECT entity_id FROM audit_logs WHERE action = 'profile.updated'"
+                        )
+                        assert [r["entity_id"] for r in logs_a] == ["multi@acme.dev"]
+                        assert "solo@acme.dev" not in [r["entity_id"] for r in logs_a]
         finally:
             catalog.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database)))
             for login in (edge_login, worker_login, owner_login):

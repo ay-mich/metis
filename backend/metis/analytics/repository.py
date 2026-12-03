@@ -1811,7 +1811,7 @@ class AnalyticsRepository:
                 }
                 for r in weekly_rows
                 for timing in [_active_time_totals(
-                    time_by_day, max(r["week_start"], weekly_since_ts.date()),
+                    time_by_day, max(r["week_start"], weekly_since_day),
                     _safe_date_add(r["week_start"], timedelta(days=6)),
                 )]
             ],
@@ -4814,7 +4814,8 @@ class AnalyticsRepository:
         if until_ts is not None:
             params.append(until_ts)
             until_f = f"AND e.occurred_at < ${len(params)}"
-        team_f = _sql_in_clause("s.team_name", team_vals, params)
+        team_expr = "COALESCE(NULLIF(s.team_name, ''), NULLIF(e.team_name, ''), 'Unassigned')"
+        team_f = _sql_in_clause(team_expr, team_vals, params)
         agent_f = _sql_in_clause("e.agent_type", agent_vals, params)
         join_s = "LEFT JOIN seats s ON s.org_id = e.org_id AND s.user_identifier = e.user_identifier"
 
@@ -4864,7 +4865,7 @@ class AnalyticsRepository:
                 SELECT
                     e.user_identifier,
                     COALESCE(NULLIF(s.display_name, ''), e.user_identifier) AS display_name,
-                    COALESCE(NULLIF(s.team_name, ''), 'Unassigned') AS team_name,
+                    {team_expr} AS team_name,
                     COUNT(*)::int AS calls,
                     COUNT(*) FILTER (WHERE e.decision = 'accept')::int AS accepted,
                     COUNT(*) FILTER (WHERE e.decision = 'reject')::int AS rejected,
@@ -4874,7 +4875,7 @@ class AnalyticsRepository:
                 FROM tool_events e {join_s}
                 WHERE e.org_id = $1 AND e.tool_name = $2 AND e.occurred_at >= $3
                   {until_f} {team_f} {agent_f}
-                GROUP BY e.user_identifier, s.display_name, s.team_name
+                GROUP BY e.user_identifier, s.display_name, {team_expr}
                 ORDER BY calls DESC
                 LIMIT 100
                 """,
@@ -4885,7 +4886,7 @@ class AnalyticsRepository:
                 f"""
                 SELECT
                     e.agent_type,
-                    COALESCE(NULLIF(s.team_name, ''), 'Unassigned') AS team_name,
+                    {team_expr} AS team_name,
                     COUNT(*)::int AS calls,
                     COUNT(DISTINCT e.user_identifier)::int AS unique_users,
                     COUNT(*) FILTER (WHERE e.decision = 'accept')::int AS accepted,
@@ -4895,7 +4896,7 @@ class AnalyticsRepository:
                 FROM tool_events e {join_s}
                 WHERE e.org_id = $1 AND e.tool_name = $2 AND e.occurred_at >= $3
                   {until_f} {team_f} {agent_f}
-                GROUP BY e.agent_type, s.team_name
+                GROUP BY e.agent_type, {team_expr}
                 ORDER BY calls DESC
                 LIMIT 50
                 """,
@@ -5002,7 +5003,8 @@ class AnalyticsRepository:
         if until_ts is not None:
             params.append(until_ts)
             until_f = f"AND e.occurred_at < ${len(params)}"
-        team_f = _sql_in_clause("s.team_name", team_vals, params)
+        team_expr = "COALESCE(NULLIF(s.team_name, ''), NULLIF(e.team_name, ''), 'Unassigned')"
+        team_f = _sql_in_clause(team_expr, team_vals, params)
         agent_f = _sql_in_clause("e.agent_type", agent_vals, params)
         join_s = "LEFT JOIN seats s ON s.org_id = e.org_id AND s.user_identifier = e.user_identifier"
 
@@ -5091,7 +5093,7 @@ class AnalyticsRepository:
                 SELECT
                     e.user_identifier,
                     COALESCE(NULLIF(s.display_name, ''), e.user_identifier) AS display_name,
-                    COALESCE(NULLIF(s.team_name, ''), 'Unassigned') AS team_name,
+                    {team_expr} AS team_name,
                     COUNT(*) FILTER (WHERE e.event_type = 'api_request')::int AS requests,
                     COUNT(*) FILTER (WHERE e.event_type = 'api_error')::int AS errors,
                     COALESCE(SUM(e.cost_usd) FILTER (WHERE e.event_type = 'api_request' AND e.cost_usd IS NOT NULL), 0) AS cost_usd,
@@ -5103,7 +5105,7 @@ class AnalyticsRepository:
                 FROM api_events e {join_s}
                 WHERE e.org_id = $1 AND e.model = $2 AND e.occurred_at >= $3
                   {until_f} {team_f} {agent_f}
-                GROUP BY e.user_identifier, s.display_name, s.team_name
+                GROUP BY e.user_identifier, s.display_name, {team_expr}
                 ORDER BY requests DESC
                 LIMIT 100
                 """,
@@ -5226,7 +5228,8 @@ class AnalyticsRepository:
         if until_ts is not None:
             params.append(until_ts)
             until_f = f"AND e.occurred_at < ${len(params)}"
-        team_f = _sql_in_clause("s.team_name", team_vals, params)
+        team_expr = "COALESCE(NULLIF(s.team_name, ''), NULLIF(e.team_name, ''), 'Unassigned')"
+        team_f = _sql_in_clause(team_expr, team_vals, params)
         join_s = "LEFT JOIN seats s ON s.org_id = e.org_id AND s.user_identifier = e.user_identifier"
         ver_match = "COALESCE(NULLIF(e.client_version, ''), 'unknown') = $3"
 
@@ -5277,7 +5280,7 @@ class AnalyticsRepository:
                 SELECT
                     e.user_identifier,
                     COALESCE(NULLIF(s.display_name, ''), e.user_identifier) AS display_name,
-                    COALESCE(NULLIF(s.team_name, ''), 'Unassigned') AS team_name,
+                    {team_expr} AS team_name,
                     COALESCE(NULLIF(MAX(e.client_surface), ''), 'unknown') AS client_surface,
                     COUNT(*) FILTER (WHERE e.event_type = 'api_request')::int AS requests,
                     COUNT(*) FILTER (WHERE e.event_type = 'api_error')::int AS errors,
@@ -5285,7 +5288,7 @@ class AnalyticsRepository:
                 FROM api_events e {join_s}
                 WHERE e.org_id = $1 AND e.agent_type = $2 AND {ver_match} AND e.occurred_at >= $4
                   {until_f} {team_f}
-                GROUP BY e.user_identifier, s.display_name, s.team_name
+                GROUP BY e.user_identifier, s.display_name, {team_expr}
                 ORDER BY requests DESC
                 LIMIT 100
                 """,

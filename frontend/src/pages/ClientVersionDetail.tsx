@@ -216,6 +216,7 @@ export function ClientVersionDetail({
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
+                  labelFormatter={(label) => formatChartDate(String(label))}
                   cursor={{ fill: chartTheme.cursorFill }}
                 />
                 <Bar yAxisId="left" dataKey="requests" name="Requests" fill={chartTheme.series.indigo} radius={[4, 4, 0, 0]} />
@@ -258,6 +259,7 @@ export function ClientVersionDetail({
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
+                  labelFormatter={(label) => formatChartDate(String(label))}
                 />
                 <Area yAxisId="left" type="monotone" dataKey="avg_ms" name="Avg Latency (ms)" stroke={chartTheme.series.amber} fill={chartTheme.areaFill.amber} strokeWidth={1.5} />
                 <Line yAxisId="right" type="monotone" dataKey="error_rate_pct" name="Error Rate %" stroke={chartTheme.series.rose} strokeWidth={2} />

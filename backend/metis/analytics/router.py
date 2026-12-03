@@ -62,7 +62,7 @@ from metis.ingest.otlp import SCHEMA_OBSERVED_NAMES, registered_otlp_metrics
 from metis.ingest.providers import PROVIDER_SPECS, run_provider_test_scenario
 from metis.ingest.router import SlidingWindowRateLimiter, _client_ip
 from metis.platform_telemetry import collect_live_runtime, collect_workspace_runtime
-from metis.tenant import tenant_connection
+from metis.tenant import control_connection, tenant_connection
 
 router = APIRouter(
     prefix="/api/v1", tags=["analytics"], dependencies=[Depends(require_dashboard_access)]
@@ -376,7 +376,7 @@ async def get_my_profile(request: Request) -> dict:
     token_raw = request.cookies.get(DASHBOARD_SESSION_COOKIE)
     token_hash = hash_api_key(token_raw) if token_raw else None
 
-    async with request.app.state.pool.acquire() as conn:
+    async with control_connection(request.app.state.pool) as conn:
         if principal is not None and principal.user_id is not None:
             user_row = await conn.fetchrow(
                 """
@@ -479,7 +479,14 @@ async def update_my_profile(request: Request, payload: UpdateProfileRequest) -> 
             detail="Profile display name can only be edited for named user accounts.",
         )
 
-    async with request.app.state.pool.acquire() as conn:
+    from metis.workspaces import _extract_requested_workspace
+
+    try:
+        requested = _extract_requested_workspace(request)
+    except HTTPException:
+        requested = "live"
+
+    async with control_connection(request.app.state.pool, transaction=True) as conn:
         prev = await conn.fetchrow(
             "SELECT email, display_name FROM users WHERE id = $1",
             principal.user_id,
@@ -495,19 +502,69 @@ async def update_my_profile(request: Request, payload: UpdateProfileRequest) -> 
                 principal.user_id,
                 new_name,
             )
-
-    if old_name != new_name:
-        repo = _get_repo(request)
-        await repo.record_audit_log(
-            org_id=_get_org_id(request),
-            actor=get_current_actor(request),
-            category="account",
-            action="profile.updated",
-            entity_type="user",
-            entity_id=prev["email"],
-            summary=f'Updated profile display name for {prev["email"]}',
-            changes={"display_name": {"from": old_name or None, "to": new_name}},
-        )
+            audit_org_id: UUID | None = None
+            if requested.lower() not in ("live", "demo"):
+                parsed_uuid: UUID | None = None
+                try:
+                    parsed_uuid = UUID(requested)
+                except ValueError:
+                    parsed_uuid = None
+                if parsed_uuid is not None:
+                    row = await conn.fetchrow(
+                        """
+                        SELECT m.org_id
+                        FROM org_memberships m
+                        JOIN organizations o ON o.id = m.org_id
+                        WHERE m.user_id = $1 AND m.org_id = $2
+                        """,
+                        principal.user_id,
+                        parsed_uuid,
+                    )
+                else:
+                    row = await conn.fetchrow(
+                        """
+                        SELECT m.org_id
+                        FROM org_memberships m
+                        JOIN organizations o ON o.id = m.org_id
+                        WHERE m.user_id = $1 AND o.slug = $2
+                        """,
+                        principal.user_id,
+                        requested.lower(),
+                    )
+                if row is not None:
+                    audit_org_id = row["org_id"]
+            if audit_org_id is None:
+                row = await conn.fetchrow(
+                    """
+                    SELECT m.org_id
+                    FROM org_memberships m
+                    JOIN organizations o ON o.id = m.org_id
+                    WHERE m.user_id = $1
+                    ORDER BY (m.role = 'owner') DESC, m.created_at ASC
+                    LIMIT 1
+                    """,
+                    principal.user_id,
+                )
+                if row is not None:
+                    audit_org_id = row["org_id"]
+            repo = getattr(request.app.state, "analytics_repo", None)
+            if audit_org_id is not None and repo is not None:
+                if settings.deployment_mode == "shared":
+                    await conn.execute(
+                        "SELECT set_config('metis.tenant_id', $1, true)",
+                        str(audit_org_id),
+                    )
+                await repo.record_audit_log(
+                    org_id=audit_org_id,
+                    actor=get_current_actor(request),
+                    category="account",
+                    action="profile.updated",
+                    entity_type="user",
+                    entity_id=prev["email"],
+                    summary=f'Updated profile display name for {prev["email"]}',
+                    changes={"display_name": {"from": old_name or None, "to": new_name}},
+                    connection=conn,
+                )
 
     return await get_my_profile(request)
 

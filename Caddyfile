@@ -21,6 +21,9 @@
 		path /api/v1/billing/webhook
 		remote_ip {$METIS_STRIPE_WEBHOOK_CIDRS:127.0.0.1/32}
 	}
+	@blocked_public_internal {
+		path /api/v1/billing/webhook /v1/*
+	}
 	@dashboard remote_ip {$METIS_DASHBOARD_CIDRS}
 
 	header {
@@ -39,6 +42,9 @@
 	}
 	handle @stripe_webhook {
 		import metis_upstream
+	}
+	handle @blocked_public_internal {
+		respond 404
 	}
 	handle @dashboard {
 		import metis_upstream

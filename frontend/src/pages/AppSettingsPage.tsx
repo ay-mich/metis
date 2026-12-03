@@ -35,6 +35,7 @@ interface Props {
   onDismissBillingBanner?: () => void;
   onWorkspacesChanged?: (workspaces: WorkspaceSummary[], selectSlug?: string) => void;
   onWorkspaceDeleted?: (id: string) => void;
+  onCurrentUserAccessChanged?: () => Promise<void> | void;
   onPrivacyChanged?: () => void;
 }
 
@@ -55,6 +56,7 @@ export function AppSettingsPage({
   onDismissBillingBanner,
   onWorkspacesChanged,
   onWorkspaceDeleted,
+  onCurrentUserAccessChanged,
   onPrivacyChanged,
 }: Props) {
   const { t } = useTranslation();
@@ -291,6 +293,7 @@ export function AppSettingsPage({
           onDismissBillingBanner={onDismissBillingBanner}
           onWorkspacesChanged={onWorkspacesChanged}
           onWorkspaceDeleted={onWorkspaceDeleted}
+          onCurrentUserAccessChanged={onCurrentUserAccessChanged}
         />
       )}
     </div>

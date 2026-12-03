@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -50,6 +51,10 @@ class _FakeConn:
         if "UPDATE users SET display_name" in sql and self.user_row is not None:
             self.user_row["display_name"] = args[1]
         return "UPDATE 1"
+
+    @asynccontextmanager
+    async def transaction(self):
+        yield self
 
 
 class _FakePool:
@@ -182,3 +187,102 @@ def test_password_session_profile_cannot_edit_display_name(monkeypatch) -> None:
         headers={"Origin": "http://localhost:8000", "X-Metis-CSRF": "1"},
     )
     assert patch_res.status_code == 400
+
+
+def test_patch_profile_shared_mode_workspace_audit_and_zero_memberships(monkeypatch) -> None:
+    monkeypatch.setattr("metis.analytics.router.settings.deployment_mode", "shared")
+    monkeypatch.setattr("metis.tenant.settings.deployment_mode", "shared")
+    monkeypatch.setattr("metis.analytics.router.settings.auth_mode", "oidc")
+    monkeypatch.setattr("metis.analytics.router.settings.public_url", "http://localhost:8000")
+
+    user_id = uuid4()
+    org_a = uuid4()
+    org_b = uuid4()
+    now = datetime(2026, 12, 1, 2, 0, tzinfo=UTC)
+
+    class _SharedConn(_FakeConn):
+        async def fetchrow(self, sql: str, *args):
+            if "FROM users" in sql:
+                return self.user_row
+            if "FROM dashboard_sessions" in sql:
+                return self.sess_row
+            if "FROM org_memberships m" in sql and "o.slug = $2" in sql:
+                slug = args[1]
+                for row in self.ws_rows:
+                    if row["slug"] == slug:
+                        return {"org_id": row["id"], "role": row["role"], "slug": row["slug"]}
+                return None
+            if "FROM org_memberships m" in sql and "m.org_id = $2" in sql:
+                oid = args[1]
+                for row in self.ws_rows:
+                    if row["id"] == oid:
+                        return {"org_id": row["id"], "role": row["role"], "slug": row["slug"]}
+                return None
+            if "FROM org_memberships m" in sql and "LIMIT 1" in sql:
+                if not self.ws_rows:
+                    return None
+                row = self.ws_rows[0]
+                return {"org_id": row["id"], "role": row["role"], "slug": row["slug"]}
+            return None
+
+    conn = _SharedConn(
+        user_row={
+            "id": user_id,
+            "email": "ayden@example.com",
+            "display_name": "Ayden",
+            "avatar_url": None,
+            "auth_provider": "oidc",
+            "email_verified": True,
+            "created_at": now - timedelta(days=5),
+            "last_login_at": now,
+        },
+        ws_rows=[
+            {"id": org_a, "name": "Alpha", "slug": "alpha", "role": "owner", "created_at": now},
+            {"id": org_b, "name": "Beta", "slug": "beta", "role": "admin", "created_at": now},
+        ],
+        sess_row={"active_count": 1, "current_expires_at": now + timedelta(hours=12)},
+    )
+    principal = DashboardPrincipal(
+        role="admin",
+        auth_method="oidc",
+        user_id=user_id,
+        email="ayden@example.com",
+        display_name="Ayden",
+    )
+    client, audit_entries = _build_client(monkeypatch, principal, conn)
+    csrf = {"Origin": "http://localhost:8000", "X-Metis-CSRF": "1"}
+
+    # 1. Requested workspace slug audits into org_b with metis.tenant_id set
+    res_b = client.patch(
+        "/api/v1/auth/me",
+        json={"display_name": "Ayden B"},
+        headers={**csrf, "X-Metis-Workspace": "beta"},
+    )
+    assert res_b.status_code == 200
+    assert audit_entries[-1]["org_id"] == org_b
+    assert audit_entries[-1]["connection"] is conn
+    assert any(
+        "set_config('metis.tenant_id'" in sql and args == (str(org_b),)
+        for sql, args in conn.executed
+    )
+
+    # 2. Demo or unrecognized workspace header does NOT raise 422/403; falls back to primary org_a
+    res_demo = client.patch(
+        "/api/v1/auth/me",
+        json={"display_name": "Ayden Demo"},
+        headers={**csrf, "X-Metis-Workspace": "demo"},
+    )
+    assert res_demo.status_code == 200
+    assert audit_entries[-1]["org_id"] == org_a
+
+    # 3. Zero memberships updates display_name and skips workspace audit without falling back to default_org_id
+    conn.ws_rows = []
+    prior_audits = len(audit_entries)
+    res_zero = client.patch(
+        "/api/v1/auth/me",
+        json={"display_name": "Ayden Solo"},
+        headers={**csrf, "X-Metis-Workspace": "beta"},
+    )
+    assert res_zero.status_code == 200
+    assert conn.user_row["display_name"] == "Ayden Solo"
+    assert len(audit_entries) == prior_audits

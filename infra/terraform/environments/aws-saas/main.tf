@@ -545,6 +545,8 @@ locals {
     { name = "KAFKA_CONSUMER_GROUP", value = "${local.name_prefix}-workers" },
     { name = "KAFKA_STREAM_ID", value = local.name_prefix },
     { name = "KAFKA_AUTO_CREATE_TOPICS", value = "false" },
+    { name = "BILLING_ENABLED", value = tostring(var.billing_enabled) },
+    { name = "RETENTION_DAYS", value = tostring(var.retention_days) },
     { name = "LOG_FORMAT", value = var.log_format },
     { name = "METRICS_ENABLED", value = tostring(var.metrics_enabled) },
   ]
@@ -561,7 +563,6 @@ locals {
     { name = "PUBLIC_SIGNUP_ENABLED", value = tostring(var.public_signup_enabled) },
     { name = "MAX_WORKSPACES_PER_USER", value = tostring(var.max_workspaces_per_user) },
     { name = "MAX_PENDING_INVITATIONS_PER_WORKSPACE", value = tostring(var.max_pending_invitations_per_workspace) },
-    { name = "BILLING_ENABLED", value = tostring(var.billing_enabled) },
     { name = "INGEST_KEY_CACHE_TTL_SECONDS", value = tostring(var.ingest_key_cache_ttl_seconds) },
     { name = "TRUSTED_PROXY_CIDRS", value = join(",", local.trusted_proxy_cidrs) },
   ])

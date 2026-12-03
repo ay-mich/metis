@@ -195,6 +195,7 @@ resource "docker_container" "metis_worker" {
   count         = var.worker_replicas
   name          = "metis-worker-${count.index + 1}"
   image         = var.metis_image
+  init          = true
   restart       = "unless-stopped"
   security_opts = ["no-new-privileges:true"]
   read_only     = true

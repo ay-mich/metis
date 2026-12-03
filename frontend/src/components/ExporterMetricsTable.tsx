@@ -132,8 +132,8 @@ const latencyColumns: Column<ExporterMetricRow>[] = [
 
 const latencyTarget: Column<ExporterMetricRow> = { key: "within_one_second", label: "Within 1 s", tooltipKey: "exporter_first_response_target",
   align: "right", cellClassName: "whitespace-nowrap tabular-nums",
-  sortValue: (r) => r.within_one_second == null ? null : r.within_one_second / r.samples,
-  render: (r) => r.within_one_second == null ? "—" : `≥ ${Math.floor(100 * r.within_one_second / r.samples)}%` };
+  sortValue: (r) => (r.within_one_second == null || r.samples <= 0 ? null : r.within_one_second / r.samples),
+  render: (r) => (r.within_one_second == null || r.samples <= 0 ? "—" : `≥ ${Math.floor((100 * r.within_one_second) / r.samples)}%`) };
 const responseLatencyColumns = [...latencyColumns, latencyTarget];
 
 const costColumns: Column<ExporterMetricRow>[] = [

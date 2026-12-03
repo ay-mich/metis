@@ -761,3 +761,57 @@ async def test_workspace_audit_logs_pass_transaction_connection_and_set_tenant_r
             entry == f"set_config:('{org_acme}',)"
             for entry in pool.sql_log
         )
+
+
+async def test_oidc_callback_zero_workspace_quota_blocks_signup(monkeypatch) -> None:
+    _configure_shared_oidc(monkeypatch)
+    monkeypatch.setattr(settings, "public_signup_enabled", True)
+    monkeypatch.setattr(settings, "max_workspaces_per_user", 0)
+    monkeypatch.setattr(settings, "oidc_bootstrap_owner_email", "")
+
+    async def fake_discovery(_issuer: str) -> dict:
+        return {"authorization_endpoint": "https://provider.example.test/authorize"}
+
+    async def fake_userinfo(**_kwargs):
+        return oidc.OidcUserInfo("sub-zero-quota", "zero@acme.test", True, "Zero Quota")
+
+    monkeypatch.setattr(oidc, "discover_oidc_config", fake_discovery)
+    monkeypatch.setattr(oidc, "exchange_code_and_fetch_userinfo", fake_userinfo)
+
+    default_org = uuid4()
+    pool = _HardeningPool(default_org)
+    orig_fetchrow = pool.fetchrow
+    orig_fetchval = pool.fetchval
+
+    async def oidc_fetchrow(sql: str, *args):
+        if "DELETE FROM oidc_auth_states" in sql:
+            return pool.oidc_states.pop(args[0], None)
+        if "FROM users" in sql and "provider_subject" in sql:
+            return None
+        if "INSERT INTO users" in sql:
+            uid = uuid4()
+            row = {"id": uid, "email": args[0], "display_name": args[1]}
+            pool.users[uid] = row
+            return row
+        return await orig_fetchrow(sql, *args)
+
+    async def oidc_fetchval(sql: str, *args):
+        if "SELECT count(*) FROM org_memberships WHERE user_id = $1" in sql:
+            return sum(1 for (_, u) in pool.memberships if u == args[0])
+        return await orig_fetchval(sql, *args)
+
+    pool.fetchrow = oidc_fetchrow  # type: ignore[method-assign]
+    pool.fetchval = oidc_fetchval  # type: ignore[method-assign]
+
+    app = _make_app(pool, _RepoStub(), default_org)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=DASHBOARD) as client:
+        started = await client.get("/api/v1/auth/oidc/start")
+        state = started.headers["location"].split("state=")[1].split("&")[0]
+        resp = await client.get(
+            "/api/v1/auth/oidc/callback",
+            params={"state": state, "code": "fixture"},
+        )
+        assert resp.status_code == 403
+        assert resp.json()["detail"] == "Workspace creation is disabled"
+        assert len(pool.orgs) == 1
+        assert len(pool.memberships) == 0

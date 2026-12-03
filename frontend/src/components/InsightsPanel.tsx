@@ -17,7 +17,7 @@ import { useTranslation } from "react-i18next";
 import { localizeCopy } from "../i18n";
 import { formatInsightMoney } from "../lib/money";
 import { InfoTooltip } from "./InfoTooltip";
-import { getApiWorkspace, type InsightCard, type InsightSeverity } from "../lib/api";
+import { getApiWorkspace, getApiWorkspaceSlug, type InsightCard, type InsightSeverity } from "../lib/api";
 
 interface InsightsPanelProps {
   storageKey: string;
@@ -105,7 +105,12 @@ export function InsightsPanel({
 }: InsightsPanelProps) {
   const { i18n } = useTranslation();
   const loc = (text: string) => localizeCopy(formatInsightMoney(text), i18n.language);
-  const workspaceKey = getApiWorkspace() === "demo" ? `demo_${storageKey}` : storageKey;
+  const slug = getApiWorkspaceSlug();
+  const workspaceKey = getApiWorkspace() === "demo"
+    ? `demo_${storageKey}`
+    : slug
+      ? `ws_${slug}_${storageKey}`
+      : storageKey;
   const doneKey = `metis_insights_done_${workspaceKey}`;
 
   const titleId = useId();
@@ -115,6 +120,13 @@ export function InsightsPanel({
   const [doneIds, setDoneIds] = useState<Set<string>>(() => loadDoneIds(doneKey));
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [showDone, setShowDone] = useState(false);
+  const [prevDoneKey, setPrevDoneKey] = useState(doneKey);
+  if (doneKey !== prevDoneKey) {
+    setPrevDoneKey(doneKey);
+    setDoneIds(loadDoneIds(doneKey));
+    setSelectedIds(new Set());
+    setShowDone(false);
+  }
 
   const selectAllRef = useRef<HTMLInputElement | null>(null);
 

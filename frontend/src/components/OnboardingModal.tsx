@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Check, Eye, KeyRound, Shield, ShieldCheck, Sparkles, X } from "lucide-react";
 import { AGENT_BY_ID, AGENT_CATALOG, isAgentId, type AgentId } from "../lib/agents";
 import { api, type PrivacyMode, type SetupResponse } from "../lib/api";
+import { formatDate } from "../lib/localization";
 import { AgentInstallCard } from "./AgentInstallCard";
 import { WorkspaceInstallCard } from "./WorkspaceInstallCard";
 import { SelectableCard } from "./ui";
@@ -13,6 +14,7 @@ interface Props {
 }
 
 export function OnboardingModal({ setup, onComplete, onClose }: Props) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const initialSelected = setup.enabled_agents.filter(isAgentId);
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [selected, setSelected] = useState<AgentId[]>(
@@ -27,6 +29,18 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
   const [creatingKey, setCreatingKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (dialog && !dialog.open) {
+      dialog.showModal();
+    }
+    return () => {
+      if (dialog?.open) {
+        dialog.close();
+      }
+    };
+  }, []);
 
   const toggleAgent = (id: AgentId) => {
     setError(null);
@@ -106,13 +120,18 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
     .filter((def): def is (typeof AGENT_CATALOG)[number] => Boolean(def && !def.supportsInstallerScript));
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
-      role="dialog"
-      aria-modal="true"
+    <dialog
+      ref={dialogRef}
       aria-labelledby="onboarding-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!saving) {
+          void handleSkip();
+        }
+      }}
+      className="m-auto w-[calc(100%-2rem)] max-w-2xl overflow-hidden rounded-2xl border border-slate-200 bg-white p-0 shadow-2xl backdrop:bg-slate-950/60"
     >
-      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl">
+      <div className="flex max-h-[90vh] w-full flex-col overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
           <div className="flex items-center gap-2.5">
@@ -165,6 +184,7 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
                     <SelectableCard key={agent.id} selected={isSelected} className="p-4">
                       <button
                         type="button"
+                        aria-pressed={isSelected}
                         onClick={() => toggleAgent(agent.id)}
                         className="flex flex-1 flex-col text-left"
                       >
@@ -211,6 +231,7 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
                 <SelectableCard selected={privacyMode === "privacy_first"} className="p-4">
                   <button
                     type="button"
+                    aria-pressed={privacyMode === "privacy_first"}
                     onClick={() => setPrivacyMode("privacy_first")}
                     className="flex flex-1 flex-col text-left"
                   >
@@ -243,6 +264,7 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
                 <SelectableCard selected={privacyMode === "full_capture"} className="p-4">
                   <button
                     type="button"
+                    aria-pressed={privacyMode === "full_capture"}
                     onClick={() => setPrivacyMode("full_capture")}
                     className="flex flex-1 flex-col text-left"
                   >
@@ -335,7 +357,7 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
                   </div>
                   {generatedKeyExpiresAt && (
                     <div className="text-[11px] text-slate-500">
-                      Expires {new Date(generatedKeyExpiresAt).toLocaleDateString()}.
+                      Expires {formatDate(generatedKeyExpiresAt)}.
                     </div>
                   )}
                 </div>
@@ -407,6 +429,6 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
           )}
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }
