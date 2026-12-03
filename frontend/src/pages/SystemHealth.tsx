@@ -25,7 +25,15 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { AnalyticsError } from "../components/AnalyticsError";
-import { ChartCard, DataTable, InsightsPanel, KpiCard, PageHeading, type Column } from "../components/ui";
+import {
+  ChartCard,
+  DataTable,
+  InfoTooltip,
+  InsightsPanel,
+  KpiCard,
+  PageHeading,
+  type Column,
+} from "../components/ui";
 import {
   api,
   formatBytes,
@@ -94,7 +102,7 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
     () => api.systemHealth(days, startDate, endDate),
     [days, startDate, endDate]
   );
-  const { data, failed, retry } = useAnalyticsData(load);
+  const { data, failed, refreshing, retry } = useAnalyticsData(load);
 
   const handleUpdateDlqStatus = useCallback(
     async (eventId: number, nextStatus: DlqEventStatus) => {
@@ -218,17 +226,29 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
         sortValue: (r) => `${r.source_topic}:${r.source_partition}:${r.source_offset}`,
         searchValue: (r) => `${r.signal} ${r.source_topic} ${r.error_type}`,
         cellClassName: "text-xs text-slate-600",
-        render: (r) => (
-          <div>
-            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700">
-              {r.signal}
-            </span>{" "}
-            <span className="font-mono text-[11px] text-slate-500">
-              {r.source_topic}
-              {r.source_offset > 0 ? ` [p${r.source_partition}@${r.source_offset}]` : ""}
-            </span>
-          </div>
-        ),
+        render: (r) => {
+          const isEdge = r.source_topic.startsWith("otlp.");
+          return (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide ${
+                  isEdge
+                    ? "bg-indigo-50 text-indigo-700"
+                    : "bg-amber-50 text-amber-800"
+                }`}
+              >
+                {isEdge ? "Edge" : "Stream"}
+              </span>
+              <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700">
+                {r.signal}
+              </span>
+              <span className="font-mono text-[11px] text-slate-500">
+                {r.source_topic}
+                {r.source_offset > 0 ? ` [p${r.source_partition}@${r.source_offset}]` : ""}
+              </span>
+            </div>
+          );
+        },
       },
       {
         key: "payload_bytes",
@@ -436,10 +456,11 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
           <button
             type="button"
             onClick={retry}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 shadow-xs hover:bg-slate-50"
+            disabled={refreshing}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 shadow-xs hover:bg-slate-50 disabled:opacity-60"
           >
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            Refresh
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} aria-hidden="true" />
+            {refreshing ? "Refreshing…" : "Refresh"}
           </button>
         </div>
       </div>
@@ -529,15 +550,12 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
                   labelFormatter={(v: string) => formatChartDate(v)}
-                  formatter={(value: number, name: string) => [
-                    formatBytes(Number(value)),
-                    name === "bytes_in" ? "Data In" : "Data Out",
-                  ]}
+                  formatter={(value: number) => formatBytes(Number(value))}
                 />
                 <Area
                   type="monotone"
                   dataKey="bytes_in"
-                  name="bytes_in"
+                  name="Data in"
                   stroke={chartTheme.series.indigo}
                   fill={chartTheme.areaFill.indigo}
                   strokeWidth={2}
@@ -545,7 +563,7 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
                 <Area
                   type="monotone"
                   dataKey="bytes_out"
-                  name="bytes_out"
+                  name="Data out"
                   stroke={chartTheme.series.emerald}
                   fill={chartTheme.areaFill.emerald}
                   strokeWidth={2}
@@ -588,21 +606,15 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
                   labelFormatter={(v: string) => formatChartDate(v)}
-                  formatter={(value: number, name: string) => {
-                    const labels: Record<string, string> = {
-                      messages_consumed: "Consumed",
-                      messages_deduplicated: "Deduplicated",
-                      dlq_count: "DLQ Events",
-                    };
-                    return [Number(value).toLocaleString(), labels[name] ?? name];
-                  }}
+                  formatter={(value: number) => Number(value).toLocaleString()}
                 />
-                <Bar yAxisId="left" dataKey="messages_consumed" stackId="msgs" fill={chartTheme.series.indigo} radius={[2, 2, 0, 0]} />
-                <Bar yAxisId="left" dataKey="messages_deduplicated" stackId="msgs" fill={chartTheme.series.slate} radius={[2, 2, 0, 0]} />
+                <Bar yAxisId="left" dataKey="messages_consumed" name="Consumed messages" stackId="msgs" fill={chartTheme.series.indigo} radius={[2, 2, 0, 0]} />
+                <Bar yAxisId="left" dataKey="messages_deduplicated" name="Deduplicated messages" stackId="msgs" fill={chartTheme.series.slate} radius={[2, 2, 0, 0]} />
                 <Line
                   yAxisId="right"
                   type="monotone"
                   dataKey="dlq_count"
+                  name="DLQ events"
                   stroke={chartTheme.series.rose}
                   strokeWidth={2}
                   dot={{ r: 3 }}
@@ -648,17 +660,16 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
                   labelFormatter={(v: string) => formatChartDate(v)}
-                  formatter={(value: number, name: string) => {
-                    if (name === "avg_latency_ms") return [`${value} ms`, "Avg Latency"];
-                    return [Number(value).toLocaleString(), name === "requests" ? "Requests" : "Errors"];
-                  }}
+                  formatter={(value: number, _name, item) => item.dataKey === "avg_latency_ms"
+                    ? `${value} ms` : Number(value).toLocaleString()}
                 />
-                <Bar yAxisId="left" dataKey="requests" fill={chartTheme.series.sky} radius={[2, 2, 0, 0]} />
-                <Bar yAxisId="left" dataKey="errors" fill={chartTheme.series.rose} radius={[2, 2, 0, 0]} />
+                <Bar yAxisId="left" dataKey="requests" name="HTTP requests" fill={chartTheme.series.sky} radius={[2, 2, 0, 0]} />
+                <Bar yAxisId="left" dataKey="errors" name="HTTP errors" fill={chartTheme.series.rose} radius={[2, 2, 0, 0]} />
                 <Line
                   yAxisId="right"
                   type="monotone"
                   dataKey="avg_latency_ms"
+                  name="Average latency (ms)"
                   stroke={chartTheme.series.amber}
                   strokeWidth={2}
                   dot={false}
@@ -700,15 +711,14 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
-                  formatter={(value: number, name: string) => [
-                    name === "memory_rss_mb" ? `${value} MB` : `${value} ms`,
-                    name === "memory_rss_mb" ? "Memory RSS" : "DB Ping",
-                  ]}
+                  formatter={(value: number, _name, item) =>
+                    `${value} ${item.dataKey === "memory_rss_mb" ? "MB" : "ms"}`}
                 />
                 <Area
                   yAxisId="left"
                   type="monotone"
                   dataKey="memory_rss_mb"
+                  name="Process memory (MB)"
                   stroke={chartTheme.series.indigoSoft}
                   fill={chartTheme.areaFill.indigo}
                   strokeWidth={2}
@@ -717,6 +727,7 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
                   yAxisId="right"
                   type="monotone"
                   dataKey="db_ping_ms"
+                  name="DB ping latency (ms)"
                   stroke={chartTheme.series.emerald}
                   strokeWidth={2}
                   dot={false}
@@ -815,6 +826,32 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
               <dt className="text-slate-500">Retention</dt>
               <dd className="font-mono tabular-nums text-slate-800">{runtime.retention_days} days</dd>
             </div>
+            {runtime.uses_stream && (
+              <div className="py-2">
+                <dt className="flex items-center gap-1 text-slate-500">
+                  <span>Stream Topics</span>
+                  <InfoTooltip tooltipKey="sys_stream_topics" />
+                </dt>
+                <dd className="mt-1.5 space-y-1 font-mono text-[11px] text-slate-700">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-400">usage</span>
+                    <span>{runtime.usage_topic ?? runtime.events_topic ?? "metis.usage.events"}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-400">metrics</span>
+                    <span>{runtime.metrics_topic ?? "metis.metrics.points"}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-400">content</span>
+                    <span>{runtime.content_topic ?? "metis.content.captures"}</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-slate-400">dlq</span>
+                    <span>{runtime.dlq_topic ?? "metis.ingest.dlq"}</span>
+                  </div>
+                </dd>
+              </div>
+            )}
           </dl>
         </div>
       </div>

@@ -1,10 +1,25 @@
 import { useMemo } from "react";
+import { DrilldownLink } from "../components/DrilldownLink";
+import { ExporterMetricsTable } from "../components/ExporterMetricsTable";
+import { ImportedProviderReport } from "../components/ImportedReports";
+import { InsightBars } from "../components/InsightBars";
 import { Brain, Sparkles } from "lucide-react";
 import { DataTable, KpiCard, type Column } from "../components/ui";
 import { getAgentLabel } from "../lib/agents";
 import { formatNumber, formatMoney, type DeepInsightSections, type ReasoningModelRow, type RightSizingCandidateRow } from "../lib/api";
 
-export function ModelCosts({ reasoning, right_sizing: rightSizing }: DeepInsightSections["spend"]) {
+export function ModelCosts({
+  reasoning,
+  right_sizing: rightSizing,
+  exporter_tokens: exporterTokens = [],
+  exporter_cost: exporterCost = [],
+  imported_billing: importedBilling = [],
+  onSelectModel,
+  getModelHref,
+}: DeepInsightSections["spend"] & {
+  onSelectModel: (modelName: string) => void;
+  getModelHref: (modelName: string) => string;
+}) {
   const reasoningColumns = useMemo<Column<ReasoningModelRow>[]>(
     () => [
       {
@@ -13,7 +28,11 @@ export function ModelCosts({ reasoning, right_sizing: rightSizing }: DeepInsight
         tooltipKey: "reasoning_model",
         sortValue: (r) => r.model,
         cellClassName: "font-mono text-xs font-medium text-slate-900",
-        render: (r) => r.model,
+        render: (r) => (
+          <DrilldownLink href={getModelHref(r.model)} onNavigate={() => onSelectModel(r.model)}>
+            {r.model}
+          </DrilldownLink>
+        ),
       },
       {
         key: "agent_type",
@@ -52,7 +71,7 @@ export function ModelCosts({ reasoning, right_sizing: rightSizing }: DeepInsight
         render: (r) => `${r.reasoning_share_pct}%`,
       },
     ],
-    []
+    [getModelHref, onSelectModel]
   );
 
   const rightSizingColumns = useMemo<Column<RightSizingCandidateRow>[]>(
@@ -63,7 +82,11 @@ export function ModelCosts({ reasoning, right_sizing: rightSizing }: DeepInsight
         tooltipKey: "rightsize_model",
         sortValue: (r) => r.model,
         cellClassName: "font-mono text-xs font-medium text-slate-900",
-        render: (r) => r.model,
+        render: (r) => (
+          <DrilldownLink href={getModelHref(r.model)} onNavigate={() => onSelectModel(r.model)}>
+            {r.model}
+          </DrilldownLink>
+        ),
       },
       {
         key: "agent_type",
@@ -99,10 +122,10 @@ export function ModelCosts({ reasoning, right_sizing: rightSizing }: DeepInsight
         tooltipKey: "rightsize_est_savings",
         align: "right",
         sortValue: (r) => (r.priced_short_sessions === 0 ? null : r.estimated_monthly_savings_usd),
-        searchValue: (r) => (r.priced_short_sessions ? formatMoney(r.estimated_monthly_savings_usd) : "Unavailable"),
+        searchValue: (r) => r.estimated_monthly_savings_usd == null ? "Unavailable" : formatMoney(r.estimated_monthly_savings_usd),
         cellClassName: "tabular-nums",
         render: (r) =>
-          r.priced_short_sessions ? (
+          r.estimated_monthly_savings_usd != null ? (
             <span className="font-semibold text-emerald-700">
               {formatMoney(r.estimated_monthly_savings_usd)}
             </span>
@@ -110,8 +133,15 @@ export function ModelCosts({ reasoning, right_sizing: rightSizing }: DeepInsight
             <span className="font-normal text-slate-400">Unavailable</span>
           ),
       },
+      {
+        key: "replacement_model",
+        label: "Alternative Model",
+        tooltipKey: "right_sizing_alternative",
+        sortValue: (r) => r.replacement_model,
+        render: (r) => r.replacement_model || "—",
+      },
     ],
-    []
+    [getModelHref, onSelectModel]
   );
 
   return (
@@ -132,13 +162,14 @@ export function ModelCosts({ reasoning, right_sizing: rightSizing }: DeepInsight
         <KpiCard
           label="Model Right-Sizing Savings"
           value={
-            rightSizing.summary.priced_short_sessions > 0
+            rightSizing.summary.estimated_monthly_savings_usd != null
               ? `${formatMoney(rightSizing.summary.estimated_monthly_savings_usd)}/mo`
-              : rightSizing.summary.frontier_short_sessions > 0 ? "Unavailable" : "—"
+              : rightSizing.summary.frontier_short_sessions > 0
+                ? `${rightSizing.summary.frontier_short_sessions.toLocaleString()} candidates` : "—"
           }
           subtext={
             rightSizing.summary.frontier_short_sessions > 0
-              ? `${rightSizing.summary.priced_short_sessions.toLocaleString()} of ${rightSizing.summary.frontier_short_sessions.toLocaleString()} short sessions fully priced`
+              ? `${(rightSizing.summary.comparable_short_sessions ?? 0).toLocaleString()} of ${rightSizing.summary.frontier_short_sessions.toLocaleString()} sessions have comparable pricing`
               : "No 1–2 turn frontier sessions detected"
           }
           accent="emerald"
@@ -147,7 +178,15 @@ export function ModelCosts({ reasoning, right_sizing: rightSizing }: DeepInsight
         />
       </div>
 
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+      <div className="space-y-6">
+        <InsightBars title="Reported Reasoning Share by Model" tooltipKey="reasoning_chart" unit="%"
+          emptyMessage="No models reported both output and a reasoning breakdown in this date range."
+          rows={reasoning.by_model.filter((row) => row.reasoning_tokens > 0 && row.reasoning_tokens <= row.output_tokens)
+            .slice(0, 8).map((row) => ({
+              label: `${row.model} · ${getAgentLabel(row.agent_type)}`,
+              share: 100 * row.reasoning_tokens / row.output_tokens,
+            }))}
+          series={[{ key: "share", label: "Reported reasoning share", color: "indigo" }]} />
         <DataTable
           title="Reasoning / Thinking Token Split"
           titleTooltipKey="reasoning_table"
@@ -158,6 +197,7 @@ export function ModelCosts({ reasoning, right_sizing: rightSizing }: DeepInsight
           defaultSortDir="desc"
           searchPlaceholder="Search models…"
           emptyMessage="No model output telemetry recorded in this window."
+          onRowClick={(r) => onSelectModel(r.model)}
         />
         <DataTable
           title="Model Right-Sizing Candidates"
@@ -169,7 +209,14 @@ export function ModelCosts({ reasoning, right_sizing: rightSizing }: DeepInsight
           defaultSortDir="desc"
           searchPlaceholder="Search frontier models…"
           emptyMessage="No short 1–2 turn frontier model sessions found in this window."
+          onRowClick={(r) => onSelectModel(r.model)}
         />
+      </div>
+
+      <div id="spend-exporters" className="scroll-mt-6 space-y-6">
+        <ExporterMetricsTable rows={exporterTokens} />
+        <ExporterMetricsTable rows={exporterCost} kind="cost" />
+        <ImportedProviderReport rows={importedBilling} kind="billing" />
       </div>
     </div>
   );

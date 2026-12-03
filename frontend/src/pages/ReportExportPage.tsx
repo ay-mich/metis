@@ -6,9 +6,11 @@ import { AGENT_BY_ID, isAgentId } from "../lib/agents";
 import { api, type AdoptionInterval, type ReportSection } from "../lib/api";
 import { downloadBlob } from "../lib/csv";
 import { INSIGHT_PAGES } from "../lib/insightPages";
+import { useAppSettings } from "../lib/localization";
 import type { RouteState } from "../lib/router";
 
 export function ReportExportPage({ route }: { route: RouteState }) {
+  const { timezone } = useAppSettings();
   const [sections, setSections] = useState<Set<ReportSection>>(() =>
     new Set(route.exportReport ? [route.exportReport] : [])
   );
@@ -53,7 +55,7 @@ export function ReportExportPage({ route }: { route: RouteState }) {
         description="Choose one or more reports. Metis downloads their CSV files together in a ZIP archive.">
         <dl className="grid gap-x-5 gap-y-2 rounded-lg bg-slate-50 p-3 text-xs sm:grid-cols-2">
           <div><dt className="text-slate-500">Workspace</dt><dd className="font-medium text-slate-800">{route.workspace === "demo" ? "Demo" : "Live"}</dd></div>
-          <div><dt className="text-slate-500">Date range</dt><dd className="font-medium text-slate-800">{formatDateRangeLabel(route)}</dd></div>
+          <div><dt className="text-slate-500">Date range</dt><dd className="font-medium text-slate-800">{formatDateRangeLabel(route)} · {timezone}</dd></div>
           {route.teams.length > 0 && (
             <div><dt className="text-slate-500">Teams</dt><dd className="font-medium text-slate-800">{route.teams.join(", ")}</dd></div>
           )}

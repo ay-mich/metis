@@ -11,14 +11,48 @@ import {
   YAxis,
 } from "recharts";
 import { Code2, GitCommitHorizontal, Layers } from "lucide-react";
+import { ExporterMetricsTable } from "../components/ExporterMetricsTable";
+import { DeliveryOutcomes } from "../components/ImportedReports";
 import { ChartCard, DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
 import { useChartTheme } from "../lib/chartTheme";
 import { useLocalization } from "../lib/localization";
 import { formatNumber, formatMoney, type DeepInsightSections, type InsightCard, type TeamProductivityRow } from "../lib/api";
 
-export function Productivity({ productivity, session_depth: sess }: DeepInsightSections["productivity"]) {
-  const chartTheme = useChartTheme();
+function DailyProductivity({ rows, kind }: {
+  rows: Array<{ day: string; primary: number; secondary: number }>;
+  kind: "code" | "tools";
+}) {
+  const theme = useChartTheme();
   const { formatChartDate } = useLocalization();
+  const code = kind === "code";
+  const tick = { fontSize: 11, fill: theme.tickFill };
+
+  return <ChartCard title={code ? "Daily Lines of Code (Added vs. Removed)" : "Daily Tool Activity"}
+    tooltipKey={code ? "productivity_daily_chart" : "productivity_tool_activity"} isEmpty={!rows.length}
+    emptyMessage={code ? "No lines-of-code telemetry in this date range." : "No tool activity in this date range."}>
+    <ResponsiveContainer width="100%" height={224}>
+      <AreaChart data={rows}>
+        <CartesianGrid strokeDasharray="3 3" stroke={theme.gridStroke} />
+        <XAxis dataKey="day" tick={tick} minTickGap={20} stroke={theme.axisStroke}
+          tickFormatter={(day: string) => formatChartDate(day)} />
+        <YAxis tick={tick} stroke={theme.axisStroke} tickFormatter={formatNumber} />
+        <Tooltip contentStyle={theme.tooltipContentStyle} labelStyle={theme.tooltipLabelStyle}
+          itemStyle={theme.tooltipItemStyle} labelFormatter={(day: string) => formatChartDate(day)} />
+        <Area type="monotone" dataKey="primary" name={code ? "LOC added" : "Tool events"}
+          stroke={code ? theme.series.emerald : theme.series.indigo}
+          fill={code ? theme.areaFill.emerald : theme.areaFill.indigo} strokeWidth={2} />
+        <Area type="monotone" dataKey="secondary" name={code ? "LOC removed" : "Successful tool events"}
+          stroke={code ? theme.series.rose : theme.series.emerald}
+          fill={code ? theme.areaFill.rose : theme.areaFill.emerald} strokeWidth={1.5} />
+      </AreaChart>
+    </ResponsiveContainer>
+  </ChartCard>;
+}
+
+export function Productivity({ productivity, session_depth: sess, exporter_productivity: exporterMetrics = [], delivery_outcomes: delivery = [] }:
+  DeepInsightSections["productivity"]) {
+  const chartTheme = useChartTheme();
+  const hasCodeOutput = productivity.summary.loc_added > 0 || productivity.summary.loc_removed > 0;
   const teamProdColumns = useMemo<Column<TeamProductivityRow>[]>(
     () => [
       {
@@ -100,36 +134,39 @@ export function Productivity({ productivity, session_depth: sess }: DeepInsightS
     });
   }
 
+  const modelObservedSessions = sess.summary.model_observed_sessions ?? 0;
+  const multiModelSessions = sess.summary.multi_model_sessions ?? 0;
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
         <KpiCard
-          label="Net Code Output"
+          label={hasCodeOutput ? "Net Code Output" : "Observed Tool Activity"}
           value={
-            productivity.summary.loc_added > 0 || productivity.summary.loc_removed > 0
+            hasCodeOutput
               ? `${productivity.summary.net_loc >= 0 ? "+" : ""}${formatNumber(productivity.summary.net_loc)} LOC`
-              : "—"
+              : productivity.summary.tool_events > 0 ? formatNumber(productivity.summary.tool_events) : "—"
           }
           subtext={
-            productivity.summary.loc_added > 0 || productivity.summary.loc_removed > 0
+            hasCodeOutput
               ? `+${formatNumber(productivity.summary.loc_added)} / -${formatNumber(productivity.summary.loc_removed)}`
-              : "Emitted by Claude Code & Gemini CLI"
+              : "No lines-of-code telemetry"
           }
           accent="emerald"
-          tooltipKey="productivity_net_loc"
+          tooltipKey={hasCodeOutput ? "productivity_net_loc" : "productivity_tool_activity"}
           icon={<Code2 className="h-4 w-4" />}
         />
         <KpiCard
           label="Commits & PRs"
           value={
             productivity.summary.commits > 0 || productivity.summary.prs > 0
-              ? `${productivity.summary.commits.toLocaleString()} / ${productivity.summary.prs.toLocaleString()}`
+              ? `${productivity.summary.commits ? productivity.summary.commits.toLocaleString() : "—"} / ${productivity.summary.prs ? productivity.summary.prs.toLocaleString() : "—"}`
               : "—"
           }
           subtext={
             productivity.summary.loc_per_commit > 0
               ? `Avg ${productivity.summary.loc_per_commit} LOC / commit`
-              : "Commits / Pull Requests"
+              : productivity.summary.commits + productivity.summary.prs > 0
+                ? "Reported commits / pull requests" : "No commit or pull request telemetry"
           }
           accent="indigo"
           tooltipKey="productivity_commits_prs"
@@ -151,6 +188,10 @@ export function Productivity({ productivity, session_depth: sess }: DeepInsightS
           tooltipKey="session_depth_median"
           icon={<Layers className="h-4 w-4" />}
         />
+        <KpiCard label="Multi-Model Sessions" tooltipKey="productivity_multi_model_sessions"
+          value={modelObservedSessions ? `${(100 * multiModelSessions / modelObservedSessions).toFixed(1)}%` : "—"}
+          subtext={modelObservedSessions ? `${multiModelSessions.toLocaleString()} of ${modelObservedSessions.toLocaleString()} sessions with model data` : "No sessions with model data"}
+        />
       </div>
 
       <InsightsPanel
@@ -161,53 +202,9 @@ export function Productivity({ productivity, session_depth: sess }: DeepInsightS
       />
 
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
-        <ChartCard
-          title="Daily Lines of Code (Added vs. Removed)"
-          tooltipKey="productivity_daily_chart"
-          isEmpty={productivity.daily.length === 0}
-          emptyMessage="No LOC metrics recorded yet. Claude Code and Gemini CLI emit lines_of_code metrics automatically over OTLP."
-        >
-          <div className="h-56">
-            <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={productivity.daily}>
-                <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
-                <XAxis
-                  dataKey="day"
-                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
-                  stroke={chartTheme.axisStroke}
-                  tickFormatter={(v) => formatChartDate(v)}
-                />
-                <YAxis
-                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
-                  stroke={chartTheme.axisStroke}
-                  tickFormatter={(v) => formatNumber(v)}
-                />
-                <Tooltip
-                  contentStyle={chartTheme.tooltipContentStyle}
-                  labelStyle={chartTheme.tooltipLabelStyle}
-                  itemStyle={chartTheme.tooltipItemStyle}
-                  labelFormatter={(label) => formatChartDate(label)}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="loc_added"
-                  name="LOC Added"
-                  stroke={chartTheme.series.emerald}
-                  fill={chartTheme.areaFill.emerald}
-                  strokeWidth={2}
-                />
-                <Area
-                  type="monotone"
-                  dataKey="loc_removed"
-                  name="LOC Removed"
-                  stroke={chartTheme.series.rose}
-                  fill={chartTheme.areaFill.rose}
-                  strokeWidth={1.5}
-                />
-              </AreaChart>
-            </ResponsiveContainer>
-          </div>
-        </ChartCard>
+        <DailyProductivity kind="tools" rows={(productivity.tool_activity ?? []).map((row) => ({
+          day: row.day, primary: row.tool_events, secondary: row.successful_tools,
+        }))} />
         <ChartCard
           title="Session Depth Distribution"
           tooltipKey="session_depth_chart"
@@ -239,12 +236,19 @@ export function Productivity({ productivity, session_depth: sess }: DeepInsightS
                   cursor={{ fill: chartTheme.cursorFill }}
                   formatter={(val: number) => [val.toLocaleString(), "Sessions"]}
                 />
-                <Bar dataKey="sessions" fill={chartTheme.series.indigo} radius={[4, 4, 0, 0]} />
+                <Bar dataKey="sessions" name="Sessions" fill={chartTheme.series.indigo} radius={[4, 4, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
         </ChartCard>
       </div>
+
+      <DailyProductivity kind="code" rows={hasCodeOutput ? productivity.daily.map((row) => ({
+        day: row.day, primary: row.loc_added, secondary: row.loc_removed,
+      })) : []} />
+
+      <ExporterMetricsTable rows={exporterMetrics} kind="productivity" />
+      <DeliveryOutcomes rows={delivery} />
 
       <DataTable
         title="Productivity by Team"

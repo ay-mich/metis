@@ -1,7 +1,7 @@
-import { useCallback } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   ArrowRight,
-  ShieldCheck,
+  Eye,
 } from "lucide-react";
 import {
   Area,
@@ -29,11 +29,12 @@ import {
   formatCacheSavings,
   formatKnownCost,
   knownCost,
+  type ContentCapturesResponse,
   type InsightCard,
   type SetupResponse,
 } from "../lib/api";
 
-type NavTarget = InsightTab | "setup";
+type NavTarget = InsightTab | "setup" | "captures";
 
 interface Props {
   days: number;
@@ -43,7 +44,6 @@ interface Props {
   selectedAgents: string[];
   setup: SetupResponse | null;
   canConfigure: boolean;
-  onSelectAgents: (agents: string[]) => void;
   onNavigate: (tab: NavTarget) => void;
   onRedoOnboarding: () => void;
 }
@@ -56,7 +56,6 @@ export function HomePage({
   selectedAgents,
   setup,
   canConfigure,
-  onSelectAgents,
   onNavigate,
   onRedoOnboarding,
 }: Props) {
@@ -78,6 +77,34 @@ export function HomePage({
   const { data: seats } = seatsRequest;
   const { data: spend } = spendRequest;
   const { data: cache } = cacheRequest;
+  const [capturesData, setCapturesData] = useState<ContentCapturesResponse | null>(null);
+  const fullCaptureActive = setup?.privacy_mode === "full_capture" && canConfigure;
+
+  useEffect(() => {
+    if (!fullCaptureActive) {
+      setCapturesData(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .contentCaptures({
+        days,
+        start_date: startDate || undefined,
+        end_date: endDate || undefined,
+        provider: agentParam || undefined,
+        team: team || undefined,
+        limit: 1,
+      })
+      .then((res) => {
+        if (!cancelled) setCapturesData(res);
+      })
+      .catch(() => {
+        if (!cancelled) setCapturesData(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [fullCaptureActive, days, startDate, endDate, agentParam, team]);
   const failedRequests = [
     { ...seatsRequest, label: "seat utilization" },
     { ...spendRequest, label: "spend" },
@@ -85,12 +112,10 @@ export function HomePage({
   ].filter((request) => request.failed);
   const loading = [seatsRequest, spendRequest, cacheRequest].some(({ data, failed }) => !data && !failed);
 
-  const enabledAgents = (setup?.enabled_agents ?? []).filter(isAgentId);
   const observedSet = new Set(setup?.observed_agents ?? []);
   const hasConfiguredProviders = Boolean(
     observedSet.size || (setup?.onboarding_completed && setup.enabled_agents.length)
   );
-  const selectedSet = new Set(selectedAgents);
   const hasTelemetry = (spend?.summary.total_requests ?? 0) > 0;
   const topModel = spend?.by_model.reduce<NonNullable<typeof spend>["by_model"][number] | undefined>(
     (top, model) => !top || model.requests > top.requests ? model : top, undefined
@@ -136,19 +161,42 @@ export function HomePage({
       executiveHighlights.push({ ...healthCard, action: "Inspect Cache Efficiency", action_target: "cache" });
     }
   }
+  if (capturesData?.insights?.highlights && capturesData.total_count > 0) {
+    const hygieneCard = capturesData.insights.highlights.find(
+      (h) => h.id === "capture_sensitive_hygiene"
+    );
+    const retryCard = capturesData.insights.highlights.find(
+      (h) => h.id === "capture_retry_friction"
+    );
+    const intentCard = capturesData.insights.highlights.find(
+      (h) => h.id === "capture_dominant_intent"
+    );
+    if (hygieneCard) {
+      executiveHighlights.push({
+        ...hygieneCard,
+        action: "Inspect Prompt Captures",
+        action_target: "captures",
+      });
+    } else if (retryCard) {
+      executiveHighlights.push({
+        ...retryCard,
+        action: "Inspect Prompt Captures",
+        action_target: "captures",
+      });
+    }
+    if (intentCard) {
+      executiveHighlights.push({
+        ...intentCard,
+        action: "Inspect Prompt Captures",
+        action_target: "captures",
+      });
+    }
+  }
   const executiveHeadline =
     spend?.insights?.headline ||
     seats?.insights?.headline ||
     cache?.insights?.headline ||
     "Connect an agent or switch to Demo mode to see automated insights.";
-
-  const toggleHomeAgent = (id: string) => {
-    if (selectedSet.has(id)) {
-      onSelectAgents(selectedAgents.filter((a) => a !== id));
-    } else {
-      onSelectAgents([...selectedAgents, id]);
-    }
-  };
 
   return (
     <div className="space-y-6">
@@ -157,71 +205,6 @@ export function HomePage({
         description="Unified, privacy-first analytics across all connected AI coding agents."
         actions={<ReportExportLink />}
       />
-
-      {/* Connected Agents Bar */}
-      <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-xs font-semibold text-slate-800">
-            <ShieldCheck className="h-4 w-4 text-emerald-600" />
-            Selected Coding Agents &amp; Providers
-            <InfoTooltip tooltipKey="connected_providers" />
-          </div>
-          {canConfigure && <button
-            type="button"
-            onClick={() => onNavigate("setup")}
-            className="text-xs font-medium text-indigo-600 hover:text-indigo-800"
-          >
-            Manage in Settings →
-          </button>}
-        </div>
-        <div className="mt-3 flex flex-wrap gap-2">
-          {setup === null ? (
-            <span className="text-xs text-slate-400">Loading connected providers…</span>
-          ) : enabledAgents.length === 0 ? (
-            <span className="text-xs text-slate-500">
-              {canConfigure ? "No coding agents selected yet. Choose your agents in Settings." : "No coding agents selected yet."}
-            </span>
-          ) : (
-            enabledAgents.map((id) => {
-              const def = AGENT_BY_ID[id];
-              const live = observedSet.has(id);
-              const selected = selectedSet.has(id);
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  aria-pressed={selected}
-                  onClick={() => toggleHomeAgent(id)}
-                  className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs transition ${
-                    selected
-                      ? "border-indigo-500 bg-indigo-50 ring-1 ring-indigo-500"
-                      : "border-slate-200 bg-slate-50 hover:border-indigo-300 hover:bg-indigo-50/40"
-                  }`}
-                >
-                  <span
-                    className={`h-2 w-2 rounded-full ${
-                      live ? "bg-emerald-500" : "bg-amber-400"
-                    }`}
-                  />
-                  <span className="font-medium text-slate-900">{def.name}</span>
-                  <span className="text-[11px] text-slate-500">
-                    {live ? "Receiving data" : "Awaiting telemetry"}
-                  </span>
-                </button>
-              );
-            })
-          )}
-          {selectedAgents.length > 0 && (
-            <button
-              type="button"
-              onClick={() => onSelectAgents([])}
-              className="inline-flex items-center rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
-            >
-              Show all providers
-            </button>
-          )}
-        </div>
-      </div>
 
       {failedRequests.map(({ label, retry }) => (
         <AnalyticsError key={label} retry={retry}>{`Could not load ${label} metrics.`}</AnalyticsError>
@@ -253,7 +236,15 @@ export function HomePage({
             <KpiCard
               label="Prompt Cache Hit Ratio"
               tooltipKey="cache_hit_ratio"
-              value={cache ? `${cache.summary.cache_hit_ratio_pct.toFixed(1)}%` : "—"}
+              value={
+                cache &&
+                cache.summary.cache_read_tokens +
+                  cache.summary.cache_creation_tokens +
+                  cache.summary.uncached_input_tokens >
+                  0
+                  ? `${cache.summary.cache_hit_ratio_pct.toFixed(1)}%`
+                  : "—"
+              }
               subtext={
                 cache
                   ? `Estimated savings · ${formatCacheSavings(
@@ -280,11 +271,53 @@ export function HomePage({
               headline={executiveHeadline}
               highlights={executiveHighlights}
               onActionClick={(card) => {
-                if (card.action_target && (canConfigure || card.action_target !== "setup")) {
+                if (
+                  card.action_target &&
+                  (canConfigure || (card.action_target !== "setup" && card.action_target !== "captures"))
+                ) {
                   onNavigate(card.action_target);
                 }
               }}
             />
+          )}
+
+          {fullCaptureActive && capturesData && capturesData.total_count > 0 && (
+            <section className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-indigo-200 bg-indigo-50/40 px-5 py-4">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+                  <Eye className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+                  <span>Prompt Intelligence</span>
+                  <InfoTooltip tooltipKey="home_prompt_intelligence" />
+                </div>
+                <p className="text-xs text-slate-600">
+                  <span className="font-medium tabular-nums text-slate-900">
+                    {formatNumber(capturesData.total_count)}
+                  </span>{" "}
+                  captured payload{capturesData.total_count === 1 ? "" : "s"} across{" "}
+                  <span className="font-medium tabular-nums text-slate-900">
+                    {capturesData.summary.unique_sessions.toLocaleString()}
+                  </span>{" "}
+                  session{capturesData.summary.unique_sessions === 1 ? "" : "s"}
+                  {capturesData.insights.metrics.dominant_intent
+                    ? ` · Top workflow: ${capturesData.insights.metrics.dominant_intent} (${capturesData.insights.metrics.dominant_intent_share_pct.toFixed(1)}%)`
+                    : ""}
+                  {capturesData.summary.avg_prompt_chars > 0
+                    ? ` · Avg prompt: ${capturesData.summary.avg_prompt_chars.toLocaleString()} chars`
+                    : ""}
+                  {capturesData.summary.duplicate_prompt_count > 0
+                    ? ` · Retry rate: ${capturesData.summary.duplicate_prompt_rate_pct.toFixed(1)}%`
+                    : ""}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate("captures")}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700"
+              >
+                Open Prompt Captures
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </section>
           )}
 
           {/* Trend or Empty State */}
@@ -328,19 +361,19 @@ export function HomePage({
                       labelStyle={chartTheme.tooltipLabelStyle}
                       itemStyle={chartTheme.tooltipItemStyle}
                       labelFormatter={(label) => formatChartDate(label)}
-                      formatter={(val: unknown) => [
+                      formatter={(val: unknown) =>
                         val === null || val === undefined || Array.isArray(val)
                           ? "Unavailable"
-                          : formatMoney(Number(val)),
-                        "Spend",
-                      ]}
+                          : formatMoney(Number(val))}
                     />
                     <Area
                       type="monotone"
                       dataKey="cost_usd"
+                      name="Known spend"
                       stroke={chartTheme.series.indigo}
                       fill={chartTheme.areaFill.indigo}
                       strokeWidth={2}
+                      dot={{ r: 3 }}
                     />
                   </AreaChart>
                 </ResponsiveContainer>

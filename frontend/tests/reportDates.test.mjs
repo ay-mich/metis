@@ -1,11 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { reportSpanDays, utcReportRange } from "../src/lib/reportDates.ts";
+import { reportRange, reportSpanDays, reportToday } from "../src/lib/reportDates.ts";
 
-test("the current report day follows UTC at the Sydney midnight boundary", () => {
-  assert.deepEqual(utcReportRange(7, new Date("2026-11-29T00:05:00+11:00")), {
-    start: "2026-11-22", end: "2026-11-28",
+test("the date picker reaches 1 December at 8:30 a.m. Sydney time", () => {
+  const now = new Date("2026-12-01T08:30:00+11:00");
+  assert.deepEqual(reportRange(7, reportToday("Australia/Sydney", now)), {
+    start: "2026-11-25", end: "2026-12-01",
   });
+  assert.equal(reportToday("UTC", now), "2026-11-30");
+  assert.equal(reportToday("America/Los_Angeles", new Date("2026-12-01T00:05:00Z")), "2026-11-30");
 });
 
 test("calendar ranges include both dates and ignore daylight-saving transitions", () => {

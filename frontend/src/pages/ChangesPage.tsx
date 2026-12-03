@@ -2,6 +2,8 @@ import { ReportExportLink } from "../components/ReportExportLink";
 import { useEffect, useMemo, useState } from "react";
 import {
   Bot,
+  ChevronLeft,
+  ChevronRight,
   Cpu,
   DollarSign,
   History,
@@ -79,6 +81,9 @@ const FIELD_LABELS: Record<string, string> = {
   name: "Key name",
   expires_at: "Key expiry",
   onboarding_completed: "Onboarding completed",
+  privacy_mode: "Privacy mode",
+  content_retention_days: "Content retention (days)",
+  deleted_count: "Captured records purged",
   status: "Status",
   org_name: "Organization name",
   timezone: "Timezone",
@@ -91,6 +96,15 @@ const FIELD_LABELS: Record<string, string> = {
   default_dormant_days: "Dormancy threshold",
   cache_hit_target_pct: "Cache hit target",
   default_seat_cost_usd: "Default seat cost",
+  model_pattern: "Model ID",
+  billing_mode: "Billing mode",
+  replacement_model: "Alternative model",
+  input_per_1m: "Input rate",
+  output_per_1m: "Output rate",
+  cache_read_per_1m: "Cache read rate",
+  cache_write_per_1m: "Cache write rate",
+  events_updated: "Requests repriced",
+  daily_rows_updated: "Daily totals rebuilt",
 };
 
 function formatDiffValue(field: string, value: unknown): string {
@@ -155,6 +169,8 @@ function renderDiffBadges(changes: Record<string, unknown>) {
   );
 }
 
+const CHANGES_PAGE_SIZE = 100;
+
 export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesPageProps) {
   useAppSettings();
   const [data, setData] = useState<ChangesResponse | null>(null);
@@ -162,7 +178,15 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
   const [error, setError] = useState<string | null>(null);
   const [category, setCategory] = useState("");
   const [actor, setActor] = useState("");
+  const [offset, setOffset] = useState(0);
   const [refreshTick, setRefreshTick] = useState(0);
+
+  const filterKey = `${days}|${startDate ?? ""}|${endDate ?? ""}|${category}|${actor}`;
+  const [prevFilterKey, setPrevFilterKey] = useState(filterKey);
+  if (filterKey !== prevFilterKey) {
+    setPrevFilterKey(filterKey);
+    setOffset(0);
+  }
 
   useEffect(() => {
     let active = true;
@@ -176,7 +200,9 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
         actor || undefined,
         undefined,
         startDate || undefined,
-        endDate || undefined
+        endDate || undefined,
+        CHANGES_PAGE_SIZE,
+        offset
       )
       .then((res) => {
         if (active) setData(res);
@@ -193,7 +219,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
     return () => {
       active = false;
     };
-  }, [days, startDate, endDate, category, actor, refreshTick]);
+  }, [days, startDate, endDate, category, actor, offset, refreshTick]);
 
   const columns = useMemo<Column<AuditChangeEntry>[]>(
     () => [
@@ -434,7 +460,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
         rowKey={(row) => row.id}
         defaultSortKey="occurred_at"
         defaultSortDir="desc"
-        searchPlaceholder="Search changes, users, targets…"
+        searchPlaceholder="Search loaded changes, users, targets…"
         emptyMessage={
           error
             ? "Could not load change history."
@@ -443,6 +469,44 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
               : "No changes recorded in this date window yet."
         }
       />
+
+      {data && (() => {
+        const matchedTotal = data.total ?? data.changes.length;
+        const displayedOffset = data.offset ?? offset;
+        const startRow = matchedTotal === 0 || data.changes.length === 0 ? 0 : displayedOffset + 1;
+        const endRow = Math.min(displayedOffset + data.changes.length, matchedTotal);
+        const canPrev = !loading && displayedOffset > 0;
+        const canNext = !loading && displayedOffset + CHANGES_PAGE_SIZE < matchedTotal;
+        if (matchedTotal <= CHANGES_PAGE_SIZE && displayedOffset === 0) return null;
+        return (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600 shadow-xs">
+            <span className="tabular-nums">
+              Showing {startRow.toLocaleString()}–{endRow.toLocaleString()} of{" "}
+              {matchedTotal.toLocaleString()} matching changes
+            </span>
+            <div className="inline-flex items-center gap-2">
+              <button
+                type="button"
+                disabled={!canPrev}
+                onClick={() => setOffset((prev) => Math.max(0, prev - CHANGES_PAGE_SIZE))}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                Previous
+              </button>
+              <button
+                type="button"
+                disabled={!canNext}
+                onClick={() => setOffset((prev) => prev + CHANGES_PAGE_SIZE)}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Next
+                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

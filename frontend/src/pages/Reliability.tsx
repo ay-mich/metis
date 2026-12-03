@@ -1,11 +1,98 @@
 import { useMemo } from "react";
+import { Bar, CartesianGrid, ComposedChart, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { DrilldownLink } from "../components/DrilldownLink";
+import { ExporterMetricsTable } from "../components/ExporterMetricsTable";
+import { ExporterTimingChart } from "../components/ExporterTimingChart";
+import { InsightBars } from "../components/InsightBars";
 import { Activity, Clock } from "lucide-react";
-import { DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { ChartCard, DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
 import { getAgentLabel } from "../lib/agents";
-import { formatDate, useAppSettings } from "../lib/localization";
-import { type ClientVersionRow, type DeepInsightSections, type InsightCard, type LatencyReliabilityRow } from "../lib/api";
+import { useChartTheme } from "../lib/chartTheme";
+import { formatDate, formatDateTime, useAppSettings, useLocalization } from "../lib/localization";
+import type { ClientVersionRow, DeepInsightSections, InsightCard, LatencyReliabilityRow, TelemetryCoverageRow } from "../lib/api";
 
-export function Reliability({ latency_reliability: latencyRel, client_versions: clientVersions }: DeepInsightSections["reliability"]) {
+const coverageFields = [
+  ["with_usage", "Token usage", "coverage_usage", "requests"],
+  ["with_duration", "Request timing", "coverage_request_timing", "requests"],
+  ["with_version", "Client version", "coverage_version", "requests"],
+  ["with_cost", "Cost", "coverage_cost", "requests"],
+  ["with_outcome", "Tool outcome", "coverage_tool_outcome", "tool_events"],
+  ["with_tool_duration", "Tool timing", "coverage_tool_timing", "tool_events"],
+] as const;
+
+function ReliabilityTrends({ daily }: { daily: DeepInsightSections["reliability"]["latency_reliability"]["daily"] }) {
+  const theme = useChartTheme();
+  const { formatChartDate } = useLocalization();
+  const byDay = new Map(daily.map((row) => [row.day, row]));
+  const firstDay = Date.parse(daily[0]?.day);
+  const lastDay = Date.parse(daily.at(-1)?.day ?? "");
+  const dayMs = 86_400_000;
+  const data = Array.from({ length: (lastDay - firstDay) / dayMs + 1 }, (_, index) => {
+    const day = new Date(firstDay + index * dayMs).toISOString().slice(0, 10);
+    const row = byDay.get(day);
+    return row ? { ...row, errorRate: 100 * row.errors / (row.requests + row.errors) }
+      : { day, requests: 0, errors: 0, timed_requests: 0, errorRate: null, p50_ms: null, p95_ms: null };
+  });
+  const tick = { fontSize: 11, fill: theme.tickFill };
+  const tooltip = { contentStyle: theme.tooltipContentStyle, labelStyle: theme.tooltipLabelStyle,
+    itemStyle: theme.tooltipItemStyle, labelFormatter: (day: string) => formatChartDate(day) };
+  const formatNumber = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+
+  return <div id="reliability-trends" className="grid scroll-mt-6 grid-cols-1 gap-6 xl:grid-cols-2">
+    <ChartCard title="Daily API Activity" tooltipKey="reliability_daily_activity" isEmpty={!data.length}
+      emptyMessage="No API requests or errors in this date range." plotClassName="h-64" className="min-w-0">
+      <ResponsiveContainer width="100%" height="100%">
+        <ComposedChart data={data}>
+          <CartesianGrid stroke={theme.gridStroke} strokeDasharray="3 3" vertical={false} />
+          <XAxis dataKey="day" tick={tick} stroke={theme.axisStroke} minTickGap={20}
+            tickFormatter={(day: string) => formatChartDate(day)} />
+          <YAxis yAxisId="calls" width={47} allowDecimals={false} tick={tick} stroke={theme.axisStroke} />
+          <YAxis yAxisId="rate" orientation="right" width={46} tick={tick} stroke={theme.axisStroke}
+            tickFormatter={(value: number) => `${value}%`} />
+          <Tooltip {...tooltip} formatter={(value, name) => typeof value === "number"
+            ? `${formatNumber(value)}${name === "API error rate" ? "%" : ""}` : value} />
+          <Bar yAxisId="calls" dataKey="requests" name="Requests" fill={theme.series.indigo} maxBarSize={26} radius={[4, 4, 0, 0]} />
+          <Bar yAxisId="calls" dataKey="errors" name="API errors" fill={theme.series.rose} maxBarSize={20} radius={[4, 4, 0, 0]} />
+          <Line yAxisId="rate" dataKey="errorRate" name="API error rate" stroke={theme.series.amber}
+            dot={{ r: 2 }} strokeWidth={2} />
+        </ComposedChart>
+      </ResponsiveContainer>
+    </ChartCard>
+    <ChartCard title="Daily Request Latency" tooltipKey="reliability_daily_latency"
+      isEmpty={!data.some((day) => day.timed_requests > 0)} emptyMessage="No request-level timings in this date range."
+      plotClassName="h-64" className="min-w-0">
+      <ResponsiveContainer width="100%" height="100%">
+        <LineChart data={data}>
+          <CartesianGrid stroke={theme.gridStroke} strokeDasharray="3 3" vertical={false} />
+          <XAxis dataKey="day" tick={tick} stroke={theme.axisStroke} minTickGap={20}
+            tickFormatter={(day: string) => formatChartDate(day)} />
+          <YAxis width={64} tick={tick} stroke={theme.axisStroke} tickFormatter={(value: number) => `${formatNumber(value)} ms`} />
+          <Tooltip {...tooltip} formatter={(value) => typeof value === "number" ? `${formatNumber(value)} ms` : value}
+            labelFormatter={(day: string) => `${formatChartDate(day)} · ${byDay.get(day)?.timed_requests.toLocaleString() ?? "0"} timed requests`} />
+          <Line dataKey="p50_ms" name="P50" stroke={theme.series.sky} dot={{ r: 2 }} strokeWidth={2} />
+          <Line dataKey="p95_ms" name="P95" stroke={theme.series.indigo} dot={{ r: 2 }} strokeWidth={2} />
+        </LineChart>
+      </ResponsiveContainer>
+    </ChartCard>
+  </div>;
+}
+
+export function Reliability({
+  latency_reliability: latencyRel,
+  client_versions: clientVersions,
+  exporter_latency: exporterLatency = [],
+  exporter_reliability_activity: exporterActivity = [],
+  telemetry_coverage: coverage = [],
+  onSelectModel,
+  getModelHref,
+  onSelectClient,
+  getClientHref,
+}: DeepInsightSections["reliability"] & {
+  onSelectModel: (modelName: string) => void;
+  getModelHref: (modelName: string) => string;
+  onSelectClient: (agentType: string, clientVersion: string) => void;
+  getClientHref: (agentType: string, clientVersion: string) => string;
+}) {
   const appSettings = useAppSettings();
   const latencyColumns = useMemo<Column<LatencyReliabilityRow>[]>(
     () => [
@@ -15,7 +102,11 @@ export function Reliability({ latency_reliability: latencyRel, client_versions: 
         tooltipKey: "rel_model",
         sortValue: (r) => r.model,
         cellClassName: "font-mono text-xs font-medium text-slate-900",
-        render: (r) => r.model,
+        render: (r) => (
+          <DrilldownLink href={getModelHref(r.model)} onNavigate={() => onSelectModel(r.model)}>
+            {r.model}
+          </DrilldownLink>
+        ),
       },
       {
         key: "agent_type",
@@ -34,6 +125,14 @@ export function Reliability({ latency_reliability: latencyRel, client_versions: 
         sortValue: (r) => r.requests,
         cellClassName: "tabular-nums text-slate-800",
         render: (r) => r.requests.toLocaleString(),
+      },
+      {
+        key: "timed_requests",
+        label: "Timed Requests",
+        tooltipKey: "rel_timed_requests",
+        align: "right",
+        sortValue: (r) => r.timed_requests,
+        render: (r) => (r.timed_requests ?? 0).toLocaleString(),
       },
       {
         key: "p50_ms",
@@ -89,7 +188,7 @@ export function Reliability({ latency_reliability: latencyRel, client_versions: 
         ),
       },
     ],
-    []
+    [getModelHref, onSelectModel]
   );
 
   const clientVersionColumns = useMemo<Column<ClientVersionRow>[]>(
@@ -109,7 +208,15 @@ export function Reliability({ latency_reliability: latencyRel, client_versions: 
         tooltipKey: "client_version",
         sortValue: (r) => r.client_version,
         cellClassName: "font-mono text-xs text-slate-800",
-        render: (r) => r.client_version,
+        render: (r) => (
+          <DrilldownLink
+            href={getClientHref(r.agent_type, r.client_version)}
+            onNavigate={() => onSelectClient(r.agent_type, r.client_version)}
+            label={`View ${getAgentLabel(r.agent_type)} client version ${r.client_version}`}
+          >
+            {r.client_version}
+          </DrilldownLink>
+        ),
       },
       {
         key: "client_surface",
@@ -138,6 +245,16 @@ export function Reliability({ latency_reliability: latencyRel, client_versions: 
         render: (r) => r.requests.toLocaleString(),
       },
       {
+        key: "version_p95",
+        label: "P95 Latency",
+        tooltipKey: "client_version_p95",
+        align: "right",
+        sortValue: (r) => r.p95_ms,
+        render: (r) => r.p95_ms == null ? "—" : (
+          <span className="tabular-nums">{r.p95_ms.toLocaleString()} ms <span className="text-slate-500">({r.timed_requests})</span></span>
+        ),
+      },
+      {
         key: "last_seen_at",
         label: "Last Seen",
         tooltipKey: "client_last_seen",
@@ -147,8 +264,27 @@ export function Reliability({ latency_reliability: latencyRel, client_versions: 
         render: (r) => (r.last_seen_at ? formatDate(r.last_seen_at, appSettings) : "—"),
       },
     ],
-    [appSettings]
+    [appSettings, getClientHref, onSelectClient]
   );
+
+  const coverageColumns: Column<TelemetryCoverageRow>[] = [
+    { key: "agent_type", label: "Provider", tooltipKey: "exporter_metric_provider",
+      sortValue: (r) => getAgentLabel(r.agent_type), render: (r) => getAgentLabel(r.agent_type) },
+    ...coverageFields.map(([key, label, tooltipKey, denominator]): Column<TelemetryCoverageRow> => ({
+      key, label, tooltipKey, align: "right", cellClassName: "tabular-nums whitespace-nowrap",
+      sortValue: (r) => r[denominator] > 0 ? r[key] / r[denominator] : null,
+      render: (r) => r[denominator] > 0 ? <>
+        {r[key].toLocaleString()} / {r[denominator].toLocaleString()}
+        {key === "with_cost" && r.subscription_requests > 0 && (
+          <div className="text-xs text-slate-500">{r.subscription_requests.toLocaleString()} included</div>
+        )}
+      </> : "—",
+    })),
+    { key: "exporter_metrics", label: "Exporter metrics", tooltipKey: "coverage_exporter_metrics", align: "right",
+      sortValue: (r) => r.exporter_metrics, render: (r) => r.exporter_metrics.toLocaleString() },
+    { key: "last_seen_at", label: "Last seen", tooltipKey: "coverage_last_seen",
+      sortValue: (r) => r.last_seen_at, render: (r) => r.last_seen_at ? formatDateTime(r.last_seen_at, appSettings) : "—" },
+  ];
 
   const highlights: InsightCard[] = [];
   if (latencyRel.summary.rate_limit_errors > 0) {
@@ -184,7 +320,7 @@ export function Reliability({ latency_reliability: latencyRel, client_versions: 
           }
           subtext={
             latencyRel.summary.p50_ms > 0
-              ? `P50: ${Math.round(latencyRel.summary.p50_ms).toLocaleString()} ms · P99: ${Math.round(latencyRel.summary.p99_ms).toLocaleString()} ms`
+              ? `${(latencyRel.summary.timed_requests ?? 0).toLocaleString()} of ${latencyRel.summary.total_requests.toLocaleString()} requests timed`
               : "No latency telemetry recorded"
           }
           tooltipKey="latency_p95"
@@ -206,6 +342,24 @@ export function Reliability({ latency_reliability: latencyRel, client_versions: 
         />
       </div>
 
+      <ReliabilityTrends daily={latencyRel.daily ?? []} />
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+        <ExporterTimingChart id="reliability-exporter-timing" rows={exporterLatency} title="Exporter Timing by Model" />
+        <InsightBars id="reliability-coverage" className="scroll-mt-6"
+            title="Request Telemetry Coverage" tooltipKey="request_coverage_chart" unit="%"
+            emptyMessage="No API requests to measure coverage in this date range."
+            rows={coverage.filter((row) => row.requests > 0).map((row) => ({
+              label: getAgentLabel(row.agent_type),
+              ...Object.fromEntries(coverageFields.slice(0, 4).map(([key]) => [key, 100 * row[key] / row.requests])),
+            }))}
+            series={[
+              { key: "with_usage", label: "Token usage", color: "indigo" },
+              { key: "with_duration", label: "Request timing", color: "sky" },
+              { key: "with_version", label: "Client version", color: "emerald" },
+              { key: "with_cost", label: "Known cost", color: "amber" },
+            ]} />
+      </div>
+
       <InsightsPanel
         storageKey="reliability"
         title="Reliability Insights"
@@ -213,7 +367,7 @@ export function Reliability({ latency_reliability: latencyRel, client_versions: 
         highlights={highlights}
       />
 
-      <DataTable
+      <div id="reliability-models" className="scroll-mt-6"><DataTable
         title="Model Latency and API Errors"
         titleTooltipKey="latency_reliability_table"
         rows={latencyRel.by_model}
@@ -223,9 +377,10 @@ export function Reliability({ latency_reliability: latencyRel, client_versions: 
         defaultSortDir="desc"
         searchPlaceholder="Search models or providers…"
         emptyMessage="No model request or error telemetry recorded in this window."
-      />
+        onRowClick={(r) => onSelectModel(r.model)}
+      /></div>
 
-      <DataTable
+      <div id="reliability-clients" className="scroll-mt-6"><DataTable
         title="Client Versions"
         titleTooltipKey="client_versions_table"
         rows={clientVersions}
@@ -235,7 +390,16 @@ export function Reliability({ latency_reliability: latencyRel, client_versions: 
         defaultSortDir="desc"
         searchPlaceholder="Search provider or version…"
         emptyMessage="No client version metadata recorded in this window."
-      />
+        onRowClick={(r) => onSelectClient(r.agent_type, r.client_version)}
+      /></div>
+
+      <div id="reliability-exporters" className="scroll-mt-6 space-y-6">
+        <ExporterMetricsTable rows={exporterLatency} kind="latency" />
+        <ExporterMetricsTable rows={exporterActivity} kind="reliability" />
+      </div>
+      <DataTable title="Telemetry Coverage & Freshness" titleTooltipKey="coverage_table" rows={coverage}
+        columns={coverageColumns} rowKey={(r) => r.agent_type} defaultSortKey="agent_type"
+        searchPlaceholder="Search providers…" emptyMessage="No request, tool, or exporter data in this date range." />
     </div>
   );
 }

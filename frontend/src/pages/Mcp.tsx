@@ -1,9 +1,23 @@
 import { useMemo } from "react";
+import { DrilldownLink } from "../components/DrilldownLink";
+import { ExporterMetricsTable } from "../components/ExporterMetricsTable";
+import { ExporterTimingChart } from "../components/ExporterTimingChart";
+import { InsightBars } from "../components/InsightBars";
 import { Blocks, Users, Wrench } from "lucide-react";
 import { DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
 import { formatNumber, type DeepInsightSections, type InsightCard, type McpServerRow, type ToolHotspotRow } from "../lib/api";
 
-export function Mcp({ mcp, tool_hotspots: toolHotspots }: DeepInsightSections["mcp"]) {
+export function Mcp({
+  mcp,
+  tool_hotspots: toolHotspots,
+  exporter_mcp: exporterMetrics = [],
+  exporter_mcp_latency: exporterLatency = [],
+  onSelectTool,
+  getToolHref,
+}: DeepInsightSections["mcp"] & {
+  onSelectTool: (toolName: string) => void;
+  getToolHref: (toolName: string) => string;
+}) {
   const mcpColumns = useMemo<Column<McpServerRow>[]>(
     () => [
       {
@@ -71,7 +85,11 @@ export function Mcp({ mcp, tool_hotspots: toolHotspots }: DeepInsightSections["m
         tooltipKey: "hotspot_tool_name",
         sortValue: (r) => r.tool_name,
         cellClassName: "font-mono text-xs font-medium text-slate-900",
-        render: (r) => r.tool_name,
+        render: (r) => (
+          <DrilldownLink href={getToolHref(r.tool_name)} onNavigate={() => onSelectTool(r.tool_name)}>
+            {r.tool_name}
+          </DrilldownLink>
+        ),
       },
       {
         key: "calls",
@@ -89,7 +107,7 @@ export function Mcp({ mcp, tool_hotspots: toolHotspots }: DeepInsightSections["m
         align: "right",
         sortValue: (r) => r.failure_rate_pct,
         cellClassName: "tabular-nums",
-        render: (r) => (
+        render: (r) => r.failure_rate_pct === null ? "—" : (
           <span className={r.failure_rate_pct >= 10 ? "font-medium text-rose-600" : "text-slate-700"}>
             {r.failure_rate_pct}% ({r.failure_count})
           </span>
@@ -102,7 +120,7 @@ export function Mcp({ mcp, tool_hotspots: toolHotspots }: DeepInsightSections["m
         align: "right",
         sortValue: (r) => r.reject_rate_pct,
         cellClassName: "tabular-nums",
-        render: (r) => (
+        render: (r) => r.reject_rate_pct === null ? "—" : (
           <span className={r.reject_rate_pct >= 20 ? "font-medium text-amber-700" : "text-slate-700"}>
             {r.reject_rate_pct}%
           </span>
@@ -126,11 +144,27 @@ export function Mcp({ mcp, tool_hotspots: toolHotspots }: DeepInsightSections["m
         cellClassName: "tabular-nums font-medium text-slate-900",
         render: (r) => (r.p95_duration_ms > 0 ? `${Math.round(r.p95_duration_ms).toLocaleString()} ms` : "—"),
       },
+      {
+        key: "followed_by_success",
+        label: "Follow-up Success",
+        tooltipKey: "hotspot_tool_recovery",
+        align: "right",
+        sortValue: (r) => r.eligible_failures ? r.followed_by_success / r.eligible_failures : null,
+        cellClassName: "tabular-nums whitespace-nowrap",
+        render: (r) => r.eligible_failures ? <>
+          {r.followed_by_success.toLocaleString()} / {r.eligible_failures.toLocaleString()}
+          {r.median_recovery_seconds != null && (
+            <div className="text-xs text-slate-500">{r.median_recovery_seconds.toLocaleString()} s median</div>
+          )}
+        </> : "—",
+      },
     ],
-    []
+    [getToolHref, onSelectTool]
   );
 
   const highlights: InsightCard[] = [];
+  const exporterCallRows = exporterMetrics.filter((row) => row.metric_name === "mcp_calls");
+  const exporterCalls = exporterCallRows.reduce((total, row) => total + row.total, 0);
   const busiestServer = mcp.servers[0];
   if (busiestServer) {
     highlights.push({
@@ -156,12 +190,19 @@ export function Mcp({ mcp, tool_hotspots: toolHotspots }: DeepInsightSections["m
 
   return (
     <div className="space-y-6">
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
           label="MCP Server Share"
           value={mcp.summary.total_tool_calls > 0 ? `${mcp.summary.mcp_share_pct}%` : "—"}
-          subtext={`${formatNumber(mcp.summary.total_mcp_calls)} MCP calls`}
+          subtext={`${formatNumber(mcp.summary.total_mcp_calls)} MCP-tagged tool events`}
           tooltipKey="mcp_share"
+          icon={<Blocks className="h-4 w-4" />}
+        />
+        <KpiCard
+          label="Exporter MCP Calls"
+          value={exporterCallRows.length > 0 ? formatNumber(exporterCalls) : "—"}
+          subtext={exporterCallRows.length > 0 ? "Reported by agent telemetry" : "No MCP call counters in this date range"}
+          tooltipKey="mcp_exporter_calls"
           icon={<Blocks className="h-4 w-4" />}
         />
         <KpiCard
@@ -178,10 +219,29 @@ export function Mcp({ mcp, tool_hotspots: toolHotspots }: DeepInsightSections["m
         />
       </div>
 
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+        <InsightBars id="mcp-recovery" className="scroll-mt-6"
+            title="Same-Tool Follow-Up Outcomes" tooltipKey="mcp_recovery_chart"
+            emptyMessage="No timed follow-up windows for tool failures in this date range."
+            rows={toolHotspots.filter((row) => row.eligible_failures > 0)
+              .sort((a, b) => b.eligible_failures - a.eligible_failures).slice(0, 6).map((row) => ({
+                label: row.tool_name,
+                succeeded: row.followed_by_success,
+                failed: row.followups - row.followed_by_success,
+                unobserved: row.eligible_failures - row.followups,
+              }))}
+            series={[
+              { key: "succeeded", label: "Succeeded", color: "emerald", stack: "outcome" },
+              { key: "failed", label: "Failed again", color: "rose", stack: "outcome" },
+              { key: "unobserved", label: "No execution observed", color: "slate", stack: "outcome" },
+            ]} />
+        <ExporterTimingChart id="mcp-exporter-timing" rows={exporterLatency} title="MCP Exporter Timing" />
+      </div>
+
       <InsightsPanel
         storageKey="mcp"
         title="MCP Insights"
-        headline={mcp.summary.total_tool_calls > 0 ? `${mcp.summary.mcp_share_pct}% of recorded tool calls went to MCP servers.` : "No tool calls in this date range."}
+        headline={mcp.summary.total_tool_calls > 0 ? `${mcp.summary.mcp_share_pct}% of individual tool events were tagged as MCP.` : "No individual tool events in this date range."}
         highlights={highlights}
       />
 
@@ -197,7 +257,7 @@ export function Mcp({ mcp, tool_hotspots: toolHotspots }: DeepInsightSections["m
         emptyMessage="No MCP server calls in this date range."
       />
 
-      <DataTable
+      <div id="mcp-hotspots" className="scroll-mt-6"><DataTable
         title="Tool Latency & Error Hotspots"
         titleTooltipKey="tool_hotspots_table"
         rows={toolHotspots}
@@ -207,7 +267,11 @@ export function Mcp({ mcp, tool_hotspots: toolHotspots }: DeepInsightSections["m
         defaultSortDir="desc"
         searchPlaceholder="Search tools…"
         emptyMessage="No tool execution telemetry recorded in this window."
-      />
+        onRowClick={(r) => onSelectTool(r.tool_name)}
+      /></div>
+
+      <ExporterMetricsTable rows={exporterMetrics} kind="mcp" />
+      <ExporterMetricsTable rows={exporterLatency} kind="mcpLatency" />
     </div>
   );
 }

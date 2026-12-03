@@ -14,16 +14,20 @@ import {
 } from "lucide-react";
 import { AnalyticsError } from "../components/AnalyticsError";
 import { useAnalyticsData } from "../lib/useAnalyticsData";
+import { DrilldownLink } from "../components/DrilldownLink";
+import { ProviderObservationsTable, providerObservationKey, providerSignalColumns, providerSignalKey, SUPPORT_STYLES } from "../components/ProviderSignals";
 import { AgentInstallCard } from "../components/AgentInstallCard";
 import { AlertBanner, DataTable, KpiCard, type Column } from "../components/ui";
 import { AGENT_BY_ID, isAgentId } from "../lib/agents";
+import { formatDateTime } from "../lib/localization";
 import {
   api,
   formatNumber,
   formatRelativeTime,
   formatKnownCost,
   formatCostCoverage,
-  type ProviderSignal,
+  type ProviderReportTab,
+  type ProviderRequestSurface,
   type ProviderTestResult,
   type SetupResponse,
 } from "../lib/api";
@@ -32,15 +36,11 @@ interface Props {
   providerId: string;
   setup: SetupResponse | null;
   onBack: () => void;
-  onOpenView: (tab: "seats" | "spend" | "cache" | "adoption", agentId: string) => void;
+  onOpenView: (tab: ProviderReportTab, agentId: string) => void;
+  overviewHref: string;
+  onOverview: () => void;
+  canManage: boolean;
 }
-
-const SUPPORT_STYLES: Record<string, { label: string; cls: string }> = {
-  native: { label: "Native OTLP", cls: "bg-emerald-50 text-emerald-700 border-emerald-200" },
-  estimated: { label: "Estimated by Metis", cls: "bg-indigo-50 text-indigo-700 border-indigo-200" },
-  via_hooks: { label: "Via Hooks / OTLP", cls: "bg-sky-50 text-sky-700 border-sky-200" },
-  unsupported: { label: "Not Emitted", cls: "bg-slate-100 text-slate-500 border-slate-200" },
-};
 
 const CAPABILITY_LABELS: Array<{ key: string; label: string }> = [
   { key: "tokens", label: "Token Counts" },
@@ -53,7 +53,20 @@ const CAPABILITY_LABELS: Array<{ key: string; label: string }> = [
   { key: "loc_commits", label: "LOC & Commits" },
 ];
 
-export function ProviderDetail({ providerId, setup, onBack, onOpenView }: Props) {
+const surfaceColumns: Column<ProviderRequestSurface>[] = [
+  { key: "surface", label: "Client Surface", tooltipKey: "provider_request_surface", sortValue: (row) => row.client_surface,
+    render: (row) => row.client_surface === "cli" ? "CLI" : row.client_surface },
+  { key: "requests", label: "Requests", tooltipKey: "provider_api_requests", align: "right", sortValue: (row) => row.requests,
+    render: (row) => row.requests.toLocaleString() },
+  { key: "with_tokens", label: "With Token Usage", tooltipKey: "provider_request_tokens", align: "right", sortValue: (row) => row.with_tokens,
+    render: (row) => row.with_tokens.toLocaleString() },
+  { key: "with_cache", label: "With Cache Reuse", tooltipKey: "provider_request_cache", align: "right", sortValue: (row) => row.with_cache,
+    render: (row) => row.with_cache.toLocaleString() },
+  { key: "last_seen", label: "Last Request", tooltipKey: "provider_otlp_last_seen", align: "right", sortValue: (row) => row.last_request_at,
+    render: (row) => formatDateTime(row.last_request_at) },
+];
+
+export function ProviderDetail({ providerId, setup, onBack, onOpenView, overviewHref, onOverview, canManage }: Props) {
   const load = useCallback(() => api.providerDetail(providerId), [providerId]);
   const { data, failed, retry } = useAnalyticsData(load);
   const [testFailed, setTestFailed] = useState(false);
@@ -77,107 +90,8 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView }: Props)
     }
   };
 
-  const columns = useMemo<Column<ProviderSignal>[]>(
-    () => [
-      {
-        key: "signal_name",
-        label: "OTLP Signal / Metric",
-        sortValue: (s) => s.signal_name,
-        searchValue: (s) => `${s.signal_name} ${s.description} ${s.category}`,
-        render: (s) => (
-          <div>
-            <div className="font-mono text-xs font-medium text-slate-900">{s.signal_name}</div>
-            <div className="mt-0.5 text-[11px] text-slate-500">{s.description}</div>
-          </div>
-        ),
-      },
-      {
-        key: "endpoint",
-        label: "Endpoint",
-        sortValue: (s) => s.endpoint,
-        render: (s) => (
-          <span className="inline-flex rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700">
-            POST {s.endpoint}
-          </span>
-        ),
-      },
-      {
-        key: "category",
-        label: "Category",
-        sortValue: (s) => s.category,
-        cellClassName: "text-slate-600 whitespace-nowrap",
-        render: (s) => s.category,
-      },
-      {
-        key: "support",
-        label: "Provider Support",
-        sortValue: (s) => s.support,
-        render: (s) => {
-          const meta = SUPPORT_STYLES[s.support] ?? SUPPORT_STYLES.unsupported;
-          return (
-            <span
-              className={`inline-flex whitespace-nowrap rounded-full border px-2 py-0.5 text-[10px] font-medium ${meta.cls}`}
-            >
-              {meta.label}
-            </span>
-          );
-        },
-      },
-      {
-        key: "status",
-        label: "Live Capture Status",
-        sortValue: (s) => (s.status === "capturing" ? s.observed_count : s.status === "not_seen" ? 0 : -1),
-        searchValue: (s) => `${s.status} ${s.observed_count}`,
-        render: (s) => {
-          if (s.status === "unsupported") {
-            return <span className="text-[11px] text-slate-400">Not emitted</span>;
-          }
-          if (s.status === "capturing") {
-            return (
-              <div>
-                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700">
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                  Capturing ({formatNumber(s.observed_count)})
-                </span>
-                {s.last_seen_at && (
-                  <div className="mt-0.5 text-[10px] text-slate-400">
-                    Last {formatRelativeTime(s.last_seen_at)}
-                  </div>
-                )}
-              </div>
-            );
-          }
-          return (
-            <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-700">
-              <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-              Not yet seen
-            </span>
-          );
-        },
-      },
-      {
-        key: "metis_views",
-        label: "Where in Metis",
-        sortValue: (s) => s.metis_views.map((v) => v.label).join(", "),
-        render: (s) => (
-          <div className="flex flex-wrap gap-1">
-            {s.metis_views.map((v) => (
-              <button
-                key={v.tab}
-                type="button"
-                onClick={() => onOpenView(v.tab, providerId)}
-                className="inline-flex items-center gap-0.5 rounded-md border border-indigo-200 bg-indigo-50/60 px-2 py-0.5 text-[10px] font-medium text-indigo-700 hover:bg-indigo-100"
-              >
-                {v.label}
-                <ArrowUpRight className="h-2.5 w-2.5" />
-              </button>
-            ))}
-          </div>
-        ),
-      },
-    ],
-    [onOpenView, providerId]
-  );
+  const columns = useMemo(() => providerSignalColumns((tab) => onOpenView(tab, providerId)), [onOpenView, providerId]);
+  const backLabel = canManage ? "Back to Agent Setup" : "Back to Telemetry Coverage";
 
   if (failed) {
     return (
@@ -188,7 +102,7 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView }: Props)
           className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
-          Back to Settings &amp; Agent Setup
+          {backLabel}
         </button>
         <AnalyticsError retry={retry}>Could not load provider details.</AnalyticsError>
       </div>
@@ -214,7 +128,7 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView }: Props)
             className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-900"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-            Back to Settings &amp; Agent Setup
+            {backLabel}
           </button>
           <div className="flex flex-wrap items-center gap-2.5 pt-1">
             <h1 className="text-xl font-semibold text-slate-900">{data.name}</h1>
@@ -252,8 +166,9 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView }: Props)
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <button
+        <div className="flex flex-wrap items-center gap-3">
+          <DrilldownLink href={overviewHref} onNavigate={onOverview}>All-provider telemetry</DrilldownLink>
+          {canManage && <button
             type="button"
             onClick={handleRunTest}
             disabled={testing}
@@ -261,7 +176,7 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView }: Props)
           >
             <FlaskConical className="h-3.5 w-3.5" />
             {testing ? "Running Dry-Run…" : "Dry-Run Parser & Privacy Test"}
-          </button>
+          </button>}
           <button
             type="button"
             onClick={() => onOpenView("spend", providerId)}
@@ -314,9 +229,9 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView }: Props)
       {/* KPI Strip */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
-          label="Signals Capturing"
+          label="Core Signals Seen"
           value={`${capturingCount} / ${supportedCount}`}
-          subtext={`Endpoints: ${data.endpoints.join(", ")}`}
+          subtext="Supported categories with retained data"
           tooltipKey="provider_signals_capturing"
           accent={capturingCount > 0 ? "emerald" : "amber"}
           icon={<Activity className="h-4 w-4" />}
@@ -391,19 +306,31 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView }: Props)
         </div>
       </div>
 
+      <DataTable title="Request Coverage by Client Surface" titleTooltipKey="provider_request_surfaces"
+        rows={data.request_surfaces ?? []} columns={surfaceColumns} rowKey={(row) => row.client_surface}
+        defaultSortKey="requests" defaultSortDir="desc" emptyMessage="No requests have been recorded." />
+
       {/* OTLP Signals & Endpoints Discovery Table */}
       <DataTable
         title="OpenTelemetry Signals & Endpoints"
+        titleTooltipKey="provider_catalog"
         rows={data.signals}
         columns={columns}
-        rowKey={(s) => `${s.endpoint}-${s.signal_name}`}
+        rowKey={providerSignalKey}
         defaultSortKey="status"
         defaultSortDir="desc"
         searchPlaceholder="Search signals, endpoints, or views…"
       />
 
+      <div className="space-y-4">
+        <KpiCard label="Stored Exporter Instruments" tooltipKey="provider_exporter_metrics"
+          value={formatNumber(data.exporter?.instruments ?? 0)}
+          subtext={data.exporter?.points ? `${data.exporter.points.toLocaleString()} retained points` : "Waiting for exporter measurements"} />
+        <ProviderObservationsTable rows={data.schema_observations ?? []} rowKey={providerObservationKey} />
+      </div>
+
       {/* Setup / Install & Uninstall Card */}
-      {agentDef && (
+      {canManage && agentDef && (
         <div className="space-y-2">
           <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
             <Clock className="h-4 w-4 text-indigo-600" />

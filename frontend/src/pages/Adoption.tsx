@@ -1,4 +1,5 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, type ReactNode } from "react";
+import { DrilldownLink } from "../components/DrilldownLink";
 import {
   Bar,
   CartesianGrid,
@@ -11,15 +12,14 @@ import {
 } from "recharts";
 import { AlertTriangle, Clock, Terminal, TrendingUp } from "lucide-react";
 import { ChartCard, DataTable, InfoTooltip, InsightsPanel, KpiCard, type Column } from "../components/ui";
-import { api, type AdoptionInterval, type AdoptionResponse } from "../lib/api";
+import { api, formatActiveTimeSource, type AdoptionInterval, type AdoptionResponse } from "../lib/api";
 import { useLocalization } from "../lib/localization";
 import { useChartTheme } from "../lib/chartTheme";
 
 import { AnalyticsError } from "../components/AnalyticsError";
 import { InsightHeading } from "../components/InsightHeading";
 import { useAnalyticsData } from "../lib/useAnalyticsData";
-import { InsightSection } from "../components/InsightSection";
-import { AdoptionPatterns } from "./AdoptionPatterns";
+import { AdoptionMaturityCohorts, AdoptionPatterns } from "./AdoptionPatterns";
 
 interface Props {
   days: number;
@@ -28,56 +28,50 @@ interface Props {
   team: string;
   agent: string;
   interval?: AdoptionInterval;
-  onIntervalChange?: (next: AdoptionInterval) => void;
+  onSelectTool: (toolName: string) => void;
+  getToolHref: (toolName: string) => string;
 }
 
 type ToolRow = AdoptionResponse["top_tools"][number];
 
 const INTERVAL_LABELS: Record<AdoptionInterval, string> = { day: "Daily", week: "Weekly", month: "Monthly" };
 
-export function Adoption({ interval: controlledInterval, onIntervalChange, ...filters }: Props) {
-  const [localInterval, setLocalInterval] = useState<AdoptionInterval>("week");
-  const activeInterval = controlledInterval ?? localInterval;
-  const handleIntervalChange = (next: AdoptionInterval) => {
-    setLocalInterval(next);
-    onIntervalChange?.(next);
-  };
+export function Adoption({ interval: activeInterval = "week", ...filters }: Props) {
+  const { days, team, agent, startDate, endDate } = filters;
+  const loadPatterns = useCallback(
+    () => api.deepInsights("adoption", { days, team, agent, startDate, endDate }),
+    [days, team, agent, startDate, endDate]
+  );
+  const { data: patterns, failed, retry } = useAnalyticsData(loadPatterns);
 
   return (
     <div className="space-y-6">
       <InsightHeading
         page="adoption"
         sections={[
-          { id: "adoption-patterns", label: "Cohorts and activity" },
+          { id: "adoption-cohorts", label: "Maturity cohorts" },
           { id: "adoption-tools", label: "Tool usage" },
+          { id: "adoption-patterns", label: "Activity patterns" },
+          { id: "adoption-retention", label: "First-use retention" },
         ]}
-        actions={
-          <div className="flex items-center gap-2">
-            <div role="group" aria-label="Adoption interval" className="flex rounded-lg border border-slate-200 bg-white p-0.5">
-              {(["day", "week", "month"] as const).map((item) => (
-                <button key={item} type="button" aria-pressed={activeInterval === item}
-                  onClick={() => handleIntervalChange(item)}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium focus-visible:outline-2 focus-visible:outline-indigo-600 ${activeInterval === item ? "bg-indigo-600 text-white" : "text-slate-700 hover:bg-slate-100"}`}>
-                  {INTERVAL_LABELS[item]}
-                </button>
-              ))}
-            </div>
-            <InfoTooltip tooltipKey="adoption_interval" />
-          </div>
-        }
       />
-      <AdoptionReport {...filters} interval={activeInterval} />
+      <AdoptionReport {...filters} interval={activeInterval} afterSummary={
+        <section id="adoption-cohorts" className="scroll-mt-6" tabIndex={-1} aria-label="Adoption maturity cohorts">
+          {failed ? <AnalyticsError retry={retry}>Could not load adoption cohorts and activity patterns.</AnalyticsError>
+            : patterns ? <AdoptionMaturityCohorts cohorts={patterns.cohorts} />
+            : <p role="status" className="py-4 text-sm text-slate-500">Loading adoption cohorts…</p>}
+        </section>
+      } />
 
-      <section id="adoption-patterns" tabIndex={-1} aria-label="Cohorts and activity">
-        <InsightSection section="adoption" label="adoption patterns" {...filters}>
-          {(metrics) => <AdoptionPatterns {...metrics} />}
-        </InsightSection>
-      </section>
+      {patterns && <section id="adoption-patterns" className="scroll-mt-6" tabIndex={-1} aria-label="Activity patterns">
+        <AdoptionPatterns {...patterns} />
+      </section>}
     </div>
   );
 }
 
-function AdoptionReport({ days, startDate, endDate, team, agent, interval }: Props & { interval: AdoptionInterval }) {
+function AdoptionReport({ days, startDate, endDate, team, agent, interval, onSelectTool, getToolHref, afterSummary }:
+  Props & { interval: AdoptionInterval; afterSummary: ReactNode }) {
   const chartTheme = useChartTheme();
   const { formatChartDate } = useLocalization();
   const load = useCallback(
@@ -112,7 +106,11 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval }: Pro
         label: "Tool",
         sortValue: (t) => t.tool_name,
         cellClassName: "font-mono font-medium text-slate-900",
-        render: (t) => t.tool_name,
+        render: (t) => (
+          <DrilldownLink href={getToolHref(t.tool_name)} onNavigate={() => onSelectTool(t.tool_name)}>
+            {t.tool_name}
+          </DrilldownLink>
+        ),
       },
       {
         key: "calls",
@@ -198,18 +196,18 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval }: Pro
         sortValue: (t) => t.avg_duration_ms,
         searchValue: (t) => `${t.avg_duration_ms.toLocaleString()} ms`,
         cellClassName: "tabular-nums text-slate-600",
-        render: (t) => `${t.avg_duration_ms.toLocaleString()} ms`,
+        render: (t) => t.avg_duration_ms > 0 ? `${t.avg_duration_ms.toLocaleString()} ms` : "—",
       },
     ],
-    [totalToolCalls]
+    [totalToolCalls, getToolHref, onSelectTool]
   );
 
   if (!data) {
-    return failed ? (
-      <AnalyticsError retry={retry}>Could not load adoption metrics.</AnalyticsError>
-    ) : (
-      <p role="status" className="text-sm text-slate-500">Loading adoption metrics…</p>
-    );
+    return <div className="space-y-6">
+      {failed ? <AnalyticsError retry={retry}>Could not load adoption metrics.</AnalyticsError>
+        : <p role="status" className="text-sm text-slate-500">Loading adoption metrics…</p>}
+      {afterSummary}
+    </div>;
   }
 
   const label = INTERVAL_LABELS[interval];
@@ -260,8 +258,9 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval }: Pro
         <KpiCard
           label="Active Coding Hours"
           tooltipKey="active_coding_hours"
-          value={latest ? `${latest.active_hours}h` : "0h"}
-          subtext={latest?.is_complete === false ? `Partial ${interval}` : `Latest ${interval} total`}
+          value={latest && latest.active_time_source !== "unavailable" ? `${latest.active_hours}h` : "—"}
+          subtext={[latest?.is_complete === false ? `Partial ${interval}` : null,
+            formatActiveTimeSource(latest?.active_time_source)].filter(Boolean).join(" · ")}
           accent="emerald"
           icon={<Clock className="h-4 w-4" />}
         />
@@ -280,6 +279,8 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval }: Pro
           icon={<AlertTriangle className="h-4 w-4" />}
         />
       </div>
+
+      {afterSummary}
 
       {data.insights && (
         <InsightsPanel
@@ -393,16 +394,6 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval }: Pro
         <ChartCard
           title={`${label} Engagement and Error Rate`}
           tooltipKey="adoption_depth_reliability_chart"
-          headerRight={
-            <div className="flex items-center gap-3 text-[11px] text-slate-500">
-              <span className="inline-flex items-center gap-1">
-                <span className="h-2 w-2 rounded-full bg-indigo-500" /> Hours / Active Dev
-              </span>
-              <span className="inline-flex items-center gap-1">
-                <span className="h-2 w-2 rounded-full bg-rose-500" /> API Error Rate %
-              </span>
-            </div>
-          }
         >
           <div className="h-56">
             <ResponsiveContainer width="100%" height="100%">
@@ -437,7 +428,7 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval }: Pro
                 <Bar
                   yAxisId="left"
                   dataKey="hours_per_user"
-                  name="Hours / Active Dev"
+                  name="Hours per active developer"
                   fill={chartTheme.series.indigoSoft}
                   radius={[4, 4, 0, 0]}
                 />
@@ -445,7 +436,7 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval }: Pro
                   yAxisId="right"
                   type="monotone"
                   dataKey="error_rate_pct"
-                  name="API Error Rate %"
+                  name="API error rate (%)"
                   stroke={chartTheme.series.rose}
                   strokeWidth={2}
                 />
@@ -466,6 +457,7 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval }: Pro
           defaultSortDir="desc"
           searchPlaceholder="Search tools…"
           emptyMessage="No tool calls recorded yet."
+          onRowClick={(t) => onSelectTool(t.tool_name)}
         />
       </section>
     </div>

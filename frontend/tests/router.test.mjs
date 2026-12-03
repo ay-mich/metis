@@ -8,6 +8,34 @@ test("/deep-insights maps to the productivity tab", () => {
   assert.equal(buildUrlFromRoute(route), "/productivity");
 });
 
+test("telemetry overview and provider drilldowns preserve the demo workspace", () => {
+  const overview = parseRouteFromLocation("/setup/telemetry", "?workspace=demo");
+  assert.equal(overview.tab, "telemetry");
+  assert.equal(buildUrlFromRoute(overview), "/setup/telemetry?workspace=demo");
+  const provider = parseRouteFromLocation("/setup/providers/gemini_cli", "?workspace=demo");
+  assert.equal(provider.selectedProvider, "gemini_cli");
+  assert.equal(buildUrlFromRoute(provider), "/setup/providers/gemini_cli?workspace=demo");
+});
+
+test("application settings tabs deep-link and preserve existing export links", () => {
+  for (const section of ["workspace", "analytics", "imports"]) {
+    const path = `/settings/${section}`;
+    const route = parseRouteFromLocation(path, "?workspace=demo");
+    assert.equal(route.tab, "settings");
+    assert.equal(route.settingsSection, section);
+    assert.equal(buildUrlFromRoute(route), `${path}?workspace=demo`);
+  }
+
+  const preferences = parseRouteFromLocation("/settings", "");
+  assert.equal(preferences.settingsSection, undefined);
+  assert.equal(buildUrlFromRoute(preferences), "/settings");
+  const exports = parseRouteFromLocation("/settings/exports", "?report=developer&developer=someone%40example.com&days=14");
+  assert.equal(exports.tab, "exports");
+  assert.equal(exports.settingsSection, undefined);
+  assert.equal(exports.exportDeveloper, "someone@example.com");
+  assert.equal(buildUrlFromRoute(exports), "/settings/exports?report=developer&developer=someone%40example.com&days=14");
+});
+
 test("hasExplicitDateRange tracks whether days, start, or end appeared in the URL", () => {
   const implicit = parseRouteFromLocation("/seats", "");
   assert.equal(implicit.hasExplicitDateRange, false);
@@ -57,4 +85,21 @@ test("adoptionInterval parses valid intervals and serializes on adoption and exp
 
   const invalid = parseRouteFromLocation("/adoption", "?interval=quarter");
   assert.equal(invalid.adoptionInterval, undefined);
+});
+
+test("tool, model and client links round-trip names and active report filters", () => {
+  const search = "?workspace=demo&agent=codex&team=Core%20Platform&start=2026-11-01&end=2026-11-07";
+  const links = [
+    ["/adoption", `${search}&interval=day`, { selectedTool: "MCP:workspace/search" }, "/tools/MCP%3Aworkspace%2Fsearch"],
+    ["/reliability", search, { selectedModel: "provider/model" }, "/models/provider%2Fmodel"],
+    ["/reliability", search, { selectedClient: { agent: "codex", version: "1.0+build" } }, "/clients/codex/1.0%2Bbuild"],
+  ];
+
+  for (const [pathname, query, selection, detailPath] of links) {
+    const { exportReport, exportDeveloper, ...source } = parseRouteFromLocation(pathname, query);
+    const detail = { ...source, ...selection };
+    const link = new URL(buildUrlFromRoute(detail), "http://localhost");
+    assert.equal(link.pathname, detailPath);
+    assert.deepEqual(parseRouteFromLocation(link.pathname, link.search), detail);
+  }
 });

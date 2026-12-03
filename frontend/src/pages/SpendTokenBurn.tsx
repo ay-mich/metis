@@ -1,4 +1,5 @@
 import { useCallback, useMemo } from "react";
+import { DrilldownLink } from "../components/DrilldownLink";
 import {
   Area,
   Bar,
@@ -37,13 +38,15 @@ interface Props extends DeveloperNavigation {
   canEdit: boolean;
   onTeamsChanged: () => void;
   agent: string;
+  onSelectModel: (modelName: string) => void;
+  getModelHref: (modelName: string) => string;
 }
 
 type TopUserRow = SpendResponse["top_users"][number];
 type TeamSpendRow = SpendResponse["by_team"][number];
 type ModelSpendRow = SpendResponse["by_model"][number];
 
-export function SpendTokenBurn({ days, startDate, endDate, team, agent, availableTeams, canEdit, onTeamsChanged, onSelectUser, getUserHref }: Props) {
+export function SpendTokenBurn({ days, startDate, endDate, team, agent, availableTeams, canEdit, onTeamsChanged, onSelectUser, getUserHref, onSelectModel, getModelHref }: Props) {
   const chartTheme = useChartTheme();
   const { formatChartDate } = useLocalization();
   const load = useCallback(
@@ -237,7 +240,11 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
         label: "Model",
         sortValue: (row) => row.model,
         cellClassName: "font-mono text-xs text-slate-900",
-        render: (row) => row.model,
+        render: (row) => (
+          <DrilldownLink href={getModelHref(row.model)} onNavigate={() => onSelectModel(row.model)}>
+            {row.model}
+          </DrilldownLink>
+        ),
       },
       {
         key: "requests",
@@ -267,7 +274,7 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
         render: (row) => formatCostCoverage(row.cost_coverage) ?? "—",
       },
     ],
-    []
+    [getModelHref, onSelectModel]
   );
 
   // Merge historical daily spend with 7-day forecast and anomaly markers
@@ -329,6 +336,7 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
         page="spend"
         sections={[
           { id: "model-costs", label: "Model optimization" },
+          { id: "spend-exporters", label: "Exporter usage and billing" },
           { id: "developer-spend", label: "Developer spend" },
         ]}
       />
@@ -382,23 +390,6 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
           emptyMessage="No priced requests in the selected period."
           tooltipKey="spend_forecast_chart"
           className="lg:col-span-2"
-          headerRight={
-            <div className="flex items-center gap-3 text-[11px] text-slate-500">
-              <span className="inline-flex items-center gap-1">
-                <span className="h-2 w-2 rounded-full bg-indigo-600" /> Actual
-              </span>
-              {Boolean(data.insights?.forecast.length) && (
-                <span className="inline-flex items-center gap-1">
-                  <span className="h-0.5 w-3 border-t-2 border-dashed border-indigo-400" /> 7d Forecast
-                </span>
-              )}
-              {(data.insights?.anomalies.length ?? 0) > 0 && (
-                <span className="inline-flex items-center gap-1 text-amber-700">
-                  <span className="h-2 w-2 rounded-full bg-amber-500" /> Spike
-                </span>
-              )}
-            </div>
-          }
         >
           <div className="h-64">
             <ResponsiveContainer width="100%" height="100%">
@@ -420,14 +411,7 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
                   labelFormatter={(label) => formatChartDate(label)}
-                  formatter={(val: number, name: string) => [
-                    formatMoney(Number(val)),
-                    name === "projected_cost_usd"
-                      ? "Forecast"
-                      : name === "anomaly_cost_usd"
-                        ? "Anomaly Spike"
-                        : "Actual Spend",
-                  ]}
+                  formatter={(val: number) => formatMoney(Number(val))}
                 />
                 {data.insights && data.insights.metrics.avg_daily_cost_usd > 0 && (
                   <ReferenceLine
@@ -435,7 +419,7 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
                     stroke={chartTheme.series.slate}
                     strokeDasharray="4 4"
                     label={{
-                      value: `Avg ${formatMoney(data.insights.metrics.avg_daily_cost_usd)}`,
+                      value: `Average ${formatMoney(data.insights.metrics.avg_daily_cost_usd)}`,
                       position: "insideTopRight",
                       fontSize: 10,
                       fill: chartTheme.tickFill,
@@ -445,28 +429,32 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
                 <Area
                   type="monotone"
                   dataKey="cost_usd"
+                  name="Actual spend"
                   stroke={chartTheme.series.indigo}
                   fill={chartTheme.areaFill.indigo}
                   strokeWidth={2}
                   connectNulls={false}
+                  dot={{ r: 3 }}
                 />
-                <Line
+                {!!data.insights?.forecast.length && <Line
                   type="monotone"
                   dataKey="projected_cost_usd"
+                  name="Forecast spend"
                   stroke={chartTheme.series.indigoSoft}
                   strokeDasharray="5 4"
                   strokeWidth={2}
                   dot={false}
                   connectNulls
-                />
-                <Line
+                />}
+                {chartSeries.some((day) => day.anomaly_cost_usd !== null) && <Line
                   type="monotone"
                   dataKey="anomaly_cost_usd"
+                  name="Spend spike"
                   stroke="transparent"
                   dot={{ r: 5, fill: chartTheme.series.amber, stroke: "#b45309", strokeWidth: 2 }}
                   activeDot={{ r: 6 }}
                   connectNulls={false}
-                />
+                />}
               </ComposedChart>
             </ResponsiveContainer>
           </div>
@@ -503,7 +491,7 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
                   cursor={{ fill: chartTheme.cursorFill }}
                   formatter={(val: number) => [formatMoney(val), "Spend"]}
                 />
-                <Bar dataKey="cost_usd" fill={chartTheme.series.indigoSoft} radius={[0, 4, 4, 0]} />
+                <Bar dataKey="cost_usd" name="Known spend" fill={chartTheme.series.indigoSoft} radius={[0, 4, 4, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -556,12 +544,13 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
         emptyMessage="No model requests recorded in this period."
         defaultSortKey="requests"
         columns={modelCoverageColumns}
+        onRowClick={(row) => onSelectModel(row.model)}
       />
 
       <section id="model-costs" tabIndex={-1} aria-label="Model optimization">
         <InsightSection section="spend" label="model optimization metrics" days={days} team={team}
           agent={agent} startDate={startDate} endDate={endDate}>
-          {(metrics) => <ModelCosts {...metrics} />}
+          {(metrics) => <ModelCosts {...metrics} onSelectModel={onSelectModel} getModelHref={getModelHref} />}
         </InsightSection>
       </section>
     </div>

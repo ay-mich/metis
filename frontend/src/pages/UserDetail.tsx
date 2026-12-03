@@ -18,16 +18,33 @@ import {
   ArrowLeft,
   Calendar,
   Check,
+  ChevronDown,
+  ChevronRight,
   Clock,
   DollarSign,
+  Eye,
   Gauge,
   Pencil,
   X,
   Zap,
 } from "lucide-react";
-import { api, formatCacheSavings, formatCostCoverage, formatKnownCost, formatNumber, formatMoney, knownCost } from "../lib/api";
+import {
+  api,
+  formatActiveTimeSource,
+  formatBytes,
+  formatCacheSavings,
+  formatCostCoverage,
+  formatKnownCost,
+  formatNumber,
+  formatMoney,
+  formatRelativeTime,
+  knownCost,
+  type ContentCapturesResponse,
+  type PrivacyMode,
+} from "../lib/api";
 import { AnalyticsError } from "../components/AnalyticsError";
-import { formatDate, useAppSettings, useLocalization } from "../lib/localization";
+import { getAgentLabel } from "../lib/agents";
+import { formatDate, formatDateTime, useAppSettings, useLocalization } from "../lib/localization";
 import { useAnalyticsData } from "../lib/useAnalyticsData";
 import { formatMoneyAxis } from "../lib/money";
 import { useChartTheme } from "../lib/chartTheme";
@@ -42,6 +59,8 @@ interface Props {
   agent: string;
   teams: string[];
   canEdit: boolean;
+  privacyMode?: PrivacyMode;
+  canViewCaptures?: boolean;
   backLabel: string;
   onBack: () => void;
   onTeamsChanged?: () => void;
@@ -61,6 +80,8 @@ export function UserDetail({
   agent,
   teams,
   canEdit,
+  privacyMode,
+  canViewCaptures = false,
   backLabel,
   onBack,
   onTeamsChanged,
@@ -83,6 +104,35 @@ export function UserDetail({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const saveNoticeTimerRef = useRef<number | null>(null);
+  const [userCaptures, setUserCaptures] = useState<ContentCapturesResponse | null>(null);
+  const [expandedCaptureIds, setExpandedCaptureIds] = useState<Set<number>>(() => new Set());
+
+  const showPromptProfile = privacyMode === "full_capture" && canViewCaptures;
+  useEffect(() => {
+    if (!showPromptProfile) {
+      setUserCaptures(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .contentCaptures({
+        days,
+        start_date: startDate || undefined,
+        end_date: endDate || undefined,
+        provider: agent || undefined,
+        user_identifier: userIdentifier,
+        limit: 15,
+      })
+      .then((res) => {
+        if (!cancelled) setUserCaptures(res);
+      })
+      .catch(() => {
+        if (!cancelled) setUserCaptures(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showPromptProfile, days, startDate, endDate, agent, userIdentifier]);
 
   const formId = useId();
   const teamListId = `${formId}-teams`;
@@ -440,15 +490,16 @@ export function UserDetail({
         <KpiCard
           label="Sessions & Active Time"
           tooltipKey="user_sessions_active_time"
-          value={`${summary.sessions.toLocaleString()} · ${summary.active_hours}h`}
-          subtext={formatPctDelta(summary.sessions_change_pct, windowDays)}
+          value={`${summary.sessions.toLocaleString()} · ${summary.active_time_source === "unavailable" ? "—" : `${summary.active_hours}h`}`}
+          subtext={formatActiveTimeSource(summary.active_time_source)}
           icon={<Clock className="h-4 w-4" aria-hidden="true" />}
         />
         <KpiCard
           label="API Requests"
           tooltipKey="api_requests"
           value={summary.total_requests.toLocaleString()}
-          subtext={`${formatPctDelta(summary.requests_change_pct, windowDays)} · ${summary.avg_latency_ms.toLocaleString()}ms avg`}
+          subtext={`${formatPctDelta(summary.requests_change_pct, windowDays)} · ${summary.avg_latency_ms > 0
+            ? `${summary.avg_latency_ms.toLocaleString()} ms avg` : "No request timings"}`}
           icon={<Zap className="h-4 w-4" aria-hidden="true" />}
         />
         <KpiCard
@@ -613,6 +664,7 @@ export function UserDetail({
                 <Line
                   type="monotone"
                   dataKey="cache_hit_ratio_pct"
+                  name="Cache hit ratio"
                   stroke={chartTheme.series.emerald}
                   strokeWidth={2}
                   dot={false}
@@ -784,7 +836,7 @@ export function UserDetail({
                   cursor={{ fill: chartTheme.cursorFill }}
                   formatter={(val: number) => [formatMoney(val), "Spend"]}
                 />
-                <Bar dataKey="cost_usd" fill={chartTheme.series.indigoSoft} radius={[0, 4, 4, 0]} />
+                <Bar dataKey="cost_usd" name="Known spend" fill={chartTheme.series.indigoSoft} radius={[0, 4, 4, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -909,6 +961,137 @@ export function UserDetail({
           </table>
         </div>
       </div>
+
+      {showPromptProfile && userCaptures && userCaptures.total_count > 0 && (
+        <section className="rounded-xl border border-slate-200 bg-white shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5">
+            <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+              <Eye className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+              <span>Prompt &amp; Capture Profile</span>
+              <InfoTooltip tooltipKey="user_prompt_profile" />
+            </h2>
+            <div className="flex flex-wrap items-center gap-3 text-xs tabular-nums text-slate-600">
+              <span>
+                <strong className="text-slate-900">{userCaptures.total_count.toLocaleString()}</strong> payloads
+              </span>
+              {userCaptures.summary.avg_prompt_chars > 0 && (
+                <span>
+                  Avg{" "}
+                  <strong className="text-slate-900">
+                    {userCaptures.summary.avg_prompt_chars.toLocaleString()}
+                  </strong>{" "}
+                  chars
+                </span>
+              )}
+              {userCaptures.insights.metrics.dominant_intent && (
+                <span>
+                  Top intent:{" "}
+                  <strong className="text-slate-900">
+                    {userCaptures.insights.metrics.dominant_intent}
+                  </strong>
+                </span>
+              )}
+              {userCaptures.summary.duplicate_prompt_count > 0 && (
+                <span>
+                  Retry rate:{" "}
+                  <strong className="text-slate-900">
+                    {userCaptures.summary.duplicate_prompt_rate_pct.toFixed(1)}%
+                  </strong>
+                </span>
+              )}
+            </div>
+          </div>
+
+          {userCaptures.by_intent.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-100 px-5 py-2.5">
+              {userCaptures.by_intent.map((intentRow) => (
+                <span
+                  key={intentRow.intent}
+                  className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700"
+                >
+                  <span>{intentRow.label}</span>
+                  <span className="tabular-nums text-slate-500">
+                    {intentRow.share_pct.toFixed(0)}%
+                  </span>
+                </span>
+              ))}
+            </div>
+          )}
+
+          <ul className="divide-y divide-slate-100">
+            {userCaptures.captures.map((cap) => {
+              const expanded = expandedCaptureIds.has(cap.id);
+              const preview = cap.prompt_text ?? cap.response_text ?? cap.tool_arguments ?? "";
+              return (
+                <li key={cap.id} className="px-5 py-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedCaptureIds((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(cap.id)) next.delete(cap.id);
+                          else next.add(cap.id);
+                          return next;
+                        })
+                      }
+                      aria-expanded={expanded}
+                      className="flex min-w-0 flex-1 items-start gap-2 text-left"
+                    >
+                      {expanded ? (
+                        <ChevronDown className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+                      ) : (
+                        <ChevronRight className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
+                      )}
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
+                            {cap.capture_type.replace("_", " ")}
+                          </span>
+                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                            {cap.intent_label}
+                          </span>
+                          <span className="font-medium text-slate-900">
+                            {getAgentLabel(cap.agent_type)}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-500">{cap.model}</span>
+                        </div>
+                        {!expanded && preview && (
+                          <p className="truncate text-xs text-slate-600">{preview}</p>
+                        )}
+                      </div>
+                    </button>
+                    <div className="flex shrink-0 items-center gap-2.5 text-xs tabular-nums text-slate-500">
+                      <span>{formatBytes(cap.content_bytes)}</span>
+                      <span title={formatDateTime(cap.occurred_at, appSettings)}>
+                        {formatRelativeTime(cap.occurred_at)}
+                      </span>
+                    </div>
+                  </div>
+                  {expanded && (
+                    <div className="mt-2.5 space-y-2 pl-6">
+                      {[
+                        { label: "Prompt", key: "prompt", text: cap.prompt_text },
+                        { label: "Assistant Response", key: "response", text: cap.response_text },
+                        { label: "Tool Arguments", key: "tool", text: cap.tool_arguments },
+                      ]
+                        .filter((block) => Boolean(block.text))
+                        .map((block) => (
+                          <div key={block.key} className="rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+                            <div className="mb-1 text-[11px] font-semibold text-slate-700">{block.label}</div>
+                            <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-900 p-2.5 font-mono text-[11px] text-slate-100">
+                              {block.text}
+                            </pre>
+                          </div>
+                        ))}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
 
       {/* Recent Activity Log (API Requests & Tool Calls) */}
       <UserActivityTable

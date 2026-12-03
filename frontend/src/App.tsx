@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
+  Activity,
   History,
   Home,
   KeyRound,
   LogOut,
   Menu,
+  MessageSquareText,
   Server,
   Settings,
   Shield,
@@ -21,20 +23,23 @@ import { DateRangePicker } from "./components/DateRangePicker";
 import { InfoTooltip } from "./components/InfoTooltip";
 import { InsightHeading } from "./components/InsightHeading";
 import { InsightSection } from "./components/InsightSection";
+import { IntervalSelect } from "./components/IntervalSelect";
 import { OnboardingModal } from "./components/OnboardingModal";
-import { ProviderFilterBar, type ProviderOption } from "./components/ProviderFilterBar";
+import { ProviderMultiSelect, type ProviderOption } from "./components/ProviderMultiSelect";
 import { TeamMultiSelect } from "./components/TeamMultiSelect";
-import { ThemeToggle } from "./components/ThemeToggle";
+import { WorkspaceAccessSettings } from "./components/WorkspaceAccessSettings";
 import { AGENT_BY_ID, AGENT_CATALOG, isAgentId } from "./lib/agents";
 import { api, ApiError, getApiWorkspace, getApiWorkspaceSlug, onSessionExpired, setApiWorkspace, setApiWorkspaceSlug, type AdoptionInterval, type AppSettingsResponse, type AuthUser, type DashboardRole, type ReportSection, type SetupResponse, type WorkspaceMode, type WorkspaceSummary } from "./lib/api";
-import { DEFAULT_APP_SETTINGS, formatDate, setAppSettings, useAppSettings } from "./lib/localization";
+import { DEFAULT_APP_SETTINGS, setAppSettings, useAppSettings } from "./lib/localization";
 import { getMoneyDisplay } from "./lib/money";
+import { useReportToday } from "./lib/useReportToday";
 import { INSIGHT_PAGES } from "./lib/insightPages";
 import {
   buildUrlFromRoute,
   isPlainLeftClick,
   parseRouteFromLocation,
   type RouteState,
+  type SettingsTab,
   type Tab,
 } from "./lib/router";
 import { HomePage } from "./pages/HomePage";
@@ -51,7 +56,13 @@ import { SetupPage } from "./pages/SetupPage";
 import { AppSettingsPage } from "./pages/AppSettingsPage";
 import { ReportExportPage } from "./pages/ReportExportPage";
 import { ProviderDetail } from "./pages/ProviderDetail";
+import { ProviderOverview } from "./pages/ProviderOverview";
 import { UserDetail } from "./pages/UserDetail";
+import { ToolDetail } from "./pages/ToolDetail";
+import { ModelDetail } from "./pages/ModelDetail";
+import { ClientVersionDetail } from "./pages/ClientVersionDetail";
+import { ProfilePage } from "./pages/ProfilePage";
+import { ContentCapturesPage } from "./pages/ContentCapturesPage";
 
 interface NavItem {
   id: Tab;
@@ -62,19 +73,35 @@ interface NavItem {
 const OVERVIEW_NAV_ITEMS: NavItem[] = [
   { id: "home", label: "Home", icon: Home },
   { id: "changes", label: "Changes", icon: History },
+  { id: "telemetry", label: "Telemetry Coverage", icon: Activity },
 ];
 
 const ADMIN_NAV_ITEMS: NavItem[] = [
-  { id: "system", label: "Instance Health", icon: Server },
-  { id: "keys", label: "API Keys", icon: KeyRound },
   { id: "setup", label: "Agent Setup", icon: Settings },
+  { id: "keys", label: "API Keys", icon: KeyRound },
   { id: "settings", label: "Application Settings", icon: SlidersHorizontal },
+  { id: "system", label: "Instance Health", icon: Server },
 ];
+
+const CAPTURES_NAV_ITEM: NavItem = {
+  id: "captures",
+  label: "Prompt Captures",
+  icon: MessageSquareText,
+};
 
 const NAV_ITEMS: NavItem[] = [
   ...OVERVIEW_NAV_ITEMS,
   ...INSIGHT_PAGES,
+  CAPTURES_NAV_ITEM,
   ...ADMIN_NAV_ITEMS,
+];
+
+const SETTINGS_TABS: Array<{ id: SettingsTab; label: string }> = [
+  { id: "preferences", label: "Preferences" },
+  { id: "workspace", label: "Workspace" },
+  { id: "analytics", label: "Analytics" },
+  { id: "imports", label: "Data Imports" },
+  { id: "exports", label: "Data Exports" },
 ];
 
 function getInitialRoute(): RouteState {
@@ -94,10 +121,14 @@ export default function App() {
   const { t } = useTranslation();
   const [route, setRoute] = useState<RouteState>(getInitialRoute);
   const appSettings = useAppSettings();
-  const { quote, usingFallback } = getMoneyDisplay();
+  const today = useReportToday(appSettings.timezone);
+  const { usingFallback } = getMoneyDisplay();
   const {
     tab,
     selectedUser,
+    selectedTool,
+    selectedModel,
+    selectedClient,
     selectedProvider,
     selectedKeyId,
     days,
@@ -109,6 +140,7 @@ export default function App() {
   } = route;
 
   const teamParam = selectedTeams.join(",");
+  const settingsTab = tab === "exports" ? "exports" : route.settingsSection ?? "preferences";
   const agentParam = selectedAgents.join(",");
   const analyticsFilters = { days, startDate, endDate, team: teamParam, agent: agentParam };
 
@@ -128,9 +160,10 @@ export default function App() {
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [activeWorkspaceSlug, setActiveWorkspaceSlug] = useState<string | null>(null);
+  const activeWorkspace = workspaces.find((item) => item.slug === activeWorkspaceSlug) ?? null;
   const [authenticated, setAuthenticated] = useState(false);
   const [role, setRole] = useState<DashboardRole | null>(null);
-  const isAdmin = role === "admin";
+  const isAdmin = role === "admin" && workspace === "live";
   const [demoMode, setDemoMode] = useState(false);
   const [appVersion, setAppVersion] = useState("0.5.0");
   const [password, setPassword] = useState("");
@@ -198,30 +231,6 @@ export default function App() {
       .catch(() => { if (request === settingsRequest.current) setSettingsFailed(true); });
   }, [applySettings]);
 
-  const selectNamedWorkspace = useCallback((workspace: WorkspaceSummary) => {
-    setApiWorkspaceSlug(workspace.slug);
-    setActiveWorkspaceSlug(workspace.slug);
-    window.localStorage.setItem("metis_workspace_slug", workspace.slug);
-    setRole(workspace.role === "viewer" ? "viewer" : "admin");
-    setTeams([]);
-    setSetupData(null);
-    setSettingsData(null);
-    setShowOnboarding(false);
-    setAppSettings(DEFAULT_APP_SETTINGS);
-    setRoute((previous) => ({
-      ...previous,
-      teams: [],
-      agents: [],
-      selectedUser: null,
-      selectedProvider: null,
-      selectedKeyId: null,
-      exportDeveloper: undefined,
-    }));
-    loadTeams();
-    loadSetup(workspaceRef.current === "demo" || workspace.role === "viewer");
-    loadSettings();
-  }, [loadSettings, loadSetup, loadTeams]);
-
   // Normalize unknown/legacy URLs on initial load without adding a history entry
   useEffect(() => {
     const canonical = buildUrlFromRoute(route);
@@ -237,11 +246,15 @@ export default function App() {
     const onPopState = () => {
       const savedWs = window.localStorage.getItem("metis_workspace");
       const fallbackWs: WorkspaceMode = savedWs === "demo" ? "demo" : "live";
-      const next = parseRouteFromLocation(
+      let next = parseRouteFromLocation(
         window.location.pathname,
         window.location.search,
         fallbackWs
       );
+      if (authenticated && next.workspace === "demo" && !demoModeRef.current) {
+        next = { ...next, workspace: "live", agents: [], teams: [] };
+        window.history.replaceState(null, "", buildUrlFromRoute(next));
+      }
       const wsChanged = next.workspace !== workspaceRef.current;
       if (wsChanged) {
         setTeams([]);
@@ -253,7 +266,7 @@ export default function App() {
         window.localStorage.setItem("metis_workspace", next.workspace);
         if (authenticated) {
           loadTeams();
-          loadSetup(next.workspace === "demo" || demoModeRef.current || !isAdmin);
+          loadSetup(next.workspace === "demo" || role !== "admin");
           loadSettings();
         }
       }
@@ -262,7 +275,7 @@ export default function App() {
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, [authenticated, isAdmin, loadSettings, loadSetup, loadTeams]);
+  }, [authenticated, role, loadSettings, loadSetup, loadTeams]);
 
   // Close mobile sidebar on Escape
   useEffect(() => {
@@ -290,7 +303,12 @@ export default function App() {
       }
       const viewChanged =
         prev.tab !== next.tab ||
+        prev.settingsSection !== next.settingsSection ||
         prev.selectedUser !== next.selectedUser ||
+        prev.selectedTool !== next.selectedTool ||
+        prev.selectedModel !== next.selectedModel ||
+        prev.selectedClient?.agent !== next.selectedClient?.agent ||
+        prev.selectedClient?.version !== next.selectedClient?.version ||
         prev.selectedProvider !== next.selectedProvider ||
         prev.selectedKeyId !== next.selectedKeyId;
       if (options?.scrollTop ?? viewChanged) {
@@ -306,7 +324,11 @@ export default function App() {
     (nextTab: Tab) => {
       navigate({
         tab: nextTab,
+        settingsSection: undefined,
         selectedUser: null,
+        selectedTool: null,
+        selectedModel: null,
+        selectedClient: null,
         selectedProvider: null,
         selectedKeyId: null,
         exportReport: undefined,
@@ -316,12 +338,137 @@ export default function App() {
     [navigate]
   );
 
+  function settingsTabRoute(section: SettingsTab): RouteState {
+    return {
+      ...route,
+      tab: section === "exports" ? "exports" : "settings",
+      settingsSection: section === "exports" || section === "preferences" ? undefined : section,
+      exportReport: undefined,
+      exportDeveloper: undefined,
+    };
+  }
+
+  const selectNamedWorkspace = useCallback((workspace: WorkspaceSummary, preserveRoute = false) => {
+    setApiWorkspaceSlug(workspace.slug);
+    setActiveWorkspaceSlug(workspace.slug);
+    window.localStorage.setItem("metis_workspace_slug", workspace.slug);
+    setRole(workspace.role === "viewer" ? "viewer" : "admin");
+    setTeams([]);
+    setSetupData(null);
+    setSettingsData(null);
+    setShowOnboarding(false);
+    setAppSettings(DEFAULT_APP_SETTINGS);
+    if (!preserveRoute) {
+      setApiWorkspace("live");
+      window.localStorage.setItem("metis_workspace", "live");
+      navigate({
+        workspace: "live",
+        teams: [],
+        agents: [],
+        selectedUser: null,
+        selectedTool: null,
+        selectedModel: null,
+        selectedClient: null,
+        selectedProvider: null,
+        selectedKeyId: null,
+        exportDeveloper: undefined,
+      }, { replace: true });
+    }
+    loadTeams();
+    loadSetup((preserveRoute && workspaceRef.current === "demo") || workspace.role === "viewer");
+    loadSettings();
+  }, [loadSettings, loadSetup, loadTeams, navigate]);
+
+  function handleWorkspacesChanged(nextList: WorkspaceSummary[], selectSlug?: string) {
+    setWorkspaces(nextList);
+    const selected = nextList.find((item) => item.slug === selectSlug);
+    if (selected) selectNamedWorkspace(selected);
+  }
+
+  function handleWorkspaceDeleted(id: string) {
+    const remaining = workspaces.filter((item) => item.id !== id);
+    setWorkspaces(remaining);
+    if (activeWorkspace?.id !== id) return;
+    navigateTab("home");
+    if (remaining[0]) {
+      selectNamedWorkspace(remaining[0]);
+    } else {
+      ++teamsRequest.current;
+      ++setupRequest.current;
+      ++settingsRequest.current;
+      setApiWorkspaceSlug(null);
+      window.localStorage.removeItem("metis_workspace_slug");
+      setActiveWorkspaceSlug(null);
+      setRole("viewer");
+      setTeams([]);
+      setSetupData(null);
+      setSettingsData(null);
+      setAppSettings(DEFAULT_APP_SETTINGS);
+    }
+  }
+
   const getUserHref = useCallback(
-    (userIdentifier: string) => buildUrlFromRoute({ ...route, selectedUser: userIdentifier }),
+    (userIdentifier: string) =>
+      buildUrlFromRoute({
+        ...route,
+        selectedUser: userIdentifier,
+        selectedTool: null,
+        selectedModel: null,
+        selectedClient: null,
+      }),
     [route]
   );
   const selectUser = useCallback(
-    (userIdentifier: string) => navigate({ selectedUser: userIdentifier }),
+    (userIdentifier: string) =>
+      navigate({
+        selectedUser: userIdentifier,
+        selectedTool: null,
+        selectedModel: null,
+        selectedClient: null,
+      }),
+    [navigate]
+  );
+  const getToolHref = useCallback(
+    (name: string) => buildUrlFromRoute({ ...route, selectedTool: name }),
+    [route]
+  );
+  const selectTool = useCallback(
+    (toolName: string) =>
+      navigate({
+        selectedUser: null,
+        selectedTool: toolName,
+        selectedModel: null,
+        selectedClient: null,
+      }),
+    [navigate]
+  );
+  const getModelHref = useCallback(
+    (name: string) => buildUrlFromRoute({ ...route, selectedModel: name }),
+    [route]
+  );
+  const selectModel = useCallback(
+    (modelName: string) =>
+      navigate({
+        selectedUser: null,
+        selectedTool: null,
+        selectedModel: modelName,
+        selectedClient: null,
+      }),
+    [navigate]
+  );
+  const getClientHref = useCallback(
+    (agent: string, version: string) =>
+      buildUrlFromRoute({ ...route, selectedClient: { agent, version } }),
+    [route]
+  );
+  const selectClient = useCallback(
+    (agentType: string, clientVersion: string) =>
+      navigate({
+        selectedUser: null,
+        selectedTool: null,
+        selectedModel: null,
+        selectedClient: { agent: agentType, version: clientVersion },
+      }),
     [navigate]
   );
 
@@ -365,13 +512,16 @@ export default function App() {
         teams: [],
         agents: [],
         selectedUser: null,
+        selectedTool: null,
+        selectedModel: null,
+        selectedClient: null,
         selectedProvider: null,
         selectedKeyId: null,
       },
       { replace: true }
     );
     loadTeams();
-    loadSetup(next === "demo" || demoMode || !isAdmin);
+    loadSetup(next === "demo" || role !== "admin");
     loadSettings();
   };
 
@@ -391,6 +541,13 @@ export default function App() {
         setAuthenticated(res.authenticated);
         setRole(res.role);
         setDemoMode(isDemo);
+        const activeMode = !res.authenticated || isDemo ? workspaceRef.current : "live";
+        if (activeMode !== workspaceRef.current) {
+          workspaceRef.current = activeMode;
+          setApiWorkspace(activeMode);
+          window.localStorage.setItem("metis_workspace", activeMode);
+          navigate({ workspace: activeMode, agents: [], teams: [] }, { replace: true });
+        }
         if (res.version) setAppVersion(res.version);
         if (res.authenticated && res.user) {
           const url = new URL(window.location.href);
@@ -408,9 +565,11 @@ export default function App() {
             setWorkspaces(result.workspaces);
             const saved = invitation?.workspace.slug ?? window.localStorage.getItem("metis_workspace_slug");
             const chosen = result.workspaces.find((workspace) => workspace.slug === saved) ?? result.workspaces[0];
-            if (chosen) selectNamedWorkspace(chosen);
+            if (chosen) selectNamedWorkspace(chosen, !invitation);
             else {
               setApiWorkspaceSlug(null);
+              setActiveWorkspaceSlug(null);
+              window.localStorage.removeItem("metis_workspace_slug");
               setRole("viewer");
             }
             setAuthChecked(true);
@@ -418,7 +577,7 @@ export default function App() {
         }
         if (res.authenticated) {
           loadTeams();
-          loadSetup(workspaceRef.current === "demo" || isDemo || res.role !== "admin");
+          loadSetup(activeMode === "demo" || res.role !== "admin");
           loadSettings();
         }
         setAuthChecked(true);
@@ -430,7 +589,7 @@ export default function App() {
         setSettingsFailed(true);
         setAuthChecked(true);
       });
-  }, [loadSettings, loadSetup, loadTeams, selectNamedWorkspace]);
+  }, [loadSettings, loadSetup, loadTeams, navigate, selectNamedWorkspace]);
 
   useEffect(() => {
     checkAuth();
@@ -473,7 +632,7 @@ export default function App() {
       return;
     }
     const current = NAV_ITEMS.find((n) => n.id === tab);
-    document.title = tab === "exports" ? "Data Exports | Metis" : current ? `${current.label} | Metis` : "Metis";
+    document.title = tab === "exports" ? "Data Exports | Metis" : tab === "telemetry" ? "All-provider telemetry | Metis" : current ? `${current.label} | Metis` : "Metis";
   }, [authenticated, tab, selectedUser, selectedProvider]);
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -484,11 +643,7 @@ export default function App() {
       setAuthenticated(session.authenticated);
       setRole(session.role);
       setLogoutFailed(false);
-      if (session.authenticated) {
-        loadTeams();
-        loadSetup(workspace === "demo" || demoMode || session.role !== "admin");
-        loadSettings();
-      }
+      if (session.authenticated) checkAuth();
     } catch (error) {
       setLoginError(error instanceof ApiError && error.status === 401
         ? "Invalid password."
@@ -637,7 +792,10 @@ export default function App() {
     open: (adoptionInterval?: AdoptionInterval) =>
       navigate(adoptionInterval ? { ...exportRoute, adoptionInterval } : exportRoute),
   } : null;
-  const adminRoute = tab === "exports" || tab === "changes" || ADMIN_NAV_ITEMS.some((item) => item.id === tab);
+  const adminRoute = !selectedProvider && (tab === "exports" || tab === "changes" || tab === "captures" || ADMIN_NAV_ITEMS.some((item) => item.id === tab));
+  const usesReportCalendar = !["setup", "telemetry", "keys", "settings", "profile", "exports"].includes(tab)
+    || Boolean(selectedUser || selectedTool || selectedModel || selectedClient);
+  const reportCalendarKey = usesReportCalendar ? `${appSettings.timezone}:${startDate ? "" : today}` : "";
 
   const renderNavList = (items: readonly NavItem[], labelId: string) => (
     <ul aria-labelledby={labelId} className="space-y-1">
@@ -645,7 +803,7 @@ export default function App() {
         const isExactPage =
           tab === id && !selectedUser && !selectedProvider && !(id === "keys" && selectedKeyId);
         const isParentSection =
-          (id === "setup" && Boolean(selectedProvider)) ||
+          (id === "setup" && (Boolean(selectedProvider) || tab === "telemetry")) ||
           (id === "keys" && tab === "keys" && Boolean(selectedKeyId)) ||
           (id === tab && Boolean(selectedUser)) ||
           (id === "settings" && tab === "exports");
@@ -653,6 +811,7 @@ export default function App() {
         const href = buildUrlFromRoute({
           ...route,
           tab: id,
+          settingsSection: undefined,
           selectedUser: null,
           selectedProvider: null,
           selectedKeyId: null,
@@ -745,7 +904,12 @@ export default function App() {
             >
               Insights
             </div>
-            {renderNavList(INSIGHT_PAGES, `nav-group-insights-${surface}`)}
+            {renderNavList(
+              isAdmin && setupData?.privacy_mode === "full_capture"
+                ? [...INSIGHT_PAGES, CAPTURES_NAV_ITEM]
+                : INSIGHT_PAGES,
+              `nav-group-insights-${surface}`
+            )}
           </div>
         </div>
 
@@ -760,55 +924,124 @@ export default function App() {
         </div>}
       </nav>
 
-      <div className="border-t border-slate-800 p-4 text-[11px] text-slate-400">
-        {workspaces.length > 1 && workspace !== "demo" && (
-          <div className="mb-3">
-            <label
-              htmlFor={`ws-select-${surface}`}
-              className="mb-1 flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400"
-            >
-              <span>Workspace</span>
-              <InfoTooltip tooltipKey="workspace_switcher" />
-            </label>
-            <select
-              id={`ws-select-${surface}`}
-              value={activeWorkspaceSlug || workspaces[0]?.slug || ""}
-              onChange={(e) => {
-                const selected = workspaces.find((workspace) => workspace.slug === e.target.value);
-                if (selected) selectNamedWorkspace(selected);
-              }}
-              className="w-full rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-xs text-slate-100 focus-visible:outline-2 focus-visible:outline-indigo-400"
-            >
-              {workspaces.map((ws) => (
-                <option key={ws.id} value={ws.slug}>
-                  {ws.name} ({ws.role})
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
-        {authUser && (
-          <div className="mb-2 truncate text-xs font-medium text-slate-200" title={authUser.email}>
-            {authUser.display_name}
-          </div>
-        )}
+      {/* Account & Workspace Switcher Group */}
+      {(authUser || authMode !== "none" || demoMode || workspaces.length > 1) && (
+        <div className="border-t border-slate-800 px-3 py-3 text-[11px] text-slate-400 space-y-2.5">
+          {(demoMode || workspaces.length > 1) && (
+            <div className="px-1">
+              <label
+                htmlFor={`ws-select-${surface}`}
+                className="mb-1 flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400"
+              >
+                <span>Workspace</span>
+                <InfoTooltip tooltipKey="workspace_switcher" />
+              </label>
+              <select
+                id={`ws-select-${surface}`}
+                value={workspace === "demo" ? "demo" : activeWorkspaceSlug || workspaces[0]?.slug || "live"}
+                onChange={(e) => {
+                  const slug = e.target.value;
+                  const selected = workspaces.find((ws) => ws.slug === slug);
+                  if (slug === "demo") handleWorkspaceChange("demo");
+                  else if (selected) selectNamedWorkspace(selected);
+                  else handleWorkspaceChange("live");
+                }}
+                className="w-full rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-xs text-slate-100 focus-visible:outline-2 focus-visible:outline-indigo-400"
+              >
+                {workspaces.length === 0 && <option value="live">Live Workspace</option>}
+                {workspaces.map((ws) => (
+                  <option key={ws.id} value={ws.slug}>
+                    {ws.name} ({ws.role})
+                  </option>
+                ))}
+                {demoMode && <option value="demo">Acme Corp (Demo)</option>}
+              </select>
+            </div>
+          )}
+
+          {(authUser || authMode !== "none") && (
+            <div className="flex items-center gap-1.5">
+              <a
+                href={buildUrlFromRoute({
+                  ...route,
+                  tab: "profile",
+                  selectedUser: null,
+                  selectedProvider: null,
+                  selectedKeyId: null,
+                })}
+                aria-current={tab === "profile" ? "page" : undefined}
+                onClick={(e) => {
+                  if (isPlainLeftClick(e)) {
+                    e.preventDefault();
+                    navigateTab("profile");
+                  }
+                }}
+                className={`flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 py-1.5 transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400 ${
+                  tab === "profile"
+                    ? "bg-indigo-600 text-white"
+                    : "text-slate-200 hover:bg-slate-800 hover:text-white"
+                }`}
+                title="View profile"
+              >
+                <span
+                  aria-hidden="true"
+                  className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold ${
+                    tab === "profile"
+                      ? "bg-white/20 text-white"
+                      : "bg-indigo-600/80 text-white"
+                  }`}
+                >
+                  {(authUser?.display_name || (isAdmin ? "AD" : "VW"))
+                    .trim()
+                    .split(/\s+/)
+                    .slice(0, 2)
+                    .map((p) => p[0])
+                    .join("")
+                    .toUpperCase()}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-xs font-medium leading-tight">
+                    {authUser?.display_name || (isAdmin ? "Administrator" : "Viewer")}
+                  </span>
+                  {authUser?.email && (
+                    <span
+                      className={`block truncate text-[10px] leading-tight ${
+                        tab === "profile" ? "text-indigo-100" : "text-slate-400"
+                      }`}
+                    >
+                      {authUser.email}
+                    </span>
+                  )}
+                </span>
+              </a>
+
+              {authMode !== "none" && (
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  aria-label="Sign out"
+                  title="Sign out"
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-800 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400"
+                >
+                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* System Status Footer Group */}
+      <div className="border-t border-slate-800 px-4 py-3 text-[11px] text-slate-400">
         <div className="flex items-center justify-between">
           <span>Zero-proxy OTLP/HTTP</span>
           <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
             v{appVersion}
           </span>
         </div>
-        <div className="text-emerald-400">Privacy allowlist active</div>
-        {authMode !== "none" && (
-          <button
-            type="button"
-            onClick={handleLogout}
-            className="mt-3 inline-flex items-center gap-1.5 rounded text-slate-300 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400"
-          >
-            <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-            Sign out
-          </button>
-        )}
+        <div className={setupData?.privacy_mode === "full_capture" ? "text-indigo-400" : "text-emerald-400"}>
+          {setupData?.privacy_mode === "full_capture" ? "Full content capture active" : "Privacy-first active"}
+        </div>
       </div>
     </>
   );
@@ -855,48 +1088,25 @@ export default function App() {
               <Menu className="h-4 w-4" aria-hidden="true" />
             </button>
 
-            {/* Live / Demo Workspace Switcher */}
-            <div
-              className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs"
-              role="group"
-              aria-label="Switch workspace"
-            >
-              <button
-                type="button"
-                aria-pressed={workspace === "live"}
-                onClick={() => handleWorkspaceChange("live")}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
-                  workspace === "live"
-                    ? "bg-white text-slate-900 shadow-xs"
-                    : "text-slate-600 hover:text-slate-900"
-                }`}
-              >
-                <span className="h-2 w-2 rounded-full bg-emerald-500" aria-hidden="true" />
-                Live Workspace
-              </button>
-              <button
-                type="button"
-                aria-pressed={workspace === "demo"}
-                onClick={() => handleWorkspaceChange("demo")}
-                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
-                  workspace === "demo"
-                    ? "bg-indigo-600 text-white shadow-xs"
-                    : "text-slate-600 hover:text-slate-900"
-                }`}
-              >
-                Demo (120-Seat Sample)
-              </button>
-            </div>
-            <InfoTooltip tooltipKey="workspace_switcher" />
             {workspace === "demo" && (
-              <span className="hidden text-xs text-indigo-600 lg:inline">
-                Viewing isolated Acme Corp sample data — your live telemetry is unaffected.
+              <span className="rounded-md bg-indigo-50 px-2 py-1 text-xs font-medium text-indigo-700">
+                Demo workspace · Sample data
               </span>
             )}
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            {((tab !== "setup" && tab !== "keys" && tab !== "settings") || selectedUser) && !selectedProvider && (
+            {((tab !== "setup" && tab !== "telemetry" && tab !== "keys" && tab !== "settings" && tab !== "profile") || selectedUser || selectedTool || selectedModel || selectedClient) && !selectedProvider && (
               <>
+                {(selectedUser || selectedTool || selectedModel || (tab !== "changes" && tab !== "system")) && !selectedClient && availableAgents.length > 0 && (
+                  <div className="inline-flex items-center gap-1">
+                    <ProviderMultiSelect
+                      options={availableAgents}
+                      selected={selectedAgents}
+                      onChange={(nextAgents) => navigate({ agents: nextAgents }, { replace: true })}
+                    />
+                    <InfoTooltip tooltipKey="provider_filter" />
+                  </div>
+                )}
                 {!selectedUser && tab !== "changes" && tab !== "system" && (
                   <div className="inline-flex items-center gap-1">
                     <TeamMultiSelect
@@ -910,6 +1120,7 @@ export default function App() {
                 <div className="inline-flex items-center gap-1">
                   <DateRangePicker
                     value={{ days, startDate, endDate }}
+                    today={today}
                     defaultDays={appSettings.default_date_range_days}
                     onChange={(nextRange) =>
                       navigate(
@@ -925,32 +1136,23 @@ export default function App() {
                   />
                   <InfoTooltip tooltipKey="date_range_filter" />
                 </div>
+                {tab === "adoption" && !selectedUser && !selectedTool && !selectedModel && !selectedClient && (
+                  <div className="inline-flex items-center gap-1">
+                    <IntervalSelect
+                      value={route.adoptionInterval ?? "week"}
+                      onChange={(next) => navigate({ adoptionInterval: next }, { replace: true })}
+                    />
+                    <InfoTooltip tooltipKey="adoption_interval" />
+                  </div>
+                )}
               </>
             )}
-            <div className="inline-flex items-center gap-1">
-              <ThemeToggle />
-              <InfoTooltip tooltipKey="theme_toggle" />
-            </div>
           </div>
         </header>
 
-        {/* Prominent Multi-Select Provider Filter Ribbon */}
-        {((tab !== "setup" && tab !== "keys" && tab !== "settings" && tab !== "changes" && tab !== "system") || selectedUser) &&
-          !selectedProvider && (
-            <ProviderFilterBar
-              options={availableAgents}
-              selected={selectedAgents}
-              onChange={(nextAgents) => navigate({ agents: nextAgents }, { replace: true })}
-            />
-          )}
-
-        {(quote || usingFallback) && (
+        {usingFallback && (
           <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 px-4 py-2 text-[11px] text-slate-600 sm:px-6">
-            {quote ? (
-              <span>Approximate AUD · ECB rate from {formatDate(quote.as_of, appSettings)}</span>
-            ) : (
-              <span>AUD reference rate unavailable · showing USD</span>
-            )}
+            <span>AUD reference rate unavailable · showing USD</span>
             <InfoTooltip tooltipKey="display_currency" />
           </div>
         )}
@@ -959,10 +1161,13 @@ export default function App() {
           id="main-content"
           tabIndex={-1}
           className="mx-auto w-full max-w-7xl flex-1 p-4 focus:outline-none sm:p-6"
-          key={`${workspace}:${activeWorkspaceSlug ?? ""}`}
+          key={`${workspace}:${activeWorkspaceSlug ?? ""}:${reportCalendarKey}`}
         >
           <ReportExportContext.Provider value={exportLink}>
-          {!isAdmin && adminRoute ? (
+          {authUser && workspace === "live" && workspaces.length === 0 ? (
+            <WorkspaceAccessSettings authUser={authUser} billingEnabled={false} isDemo={false}
+              activeWorkspace={null} onWorkspacesChanged={handleWorkspacesChanged} />
+          ) : !isAdmin && adminRoute ? (
             <p role="alert" className="text-sm text-slate-600">This page requires administrator access.</p>
           ) : selectedUser ? (
             <UserDetail
@@ -973,21 +1178,68 @@ export default function App() {
               agent={agentParam}
               teams={teams}
               canEdit={isAdmin}
+              privacyMode={setupData?.privacy_mode}
+              canViewCaptures={isAdmin}
               backLabel={NAV_ITEMS.find((n) => n.id === tab)?.label ?? "Dashboard"}
               onBack={() => navigate({ selectedUser: null })}
               onTeamsChanged={loadTeams}
+            />
+          ) : selectedTool ? (
+            <ToolDetail
+              toolName={selectedTool}
+              days={days}
+              startDate={startDate}
+              endDate={endDate}
+              team={teamParam}
+              agent={agentParam}
+              backLabel={NAV_ITEMS.find((n) => n.id === tab)?.label ?? "Adoption"}
+              onBack={() => navigate({ selectedTool: null })}
+              onSelectUser={selectUser}
+              getUserHref={getUserHref}
+            />
+          ) : selectedModel ? (
+            <ModelDetail
+              modelName={selectedModel}
+              days={days}
+              startDate={startDate}
+              endDate={endDate}
+              team={teamParam}
+              agent={agentParam}
+              backLabel={NAV_ITEMS.find((n) => n.id === tab)?.label ?? "Spend"}
+              onBack={() => navigate({ selectedModel: null })}
+              onSelectUser={selectUser}
+              getUserHref={getUserHref}
+            />
+          ) : selectedClient ? (
+            <ClientVersionDetail
+              agentType={selectedClient.agent}
+              clientVersion={selectedClient.version}
+              days={days}
+              startDate={startDate}
+              endDate={endDate}
+              team={teamParam}
+              backLabel={NAV_ITEMS.find((n) => n.id === tab)?.label ?? "Reliability"}
+              onBack={() => navigate({ selectedClient: null })}
+              onSelectUser={selectUser}
+              getUserHref={getUserHref}
             />
           ) : selectedProvider ? (
             <ProviderDetail
               providerId={selectedProvider}
               setup={setupData}
-              onBack={() => navigate({ selectedProvider: null })}
+              canManage={isAdmin}
+              onBack={isAdmin ? () => navigate({ selectedProvider: null }) : () => navigateTab("telemetry")}
+              overviewHref={buildUrlFromRoute({ ...route, tab: "telemetry", selectedProvider: null })}
+              onOverview={() => navigateTab("telemetry")}
               onOpenView={(nextTab, nextAgent) =>
                 navigate({
                   tab: nextTab,
                   agents: nextAgent ? [nextAgent] : [],
                   selectedProvider: null,
                   selectedUser: null,
+                  selectedTool: null,
+                  selectedModel: null,
+                  selectedClient: null,
                   selectedKeyId: null,
                 })
               }
@@ -1003,9 +1255,6 @@ export default function App() {
                   selectedAgents={selectedAgents}
                   setup={setupData}
                   canConfigure={isAdmin}
-                  onSelectAgents={(nextAgents) =>
-                    navigate({ agents: nextAgents }, { replace: true })
-                  }
                   onNavigate={(nextTab) => navigateTab(nextTab)}
                   onRedoOnboarding={() => setShowOnboarding(true)}
                 />
@@ -1044,6 +1293,8 @@ export default function App() {
                   agent={agentParam}
                   onSelectUser={selectUser}
                   getUserHref={getUserHref}
+                  onSelectModel={selectModel}
+                  getModelHref={getModelHref}
                 />
               )}
               {tab === "cache" && (
@@ -1061,7 +1312,8 @@ export default function App() {
                 <Adoption
                   {...analyticsFilters}
                   interval={route.adoptionInterval ?? "week"}
-                  onIntervalChange={(next) => navigate({ adoptionInterval: next }, { replace: true })}
+                  onSelectTool={selectTool}
+                  getToolHref={getToolHref}
                 />
               )}
               {tab === "productivity" && (
@@ -1074,19 +1326,50 @@ export default function App() {
               )}
               {tab === "mcp" && (
                 <div className="space-y-6">
-                  <InsightHeading page="mcp" />
+                  <InsightHeading page="mcp" sections={[
+                    { id: "mcp-recovery", label: "Tool recovery" },
+                    { id: "mcp-exporter-timing", label: "Exporter timing" },
+                    { id: "mcp-hotspots", label: "Tool hotspots" },
+                  ]} />
                   <InsightSection section="mcp" label="MCP and tool metrics" {...analyticsFilters}>
-                    {(data) => <Mcp {...data} />}
+                    {(data) => <Mcp {...data} onSelectTool={selectTool} getToolHref={getToolHref} />}
                   </InsightSection>
                 </div>
               )}
               {tab === "reliability" && (
                 <div className="space-y-6">
-                  <InsightHeading page="reliability" />
+                  <InsightHeading page="reliability" sections={[
+                    { id: "reliability-trends", label: "Daily trends" },
+                    { id: "reliability-exporter-timing", label: "Exporter timing" },
+                    { id: "reliability-coverage", label: "Telemetry coverage" },
+                    { id: "reliability-models", label: "Models" },
+                    { id: "reliability-clients", label: "Client versions" },
+                    { id: "reliability-exporters", label: "Exporter details" },
+                  ]} />
                   <InsightSection section="reliability" label="reliability metrics" {...analyticsFilters}>
-                    {(data) => <Reliability {...data} />}
+                    {(data) => (
+                      <Reliability
+                        {...data}
+                        onSelectModel={selectModel}
+                        getModelHref={getModelHref}
+                        onSelectClient={selectClient}
+                        getClientHref={getClientHref}
+                      />
+                    )}
                   </InsightSection>
                 </div>
+              )}
+              {tab === "captures" && (
+                <ContentCapturesPage
+                  days={days}
+                  startDate={startDate}
+                  endDate={endDate}
+                  provider={agentParam}
+                  team={teamParam}
+                  onOpenWorkspaceSettings={() => navigate(settingsTabRoute("workspace"))}
+                  onSelectUser={selectUser}
+                  getUserHref={getUserHref}
+                />
               )}
               {tab === "system" && (
                 <SystemHealth
@@ -1099,7 +1382,7 @@ export default function App() {
                 <ApiKeysSettings
                   selectedKeyId={selectedKeyId}
                   onSelectKey={(keyId) => navigate({ selectedKeyId: keyId })}
-                  onKeysChanged={() => loadSetup(workspace === "demo" || demoMode)}
+                  onKeysChanged={() => loadSetup(workspace === "demo" || !isAdmin)}
                 />
               )}
               {tab === "setup" && (
@@ -1108,44 +1391,65 @@ export default function App() {
                   onRedoOnboarding={() => setShowOnboarding(true)}
                   onOpenApiKeys={() => navigateTab("keys")}
                   onInspectProvider={(providerId) => navigate({ selectedProvider: providerId })}
+                  telemetryHref={buildUrlFromRoute({ ...route, tab: "telemetry" })}
+                  onTelemetry={() => navigateTab("telemetry")}
+                />
+              )}
+              {tab === "telemetry" && (
+                <ProviderOverview
+                  setupHref={isAdmin ? buildUrlFromRoute({ ...route, tab: "setup" }) : undefined}
+                  onSetup={() => navigateTab("setup")}
+                  providerHref={(id) => buildUrlFromRoute({ ...route, tab: "setup", selectedProvider: id })}
+                  onProvider={(id) => navigate({ tab: "setup", selectedProvider: id })}
+                  onOpenView={(nextTab, id) => navigate({ tab: nextTab, agents: [id] })}
+                />
+              )}
+              {tab === "profile" && (
+                <ProfilePage
+                  onLogout={handleLogout}
+                  onProfileUpdated={(updated) => setAuthUser(updated)}
                 />
               )}
               {(tab === "settings" || tab === "exports") && (
                 <SettingsLayout
-                  current={tab}
-                  links={[
-                    { id: "settings", label: "Preferences", href: buildUrlFromRoute({ ...route, tab: "settings" }) },
-                    { id: "exports", label: "Data Exports", href: buildUrlFromRoute({ ...route, tab: "exports", exportReport: undefined, exportDeveloper: undefined }) },
-                  ]}
-                  onNavigate={navigateTab}
+                  current={settingsTab}
+                  links={SETTINGS_TABS.map(({ id, label }) => ({ id, label, href: buildUrlFromRoute(settingsTabRoute(id)) }))}
+                  onNavigate={(section) => navigate(settingsTabRoute(section))}
                 >
-                  {tab === "exports" ? (
-                    <ReportExportPage
-                      key={`${route.exportReport ?? ""}:${route.exportDeveloper ?? ""}:${route.adoptionInterval ?? ""}`}
-                      route={route}
-                    />
-                  ) : settingsData ? (
+                  {settingsData && (
                     <AppSettingsPage
+                      section={settingsTab}
                       initial={settingsData}
                       authUser={authUser}
                       billingEnabled={billingEnabled}
                       isDemo={workspace === "demo"}
-                      onWorkspacesChanged={(nextList, selectSlug) => {
-                        setWorkspaces(nextList);
-                        const selected = nextList.find((workspace) => workspace.slug === selectSlug);
-                        if (selected) selectNamedWorkspace(selected);
-                      }}
+                      activeWorkspace={activeWorkspace}
+                      onWorkspacesChanged={handleWorkspacesChanged}
+                      onWorkspaceDeleted={handleWorkspaceDeleted}
+                      onPrivacyChanged={() => loadSetup(workspace === "demo" || !isAdmin)}
                       onSettingsSaved={(result) => {
                         if (workspace !== getApiWorkspace() || activeWorkspaceSlug !== getApiWorkspaceSlug()) return;
                         ++settingsRequest.current;
                         applySettings(result);
+                        if (activeWorkspace && activeWorkspace.name !== result.org_name) {
+                          setWorkspaces((previous) => previous.map((item) => item.id === activeWorkspace.id
+                            ? { ...item, name: result.org_name }
+                            : item));
+                        }
                       }}
                     />
-                  ) : settingsFailed ? (
+                  )}
+                  {tab === "exports" && (
+                    <ReportExportPage
+                      key={`${route.exportReport ?? ""}:${route.exportDeveloper ?? ""}:${route.adoptionInterval ?? ""}`}
+                      route={route}
+                    />
+                  )}
+                  {tab === "settings" && !settingsData && (settingsFailed ? (
                     <AnalyticsError retry={loadSettings}>Could not load application settings.</AnalyticsError>
                   ) : (
                     <p role="status" className="text-sm text-slate-500">Loading application settings…</p>
-                  )}
+                  ))}
                 </SettingsLayout>
               )}
             </>
@@ -1165,7 +1469,7 @@ export default function App() {
                 : prev
             );
             setShowOnboarding(false);
-            loadSetup(workspace === "demo" || demoMode);
+            loadSetup(false);
           }}
           onClose={() => setShowOnboarding(false)}
         />
