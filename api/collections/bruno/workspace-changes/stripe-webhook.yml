@@ -2,7 +2,7 @@
 info:
   name: Stripe Webhook
   type: http
-  seq: 14
+  seq: 15
 http:
   method: POST
   url: '{{base_url}}/api/v1/billing/webhook'

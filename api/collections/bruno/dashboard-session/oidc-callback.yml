@@ -2,7 +2,7 @@
 info:
   name: Oidc Callback
   type: http
-  seq: 4
+  seq: 5
 http:
   method: GET
   url: '{{base_url}}/api/v1/auth/oidc/callback'

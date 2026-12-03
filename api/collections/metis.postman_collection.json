@@ -382,6 +382,42 @@
           ]
         },
         {
+          "name": "Get My Profile",
+          "request": {
+            "method": "GET",
+            "description": "GET /api/v1/auth/me",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/me",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "me"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "Oidc Callback",
           "request": {
             "method": "GET",
@@ -468,6 +504,99 @@
                   "disabled": true,
                   "description": ""
                 }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Update My Profile",
+          "request": {
+            "method": "PATCH",
+            "description": "PATCH /api/v1/auth/me",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/me",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "me"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"display_name\": \"example\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Logout All Sessions",
+          "request": {
+            "method": "POST",
+            "description": "POST /api/v1/auth/logout-all",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/auth/logout-all",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "auth",
+                "logout-all"
               ]
             }
           },
@@ -1551,6 +1680,318 @@
           ]
         },
         {
+          "name": "Get Client Version Detail",
+          "request": {
+            "method": "GET",
+            "description": "GET /api/v1/clients/{agent_type}/{client_version}\n\n- days: Range 1 through 365.\n- start_date: Use YYYY-MM-DD.\n- end_date: Use YYYY-MM-DD.",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/clients/:agent_type/:client_version?days=30",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "clients",
+                ":agent_type",
+                ":client_version"
+              ],
+              "query": [
+                {
+                  "key": "days",
+                  "value": "30",
+                  "disabled": false,
+                  "description": "Range 1 through 365."
+                },
+                {
+                  "key": "team",
+                  "value": "API Collection",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "start_date",
+                  "value": "2026-01-01",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                },
+                {
+                  "key": "end_date",
+                  "value": "2026-01-31",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                }
+              ],
+              "variable": [
+                {
+                  "key": "agent_type",
+                  "value": "example"
+                },
+                {
+                  "key": "client_version",
+                  "value": "example"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get Model Detail",
+          "request": {
+            "method": "GET",
+            "description": "GET /api/v1/models/{model_name}\n\n- days: Range 1 through 365.\n- start_date: Use YYYY-MM-DD.\n- end_date: Use YYYY-MM-DD.",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/models/:model_name?days=30",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "models",
+                ":model_name"
+              ],
+              "query": [
+                {
+                  "key": "days",
+                  "value": "30",
+                  "disabled": false,
+                  "description": "Range 1 through 365."
+                },
+                {
+                  "key": "team",
+                  "value": "API Collection",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "agent",
+                  "value": "claude_code",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "start_date",
+                  "value": "2026-01-01",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                },
+                {
+                  "key": "end_date",
+                  "value": "2026-01-31",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                }
+              ],
+              "variable": [
+                {
+                  "key": "model_name",
+                  "value": "example"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get Model Pricing",
+          "request": {
+            "method": "GET",
+            "description": "GET /api/v1/pricing",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/pricing",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "pricing"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get Provider Overview",
+          "request": {
+            "method": "GET",
+            "description": "GET /api/v1/providers/overview",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/providers/overview",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "providers",
+                "overview"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get Tool Detail",
+          "request": {
+            "method": "GET",
+            "description": "GET /api/v1/tools/{tool_name}\n\n- days: Range 1 through 365.\n- start_date: Use YYYY-MM-DD.\n- end_date: Use YYYY-MM-DD.",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/tools/:tool_name?days=30",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "tools",
+                ":tool_name"
+              ],
+              "query": [
+                {
+                  "key": "days",
+                  "value": "30",
+                  "disabled": false,
+                  "description": "Range 1 through 365."
+                },
+                {
+                  "key": "team",
+                  "value": "API Collection",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "agent",
+                  "value": "claude_code",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "start_date",
+                  "value": "2026-01-01",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                },
+                {
+                  "key": "end_date",
+                  "value": "2026-01-31",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                }
+              ],
+              "variable": [
+                {
+                  "key": "tool_name",
+                  "value": "example"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "List Workspaces",
           "request": {
             "method": "GET",
@@ -2091,6 +2532,64 @@
           ]
         },
         {
+          "name": "Delete Model Pricing",
+          "request": {
+            "method": "DELETE",
+            "description": "DELETE /api/v1/pricing/{model_pattern}",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/pricing/:model_pattern?agent_type=example",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "pricing",
+                ":model_pattern"
+              ],
+              "query": [
+                {
+                  "key": "agent_type",
+                  "value": "example",
+                  "disabled": false,
+                  "description": ""
+                }
+              ],
+              "variable": [
+                {
+                  "key": "model_pattern",
+                  "value": "example"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "Remove Workspace Member",
           "request": {
             "method": "DELETE",
@@ -2401,6 +2900,113 @@
           ]
         },
         {
+          "name": "Recalculate Pricing",
+          "request": {
+            "method": "POST",
+            "description": "POST /api/v1/pricing/recalculate",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/pricing/recalculate",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "pricing",
+                "recalculate"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Import Provider Report",
+          "request": {
+            "method": "POST",
+            "description": "Import normalized billing, adoption, or delivery records for this workspace.",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/report-import/:dataset",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "report-import",
+                ":dataset"
+              ],
+              "variable": [
+                {
+                  "key": "dataset",
+                  "value": "billing"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "[\n  {\n    \"day\": \"2026-11-01\",\n    \"source\": \"openrouter\",\n    \"unit\": \"USD\",\n    \"amount\": \"0.42\"\n  }\n]",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "Create Workspace",
           "request": {
             "method": "POST",
@@ -2552,6 +3158,62 @@
             "body": {
               "mode": "raw",
               "raw": "{\n  \"token\": \"example\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Upsert Model Pricing",
+          "request": {
+            "method": "PUT",
+            "description": "PUT /api/v1/pricing",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/pricing",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "pricing"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"agent_type\": \"example\",\n  \"model_pattern\": \"example\",\n  \"input_per_1m\": 0.0,\n  \"output_per_1m\": 0.0,\n  \"cache_write_per_1m\": 0.0,\n  \"cache_read_per_1m\": 0.0,\n  \"billing_mode\": \"per_token\"\n}",
               "options": {
                 "raw": {
                   "language": "json"

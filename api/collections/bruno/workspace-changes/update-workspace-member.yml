@@ -2,7 +2,7 @@
 info:
   name: Update Workspace Member
   type: http
-  seq: 11
+  seq: 12
 http:
   method: PATCH
   url: '{{base_url}}/api/v1/workspaces/members/:user_id'

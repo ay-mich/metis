@@ -2,7 +2,7 @@
 info:
   name: Remove Workspace Member
   type: http
-  seq: 9
+  seq: 10
 http:
   method: DELETE
   url: '{{base_url}}/api/v1/workspaces/members/:user_id'
