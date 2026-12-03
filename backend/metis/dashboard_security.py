@@ -26,12 +26,21 @@ _WEBHOOK_API = frozenset({
     ("POST", "/api/v1/billing/webhook"),
 })
 _VIEWER_API = frozenset({
+    "/api/v1/auth/me",
     "/api/v1/teams", "/api/v1/seats", "/api/v1/spend", "/api/v1/cache", "/api/v1/adoption",
     "/api/v1/deep-insights", "/api/v1/setup", "/api/v1/settings", "/api/v1/workspaces",
     "/api/v1/billing/status",
 })
-_VIEWER_API_PREFIXES = ("/api/v1/users/", "/api/v1/providers/")
+_VIEWER_API_PREFIXES = (
+    "/api/v1/users/",
+    "/api/v1/providers/",
+    "/api/v1/tools/",
+    "/api/v1/models/",
+    "/api/v1/clients/",
+)
 _USER_MUTATION_API = frozenset({
+    ("PATCH", "/api/v1/auth/me"),
+    ("POST", "/api/v1/auth/logout-all"),
     ("POST", "/api/v1/workspaces"),
     ("POST", "/api/v1/workspaces/invitations/accept"),
 })
@@ -41,7 +50,7 @@ _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _LOCAL_ORIGINS = tuple(
     f"http://{host}:{port}" for host in ("localhost", "127.0.0.1", "[::1]") for port in (5173, 8000)
 )
-_SENSITIVE_DOWNLOADS = frozenset({"/api/v1/exports", "/api/v1/seats/import"})
+_SENSITIVE_DOWNLOADS = frozenset({"/api/v1/exports", "/api/v1/seats/import", "/api/v1/pricing/recalculate"})
 MAX_CSV_UPLOAD_BYTES = 5 * 1024 * 1024
 _MAX_JSON_REQUEST_BYTES = 1024 * 1024
 _CSP = (
@@ -152,7 +161,6 @@ async def _check_dashboard_access(request: Request) -> None:
                 headers={"Retry-After": "5"},
             ) from exc
         request.state.resolved_org_id = ws_org_id
-        principal.workspace_role = ws_role
         role = "admin" if ws_role in ("owner", "admin") else "viewer"
         request.state.dashboard_role = role
 

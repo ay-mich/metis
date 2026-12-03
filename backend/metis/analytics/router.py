@@ -5,9 +5,9 @@ import csv
 import io
 import math
 import secrets
-from datetime import UTC, date, datetime
+from datetime import date, datetime
 from decimal import Decimal
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -33,6 +33,13 @@ from metis.analytics.exports import (
     ReportExportTooLarge,
     build_report_archive,
 )
+from metis.analytics.report_calendar import report_zone
+from metis.analytics.report_imports import (
+    MAX_IMPORT_BYTES,
+    ImportDataset,
+    parse_report_import,
+    store_report_import,
+)
 from metis.analytics.repository import (
     AdoptionInterval,
     AnalyticsRepository,
@@ -51,6 +58,7 @@ from metis.auth import (
 from metis.config import settings
 from metis.dashboard_security import MAX_CSV_UPLOAD_BYTES, require_dashboard_access
 from metis.db import hash_api_key
+from metis.ingest.otlp import SCHEMA_OBSERVED_NAMES, registered_otlp_metrics
 from metis.ingest.providers import PROVIDER_SPECS, run_provider_test_scenario
 from metis.ingest.router import SlidingWindowRateLimiter, _client_ip
 from metis.platform_telemetry import collect_live_runtime
@@ -82,6 +90,8 @@ def _get_org_id(request: Request) -> UUID:
         demo_id = getattr(request.app.state, "demo_org_id", None)
         if demo_id is None or demo_id == org_id:
             raise HTTPException(status_code=404, detail="Demo workspace is unavailable")
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and request.url.path != "/api/v1/exports":
+            raise HTTPException(status_code=403, detail="Demo workspace is read-only")
         org_id = demo_id
     request.state.resolved_workspace = workspace
     return org_id
@@ -98,17 +108,37 @@ def _validate_date_range(start_date: date | None, end_date: date | None) -> None
             )
     if start_date is not None and end_date is not None and start_date > end_date:
         raise HTTPException(status_code=422, detail="The start date must precede the end date")
-    if start_date is not None:
-        effective_end = end_date or datetime.now(UTC).date()
-        if (effective_end - start_date).days + 1 > 365:
-            raise HTTPException(
-                status_code=422,
-                detail="Custom date range cannot exceed 365 days",
-            )
+    if start_date is not None and end_date is not None and (end_date - start_date).days >= 365:
+        raise HTTPException(status_code=422, detail="Custom date range cannot exceed 365 days")
+
+
+async def _report_scope(
+    request: Request, start_date: date | None, end_date: date | None,
+) -> tuple[AnalyticsRepository, UUID, dict[str, Any]]:
+    _validate_date_range(start_date, end_date)
+    repo, org_id = _get_repo(request), _get_org_id(request)
+    preferences = (await repo.get_app_settings(org_id))["settings"]
+    timezone = report_zone(str(preferences.get("timezone") or "UTC")).key
+    if start_date is not None and end_date is None:
+        today = datetime.now(report_zone(timezone)).date()
+        _validate_date_range(start_date, max(today, start_date))
+    return repo, org_id, {**preferences, "timezone": timezone}
 
 
 class LoginRequest(BaseModel):
     password: str = Field(max_length=1024)
+
+
+class UpdateProfileRequest(BaseModel):
+    display_name: str = Field(min_length=1, max_length=120)
+
+    @field_validator("display_name")
+    @classmethod
+    def _display_name_not_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Display name cannot be blank")
+        return cleaned
 
 
 AGENT_LABELS: dict[str, str] = {
@@ -138,6 +168,8 @@ class UpdateKeyRequest(BaseModel):
 class UpdatePreferencesRequest(BaseModel):
     enabled_agents: list[Annotated[str, Field(max_length=64)]] = Field(max_length=32)
     onboarding_completed: bool | None = None
+    privacy_mode: Literal["privacy_first", "full_capture"] | None = None
+    content_retention_days: int | None = Field(default=None, ge=1, le=90)
 
 
 class UpdateUserRequest(BaseModel):
@@ -321,6 +353,199 @@ async def logout(request: Request, response: Response) -> dict:
     return {"authenticated": False}
 
 
+@router.get("/auth/me")
+async def get_my_profile(request: Request) -> dict:
+    principal = get_current_principal(request)
+    role = getattr(request.state, "dashboard_role", None) or (
+        principal.role if principal is not None else "admin"
+    )
+    auth_method = principal.auth_method if principal is not None else settings.auth_mode
+    auth_provider_name = (
+        settings.oidc_provider_name
+        if auth_method == "oidc"
+        else ("Password" if auth_method == "password" else "Local (no authentication)")
+    )
+
+    user_data: dict | None = None
+    workspaces_data: list[dict] = []
+    session_expires_at: str | None = None
+    active_sessions = 0
+
+    token_raw = request.cookies.get(DASHBOARD_SESSION_COOKIE)
+    token_hash = hash_api_key(token_raw) if token_raw else None
+
+    async with request.app.state.pool.acquire() as conn:
+        if principal is not None and principal.user_id is not None:
+            user_row = await conn.fetchrow(
+                """
+                SELECT id, email, display_name, avatar_url, auth_provider,
+                       email_verified, created_at, last_login_at
+                FROM users
+                WHERE id = $1
+                """,
+                principal.user_id,
+            )
+            if user_row is not None:
+                user_data = {
+                    "id": str(user_row["id"]),
+                    "email": user_row["email"],
+                    "display_name": user_row["display_name"] or user_row["email"],
+                    "avatar_url": user_row["avatar_url"],
+                    "auth_provider": user_row["auth_provider"],
+                    "email_verified": bool(user_row["email_verified"]),
+                    "created_at": user_row["created_at"].isoformat()
+                    if user_row["created_at"]
+                    else None,
+                    "last_login_at": user_row["last_login_at"].isoformat()
+                    if user_row["last_login_at"]
+                    else None,
+                }
+            ws_rows = await conn.fetch(
+                """
+                SELECT o.id, o.name, o.slug, m.role, m.created_at
+                FROM org_memberships m
+                JOIN organizations o ON o.id = m.org_id
+                WHERE m.user_id = $1 AND o.slug <> 'demo'
+                ORDER BY m.created_at ASC
+                """,
+                principal.user_id,
+            )
+            workspaces_data = [
+                {
+                    "id": str(r["id"]),
+                    "name": r["name"],
+                    "slug": r["slug"],
+                    "role": r["role"],
+                    "joined_at": r["created_at"].isoformat() if r["created_at"] else None,
+                }
+                for r in ws_rows
+            ]
+            sess_row = await conn.fetchrow(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE expires_at > NOW()) AS active_count,
+                    MAX(expires_at) FILTER (WHERE token_hash = $2) AS current_expires_at
+                FROM dashboard_sessions
+                WHERE user_id = $1
+                """,
+                principal.user_id,
+                token_hash or "",
+            )
+            if sess_row is not None:
+                active_sessions = int(sess_row["active_count"] or 0)
+                if sess_row["current_expires_at"] is not None:
+                    session_expires_at = sess_row["current_expires_at"].isoformat()
+        elif token_hash is not None:
+            sess_row = await conn.fetchrow(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE expires_at > NOW()) AS active_count,
+                    MAX(expires_at) FILTER (WHERE token_hash = $3) AS current_expires_at
+                FROM dashboard_sessions
+                WHERE org_id = $1 AND role = $2 AND user_id IS NULL
+                """,
+                request.app.state.default_org_id,
+                role,
+                token_hash,
+            )
+            if sess_row is not None:
+                active_sessions = int(sess_row["active_count"] or 0)
+                if sess_row["current_expires_at"] is not None:
+                    session_expires_at = sess_row["current_expires_at"].isoformat()
+
+    return {
+        "authenticated": True,
+        "auth_mode": settings.auth_mode,
+        "auth_method": auth_method,
+        "auth_provider_name": auth_provider_name,
+        "role": role,
+        "user": user_data,
+        "session": {
+            "expires_at": session_expires_at,
+            "active_sessions": active_sessions,
+        },
+        "workspaces": workspaces_data,
+    }
+
+
+@router.patch("/auth/me")
+async def update_my_profile(request: Request, payload: UpdateProfileRequest) -> dict:
+    principal = get_current_principal(request)
+    if principal is None or principal.user_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Profile display name can only be edited for named user accounts.",
+        )
+
+    async with request.app.state.pool.acquire() as conn:
+        prev = await conn.fetchrow(
+            "SELECT email, display_name FROM users WHERE id = $1",
+            principal.user_id,
+        )
+        if prev is None:
+            raise HTTPException(status_code=404, detail="User account not found")
+
+        old_name = prev["display_name"] or ""
+        new_name = payload.display_name
+        if old_name != new_name:
+            await conn.execute(
+                "UPDATE users SET display_name = $2 WHERE id = $1",
+                principal.user_id,
+                new_name,
+            )
+
+    if old_name != new_name:
+        repo = _get_repo(request)
+        await repo.record_audit_log(
+            org_id=_get_org_id(request),
+            actor=get_current_actor(request),
+            category="account",
+            action="profile.updated",
+            entity_type="user",
+            entity_id=prev["email"],
+            summary=f'Updated profile display name for {prev["email"]}',
+            changes={"display_name": {"from": old_name or None, "to": new_name}},
+        )
+
+    return await get_my_profile(request)
+
+
+@router.post("/auth/logout-all")
+async def logout_all_sessions(request: Request, response: Response) -> dict:
+    principal = get_current_principal(request)
+    role = getattr(request.state, "dashboard_role", None) or (
+        principal.role if principal is not None else "admin"
+    )
+    revoked = 0
+    if settings.auth_mode != "none":
+        async with request.app.state.pool.acquire() as conn:
+            if principal is not None and principal.user_id is not None:
+                rows = await conn.fetch(
+                    "DELETE FROM dashboard_sessions WHERE user_id = $1 RETURNING token_hash",
+                    principal.user_id,
+                )
+                revoked = len(rows)
+            else:
+                rows = await conn.fetch(
+                    """
+                    DELETE FROM dashboard_sessions
+                    WHERE org_id = $1 AND role = $2 AND user_id IS NULL
+                    RETURNING token_hash
+                    """,
+                    request.app.state.default_org_id,
+                    role,
+                )
+                revoked = len(rows)
+
+    response.delete_cookie(
+        DASHBOARD_SESSION_COOKIE,
+        httponly=True,
+        secure=settings.public_url.startswith("https://"),
+        samesite="lax",
+    )
+    return {"authenticated": False, "revoked_sessions": revoked}
+
+
 @router.get("/teams")
 async def get_teams(request: Request) -> dict:
     repo = _get_repo(request)
@@ -338,16 +563,16 @@ async def get_seats(
     start_date: Annotated[date | None, Query()] = None,
     end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
-    _validate_date_range(start_date, end_date)
-    repo = _get_repo(request)
+    repo, org_id, preferences = await _report_scope(request, start_date, end_date)
     return await repo.get_seat_utilization(
-        _get_org_id(request),
+        org_id,
         days=days,
         dormant_days=dormant_days,
         team=team or None,
         agent=agent or None,
         start_date=start_date,
         end_date=end_date,
+        timezone=preferences["timezone"],
     )
 
 
@@ -420,15 +645,15 @@ async def get_spend(
     start_date: Annotated[date | None, Query()] = None,
     end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
-    _validate_date_range(start_date, end_date)
-    repo = _get_repo(request)
+    repo, org_id, preferences = await _report_scope(request, start_date, end_date)
     return await repo.get_spend_and_tokens(
-        _get_org_id(request),
+        org_id,
         days=days,
         team=team or None,
         agent=agent or None,
         start_date=start_date,
         end_date=end_date,
+        timezone=preferences["timezone"],
     )
 
 
@@ -441,15 +666,15 @@ async def get_cache(
     start_date: Annotated[date | None, Query()] = None,
     end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
-    _validate_date_range(start_date, end_date)
-    repo = _get_repo(request)
+    repo, org_id, preferences = await _report_scope(request, start_date, end_date)
     return await repo.get_cache_efficiency(
-        _get_org_id(request),
+        org_id,
         days=days,
         team=team or None,
         agent=agent or None,
         start_date=start_date,
         end_date=end_date,
+        timezone=preferences["timezone"],
     )
 
 
@@ -464,10 +689,9 @@ async def get_adoption(
     days: Annotated[int | None, Query(ge=1, le=365)] = None,
     interval: AdoptionInterval = "week",
 ) -> dict:
-    _validate_date_range(start_date, end_date)
-    repo = _get_repo(request)
+    repo, org_id, preferences = await _report_scope(request, start_date, end_date)
     return await repo.get_weekly_adoption(
-        _get_org_id(request),
+        org_id,
         weeks=weeks,
         days=days,
         interval=interval,
@@ -475,6 +699,7 @@ async def get_adoption(
         agent=agent or None,
         start_date=start_date,
         end_date=end_date,
+        timezone=preferences["timezone"],
     )
 
 
@@ -488,13 +713,7 @@ async def get_deep_insights(
     end_date: Annotated[date | None, Query()] = None,
     section: Annotated[InsightSection | None, Query()] = None,
 ) -> dict:
-    _validate_date_range(start_date, end_date)
-    repo = _get_repo(request)
-    org_id = _get_org_id(request)
-    tz_name = "UTC"
-    if section in (None, "adoption"):
-        app_cfg = await repo.get_app_settings(org_id)
-        tz_name = str(app_cfg["settings"].get("timezone") or "UTC")
+    repo, org_id, preferences = await _report_scope(request, start_date, end_date)
     return await repo.get_deep_insights(
         org_id,
         days=days,
@@ -502,7 +721,7 @@ async def get_deep_insights(
         agent=agent or None,
         start_date=start_date,
         end_date=end_date,
-        timezone=tz_name,
+        timezone=preferences["timezone"],
         section=section,
     )
 
@@ -529,6 +748,75 @@ async def update_developer_seats(request: Request, payload: BulkDeveloperUpdateR
     return {"updated": changed, "selected": len(ids)}
 
 
+@router.get("/tools/{tool_name:path}")
+async def get_tool_detail(
+    request: Request,
+    tool_name: Annotated[str, Path(min_length=1, max_length=256)],
+    days: int = Query(30, ge=1, le=365),
+    team: str | None = Query(None, max_length=1500),
+    agent: str | None = Query(None, max_length=1500),
+    start_date: Annotated[date | None, Query()] = None,
+    end_date: Annotated[date | None, Query()] = None,
+) -> dict:
+    repo, org_id, preferences = await _report_scope(request, start_date, end_date)
+    return await repo.get_tool_detail(
+        org_id,
+        tool_name=tool_name,
+        days=days,
+        team=team or None,
+        agent=agent or None,
+        start_date=start_date,
+        end_date=end_date,
+        timezone=preferences["timezone"],
+    )
+
+
+@router.get("/models/{model_name:path}")
+async def get_model_detail(
+    request: Request,
+    model_name: Annotated[str, Path(min_length=1, max_length=256)],
+    days: int = Query(30, ge=1, le=365),
+    team: str | None = Query(None, max_length=1500),
+    agent: str | None = Query(None, max_length=1500),
+    start_date: Annotated[date | None, Query()] = None,
+    end_date: Annotated[date | None, Query()] = None,
+) -> dict:
+    repo, org_id, preferences = await _report_scope(request, start_date, end_date)
+    return await repo.get_model_detail(
+        org_id,
+        model_name=model_name,
+        days=days,
+        team=team or None,
+        agent=agent or None,
+        start_date=start_date,
+        end_date=end_date,
+        timezone=preferences["timezone"],
+    )
+
+
+@router.get("/clients/{agent_type}/{client_version:path}")
+async def get_client_version_detail(
+    request: Request,
+    agent_type: Annotated[str, Path(min_length=1, max_length=64)],
+    client_version: Annotated[str, Path(min_length=1, max_length=128)],
+    days: int = Query(30, ge=1, le=365),
+    team: str | None = Query(None, max_length=1500),
+    start_date: Annotated[date | None, Query()] = None,
+    end_date: Annotated[date | None, Query()] = None,
+) -> dict:
+    repo, org_id, preferences = await _report_scope(request, start_date, end_date)
+    return await repo.get_client_version_detail(
+        org_id,
+        agent_type=agent_type,
+        client_version=client_version,
+        days=days,
+        team=team or None,
+        start_date=start_date,
+        end_date=end_date,
+        timezone=preferences["timezone"],
+    )
+
+
 @router.get("/users/{user_identifier:path}/events")
 async def get_user_events(
     request: Request,
@@ -547,15 +835,15 @@ async def get_user_events(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0, le=1_000_000),
 ) -> dict:
-    _validate_date_range(start_date, end_date)
-    repo = _get_repo(request)
+    repo, org_id, preferences = await _report_scope(request, start_date, end_date)
     return await repo.get_user_events(
-        _get_org_id(request),
+        org_id,
         user_identifier=user_identifier,
         days=days,
         agent=agent or None,
         start_date=start_date,
         end_date=end_date,
+        timezone=preferences["timezone"],
         kind=kind,
         search=search,
         sort_by=sort_by,
@@ -575,16 +863,16 @@ async def get_user_detail(
     start_date: Annotated[date | None, Query()] = None,
     end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
-    _validate_date_range(start_date, end_date)
-    repo = _get_repo(request)
+    repo, org_id, preferences = await _report_scope(request, start_date, end_date)
     detail = await repo.get_user_detail(
-        _get_org_id(request),
+        org_id,
         user_identifier=user_identifier,
         days=days,
         dormant_days=dormant_days,
         agent=agent or None,
         start_date=start_date,
         end_date=end_date,
+        timezone=preferences["timezone"],
     )
     if detail is None:
         raise HTTPException(status_code=404, detail="User not found")
@@ -621,10 +909,18 @@ async def update_user_profile(
 async def get_setup(request: Request) -> dict:
     org_id = _get_org_id(request)
     repo = _get_repo(request)
-    keys = await repo.list_ingest_keys(org_id) if get_current_actor(request) == "admin" else []
+    keys = (
+        await repo.list_ingest_keys(org_id)
+        if getattr(request.state, "dashboard_role", None) == "admin"
+        else []
+    )
     async with tenant_connection(request.app.state.pool, org_id) as conn:
         org = await conn.fetchrow(
-            "SELECT name, enabled_agents, onboarding_completed FROM organizations WHERE id = $1",
+            """
+            SELECT name, enabled_agents, onboarding_completed, privacy_mode, content_retention_days
+            FROM organizations
+            WHERE id = $1
+            """,
             org_id,
         )
         observed_rows = await conn.fetch(
@@ -635,11 +931,23 @@ async def get_setup(request: Request) -> dict:
         list(org["enabled_agents"]) if org and org["enabled_agents"] else ["claude_code"]
     )
     onboarding_completed = bool(org["onboarding_completed"]) if org else False
+    privacy_mode = (
+        org["privacy_mode"]
+        if org and "privacy_mode" in org and org["privacy_mode"] in ("privacy_first", "full_capture")
+        else "privacy_first"
+    )
+    content_retention_days = (
+        int(org["content_retention_days"])
+        if org and "content_retention_days" in org and org["content_retention_days"] is not None
+        else 14
+    )
     return {
         "org_name": org["name"] if org else settings.default_org_name,
         "public_url": settings.public_url.rstrip("/"),
         "enabled_agents": enabled_agents,
         "onboarding_completed": onboarding_completed,
+        "privacy_mode": privacy_mode,
+        "content_retention_days": content_retention_days,
         "observed_agents": [r["agent_type"] for r in observed_rows],
         "keys": keys,
     }
@@ -657,9 +965,15 @@ async def update_setup_preferences(
             detail=f"Select at least one supported agent ({', '.join(sorted(VALID_AGENTS))})",
         )
 
+    privacy_changed = False
     async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
         prev_org = await conn.fetchrow(
-            "SELECT enabled_agents, onboarding_completed FROM organizations WHERE id = $1 FOR UPDATE",
+            """
+            SELECT enabled_agents, onboarding_completed, privacy_mode, content_retention_days
+            FROM organizations
+            WHERE id = $1
+            FOR UPDATE
+            """,
             org_id,
         )
         prev_agents = (
@@ -668,33 +982,56 @@ async def update_setup_preferences(
             else ["claude_code"]
         )
         prev_onboarded = bool(prev_org["onboarding_completed"]) if prev_org else False
+        prev_privacy = (
+            prev_org["privacy_mode"]
+            if prev_org and "privacy_mode" in prev_org and prev_org["privacy_mode"] in ("privacy_first", "full_capture")
+            else "privacy_first"
+        )
+        prev_retention = (
+            int(prev_org["content_retention_days"])
+            if prev_org and "content_retention_days" in prev_org and prev_org["content_retention_days"] is not None
+            else 14
+        )
 
-        if payload.onboarding_completed is None:
-            row = await conn.fetchrow(
-                """
-                UPDATE organizations
-                SET enabled_agents = $2
-                WHERE id = $1
-                RETURNING enabled_agents, onboarding_completed
-                """,
-                org_id,
-                cleaned,
-            )
-        else:
-            row = await conn.fetchrow(
-                """
-                UPDATE organizations
-                SET enabled_agents = $2, onboarding_completed = $3
-                WHERE id = $1
-                RETURNING enabled_agents, onboarding_completed
-                """,
-                org_id,
-                cleaned,
-                payload.onboarding_completed,
-            )
+        target_onboarded = (
+            prev_onboarded if payload.onboarding_completed is None else payload.onboarding_completed
+        )
+        target_privacy = payload.privacy_mode or prev_privacy
+        target_retention = (
+            payload.content_retention_days
+            if payload.content_retention_days is not None
+            else prev_retention
+        )
+
+        row = await conn.fetchrow(
+            """
+            UPDATE organizations
+            SET enabled_agents = $2,
+                onboarding_completed = $3,
+                privacy_mode = $4,
+                content_retention_days = $5
+            WHERE id = $1
+            RETURNING enabled_agents, onboarding_completed, privacy_mode, content_retention_days
+            """,
+            org_id,
+            cleaned,
+            target_onboarded,
+            target_privacy,
+            target_retention,
+        )
 
         new_agents = list(row["enabled_agents"]) if row else cleaned
-        new_onboarded = bool(row["onboarding_completed"]) if row else False
+        new_onboarded = bool(row["onboarding_completed"]) if row else target_onboarded
+        new_privacy = (
+            str(row["privacy_mode"])
+            if row and "privacy_mode" in row
+            else target_privacy
+        )
+        new_retention = (
+            int(row["content_retention_days"])
+            if row and "content_retention_days" in row and row["content_retention_days"] is not None
+            else target_retention
+        )
         actor = get_current_actor(request)
         repo = _get_repo(request)
 
@@ -742,10 +1079,107 @@ async def update_setup_preferences(
                 connection=conn,
             )
 
+        privacy_changes: dict[str, dict[str, object]] = {}
+        if prev_privacy != new_privacy:
+            privacy_changes["privacy_mode"] = {"from": prev_privacy, "to": new_privacy}
+        if prev_retention != new_retention:
+            privacy_changes["content_retention_days"] = {
+                "from": prev_retention,
+                "to": new_retention,
+            }
+        if privacy_changes:
+            privacy_changed = True
+            await repo.record_audit_log(
+                org_id=org_id,
+                actor=actor,
+                category="system",
+                action="privacy.updated",
+                entity_type="organization",
+                entity_id=str(org_id),
+                summary=(
+                    f'Updated telemetry privacy: mode "{new_privacy}"'
+                    f" ({new_retention}d retention)"
+                ),
+                changes=privacy_changes,
+                connection=conn,
+            )
+
+    if privacy_changed:
+        key_cache = getattr(request.app.state, "key_cache", None)
+        if key_cache is not None and hasattr(key_cache, "invalidate"):
+            key_cache.invalidate()
+
     return {
         "enabled_agents": new_agents,
         "onboarding_completed": new_onboarded,
+        "privacy_mode": new_privacy,
+        "content_retention_days": new_retention,
     }
+
+
+@router.get("/content-captures")
+async def get_content_captures(
+    request: Request,
+    days: int = Query(14, ge=1, le=365),
+    start_date: Annotated[date | None, Query()] = None,
+    end_date: Annotated[date | None, Query()] = None,
+    provider: str | None = Query(None, max_length=256),
+    team: str | None = Query(None, max_length=256),
+    capture_type: Literal["prompt", "response", "tool_call", "exchange"] | None = Query(None),
+    search: str | None = Query(None, max_length=200),
+    user_identifier: str | None = Query(None, max_length=255),
+    session_id: str | None = Query(None, max_length=255),
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=100000),
+) -> dict:
+    repo, org_id, preferences = await _report_scope(request, start_date, end_date)
+    return await repo.get_content_captures(
+        org_id=org_id,
+        days=days,
+        start_date=start_date,
+        end_date=end_date,
+        timezone=preferences["timezone"],
+        provider=provider,
+        team=team,
+        capture_type=capture_type,
+        search=search,
+        user_identifier=user_identifier,
+        session_id=session_id,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.delete("/content-captures")
+async def purge_content_captures(request: Request) -> dict:
+    org_id = _get_org_id(request)
+    repo = _get_repo(request)
+    async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
+        deleted = int(
+            await conn.fetchval(
+                """
+                WITH del AS (
+                    DELETE FROM content_captures WHERE org_id = $1 RETURNING 1
+                )
+                SELECT COUNT(*) FROM del
+                """,
+                org_id,
+            )
+            or 0
+        )
+        if deleted > 0:
+            await repo.record_audit_log(
+                org_id=org_id,
+                actor=get_current_actor(request),
+                category="system",
+                action="content_captures.purged",
+                entity_type="content_captures",
+                entity_id=str(org_id),
+                summary=f"Purged {deleted} captured content record(s)",
+                changes={"deleted_count": {"from": deleted, "to": 0}},
+                connection=conn,
+            )
+    return {"deleted": deleted}
 
 
 async def _settings_with_exchange_rate(result: dict) -> dict:
@@ -761,10 +1195,10 @@ async def _settings_with_exchange_rate(result: dict) -> dict:
 async def export_reports(request: Request, payload: ReportExportRequest) -> Response:
     if "developer" in payload.sections and not payload.developer_id:
         raise HTTPException(status_code=422, detail="Select a developer to export their report")
-    _validate_date_range(payload.start_date, payload.end_date)
     try:
         async with asyncio.timeout(45):
-            archive = await build_report_archive(_get_repo(request), _get_org_id(request), payload)
+            repo, org_id, preferences = await _report_scope(request, payload.start_date, payload.end_date)
+            archive = await build_report_archive(repo, org_id, payload, preferences)
     except DeveloperReportNotFound as exc:
         raise HTTPException(status_code=404, detail="Developer not found") from exc
     except ReportExportTooLarge as exc:
@@ -856,141 +1290,132 @@ async def update_app_settings(
     return await _settings_with_exchange_rate(after)
 
 
-@router.get("/providers/{agent_id}")
-async def get_provider_detail(request: Request, agent_id: str) -> dict:
-    if agent_id not in PROVIDER_SPECS:
-        raise HTTPException(status_code=404, detail="Unknown provider")
-
-    org_id = _get_org_id(request)
-    spec = PROVIDER_SPECS[agent_id]
-
-    async with tenant_connection(request.app.state.pool, org_id) as conn:
-        org = await conn.fetchrow(
-            "SELECT enabled_agents, created_at FROM organizations WHERE id = $1",
-            org_id,
-        )
-        audit_added = await conn.fetchrow(
-            """
-            SELECT MAX(occurred_at) AS enabled_at
-            FROM audit_logs
-            WHERE org_id = $1 AND category = 'provider' AND action = 'provider.added' AND entity_id = $2
-            """,
-            org_id,
-            agent_id,
-        )
-        api_stats = await conn.fetchrow(
-            """
-            SELECT
-                COUNT(*) FILTER (WHERE event_type = 'api_request') AS api_requests,
-                COUNT(*) FILTER (WHERE event_type = 'api_error') AS api_errors,
-                COUNT(*) FILTER (WHERE cache_read_tokens > 0) AS cache_events,
-                COUNT(*) FILTER (WHERE event_type = 'api_request') AS cost_requests,
-                COUNT(*) FILTER (WHERE event_type = 'api_request' AND cost_source = 'reported') AS reported_cost_count,
-                COUNT(*) FILTER (WHERE event_type = 'api_request' AND cost_source = 'estimated') AS estimated_cost_count,
-                COUNT(*) FILTER (
-                    WHERE event_type = 'api_request' AND cost_source IS NULL AND cost_usd > 0
-                ) AS historical_cost_count,
-                COUNT(*) FILTER (
-                    WHERE cost_source IN ('reported', 'estimated') OR cost_usd > 0
-                ) AS cost_events,
-                COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0) AS total_tokens,
-                COALESCE(SUM(cost_usd), 0) AS total_cost_usd,
-                COUNT(DISTINCT user_identifier) AS active_seats,
-                COUNT(DISTINCT session_id) AS distinct_sessions,
-                MIN(occurred_at) AS first_seen_at,
-                MAX(occurred_at) AS last_seen_at,
-                MAX(occurred_at) FILTER (WHERE event_type = 'api_request') AS last_request_at,
-                MAX(occurred_at) FILTER (WHERE event_type = 'api_error') AS last_error_at,
-                MAX(occurred_at) FILTER (WHERE cache_read_tokens > 0) AS last_cache_at,
-                MAX(occurred_at) FILTER (WHERE cost_source IN ('reported', 'estimated') OR cost_usd > 0) AS last_cost_at
-            FROM api_events
-            WHERE org_id = $1 AND agent_type = $2
-            """,
-            org_id,
-            agent_id,
-        )
-        tool_stats = await conn.fetchrow(
-            """
-            SELECT COUNT(*) AS tool_calls, MAX(occurred_at) AS last_tool_at
-            FROM tool_events
-            WHERE org_id = $1 AND agent_type = $2
-            """,
-            org_id,
-            agent_id,
-        )
-        metric_rows = await conn.fetch(
-            """
-            SELECT metric_name, COUNT(*) AS cnt, COALESCE(SUM(value), 0) AS total_val, MAX(occurred_at) AS last_at
-            FROM activity_metrics
-            WHERE org_id = $1 AND agent_type = $2
-            GROUP BY metric_name
-            """,
-            org_id,
-            agent_id,
-        )
-        model_rows = await conn.fetch(
-            """
-            SELECT model, COUNT(*) AS requests
-            FROM api_events
-            WHERE org_id = $1 AND agent_type = $2 AND event_type = 'api_request'
-            GROUP BY model
-            ORDER BY requests DESC
-            LIMIT 10
-            """,
-            org_id,
-            agent_id,
-        )
-        surface_rows = await conn.fetch(
-            """
-            SELECT DISTINCT client_surface
-            FROM api_events
-            WHERE org_id = $1 AND agent_type = $2
-            ORDER BY client_surface
-            """,
-            org_id,
-            agent_id,
-        )
-
-    enabled_agents = (
-        list(org["enabled_agents"]) if org and org["enabled_agents"] else ["claude_code"]
+async def _load_provider_telemetry(conn: asyncpg.Connection, org_id: UUID, agent_id: str | None = None) -> dict:
+    """Read one provider or the whole workspace with the same grouped aggregates."""
+    api_stats = await conn.fetch(
+        """
+        SELECT agent_type,
+            COUNT(*) FILTER (WHERE event_type = 'api_request') AS api_requests,
+            COUNT(*) FILTER (WHERE event_type = 'api_error') AS api_errors,
+            COUNT(*) FILTER (WHERE cache_read_tokens > 0) AS cache_events,
+            COUNT(*) FILTER (WHERE event_type = 'api_request') AS cost_requests,
+            COUNT(*) FILTER (WHERE event_type = 'api_request' AND cost_source = 'reported') AS reported_cost_count,
+            COUNT(*) FILTER (WHERE event_type = 'api_request' AND cost_source = 'estimated') AS estimated_cost_count,
+            COUNT(*) FILTER (WHERE event_type = 'api_request' AND cost_source = 'subscription') AS subscription_cost_count,
+            COUNT(*) FILTER (
+                WHERE event_type = 'api_request' AND cost_source IS NULL AND cost_usd > 0
+            ) AS historical_cost_count,
+            COUNT(*) FILTER (
+                WHERE cost_source IN ('reported', 'estimated') OR cost_usd > 0
+            ) AS cost_events,
+            COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0) AS total_tokens,
+            COALESCE(SUM(cost_usd), 0) AS total_cost_usd,
+            COUNT(DISTINCT user_identifier) AS active_seats,
+            COUNT(DISTINCT session_id) AS distinct_sessions,
+            MIN(occurred_at) AS first_seen_at,
+            MAX(occurred_at) AS last_seen_at,
+            MAX(occurred_at) FILTER (WHERE event_type = 'api_request') AS last_request_at,
+            MAX(occurred_at) FILTER (WHERE event_type = 'api_error') AS last_error_at,
+            MAX(occurred_at) FILTER (WHERE cache_read_tokens > 0) AS last_cache_at,
+            MAX(occurred_at) FILTER (WHERE cost_source IN ('reported', 'estimated') OR cost_usd > 0) AS last_cost_at
+        FROM api_events
+        WHERE org_id = $1 AND ($2::text IS NULL OR agent_type = $2)
+        GROUP BY agent_type
+        """,
+        org_id,
+        agent_id,
     )
-    is_enabled = agent_id in enabled_agents
-    first_seen = api_stats["first_seen_at"] if api_stats else None
-    last_seen = api_stats["last_seen_at"] if api_stats else None
-    enabled_since = (
-        (audit_added["enabled_at"] if audit_added and audit_added["enabled_at"] else None)
-        or first_seen
-        or (org["created_at"] if org and is_enabled else None)
+    tool_stats = await conn.fetch(
+        """
+        SELECT agent_type, COUNT(*) AS tool_calls, MAX(occurred_at) AS last_tool_at
+        FROM tool_events
+        WHERE org_id = $1 AND ($2::text IS NULL OR agent_type = $2)
+        GROUP BY agent_type
+        """,
+        org_id,
+        agent_id,
     )
+    metric_rows = await conn.fetch(
+        """
+        SELECT agent_type, metric_name, COUNT(*) AS cnt, MAX(occurred_at) AS last_at
+        FROM activity_metrics
+        WHERE org_id = $1 AND ($2::text IS NULL OR agent_type = $2)
+        GROUP BY agent_type, metric_name
+        """,
+        org_id,
+        agent_id,
+    )
+    schema_rows = await conn.fetch(
+        """
+        SELECT agent_type, signal, CASE WHEN item_name = ANY($3::text[]) THEN item_name ELSE 'other' END AS item_name,
+               temporality, status, unit, point_kind,
+               SUM(seen_count)::bigint AS observations, MAX(last_seen_at) AS last_seen_at
+        FROM otlp_schema_observations
+        WHERE org_id = $1 AND ($2::text IS NULL OR agent_type = $2)
+        GROUP BY 1, 2, 3, 4, 5, 6, 7
+        ORDER BY last_seen_at DESC, signal, item_name, status
+        """,
+        org_id, agent_id, sorted(SCHEMA_OBSERVED_NAMES),
+    )
+    exporter = await conn.fetch(
+        """
+        SELECT agent_type, COUNT(*) AS points, COUNT(DISTINCT source_metric) AS instruments, MAX(occurred_at) AS last_seen_at
+        FROM genai_metric_points WHERE org_id = $1 AND ($2::text IS NULL OR agent_type = $2)
+        GROUP BY agent_type
+        """,
+        org_id, agent_id,
+    )
+    telemetry = {
+        provider_id: {"api": {}, "tools": {}, "activity": {}, "exporter": {}, "schema": []}
+        for provider_id in (*PROVIDER_SPECS, "unknown")
+    }
+    for kind, rows in (("api", api_stats), ("tools", tool_stats), ("exporter", exporter)):
+        for row in rows:
+            if row["agent_type"] in telemetry:
+                telemetry[row["agent_type"]][kind] = {key: value for key, value in dict(row).items() if key != "agent_type"}
+    for row in metric_rows:
+        if row["agent_type"] in telemetry:
+            telemetry[row["agent_type"]]["activity"][row["metric_name"]] = row
+    for row in schema_rows:
+        if row["agent_type"] in telemetry:
+            telemetry[row["agent_type"]]["schema"].append({key: value for key, value in dict(row).items() if key != "agent_type"})
+    return telemetry
 
-    metrics_by_name = {r["metric_name"]: r for r in metric_rows}
+
+def _provider_signals(spec: dict, telemetry: dict) -> list[dict]:
+    api_stats, tool_stats, metrics_by_name = telemetry["api"], telemetry["tools"], telemetry["activity"]
 
     def _signal_live(capture_key: str, support: str) -> tuple[str, int, str | None]:
         if support == "unsupported":
             return "unsupported", 0, None
         if capture_key == "api_requests":
-            cnt = int(api_stats["api_requests"] or 0)
-            ts = api_stats["last_request_at"]
+            cnt = int(api_stats.get("api_requests") or 0)
+            ts = api_stats.get("last_request_at")
         elif capture_key == "api_errors":
-            cnt = int(api_stats["api_errors"] or 0)
-            ts = api_stats["last_error_at"]
+            cnt = int(api_stats.get("api_errors") or 0)
+            ts = api_stats.get("last_error_at")
         elif capture_key == "cache_read":
-            cnt = int(api_stats["cache_events"] or 0)
-            ts = api_stats["last_cache_at"]
+            cnt = int(api_stats.get("cache_events") or 0)
+            ts = api_stats.get("last_cache_at")
         elif capture_key == "cost":
-            cnt = int(api_stats["cost_events"] or 0)
-            ts = api_stats["last_cost_at"]
+            cnt = int(api_stats.get("cost_events") or 0)
+            ts = api_stats.get("last_cost_at")
         elif capture_key == "tool_calls":
-            cnt = int(tool_stats["tool_calls"] or 0)
-            ts = tool_stats["last_tool_at"]
+            cnt = int(tool_stats.get("tool_calls") or 0)
+            ts = tool_stats.get("last_tool_at")
         elif capture_key == "sessions":
             m = metrics_by_name.get("sessions")
-            cnt = int(m["cnt"]) if m else int(api_stats["distinct_sessions"] or 0)
-            ts = m["last_at"] if m else last_seen
+            cnt = int(m["cnt"]) if m else int(api_stats.get("distinct_sessions") or 0)
+            ts = m["last_at"] if m else api_stats.get("last_seen_at")
         elif capture_key == "active_time":
             m = metrics_by_name.get("active_time_sec")
             cnt = int(m["cnt"]) if m else 0
             ts = m["last_at"] if m else None
+        elif capture_key == "active_time_or_loc":
+            activity = [metrics_by_name[key] for key in ("active_time_sec", "loc_added", "loc_removed")
+                        if key in metrics_by_name]
+            cnt = sum(row["cnt"] for row in activity)
+            ts = max((row["last_at"] for row in activity), default=None)
         elif capture_key == "loc":
             m_add = metrics_by_name.get("loc_added")
             m_rem = metrics_by_name.get("loc_removed")
@@ -1016,6 +1441,102 @@ async def get_provider_detail(request: Request, agent_id: str) -> dict:
                 "last_seen_at": obs_last,
             }
         )
+    return enriched_signals
+
+
+def _provider_exporter(telemetry: dict) -> dict:
+    return {"points": 0, "instruments": 0, "last_seen_at": None, **telemetry["exporter"]}
+
+
+@router.get("/providers/overview")
+async def get_provider_overview(request: Request) -> dict:
+    org_id = _get_org_id(request)
+    async with tenant_connection(request.app.state.pool, org_id) as conn:
+        enabled = await conn.fetchval("SELECT enabled_agents FROM organizations WHERE id = $1", org_id)
+        telemetry = await _load_provider_telemetry(conn, org_id)
+    enabled_agents = set(enabled or ["claude_code"])
+    return {"metrics": registered_otlp_metrics(), "unattributed_observations": telemetry["unknown"]["schema"], "providers": [
+        {
+            "id": agent_id,
+            "name": spec["name"],
+            "enabled": agent_id in enabled_agents,
+            "transport": spec["transport"],
+            "endpoints": spec["endpoints"],
+            "signals": _provider_signals(spec, telemetry[agent_id]),
+            "exporter": _provider_exporter(telemetry[agent_id]),
+            "schema_observations": telemetry[agent_id]["schema"],
+        }
+        for agent_id, spec in PROVIDER_SPECS.items()
+    ]}
+
+
+@router.get("/providers/{agent_id}")
+async def get_provider_detail(request: Request, agent_id: str) -> dict:
+    if agent_id not in PROVIDER_SPECS:
+        raise HTTPException(status_code=404, detail="Unknown provider")
+
+    org_id = _get_org_id(request)
+    spec = PROVIDER_SPECS[agent_id]
+
+    async with tenant_connection(request.app.state.pool, org_id) as conn:
+        org = await conn.fetchrow(
+            "SELECT enabled_agents, created_at FROM organizations WHERE id = $1",
+            org_id,
+        )
+        audit_added = await conn.fetchrow(
+            """
+            SELECT MAX(occurred_at) AS enabled_at
+            FROM audit_logs
+            WHERE org_id = $1 AND category = 'provider' AND action = 'provider.added' AND entity_id = $2
+            """,
+            org_id,
+            agent_id,
+        )
+        model_rows = await conn.fetch(
+            """
+            SELECT model, COUNT(*) AS requests
+            FROM api_events
+            WHERE org_id = $1 AND agent_type = $2 AND event_type = 'api_request'
+            GROUP BY model
+            ORDER BY requests DESC
+            LIMIT 10
+            """,
+            org_id,
+            agent_id,
+        )
+        surface_rows = await conn.fetch(
+            """
+            SELECT client_surface,
+                COUNT(*) FILTER (WHERE event_type = 'api_request') AS requests,
+                COUNT(*) FILTER (WHERE event_type = 'api_request' AND input_tokens + output_tokens
+                                 + cache_read_tokens + cache_creation_tokens + reasoning_tokens > 0) AS with_tokens,
+                COUNT(*) FILTER (WHERE event_type = 'api_request' AND cache_read_tokens > 0) AS with_cache,
+                MAX(occurred_at) FILTER (WHERE event_type = 'api_request') AS last_request_at
+            FROM api_events
+            WHERE org_id = $1 AND agent_type = $2
+            GROUP BY client_surface
+            ORDER BY client_surface
+            """,
+            org_id,
+            agent_id,
+        )
+        telemetry = (await _load_provider_telemetry(conn, org_id, agent_id))[agent_id]
+
+    api_stats, tool_stats = telemetry["api"], telemetry["tools"]
+    exporter = _provider_exporter(telemetry)
+
+    enabled_agents = (
+        list(org["enabled_agents"]) if org and org["enabled_agents"] else ["claude_code"]
+    )
+    is_enabled = agent_id in enabled_agents
+    first_seen = api_stats.get("first_seen_at")
+    last_seen = max((seen for seen in (api_stats.get("last_seen_at"), tool_stats.get("last_tool_at"),
+                    exporter["last_seen_at"], *(row["last_at"] for row in telemetry["activity"].values())) if seen is not None), default=None)
+    enabled_since = (
+        (audit_added["enabled_at"] if audit_added and audit_added["enabled_at"] else None)
+        or first_seen
+        or (org["created_at"] if org and is_enabled else None)
+    )
 
     return {
         "id": spec["id"],
@@ -1031,19 +1552,22 @@ async def get_provider_detail(request: Request, agent_id: str) -> dict:
         "first_seen_at": first_seen.isoformat() if first_seen else None,
         "last_seen_at": last_seen.isoformat() if last_seen else None,
         "stats": {
-            "active_seats": int(api_stats["active_seats"] or 0),
-            "requests": int(api_stats["api_requests"] or 0),
-            "errors": int(api_stats["api_errors"] or 0),
-            "tool_calls": int(tool_stats["tool_calls"] or 0),
-            "total_tokens": int(api_stats["total_tokens"] or 0),
-            "total_cost_usd": float(api_stats["total_cost_usd"] or 0),
+            "active_seats": int(api_stats.get("active_seats") or 0),
+            "requests": int(api_stats.get("api_requests") or 0),
+            "errors": int(api_stats.get("api_errors") or 0),
+            "tool_calls": int(tool_stats.get("tool_calls") or 0),
+            "total_tokens": int(api_stats.get("total_tokens") or 0),
+            "total_cost_usd": float(api_stats.get("total_cost_usd") or 0),
             "cost_coverage": cost_coverage(api_stats),
             "models_seen": [
                 {"model": r["model"], "requests": int(r["requests"])} for r in model_rows
             ],
             "surfaces_seen": [r["client_surface"] for r in surface_rows],
         },
-        "signals": enriched_signals,
+        "signals": _provider_signals(spec, telemetry),
+        "request_surfaces": [dict(row) for row in surface_rows if row["requests"]],
+        "exporter": exporter,
+        "schema_observations": telemetry["schema"],
     }
 
 
@@ -1257,49 +1781,13 @@ async def get_system_health(
     start_date: Annotated[date | None, Query()] = None,
     end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
-    _validate_date_range(start_date, end_date)
-    org_id = _get_org_id(request)
-    repo = _get_repo(request)
+    repo, org_id, preferences = await _report_scope(request, start_date, end_date)
 
     is_demo = org_id == getattr(request.app.state, "demo_org_id", None)
     if is_demo:
-        runtime = {
-            "status": "healthy",
-            "version": __version__,
-            "python_version": "3.12",
-            "started_at": datetime.now(UTC).isoformat(),
-            "process_uptime_sec": 14 * 86400 + 6 * 3600 + 42 * 60,
-            "memory_rss_mb": 184.6,
-            "cpu_user_sec": 4218.4,
-            "cpu_sys_sec": 512.8,
-            "ingest_backend": "redpanda",
-            "run_mode": "all",
-            "auth_mode": "password",
-            "retention_days": 90,
-            "db_ok": True,
-            "db_ping_ms": 2.4,
-            "db_size_bytes": 486_539_264,
-            "db_pool_size": 8,
-            "db_pool_in_use": 3,
-            "db_pool_free": 5,
-            "db_pool_max": 15,
-            "queue_depth": 12,
-            "queue_capacity": 10000,
-            "uses_stream": True,
-            "stream_connected": True,
-            "worker_state": "idle",
-            "oldest_unprocessed_event_age_sec": 0.4,
-            "events_topic": "metis.otlp.events",
-            "dlq_topic": "metis.otlp.dlq",
-            "table_storage": [
-                {"table_name": "api_events", "total_bytes": 248_512_000, "approx_rows": 412_800},
-                {"table_name": "tool_events", "total_bytes": 114_294_784, "approx_rows": 286_400},
-                {"table_name": "activity_metrics", "total_bytes": 62_914_560, "approx_rows": 198_200},
-                {"table_name": "daily_user_stats", "total_bytes": 28_311_552, "approx_rows": 34_100},
-                {"table_name": "ingest_event_identities", "total_bytes": 19_922_944, "approx_rows": 524_000},
-                {"table_name": "platform_http_hourly", "total_bytes": 4_194_304, "approx_rows": 4_320},
-            ],
-        }
+        from metis.demo import demo_runtime_snapshot
+
+        runtime = demo_runtime_snapshot()
     else:
         worker = getattr(request.app.state, "ingest_worker", None)
         runtime = await collect_live_runtime(request.app.state.pool, worker)
@@ -1309,6 +1797,7 @@ async def get_system_health(
         days=days,
         start_date=start_date,
         end_date=end_date,
+        timezone=preferences["timezone"],
         runtime=runtime,
     )
 
@@ -1360,16 +1849,178 @@ async def get_changes(
     actor: str | None = Query(None, max_length=120),
     search: str | None = Query(None, max_length=512),
     limit: int = Query(200, ge=1, le=500),
+    offset: int = Query(0, ge=0, le=100000),
 ) -> dict:
-    _validate_date_range(start_date, end_date)
-    repo = _get_repo(request)
+    repo, org_id, preferences = await _report_scope(request, start_date, end_date)
     return await repo.get_audit_logs(
-        _get_org_id(request),
+        org_id,
         days=days,
         start_date=start_date,
         end_date=end_date,
+        timezone=preferences["timezone"],
         category=category or None,
         actor=actor or None,
         search=search or None,
         limit=limit,
+        offset=offset,
     )
+
+
+class ModelPricingRequest(BaseModel):
+    agent_type: str = Field(min_length=1, max_length=40)
+    model_pattern: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/+@-]*$")
+    input_per_1m: Decimal = Field(ge=0, le=10000, decimal_places=4)
+    output_per_1m: Decimal = Field(ge=0, le=10000, decimal_places=4)
+    cache_write_per_1m: Decimal = Field(ge=0, le=10000, decimal_places=4)
+    cache_read_per_1m: Decimal = Field(ge=0, le=10000, decimal_places=4)
+    billing_mode: Literal["per_token", "subscription"] = "per_token"
+    replacement_model: str | None = Field(default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/+@-]*$")
+
+    @field_validator("agent_type")
+    @classmethod
+    def _known_agent(cls, value: str) -> str:
+        if value not in VALID_AGENTS:
+            raise ValueError("Unknown coding agent")
+        return value
+
+
+@router.get("/pricing")
+async def get_model_pricing(request: Request) -> dict:
+    repo = _get_repo(request)
+    return await repo.get_model_pricing_overview(_get_org_id(request))
+
+
+def _pricing_write_org(request: Request) -> UUID:
+    org_id = _get_org_id(request)
+    if org_id == getattr(request.app.state, "demo_org_id", None):
+        raise HTTPException(status_code=403, detail="Demo pricing is read-only")
+    return org_id
+
+
+@router.post("/report-import/{dataset}", openapi_extra={
+    "requestBody": {"required": True, "content": {"application/json": {
+        "schema": {"type": "array", "items": {"type": "object"}, "minItems": 1, "maxItems": 2000},
+        "example": [{"day": "2026-11-01", "source": "openrouter", "unit": "USD", "amount": "0.42"}],
+    }}},
+})
+async def import_provider_report(request: Request, dataset: ImportDataset) -> dict[str, int]:
+    """Import normalized billing, adoption, or delivery records for this workspace."""
+    org_id = _get_org_id(request)
+    if org_id == getattr(request.app.state, "demo_org_id", None):
+        raise HTTPException(status_code=403, detail="Demo reports are read-only")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_IMPORT_BYTES:
+            raise HTTPException(status_code=413, detail="Report file exceeds 1 MiB")
+        body.extend(chunk)
+    try:
+        rows = parse_report_import(dataset, bytes(body), org_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid report rows for this dataset") from exc
+    async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
+        try:
+            changed = await store_report_import(conn, org_id, dataset, rows)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Use an existing team name or leave the team empty") from exc
+        if changed:
+            await _get_repo(request).record_audit_log(
+                org_id=org_id, actor=get_current_actor(request), category="budget" if dataset == "billing" else "system",
+                action="report.imported", entity_type="report", entity_id=dataset,
+                summary=f"Imported {changed} {dataset} report records", connection=conn,
+            )
+    return {"processed": len(rows), "changed": changed}
+
+
+@router.put("/pricing")
+async def upsert_model_pricing(request: Request, payload: ModelPricingRequest) -> dict:
+    org_id = _pricing_write_org(request)
+    pattern = payload.model_pattern.lower()
+    replacement = payload.replacement_model.lower() if payload.replacement_model else None
+    if replacement == pattern:
+        raise HTTPException(status_code=422, detail="Choose a different replacement model")
+    agent = payload.agent_type
+    target = f"{agent}/{pattern}"
+    repo = _get_repo(request)
+    async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
+        saved, prev = await repo.upsert_model_pricing(
+            org_id, agent, pattern,
+            input_per_1m=Decimal(0) if payload.billing_mode == "subscription" else payload.input_per_1m,
+            output_per_1m=Decimal(0) if payload.billing_mode == "subscription" else payload.output_per_1m,
+            cache_write_per_1m=Decimal(0) if payload.billing_mode == "subscription" else payload.cache_write_per_1m,
+            cache_read_per_1m=Decimal(0) if payload.billing_mode == "subscription" else payload.cache_read_per_1m,
+            billing_mode=payload.billing_mode,
+            replacement_model=replacement if payload.billing_mode == "per_token" else None,
+            connection=conn,
+        )
+        changes: dict[str, Any] = {}
+        for field in ("input_per_1m", "output_per_1m", "cache_write_per_1m", "cache_read_per_1m", "billing_mode", "replacement_model"):
+            old_v = prev[field] if prev else None
+            new_v = saved[field]
+            if old_v != new_v:
+                changes[field] = {"from": old_v, "to": new_v}
+        if changes:
+            action = "pricing.updated" if prev else "pricing.created"
+            summary = (
+                f'{"Updated" if prev else "Added"} pricing rule "{target}" ({saved["billing_mode"]})'
+            )
+            await repo.record_audit_log(
+                org_id=org_id,
+                actor=get_current_actor(request),
+                category="budget",
+                action=action,
+                entity_type="model_pricing",
+                entity_id=target,
+                summary=summary,
+                changes=changes,
+                connection=conn,
+            )
+
+    return saved
+
+
+@router.delete("/pricing/{model_pattern:path}")
+async def delete_model_pricing(request: Request, model_pattern: str, agent_type: str = Query(max_length=40)) -> dict:
+    org_id = _pricing_write_org(request)
+    pattern = model_pattern.lower()
+    target = f"{agent_type}/{pattern}"
+    repo = _get_repo(request)
+    async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
+        deleted = await repo.delete_model_pricing(org_id, agent_type, pattern, connection=conn)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Pricing rule not found")
+        await repo.record_audit_log(
+            org_id=org_id,
+            actor=get_current_actor(request),
+            category="budget",
+            action="pricing.deleted",
+            entity_type="model_pricing",
+            entity_id=target,
+            summary=f'Deleted pricing rule "{target}"',
+            changes={"model_pattern": {"from": pattern, "to": None}},
+            connection=conn,
+        )
+    return {"deleted": True, "model_pattern": pattern}
+
+
+@router.post("/pricing/recalculate")
+async def recalculate_pricing(request: Request) -> dict:
+    org_id = _pricing_write_org(request)
+    repo = _get_repo(request)
+    async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
+        counts = await repo.recalculate_historical_costs(org_id, connection=conn)
+        if any(counts.values()):
+            await repo.record_audit_log(
+                org_id=org_id,
+                actor=get_current_actor(request),
+                category="budget",
+                action="pricing.recalculated",
+                entity_type="model_pricing",
+                entity_id="historical_costs",
+                summary=(
+                    f"Recalculated historical costs ({counts['events_updated']:,} events, "
+                    f"{counts['daily_rows_updated']:,} daily rollups updated)"
+                ),
+                changes={key: {"from": 0, "to": value} for key, value in counts.items() if value},
+                connection=conn,
+            )
+    return counts

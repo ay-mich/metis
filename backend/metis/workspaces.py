@@ -58,7 +58,7 @@ async def resolve_user_workspace(request: Request, user_id: UUID) -> tuple[UUID,
     requested = _extract_requested_workspace(request)
     if requested.lower() == "demo":
         demo_id = getattr(request.app.state, "demo_org_id", None)
-        if not settings.metis_demo_mode or demo_id is None:
+        if not settings.metis_demo_mode or demo_id is None or demo_id == request.app.state.default_org_id:
             raise HTTPException(status_code=404, detail="Demo workspace is unavailable")
         request.state.resolved_workspace = "demo"
         return demo_id, "viewer"
@@ -190,6 +190,8 @@ async def list_workspaces(request: Request) -> dict:
                         "slug": r["slug"],
                         "role": r["role"],
                         "created_at": r["created_at"].isoformat(),
+                        "can_delete": r["role"] == "owner" and r["id"] != request.app.state.default_org_id
+                        and r["slug"] != "demo",
                     }
                     for r in rows
                 ]
@@ -210,6 +212,7 @@ async def list_workspaces(request: Request) -> dict:
                     "slug": row["slug"],
                     "role": role,
                     "created_at": row["created_at"].isoformat(),
+                    "can_delete": False,
                 }
             ]
         }
@@ -264,6 +267,7 @@ async def create_workspace(request: Request, payload: CreateWorkspaceRequest) ->
         "slug": org["slug"],
         "role": "owner",
         "created_at": org["created_at"].isoformat(),
+        "can_delete": True,
     }
 
 
@@ -278,20 +282,47 @@ async def delete_workspace(request: Request, workspace_id: UUID) -> dict:
         raise HTTPException(status_code=400, detail="The default deployment workspace cannot be deleted")
 
     async with asyncio.timeout(5), tenant_connection(request.app.state.pool, workspace_id, transaction=True) as conn:
-        await conn.fetchval("SELECT id FROM organizations WHERE id = $1 FOR UPDATE", workspace_id)
+        if settings.deployment_mode != "shared":
+            await conn.execute("SELECT set_config('metis.tenant_id', $1, true)", str(workspace_id))
+        slug = await conn.fetchval("SELECT slug FROM organizations WHERE id = $1 FOR UPDATE", workspace_id)
         role = await conn.fetchval(
-            "SELECT role FROM org_memberships WHERE org_id = $1 AND user_id = $2",
+            "SELECT role FROM org_memberships WHERE org_id = $1 AND user_id = $2 FOR UPDATE",
             workspace_id,
             principal.user_id,
         )
         if role != "owner":
             raise HTTPException(status_code=403, detail="Only a workspace owner can delete a workspace")
+        if slug == "demo":
+            raise HTTPException(status_code=400, detail="The demo workspace cannot be deleted")
+        billing_pending = await conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM org_subscriptions WHERE org_id = $1
+                  AND ((stripe_subscription_id IS NOT NULL AND status <> 'canceled')
+                       OR checkout_expires_at > NOW())
+            )
+            """,
+            workspace_id,
+        )
+        if billing_pending:
+            raise HTTPException(
+                status_code=409,
+                detail="Cancel this workspace’s subscription or wait for its pending checkout to expire before deleting it.",
+            )
         deleted = await conn.fetchrow(
-            "DELETE FROM organizations WHERE id = $1 RETURNING id, name, slug",
+            "DELETE FROM organizations WHERE id = $1 RETURNING id, slug",
             workspace_id,
         )
         if deleted is None:
             raise HTTPException(status_code=404, detail="Workspace not found")
+        await conn.execute(
+            "INSERT INTO workspace_deletion_audit (org_id, actor_user_id) VALUES ($1, $2)",
+            workspace_id,
+            principal.user_id,
+        )
+    key_cache = getattr(request.app.state, "key_cache", None)
+    if key_cache is not None:
+        key_cache.invalidate()
     return {"deleted": True, "id": str(deleted["id"]), "slug": deleted["slug"]}
 
 

@@ -27,7 +27,6 @@ from metis.dashboard_security import (
 from metis.db import (
     PartitionManager,
     bootstrap_default_org,
-    bootstrap_demo_org,
     create_runtime_pool,
     manage_schema_on_startup,
     run_alembic_migrations,
@@ -38,7 +37,6 @@ from metis.ingest.router import router as otlp_router
 from metis.ingest.worker import IngestWorker
 from metis.oidc import router as oidc_router
 from metis.platform_telemetry import PlatformTelemetryCollector, classify_route_group
-from metis.sim import seed_demo_data
 from metis.workspaces import router as workspaces_router
 
 logging.basicConfig(
@@ -63,13 +61,11 @@ async def lifespan(app: FastAPI):
         await partition_mgr.ensure_partitions()
         await partition_mgr.drop_expired_partitions()
         partition_mgr.start_daily_loop()
-    app.state.partition_manager = partition_mgr
 
-    # 4. Seed default (Live) org + initial ingest key, and isolated Demo org
+    # 4. Seed the default workspace and its initial ingest key.
     org_id = await bootstrap_default_org(pool)
-    demo_org_id = await bootstrap_demo_org(pool)
     app.state.default_org_id = org_id
-    app.state.demo_org_id = demo_org_id
+    app.state.demo_org_id = None
 
     # 5. Initialize caches, rate limiter, analytics repository, and async batch ingest worker
     app.state.key_cache = IngestKeyCache(pool)
@@ -86,11 +82,11 @@ async def lifespan(app: FastAPI):
     app.state.ingest_worker = worker
     app.state.platform_telemetry = platform_telemetry
 
-    # 6. Optional Demo Mode auto-seeding into the isolated Demo Workspace
-    if settings.metis_demo_mode:
-        await seed_demo_data(pool, worker, app.state.analytics_repo, demo_org_id)
-
     try:
+        if settings.metis_demo_mode:
+            from metis.demo import provision_demo_workspace
+
+            app.state.demo_org_id = await provision_demo_workspace(pool, worker, app.state.analytics_repo)
         yield
     finally:
         await platform_telemetry.stop()

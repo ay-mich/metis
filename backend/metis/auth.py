@@ -28,6 +28,7 @@ class ResolvedKey:
     org_id: UUID
     default_team: str | None
     expires_at: float
+    privacy_mode: Literal["privacy_first", "full_capture"] = "privacy_first"
 
 
 class IngestKeyCache:
@@ -71,11 +72,11 @@ class IngestKeyCache:
         async with self._lookup_slots, asyncio.timeout(3), control_connection(self.pool) as conn:
             row = await conn.fetchrow(
                 """
-                SELECT id, org_id, default_team,
-                       EXTRACT(EPOCH FROM expires_at - statement_timestamp()) AS remaining_seconds
-                FROM ingest_keys
-                WHERE key_hash = $1 AND revoked_at IS NULL
-                AND (expires_at IS NULL OR expires_at > statement_timestamp())
+                SELECT k.id, k.org_id, k.default_team, o.privacy_mode,
+                       EXTRACT(EPOCH FROM k.expires_at - statement_timestamp()) AS remaining_seconds
+                FROM ingest_keys k JOIN organizations o ON o.id = k.org_id
+                WHERE k.key_hash = $1 AND k.revoked_at IS NULL AND o.slug <> 'demo'
+                AND (k.expires_at IS NULL OR k.expires_at > statement_timestamp())
                 """,
                 key_hash,
             )
@@ -95,11 +96,16 @@ class IngestKeyCache:
         if remaining is not None and now + float(remaining) <= time.monotonic():
             return None
         ttl = self.ttl_seconds if remaining is None else min(self.ttl_seconds, float(remaining))
+        raw_privacy = row.get("privacy_mode", "privacy_first")
+        privacy_mode: Literal["privacy_first", "full_capture"] = (
+            "full_capture" if raw_privacy == "full_capture" else "privacy_first"
+        )
         resolved = ResolvedKey(
             key_id=row["id"],
             org_id=row["org_id"],
             default_team=row["default_team"],
             expires_at=now + ttl,
+            privacy_mode=privacy_mode,
         )
         if ttl > 0 and generation == self._generation:
             self._cache[key_hash] = resolved
@@ -132,7 +138,6 @@ class DashboardPrincipal:
     user_id: UUID | None = None
     email: str | None = None
     display_name: str | None = None
-    workspace_role: WorkspaceRole | None = None
 
 
 def _session_hash(request: Request) -> str | None:
@@ -164,7 +169,7 @@ def check_dashboard_password(password: str) -> DashboardRole | None:
 
 async def resolve_dashboard_principal(request: Request) -> DashboardPrincipal | None:
     if settings.auth_mode == "none" and settings.deployment_mode == "local":
-        return DashboardPrincipal(role="admin", auth_method="none", workspace_role="owner")
+        return DashboardPrincipal(role="admin", auth_method="none")
     if settings.auth_mode not in ("password", "oidc", "hybrid"):
         return None
 

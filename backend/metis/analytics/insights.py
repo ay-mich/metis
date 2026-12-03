@@ -68,7 +68,7 @@ def compute_spend_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
                 "kind": "benchmark",
                 "severity": "warning",
                 "title": "Incomplete cost coverage",
-                "metric": f"{priced:,} of {total_requests:,} priced",
+                "metric": f"{priced:,} of {total_requests:,} classified",
                 "detail": "Spend totals include known costs. Forecasts and cost comparisons require pricing for every recorded request in the selected period.",
             }],
             "metrics": {
@@ -328,7 +328,7 @@ def compute_spend_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
     }
 
 
-def compute_seat_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
+def compute_seat_insights(data: dict[str, Any]) -> dict[str, Any]:
     """Compute seat stickiness, effective seat cost, engagement tiers, and team dormancy."""
     summary = data.get("summary", {})
     seats = data.get("seats", [])
@@ -494,7 +494,9 @@ def compute_seat_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
     }
 
 
-def compute_cache_insights(data: dict[str, Any], days: int, target_ratio: float = 70.0) -> dict[str, Any]:
+def compute_cache_insights(
+    data: dict[str, Any], days: int, target_ratio: float = 70.0, *, total_cache_upside_usd: float | None = None,
+) -> dict[str, Any]:
     """Compute cache reuse multiplier, drop anomalies, and unrealized savings upside."""
     summary = data.get("summary", {})
     daily = data.get("daily", [])
@@ -510,24 +512,27 @@ def compute_cache_insights(data: dict[str, Any], days: int, target_ratio: float 
     highlights: list[dict[str, Any]] = []
     anomalies: list[dict[str, Any]] = []
 
-    # 1. Cache reuse multiplier (reads per write)
-    reuse_multiplier = round(cache_read / cache_create, 1) if cache_create > 0 else 0.0
+    # Explicit reuse has a write denominator. Implicit caching is described by coverage.
+    if cache_create > 0:
+        reuse_multiplier = round(cache_read / cache_create, 1)
+        reuse_mode = "explicit"
+        reuse_label = f"{reuse_multiplier:.1f}× prefix reuse"
+    elif cache_read > 0:
+        reuse_multiplier = round(cache_read / uncached, 1) if uncached > 0 else 0.0
+        reuse_mode = "implicit"
+        reuse_label = f"{hit_ratio:.1f}% cache coverage"
+    else:
+        reuse_multiplier = 0.0
+        reuse_mode = "none"
+        reuse_label = "No cache reads"
 
     # 2. Estimated savings if developers reach the configured cache hit target
     priced_cache_reads = int(summary.get("priced_cache_reads", cache_read))
     estimate_coverage_complete = priced_cache_reads == cache_read and priced_cache_reads > 0
     avg_savings_per_read_token = saved_usd / priced_cache_reads if estimate_coverage_complete else 0.0
     low_cache_users = [u for u in by_user if float(u.get("cache_hit_ratio_pct", 0.0) or 0.0) < 50.0]
-    below_target_users = [u for u in by_user if float(u.get("cache_hit_ratio_pct", 0.0) or 0.0) < target_ratio]
-
-    potential_extra_usd = 0.0
-    for u in below_target_users:
-        u_total = int(u.get("total_prompt_tokens", 0) or 0)
-        u_read = int(u.get("cache_read_tokens", 0) or 0)
-        target_reads = u_total * (target_ratio / 100.0)
-        if target_reads > u_read:
-            potential_extra_usd += (target_reads - u_read) * avg_savings_per_read_token
-    potential_extra_usd = round(potential_extra_usd, 2)
+    potential_available = total_cache_upside_usd is not None
+    potential_extra_usd = round(total_cache_upside_usd or 0.0, 6)
 
     # 3. Daily cache hit drop anomalies
     daily_ratios = [float(d.get("cache_hit_ratio_pct", 0.0) or 0.0) for d in daily]
@@ -559,6 +564,11 @@ def compute_cache_insights(data: dict[str, Any], days: int, target_ratio: float 
         })
     if total_prompt > 0:
         if hit_ratio >= 75.0:
+            reuse_phrase = (
+                f"Cache reads were {reuse_multiplier:.1f}× cache writes"
+                if reuse_mode == "explicit"
+                else f"{hit_ratio:.1f}% of prompt tokens were served from cache"
+            )
             highlights.append(
                 {
                     "id": "cache_health",
@@ -567,7 +577,7 @@ def compute_cache_insights(data: dict[str, Any], days: int, target_ratio: float 
                     "title": "Strong Prompt Cache Efficiency",
                     "metric": f"{hit_ratio:.1f}% hit rate",
                     "detail": (
-                        f"Cache reads were {reuse_multiplier:.1f}× cache writes, "
+                        f"{reuse_phrase}, "
                         + (f"saving an estimated {_fmt_usd(saved_usd)} on priced reads in this {days}-day period."
                          if priced_cache_reads > 0 else "with savings unavailable at the current pricing coverage.")
                     ),
@@ -581,7 +591,7 @@ def compute_cache_insights(data: dict[str, Any], days: int, target_ratio: float 
                     "kind": "benchmark",
                     "severity": "warning" if hit_ratio < 55.0 else "info",
                     "title": "Room to Improve Cache Reuse",
-                    "metric": f"{reuse_multiplier:.1f}× prefix reuse",
+                    "metric": reuse_label,
                     "detail": (
                         f"Org hit ratio is {hit_ratio:.1f}% (target ≥{target_ratio:g}%). Short sessions or frequent "
                         f"context resets rebuild the cache before it pays off."
@@ -590,7 +600,7 @@ def compute_cache_insights(data: dict[str, Any], days: int, target_ratio: float 
                 }
             )
 
-    if potential_extra_usd >= 1.0 and below_target_users:
+    if potential_extra_usd >= 1.0:
         annualized_upside = potential_extra_usd * (365.0 / max(1, days))
         highlights.append(
             {
@@ -600,8 +610,7 @@ def compute_cache_insights(data: dict[str, Any], days: int, target_ratio: float 
                 "title": "Unrealized Cache Savings",
                 "metric": f"+{_fmt_usd(potential_extra_usd)} ({days}d)",
                 "detail": (
-                    f"Bringing {len(below_target_users)} developer{'s' if len(below_target_users) != 1 else ''} "
-                    f"up to a {target_ratio:g}% hit ratio could save an extra {_fmt_usd(potential_extra_usd)} "
+                    f"Bringing below-target models toward a {target_ratio:g}% hit ratio could save {_fmt_usd(potential_extra_usd)} "
                     f"(~{_fmt_usd(annualized_upside)}/yr)."
                 ),
                 "action": "Coach developers highlighted in amber in the table below.",
@@ -658,16 +667,19 @@ def compute_cache_insights(data: dict[str, Any], days: int, target_ratio: float 
             else f"Prompt cache hit ratio was {hit_ratio:.1f}%. Savings are unavailable without priced reads."
         )
         if potential_extra_usd >= 1.0:
-            headline += f" Listed developers could save another {_fmt_usd(potential_extra_usd)}."
+            headline += f" Developers could save another {_fmt_usd(potential_extra_usd)}."
 
     return {
         "headline": headline,
         "highlights": highlights,
         "metrics": {
             "reuse_multiplier": reuse_multiplier,
+            "reuse_mode": reuse_mode,
+            "reuse_label": reuse_label,
             "target_hit_ratio_pct": target_ratio,
             "avg_daily_hit_ratio_pct": round(avg_daily_hit, 1),
             "potential_extra_savings_usd": potential_extra_usd,
+            "potential_extra_savings_available": potential_available,
             "low_cache_user_count": len(low_cache_users),
             "avg_savings_per_read_token": avg_savings_per_read_token,
             "anomaly_count": len(anomalies),
@@ -1092,4 +1104,230 @@ def compute_platform_health_insights(data: dict[str, Any], days: int) -> dict[st
             "anomaly_count": len(anomalies),
         },
         "anomalies": anomalies,
+    }
+
+
+def compute_content_capture_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
+    """Compute derived insights from aggregated prompt/content captures and session correlations."""
+    summary = data.get("summary", {})
+    by_intent = data.get("by_intent", [])
+    by_length_bucket = data.get("by_length_bucket", [])
+
+    total_captures = int(summary.get("total_captures", 0) or 0)
+    unique_sessions = int(summary.get("unique_sessions", 0) or 0)
+    prompt_count = int(summary.get("prompt_count", 0) or 0)
+    avg_prompt_chars = float(summary.get("avg_prompt_chars", 0.0) or 0.0)
+    median_prompt_chars = float(summary.get("median_prompt_chars", 0.0) or 0.0)
+    p95_prompt_chars = float(summary.get("p95_prompt_chars", 0.0) or 0.0)
+    duplicate_count = int(summary.get("duplicate_prompt_count", 0) or 0)
+    duplicate_rate_pct = float(summary.get("duplicate_prompt_rate_pct", 0.0) or 0.0)
+    code_count = int(summary.get("prompts_with_code_count", 0) or 0)
+    code_pct = float(summary.get("prompts_with_code_pct", 0.0) or 0.0)
+    sensitive_count = int(summary.get("sensitive_pattern_count", 0) or 0)
+
+    if total_captures == 0:
+        return {
+            "headline": f"No captured prompts or responses in the last {days} days.",
+            "highlights": [],
+            "metrics": {
+                "dominant_intent": None,
+                "dominant_intent_share_pct": 0.0,
+                "avg_prompt_chars": 0,
+                "p95_prompt_chars": 0,
+                "duplicate_prompt_rate_pct": 0.0,
+                "prompts_with_code_pct": 0.0,
+                "sensitive_pattern_count": 0,
+            },
+        }
+
+    highlights: list[dict[str, Any]] = []
+
+    # 1. Hygiene alert first when sensitive key/credential patterns are spotted (count only)
+    if sensitive_count > 0:
+        highlights.append(
+            {
+                "id": "capture_sensitive_hygiene",
+                "kind": "anomaly",
+                "severity": "warning",
+                "title": "Potential Secrets in Captured Prompts",
+                "metric": f"{sensitive_count:,} payload{'s' if sensitive_count != 1 else ''}",
+                "detail": (
+                    f"{sensitive_count:,} captured prompt{'s' if sensitive_count != 1 else ''} matched "
+                    "known API key or private-key patterns. Raw values are never shown in insights."
+                ),
+                "action": "Rotate exposed credentials or enable Privacy-First mode in Workspace Settings.",
+            }
+        )
+
+    # 2. Dominant prompt intent / developer workflow
+    non_empty_intents = [row for row in by_intent if int(row.get("captures", 0) or 0) > 0]
+    dominant_row = max(non_empty_intents, key=lambda r: int(r.get("captures", 0) or 0), default=None)
+    dominant_intent = str(dominant_row["label"]) if dominant_row else None
+    dominant_share_pct = float(dominant_row.get("share_pct", 0.0) or 0.0) if dominant_row else 0.0
+    if dominant_row:
+        dom_captures = int(dominant_row.get("captures", 0) or 0)
+        dom_avg_chars = round(float(dominant_row.get("avg_prompt_chars", 0.0) or 0.0))
+        dom_cost = float(dominant_row.get("avg_session_cost_usd", 0.0) or 0.0)
+        cost_note = (
+            f" Correlated sessions averaged {_fmt_usd(dom_cost)} per session."
+            if dom_cost > 0
+            else ""
+        )
+        highlights.append(
+            {
+                "id": "capture_dominant_intent",
+                "kind": "trend",
+                "severity": "info",
+                "title": f"Top Workflow: {dominant_row['label']}",
+                "metric": f"{dominant_share_pct:.1f}% ({dom_captures:,})",
+                "detail": (
+                    f"{dom_captures:,} of {max(1, prompt_count):,} analyzed prompts focus on "
+                    f"{dominant_row['label'].lower()} (avg {dom_avg_chars:,} chars).{cost_note}"
+                ),
+            }
+        )
+
+    # 3. Repeated / retry prompt friction signal
+    if duplicate_count > 0:
+        severity = "warning" if duplicate_rate_pct >= 12.0 else "info"
+        highlights.append(
+            {
+                "id": "capture_retry_friction",
+                "kind": "anomaly",
+                "severity": severity,
+                "title": "Repeated Prompt / Retry Friction",
+                "metric": f"{duplicate_rate_pct:.1f}% ({duplicate_count:,})",
+                "detail": (
+                    f"{duplicate_count:,} prompt{'s' if duplicate_count != 1 else ''} repeated an earlier prompt "
+                    "verbatim or near-verbatim, often signaling manual retries or missing context."
+                ),
+                "action": (
+                    "Inspect repeated sessions to add project rules/templates or refine agent instructions."
+                    if duplicate_rate_pct >= 12.0
+                    else None
+                ),
+            }
+        )
+
+    # 4. Prompt verbosity vs correlated session token/cost efficiency
+    short_med = [
+        b
+        for b in by_length_bucket
+        if b.get("bucket") in {"short", "medium"} and int(b.get("captures", 0) or 0) > 0
+    ]
+    long_very = [
+        b
+        for b in by_length_bucket
+        if b.get("bucket") in {"long", "very_long"} and int(b.get("captures", 0) or 0) > 0
+    ]
+    sm_sessions = sum(int(b.get("captures", 0) or 0) for b in short_med)
+    lv_sessions = sum(int(b.get("captures", 0) or 0) for b in long_very)
+    sm_avg_tokens = (
+        sum(float(b.get("avg_session_tokens", 0.0) or 0.0) * int(b.get("captures", 0) or 0) for b in short_med)
+        / sm_sessions
+        if sm_sessions > 0
+        else 0.0
+    )
+    lv_avg_tokens = (
+        sum(float(b.get("avg_session_tokens", 0.0) or 0.0) * int(b.get("captures", 0) or 0) for b in long_very)
+        / lv_sessions
+        if lv_sessions > 0
+        else 0.0
+    )
+    sm_avg_cost = (
+        sum(float(b.get("avg_session_cost_usd", 0.0) or 0.0) * int(b.get("captures", 0) or 0) for b in short_med)
+        / sm_sessions
+        if sm_sessions > 0
+        else 0.0
+    )
+    lv_avg_cost = (
+        sum(float(b.get("avg_session_cost_usd", 0.0) or 0.0) * int(b.get("captures", 0) or 0) for b in long_very)
+        / lv_sessions
+        if lv_sessions > 0
+        else 0.0
+    )
+    if sm_sessions > 0 and lv_sessions > 0 and sm_avg_tokens > 0 and lv_avg_tokens > 0:
+        ratio = lv_avg_tokens / sm_avg_tokens
+        cost_part = (
+            f" ({_fmt_usd(lv_avg_cost)} vs {_fmt_usd(sm_avg_cost)} avg session spend)"
+            if sm_avg_cost > 0 and lv_avg_cost > 0
+            else ""
+        )
+        highlights.append(
+            {
+                "id": "capture_length_efficiency",
+                "kind": "opportunity",
+                "severity": "warning" if ratio >= 2.0 else "info",
+                "title": "Prompt Size vs. Token Consumption",
+                "metric": f"{ratio:.1f}x tokens on 1k+ char prompts",
+                "detail": (
+                    f"Prompts ≥1,000 chars correlate with {round(lv_avg_tokens):,} session tokens vs "
+                    f"{round(sm_avg_tokens):,} for shorter prompts{cost_part}."
+                ),
+                "action": "Trim pasted logs and reference file paths instead when context grows large."
+                if ratio >= 2.0
+                else None,
+            }
+        )
+    elif p95_prompt_chars >= 2000:
+        highlights.append(
+            {
+                "id": "capture_length_efficiency",
+                "kind": "opportunity",
+                "severity": "info",
+                "title": "Long-Tail Context Prompts",
+                "metric": f"P95 {round(p95_prompt_chars):,} chars",
+                "detail": (
+                    f"95th-percentile prompt length is {round(p95_prompt_chars):,} chars vs a "
+                    f"{round(median_prompt_chars):,}-char median."
+                ),
+            }
+        )
+
+    # 5. Code & stack-trace context rate
+    if code_count > 0:
+        highlights.append(
+            {
+                "id": "capture_code_context",
+                "kind": "benchmark",
+                "severity": "info",
+                "title": "Code & Trace Context Share",
+                "metric": f"{code_pct:.1f}% ({code_count:,})",
+                "detail": (
+                    f"{code_count:,} prompt{'s' if code_count != 1 else ''} included fenced code, "
+                    "stack traces, or inline source definitions."
+                ),
+            }
+        )
+
+    session_part = (
+        f" across {unique_sessions:,} session{'s' if unique_sessions != 1 else ''}"
+        if unique_sessions > 0
+        else ""
+    )
+    if sensitive_count > 0:
+        headline = (
+            f"Hygiene notice: {sensitive_count:,} captured prompt{'s' if sensitive_count != 1 else ''} "
+            f"matched secret patterns across {total_captures:,} payloads{session_part}."
+        )
+    elif dominant_intent:
+        headline = (
+            f"{total_captures:,} captured payload{'s' if total_captures != 1 else ''}{session_part}; "
+            f"{dominant_intent} leads at {dominant_share_pct:.1f}%."
+        )
+    else:
+        headline = f"{total_captures:,} captured payload{'s' if total_captures != 1 else ''}{session_part} in the last {days} days."
+
+    return {
+        "headline": headline,
+        "highlights": highlights,
+        "metrics": {
+            "dominant_intent": dominant_intent,
+            "dominant_intent_share_pct": round(dominant_share_pct, 1),
+            "avg_prompt_chars": round(avg_prompt_chars),
+            "p95_prompt_chars": round(p95_prompt_chars),
+            "duplicate_prompt_rate_pct": round(duplicate_rate_pct, 1),
+            "prompts_with_code_pct": round(code_pct, 1),
+            "sensitive_pattern_count": sensitive_count,
+        },
     }
