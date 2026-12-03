@@ -1,6 +1,6 @@
 # Metis — Non-OTLP Enterprise Integrations & Governance Roadmap
 
-This document captures high-value **non-OTLP** integrations and governance capabilities planned for Metis beyond native OpenTelemetry ingestion. All integrations follow Metis's core **privacy-first** rule: **no prompts, assistant responses, source code, or raw secrets are ever stored**.
+This document captures high-value **non-OTLP** integrations and governance capabilities planned for Metis beyond native OpenTelemetry ingestion. All non-OTLP integrations follow Metis's **privacy-first metadata default**: **no prompts, assistant responses, source code, or raw secrets are stored** (with any future content features strictly gated behind workspace opt-in).
 
 ---
 

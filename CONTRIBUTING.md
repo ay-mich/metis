@@ -1,6 +1,6 @@
 # Contributing to Metis
 
-Thank you for your interest in contributing to **Metis**! Metis is an open-source (Apache-2.0), privacy-first analytics dashboard for AI coding agents.
+Thank you for your interest in contributing to **Metis**! Metis is an open-source (AGPL-3.0), privacy-first by default analytics dashboard for AI coding agents.
 
 ## Core Principles
 
@@ -54,10 +54,14 @@ METIS_TEST_DATABASE_URL="postgresql://metis:metis@127.0.0.1:5432/metis" \
 
 ## Submitting a Pull Request
 
-1. Fork the repository and create a focused branch from `master`.
+1. Fork the repository and create a focused branch from `main`.
 2. Include unit/regression tests for new features or bug fixes.
 3. Add a concise entry under `## [Unreleased]` in [CHANGELOG.md](./CHANGELOG.md) for user-facing changes.
 4. Open a Pull Request describing the motivation, changes, and how you verified them.
+
+## Code of Conduct
+
+This project adheres to the [Contributor Covenant Code of Conduct](./CODE_OF_CONDUCT.md). By participating, you are expected to uphold this code.
 
 ## Reporting Security Issues
 

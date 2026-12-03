@@ -2,7 +2,7 @@
 info:
   name: Delete Model Pricing
   type: http
-  seq: 9
+  seq: 11
 http:
   method: DELETE
   url: '{{base_url}}/api/v1/pricing/:model_pattern?agent_type=example'

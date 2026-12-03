@@ -393,6 +393,7 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
       {
         key: "table_name",
         label: "Table",
+        tooltipKey: "sys_storage_table_name",
         sortValue: (r) => r.table_name,
         cellClassName: "font-mono text-xs font-medium text-slate-900",
         render: (r) => r.table_name,
@@ -400,6 +401,7 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
       {
         key: "approx_rows",
         label: "Approx Rows",
+        tooltipKey: "sys_storage_rows",
         align: "right",
         sortValue: (r) => r.approx_rows,
         cellClassName: "tabular-nums text-xs text-slate-700",
@@ -408,6 +410,7 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
       {
         key: "total_bytes",
         label: "Disk Size",
+        tooltipKey: "sys_storage_bytes",
         align: "right",
         sortValue: (r) => r.total_bytes,
         cellClassName: "tabular-nums text-xs font-medium text-slate-900",
@@ -426,17 +429,24 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
 
   const { runtime, summary, daily, by_route, dlq_summary, dlq_events, auth_events, snapshots, insights } = data;
   const isHealthy = runtime.status === "healthy";
-  const snapshotChartData = snapshots.map((s) => ({
-    ...s,
-    label: formatDateTime(s.captured_at, appSettings),
-  }));
+  const isInstanceScope = runtime.scope !== "workspace";
+  const snapshotChartData = isInstanceScope
+    ? snapshots.map((s) => ({
+        ...s,
+        label: formatDateTime(s.captured_at, appSettings),
+      }))
+    : [];
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <PageHeading
           title="Instance Health"
-          description="Monitor Metis server performance, inbound/outbound bandwidth, message pipeline, DLQ, and admin logins."
+          description={
+            isInstanceScope
+              ? "Monitor Metis server performance, inbound/outbound bandwidth, message pipeline, DLQ, and admin logins."
+              : "Monitor workspace ingest bandwidth, message pipeline, DLQ, and auth activity."
+          }
         />
         <div className="flex flex-wrap items-center gap-2">
           <span
@@ -451,7 +461,11 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
             ) : (
               <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
             )}
-            {isHealthy ? "Healthy" : "Degraded"} · {runtime.ingest_backend} · up {formatUptime(runtime.process_uptime_sec)}
+            {isHealthy ? "Healthy" : "Degraded"}
+            {isInstanceScope && runtime.ingest_backend ? ` · ${runtime.ingest_backend}` : ""}
+            {isInstanceScope && runtime.process_uptime_sec != null
+              ? ` · up ${formatUptime(runtime.process_uptime_sec)}`
+              : ""}
           </span>
           <button
             type="button"
@@ -513,14 +527,18 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
           tooltipKey="sys_admin_logins"
           icon={<LogIn className="h-4 w-4" />}
         />
-        <KpiCard
-          label="Instance Runtime"
-          value={`${runtime.memory_rss_mb.toFixed(0)} MB RSS`}
-          subtext={`DB Pool ${runtime.db_pool_in_use}/${runtime.db_pool_max} · Ping ${runtime.db_ping_ms} ms · DB ${formatBytes(runtime.db_size_bytes)}`}
-          accent={!runtime.db_ok ? "amber" : "indigo"}
-          tooltipKey="sys_instance_runtime"
-          icon={<Cpu className="h-4 w-4" />}
-        />
+        {isInstanceScope && (
+          <KpiCard
+            label="Instance Runtime"
+            value={runtime.memory_rss_mb != null ? `${runtime.memory_rss_mb.toFixed(0)} MB RSS` : "—"}
+            subtext={`DB Pool ${runtime.db_pool_in_use ?? "—"}/${runtime.db_pool_max ?? "—"} · Ping ${runtime.db_ping_ms ?? "—"} ms · DB ${
+              runtime.db_size_bytes != null ? formatBytes(runtime.db_size_bytes) : "—"
+            }`}
+            accent={!runtime.db_ok ? "amber" : "indigo"}
+            tooltipKey="sys_instance_runtime"
+            icon={<Cpu className="h-4 w-4" />}
+          />
+        )}
       </div>
 
       {/* Charts Row 1: Bandwidth & Message Pipeline */}
@@ -626,7 +644,7 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
       </div>
 
       {/* Charts Row 2: HTTP Traffic & Instance Resources */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+      <div className={`grid grid-cols-1 gap-6 ${isInstanceScope ? "lg:grid-cols-2" : ""}`}>
         <ChartCard
           title="HTTP Traffic & Average Latency"
           tooltipKey="sys_http_latency_chart"
@@ -679,63 +697,65 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
           </div>
         </ChartCard>
 
-        <ChartCard
-          title="Instance Memory & DB Ping Latency"
-          tooltipKey="sys_resources_chart"
-          subtitle="Process RSS memory (MB) and PostgreSQL ping latency (ms) across recent snapshots"
-          isEmpty={snapshotChartData.length === 0}
-        >
-          <div className="h-64 w-full">
-            <ResponsiveContainer width="100%" height="100%">
-              <ComposedChart data={snapshotChartData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
-                <XAxis
-                  dataKey="label"
-                  tick={false}
-                  height={16}
-                />
-                <YAxis
-                  yAxisId="left"
-                  tickFormatter={(v: number) => `${v}MB`}
-                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
-                  width={52}
-                />
-                <YAxis
-                  yAxisId="right"
-                  orientation="right"
-                  tickFormatter={(v: number) => `${v}ms`}
-                  tick={{ fontSize: 11, fill: chartTheme.series.emerald }}
-                  width={48}
-                />
-                <Tooltip
-                  contentStyle={chartTheme.tooltipContentStyle}
-                  labelStyle={chartTheme.tooltipLabelStyle}
-                  itemStyle={chartTheme.tooltipItemStyle}
-                  formatter={(value: number, _name, item) =>
-                    `${value} ${item.dataKey === "memory_rss_mb" ? "MB" : "ms"}`}
-                />
-                <Area
-                  yAxisId="left"
-                  type="monotone"
-                  dataKey="memory_rss_mb"
-                  name="Process memory (MB)"
-                  stroke={chartTheme.series.indigoSoft}
-                  fill={chartTheme.areaFill.indigo}
-                  strokeWidth={2}
-                />
-                <Line
-                  yAxisId="right"
-                  type="monotone"
-                  dataKey="db_ping_ms"
-                  name="DB ping latency (ms)"
-                  stroke={chartTheme.series.emerald}
-                  strokeWidth={2}
-                  dot={false}
-                />
-              </ComposedChart>
-            </ResponsiveContainer>
-          </div>
-        </ChartCard>
+        {isInstanceScope && (
+          <ChartCard
+            title="Instance Memory & DB Ping Latency"
+            tooltipKey="sys_resources_chart"
+            subtitle="Process RSS memory (MB) and PostgreSQL ping latency (ms) across recent snapshots"
+            isEmpty={snapshotChartData.length === 0}
+          >
+            <div className="h-64 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <ComposedChart data={snapshotChartData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
+                  <XAxis
+                    dataKey="label"
+                    tick={false}
+                    height={16}
+                  />
+                  <YAxis
+                    yAxisId="left"
+                    tickFormatter={(v: number) => `${v}MB`}
+                    tick={{ fontSize: 11, fill: chartTheme.tickFill }}
+                    width={52}
+                  />
+                  <YAxis
+                    yAxisId="right"
+                    orientation="right"
+                    tickFormatter={(v: number) => `${v}ms`}
+                    tick={{ fontSize: 11, fill: chartTheme.series.emerald }}
+                    width={48}
+                  />
+                  <Tooltip
+                    contentStyle={chartTheme.tooltipContentStyle}
+                    labelStyle={chartTheme.tooltipLabelStyle}
+                    itemStyle={chartTheme.tooltipItemStyle}
+                    formatter={(value: number, _name, item) =>
+                      `${value} ${item.dataKey === "memory_rss_mb" ? "MB" : "ms"}`}
+                  />
+                  <Area
+                    yAxisId="left"
+                    type="monotone"
+                    dataKey="memory_rss_mb"
+                    name="Process memory (MB)"
+                    stroke={chartTheme.series.indigoSoft}
+                    fill={chartTheme.areaFill.indigo}
+                    strokeWidth={2}
+                  />
+                  <Line
+                    yAxisId="right"
+                    type="monotone"
+                    dataKey="db_ping_ms"
+                    name="DB ping latency (ms)"
+                    stroke={chartTheme.series.emerald}
+                    strokeWidth={2}
+                    dot={false}
+                  />
+                </ComposedChart>
+              </ResponsiveContainer>
+            </div>
+          </ChartCard>
+        )}
       </div>
 
       {/* Endpoint Group Breakdown Table */}
@@ -782,79 +802,90 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
       />
 
       {/* Bottom Row: Database Storage (2/3) & Runtime Configuration (1/3) */}
-      <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-3">
-        <div className="min-w-0 lg:col-span-2">
-          <DataTable
-            title="Database Storage"
-            titleTooltipKey="sys_storage_table"
-            rows={runtime.table_storage}
-            columns={storageColumns}
-            rowKey={(r) => r.table_name}
-            defaultSortKey="total_bytes"
-            defaultSortDir="desc"
-            emptyMessage="Table storage metrics unavailable."
-          />
-        </div>
-        <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-5 text-xs text-slate-600 shadow-xs">
-          <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-            <Database className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-            <span>Runtime Configuration</span>
+      {isInstanceScope && (
+        <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-3">
+          <div className="min-w-0 lg:col-span-2">
+            <DataTable
+              title="Database Storage"
+              titleTooltipKey="sys_storage_table"
+              rows={runtime.table_storage}
+              columns={storageColumns}
+              rowKey={(r) => r.table_name}
+              defaultSortKey="total_bytes"
+              defaultSortDir="desc"
+              emptyMessage="Table storage metrics unavailable."
+            />
           </div>
-          <dl className="mt-3 divide-y divide-slate-100">
-            <div className="flex items-center justify-between gap-3 py-2">
-              <dt className="text-slate-500">Version</dt>
-              <dd className="font-mono text-slate-800">v{runtime.version} (Py {runtime.python_version})</dd>
+          <div className="min-w-0 rounded-xl border border-slate-200 bg-white p-5 text-xs text-slate-600 shadow-xs">
+            <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+              <Database className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+              <span>Runtime Configuration</span>
+              <InfoTooltip tooltipKey="sys_runtime_config" />
             </div>
-            <div className="flex items-center justify-between gap-3 py-2">
-              <dt className="text-slate-500">Ingest Backend</dt>
-              <dd className="font-mono text-slate-800">{runtime.ingest_backend} ({runtime.run_mode})</dd>
-            </div>
-            <div className="flex items-center justify-between gap-3 py-2">
-              <dt className="text-slate-500">Auth Mode</dt>
-              <dd className="font-mono text-slate-800">{runtime.auth_mode}</dd>
-            </div>
-            <div className="flex items-center justify-between gap-3 py-2">
-              <dt className="text-slate-500">Queue / Lag</dt>
-              <dd className="font-mono tabular-nums text-slate-800">
-                {runtime.queue_depth}/{runtime.queue_capacity}
-                {runtime.oldest_unprocessed_event_age_sec !== null
-                  ? ` · ${runtime.oldest_unprocessed_event_age_sec}s lag`
-                  : ""}
-              </dd>
-            </div>
-            <div className="flex items-center justify-between gap-3 py-2">
-              <dt className="text-slate-500">Retention</dt>
-              <dd className="font-mono tabular-nums text-slate-800">{runtime.retention_days} days</dd>
-            </div>
-            {runtime.uses_stream && (
-              <div className="py-2">
-                <dt className="flex items-center gap-1 text-slate-500">
-                  <span>Stream Topics</span>
-                  <InfoTooltip tooltipKey="sys_stream_topics" />
-                </dt>
-                <dd className="mt-1.5 space-y-1 font-mono text-[11px] text-slate-700">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">usage</span>
-                    <span>{runtime.usage_topic ?? runtime.events_topic ?? "metis.usage.events"}</span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">metrics</span>
-                    <span>{runtime.metrics_topic ?? "metis.metrics.points"}</span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">content</span>
-                    <span>{runtime.content_topic ?? "metis.content.captures"}</span>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-slate-400">dlq</span>
-                    <span>{runtime.dlq_topic ?? "metis.ingest.dlq"}</span>
-                  </div>
+            <dl className="mt-3 divide-y divide-slate-100">
+              <div className="flex items-center justify-between gap-3 py-2">
+                <dt className="text-slate-500">Version</dt>
+                <dd className="font-mono text-slate-800">
+                  v{runtime.version}
+                  {runtime.python_version ? ` (Py ${runtime.python_version})` : ""}
                 </dd>
               </div>
-            )}
-          </dl>
+              <div className="flex items-center justify-between gap-3 py-2">
+                <dt className="text-slate-500">Ingest Backend</dt>
+                <dd className="font-mono text-slate-800">
+                  {runtime.ingest_backend ?? "—"}
+                  {runtime.run_mode ? ` (${runtime.run_mode})` : ""}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3 py-2">
+                <dt className="text-slate-500">Auth Mode</dt>
+                <dd className="font-mono text-slate-800">{runtime.auth_mode}</dd>
+              </div>
+              <div className="flex items-center justify-between gap-3 py-2">
+                <dt className="text-slate-500">Queue / Lag</dt>
+                <dd className="font-mono tabular-nums text-slate-800">
+                  {runtime.queue_depth != null && runtime.queue_capacity != null
+                    ? `${runtime.queue_depth}/${runtime.queue_capacity}`
+                    : "—"}
+                  {runtime.oldest_unprocessed_event_age_sec !== null
+                    ? ` · ${runtime.oldest_unprocessed_event_age_sec}s lag`
+                    : ""}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3 py-2">
+                <dt className="text-slate-500">Retention</dt>
+                <dd className="font-mono tabular-nums text-slate-800">{runtime.retention_days} days</dd>
+              </div>
+              {Boolean(runtime.uses_stream) && (
+                <div className="py-2">
+                  <dt className="flex items-center gap-1 text-slate-500">
+                    <span>Stream Topics</span>
+                    <InfoTooltip tooltipKey="sys_stream_topics" />
+                  </dt>
+                  <dd className="mt-1.5 space-y-1 font-mono text-[11px] text-slate-700">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">usage</span>
+                      <span>{runtime.usage_topic ?? runtime.events_topic ?? "metis.usage.events"}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">metrics</span>
+                      <span>{runtime.metrics_topic ?? "metis.metrics.points"}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">content</span>
+                      <span>{runtime.content_topic ?? "metis.content.captures"}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400">dlq</span>
+                      <span>{runtime.dlq_topic ?? "metis.ingest.dlq"}</span>
+                    </div>
+                  </dd>
+                </div>
+              )}
+            </dl>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

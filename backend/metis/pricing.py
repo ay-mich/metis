@@ -16,8 +16,14 @@ def matching_rate(org: str, agent: str, model: str) -> str:
             FROM workspace_model_pricing
             WHERE org_id = {org} AND agent_type = {agent} AND model_pattern = lower({model})
             UNION ALL
+            SELECT '' AS model_pattern, 0::numeric AS input_per_1m, 0::numeric AS output_per_1m,
+                   0::numeric AS cache_write_per_1m, 0::numeric AS cache_read_per_1m,
+                   'subscription' AS billing_mode, 1 AS priority
+            FROM workspace_provider_subscriptions
+            WHERE org_id = {org} AND agent_type = {agent} AND included_all_models = TRUE
+            UNION ALL
             SELECT model_pattern, input_per_1m, output_per_1m, cache_write_per_1m,
-                   cache_read_per_1m, billing_mode, 1
+                   cache_read_per_1m, billing_mode, 2
             FROM model_pricing
             WHERE enabled AND (agent_type IS NULL OR agent_type = {agent})
               AND lower({model}) LIKE replace(lower(model_pattern), '_', '\\_')

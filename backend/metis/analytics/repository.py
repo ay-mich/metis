@@ -205,6 +205,79 @@ def cost_coverage(row: Any) -> dict[str, int]:
     }
 
 
+def _seat_fee_ctes(
+    *,
+    user_clause: str = "",
+    agent_clause: str = "",
+    group_by_user: bool = True,
+) -> str:
+    """Build SQL CTEs resolving each user's configured workspace provider subscriptions."""
+    distinct_cols = "user_identifier, agent_type" if group_by_user else "agent_type"
+    sub_select_user = "dp.user_identifier," if group_by_user else ""
+    sub_group = "GROUP BY dp.user_identifier" if group_by_user else ""
+    return f"""
+        workspace_sub_meta AS (
+            SELECT EXISTS(
+                SELECT 1 FROM workspace_provider_subscriptions WHERE org_id = $1
+            ) AS has_provider_subs
+        ),
+        distinct_providers AS (
+            SELECT DISTINCT {distinct_cols}
+            FROM daily_user_stats
+            WHERE org_id = $1 {user_clause} {agent_clause}
+        ),
+        user_provider_subs AS (
+            SELECT
+                {sub_select_user}
+                COALESCE(SUM(wps.monthly_seat_cost_usd), 0)::float AS provider_seat_cost,
+                COUNT(wps.agent_type)::int AS matched_sub_count,
+                COALESCE(
+                    json_agg(
+                        json_build_object(
+                            'agent_type', wps.agent_type,
+                            'plan_name', wps.plan_name,
+                            'monthly_seat_cost_usd', wps.monthly_seat_cost_usd::float,
+                            'billing_cycle', wps.billing_cycle
+                        )
+                        ORDER BY wps.agent_type
+                    ) FILTER (WHERE wps.agent_type IS NOT NULL),
+                    '[]'::json
+                )::text AS provider_subscriptions
+            FROM distinct_providers dp
+            JOIN workspace_provider_subscriptions wps
+              ON wps.org_id = $1 AND wps.agent_type = dp.agent_type
+            {sub_group}
+        )"""
+
+
+def _effective_seat_fee_select(
+    seat_alias: str = "s", sub_alias: str = "ups", meta_alias: str = "wsm"
+) -> str:
+    """Return SQL expressions for effective monthly seat fee, source, and breakdown."""
+    return f"""
+        {seat_alias}.custom_seat_cost_override,
+        COALESCE({sub_alias}.provider_subscriptions, '[]') AS provider_subscriptions,
+        CASE
+            WHEN {seat_alias}.custom_seat_cost_override THEN {seat_alias}.monthly_seat_cost::float
+            WHEN COALESCE({sub_alias}.matched_sub_count, 0) > 0 THEN COALESCE({sub_alias}.provider_seat_cost, 0)::float
+            WHEN {meta_alias}.has_provider_subs THEN 0.0
+            ELSE {seat_alias}.monthly_seat_cost::float
+        END AS monthly_seat_cost,
+        CASE
+            WHEN {seat_alias}.custom_seat_cost_override THEN 'custom_override'
+            WHEN {meta_alias}.has_provider_subs THEN 'provider_subscription'
+            ELSE 'workspace_default'
+        END AS seat_cost_source"""
+
+
+def _parse_provider_subs(raw: Any) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        return list(json.loads(raw))
+    return list(raw)
+
+
 class AnalyticsRepository:
     """PostgreSQL implementation of Metis analytics queries.
 
@@ -307,13 +380,14 @@ class AnalyticsRepository:
                     FROM api_events
                     WHERE org_id = $1 AND occurred_at >= {since_ts_param} AND occurred_at < {until_ts_param} {agent_filter}
                     GROUP BY user_identifier
-                ){agent_seen_cte}
+                ),
+                {_seat_fee_ctes(agent_clause=agent_filter, group_by_user=True)}{agent_seen_cte}
                 SELECT
                     s.user_identifier,
                     COALESCE(s.display_name, s.user_identifier) AS display_name,
                     s.team_name,
                     s.is_licensed,
-                    s.monthly_seat_cost::float AS monthly_seat_cost,
+                    {_effective_seat_fee_select()},
                     {first_seen_expr} AS first_seen_at,
                     {last_seen_expr} AS last_seen_at,
                     COALESCE(ps.requests, 0)::int AS requests,
@@ -325,8 +399,10 @@ class AnalyticsRepository:
                     COALESCE(ps.total_tokens, 0)::bigint AS total_tokens,
                     {dormant_expr}
                 FROM seats s
+                CROSS JOIN workspace_sub_meta wsm
                 LEFT JOIN period_stats ps ON ps.user_identifier = s.user_identifier
                 LEFT JOIN distinct_sessions ds ON ds.user_identifier = s.user_identifier
+                LEFT JOIN user_provider_subs ups ON ups.user_identifier = s.user_identifier
                 {agent_seen_join}
                 WHERE s.org_id = $1 {team_filter}
                 ORDER BY is_dormant DESC, cost_usd DESC, s.user_identifier ASC
@@ -340,36 +416,43 @@ class AnalyticsRepository:
         active_30d = 0
         dormant_count = 0
         reclaimable_monthly_usd = 0.0
+        total_monthly_seat_spend_usd = 0.0
         seats_out: list[dict[str, Any]] = []
 
         for r in rows:
-            last_seen = r["last_seen_at"]
-            if r["is_licensed"]:
+            row_map = dict(r)
+            last_seen = row_map["last_seen_at"]
+            effective_seat_cost = float(row_map["monthly_seat_cost"])
+            if row_map["is_licensed"]:
                 licensed_total += 1
-            if r["is_licensed"] and last_seen and last_seen >= cutoff_7d:
+                total_monthly_seat_spend_usd += effective_seat_cost
+            if row_map["is_licensed"] and last_seen and last_seen >= cutoff_7d:
                 active_7d += 1
-            if r["is_licensed"] and last_seen and last_seen >= cutoff_30d:
+            if row_map["is_licensed"] and last_seen and last_seen >= cutoff_30d:
                 active_30d += 1
-            if r["is_dormant"] and r["is_licensed"]:
+            if row_map["is_dormant"] and row_map["is_licensed"]:
                 dormant_count += 1
-                reclaimable_monthly_usd += r["monthly_seat_cost"]
+                reclaimable_monthly_usd += effective_seat_cost
 
             seats_out.append(
                 {
-                    "user_identifier": r["user_identifier"],
-                    "display_name": r["display_name"],
-                    "team_name": r["team_name"],
-                    "is_licensed": r["is_licensed"],
-                    "monthly_seat_cost": round(r["monthly_seat_cost"], 2),
-                    "first_seen_at": r["first_seen_at"].isoformat() if r["first_seen_at"] else None,
+                    "user_identifier": row_map["user_identifier"],
+                    "display_name": row_map["display_name"],
+                    "team_name": row_map["team_name"],
+                    "is_licensed": row_map["is_licensed"],
+                    "monthly_seat_cost": round(effective_seat_cost, 2),
+                    "seat_cost_source": row_map.get("seat_cost_source") or "workspace_default",
+                    "custom_seat_cost_override": bool(row_map.get("custom_seat_cost_override", False)),
+                    "provider_subscriptions": _parse_provider_subs(row_map.get("provider_subscriptions")),
+                    "first_seen_at": row_map["first_seen_at"].isoformat() if row_map["first_seen_at"] else None,
                     "last_seen_at": last_seen.isoformat() if last_seen else None,
-                    "requests": r["requests"],
-                    "sessions": r["sessions"],
-                    "cost_usd": round(r["cost_usd"], 4),
-                    "cost_coverage": cost_coverage(r),
-                    "active_hours": round(r["active_time_seconds"] / 3600.0, 2),
-                    "total_tokens": r["total_tokens"],
-                    "status": "dormant" if r["is_dormant"] else "active",
+                    "requests": row_map["requests"],
+                    "sessions": row_map["sessions"],
+                    "cost_usd": round(row_map["cost_usd"], 4),
+                    "cost_coverage": cost_coverage(row_map),
+                    "active_hours": round(row_map["active_time_seconds"] / 3600.0, 2),
+                    "total_tokens": row_map["total_tokens"],
+                    "status": "dormant" if row_map["is_dormant"] else "active",
                 }
             )
 
@@ -386,6 +469,7 @@ class AnalyticsRepository:
                 "dormant_threshold_days": dormant_days,
                 "utilization_pct": utilization_pct,
                 "reclaimable_monthly_usd": round(reclaimable_monthly_usd, 2),
+                "total_monthly_seat_spend_usd": round(total_monthly_seat_spend_usd, 2),
             },
             "seats": seats_out,
         }
@@ -393,7 +477,12 @@ class AnalyticsRepository:
         return result
 
     async def import_roster(
-        self, org_id: UUID, rows: list[dict[str, Any]], *, actor: str | None = None
+        self,
+        org_id: UUID,
+        rows: list[dict[str, Any]],
+        *,
+        actor: str | None = None,
+        enforce_seat_limit: bool = True,
     ) -> int:
         records: dict[str, tuple[str | None, str, float]] = {}
         for row in rows:
@@ -409,15 +498,53 @@ class AnalyticsRepository:
         if not records:
             return 0
 
+        from metis.cloud.billing import SeatLimitExceededError, get_org_seat_limit
+        from metis.config import settings
+
         names, teams, costs = zip(*records.values(), strict=True)
         async with tenant_connection(self.pool, org_id, transaction=True) as conn:
+            if enforce_seat_limit and settings.billing_enabled:
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('metis.seats:' || $1::text))",
+                    str(org_id),
+                )
+            seat_limit = await get_org_seat_limit(conn, org_id) if enforce_seat_limit else None
+            if seat_limit is not None:
+                existing_other_licensed = int(
+                    await conn.fetchval(
+                        """
+                        SELECT COUNT(*)
+                        FROM seats
+                        WHERE org_id = $1
+                          AND is_licensed = TRUE
+                          AND NOT (user_identifier = ANY($2::text[]))
+                        """,
+                        org_id,
+                        list(records),
+                    )
+                    or 0
+                )
+                total_after = existing_other_licensed + len(records)
+                if total_after > seat_limit:
+                    current_licensed = int(
+                        await conn.fetchval(
+                            "SELECT COUNT(*) FROM seats WHERE org_id = $1 AND is_licensed = TRUE",
+                            org_id,
+                        )
+                        or 0
+                    )
+                    raise SeatLimitExceededError(
+                        seat_limit=seat_limit,
+                        current_seats=current_licensed,
+                        requested_seats=total_after,
+                    )
             command = await conn.execute(
                 """
                 INSERT INTO seats (
                     org_id, user_identifier, display_name, team_name,
-                    is_licensed, monthly_seat_cost
+                    is_licensed, monthly_seat_cost, custom_seat_cost_override
                 )
-                SELECT $1, email, name, team, TRUE, seat_cost::numeric(10, 2)
+                SELECT $1, email, name, team, TRUE, seat_cost::numeric(10, 2), (seat_cost > 0)
                 FROM unnest($2::text[], $3::text[], $4::text[], $5::float8[])
                      AS imported(email, name, team, seat_cost)
                 ORDER BY email
@@ -425,11 +552,21 @@ class AnalyticsRepository:
                     display_name = COALESCE(EXCLUDED.display_name, seats.display_name),
                     team_name = EXCLUDED.team_name,
                     is_licensed = TRUE,
-                    monthly_seat_cost = EXCLUDED.monthly_seat_cost
-                WHERE (seats.display_name, seats.team_name, seats.is_licensed, seats.monthly_seat_cost)
+                    monthly_seat_cost = EXCLUDED.monthly_seat_cost,
+                    custom_seat_cost_override = (EXCLUDED.monthly_seat_cost > 0)
+                WHERE (
+                    seats.display_name,
+                    seats.team_name,
+                    seats.is_licensed,
+                    seats.monthly_seat_cost,
+                    seats.custom_seat_cost_override
+                )
                     IS DISTINCT FROM (
                         COALESCE(EXCLUDED.display_name, seats.display_name),
-                        EXCLUDED.team_name, TRUE, EXCLUDED.monthly_seat_cost
+                        EXCLUDED.team_name,
+                        TRUE,
+                        EXCLUDED.monthly_seat_cost,
+                        (EXCLUDED.monthly_seat_cost > 0)
                     )
                 """,
                 org_id,
@@ -1131,6 +1268,7 @@ class AnalyticsRepository:
         agent_extra: list[Any] = (
             [agent_vals[0] if len(agent_vals) == 1 else agent_vals] if agent_vals else []
         )
+        agent_3 = _sql_in_expr("agent_type", agent_vals, 3)
         agent_4 = _sql_in_expr("agent_type", agent_vals, 4)
         agent_d_4 = _sql_in_expr("d.agent_type", agent_vals, 4)
         agent_5 = _sql_in_expr("agent_type", agent_vals, 5)
@@ -1152,76 +1290,150 @@ class AnalyticsRepository:
 
         async with report_connection(self.pool, org_id, timezone) as conn:
             seat_row = await conn.fetchrow(
-                """
+                f"""
+                WITH {_seat_fee_ctes(user_clause="AND user_identifier = $2", agent_clause=agent_4, group_by_user=False)}
                 SELECT
-                    user_identifier,
-                    COALESCE(display_name, user_identifier) AS display_name,
-                    team_name,
-                    is_licensed,
-                    monthly_seat_cost::float AS monthly_seat_cost,
-                    first_seen_at,
-                    last_seen_at,
-                    (last_seen_at IS NULL OR last_seen_at < $3) AS is_dormant
-                FROM seats
-                WHERE org_id = $1 AND user_identifier = $2
+                    s.user_identifier,
+                    COALESCE(s.display_name, s.user_identifier) AS display_name,
+                    s.team_name,
+                    s.is_licensed,
+                    {_effective_seat_fee_select()},
+                    s.first_seen_at,
+                    s.last_seen_at,
+                    (s.last_seen_at IS NULL OR s.last_seen_at < $3) AS is_dormant
+                FROM seats s
+                CROSS JOIN workspace_sub_meta wsm
+                CROSS JOIN user_provider_subs ups
+                WHERE s.org_id = $1 AND s.user_identifier = $2
                 """,
                 org_id,
                 user_identifier,
                 cutoff_dormant,
+                *agent_extra,
             )
 
             if seat_row is None:
                 fallback = await conn.fetchrow(
-                    """
+                    f"""
+                    WITH fallback_stats AS (
+                        SELECT
+                            user_identifier,
+                            team_name,
+                            MIN(day) AS first_day,
+                            MAX(day) AS last_day
+                        FROM daily_user_stats
+                        WHERE org_id = $1 AND user_identifier = $2
+                        GROUP BY user_identifier, team_name
+                        LIMIT 1
+                    ),
+                    workspace_sub_meta AS (
+                        SELECT EXISTS(
+                            SELECT 1 FROM workspace_provider_subscriptions WHERE org_id = $1
+                        ) AS has_provider_subs
+                    ),
+                    distinct_providers AS (
+                        SELECT agent_type FROM daily_user_stats WHERE org_id = $1 AND user_identifier = $2 {agent_3}
+                        UNION
+                        SELECT agent_type FROM api_events WHERE org_id = $1 AND user_identifier = $2 {agent_3}
+                        UNION
+                        SELECT agent_type FROM tool_events WHERE org_id = $1 AND user_identifier = $2 {agent_3}
+                        UNION
+                        SELECT agent_type FROM activity_metrics WHERE org_id = $1 AND user_identifier = $2 {agent_3}
+                    ),
+                    user_provider_subs AS (
+                        SELECT
+                            COALESCE(SUM(wps.monthly_seat_cost_usd), 0)::float AS provider_seat_cost,
+                            COUNT(wps.agent_type)::int AS matched_sub_count,
+                            COALESCE(
+                                json_agg(
+                                    json_build_object(
+                                        'agent_type', wps.agent_type,
+                                        'plan_name', wps.plan_name,
+                                        'monthly_seat_cost_usd', wps.monthly_seat_cost_usd::float,
+                                        'billing_cycle', wps.billing_cycle
+                                    )
+                                    ORDER BY wps.agent_type
+                                ) FILTER (WHERE wps.agent_type IS NOT NULL),
+                                '[]'::json
+                            )::text AS provider_subscriptions
+                        FROM distinct_providers dp
+                        JOIN workspace_provider_subscriptions wps
+                          ON wps.org_id = $1 AND wps.agent_type = dp.agent_type
+                    )
                     SELECT
-                        user_identifier,
-                        team_name,
-                        MIN(day) AS first_day,
-                        MAX(day) AS last_day
-                    FROM daily_user_stats
-                    WHERE org_id = $1 AND user_identifier = $2
-                    GROUP BY user_identifier, team_name
-                    LIMIT 1
+                        fs.user_identifier,
+                        fs.team_name,
+                        fs.first_day,
+                        fs.last_day,
+                        wsm.has_provider_subs,
+                        ups.provider_seat_cost,
+                        ups.matched_sub_count,
+                        ups.provider_subscriptions
+                    FROM fallback_stats fs
+                    CROSS JOIN workspace_sub_meta wsm
+                    CROSS JOIN user_provider_subs ups
                     """,
                     org_id,
                     user_identifier,
+                    *agent_extra,
                 )
                 if fallback is None:
                     return None
+                fallback_map = dict(fallback)
                 first_seen = (
-                    datetime.combine(fallback["first_day"], datetime.min.time(), tzinfo=UTC)
-                    if fallback["first_day"]
+                    datetime.combine(fallback_map["first_day"], datetime.min.time(), tzinfo=UTC)
+                    if fallback_map["first_day"]
                     else None
                 )
                 last_seen = (
-                    datetime.combine(fallback["last_day"], datetime.min.time(), tzinfo=UTC)
-                    if fallback["last_day"]
+                    datetime.combine(fallback_map["last_day"], datetime.min.time(), tzinfo=UTC)
+                    if fallback_map["last_day"]
                     else None
                 )
+                has_subs = bool(fallback_map.get("has_provider_subs", False))
+                matched_count = int(fallback_map.get("matched_sub_count") or 0)
+                provider_cost = float(fallback_map.get("provider_seat_cost") or 0.0)
+                provider_subs = _parse_provider_subs(fallback_map.get("provider_subscriptions"))
+                if matched_count > 0:
+                    monthly_seat_cost = round(provider_cost, 2)
+                    seat_cost_source = "provider_subscription"
+                elif has_subs:
+                    monthly_seat_cost = 0.0
+                    seat_cost_source = "provider_subscription"
+                else:
+                    monthly_seat_cost = 0.0
+                    seat_cost_source = "workspace_default"
                 profile = {
-                    "user_identifier": fallback["user_identifier"],
-                    "display_name": fallback["user_identifier"],
-                    "team_name": fallback["team_name"] or "Unassigned",
+                    "user_identifier": fallback_map["user_identifier"],
+                    "display_name": fallback_map["user_identifier"],
+                    "team_name": fallback_map["team_name"] or "Unassigned",
                     "is_licensed": False,
-                    "monthly_seat_cost": 0.0,
+                    "monthly_seat_cost": monthly_seat_cost,
+                    "seat_cost_source": seat_cost_source,
+                    "custom_seat_cost_override": False,
+                    "provider_subscriptions": provider_subs,
                     "first_seen_at": first_seen.isoformat() if first_seen else None,
                     "last_seen_at": last_seen.isoformat() if last_seen else None,
                     "status": "dormant" if (last_seen is None or last_seen < cutoff_dormant) else "active",
                 }
             else:
+                seat_map = dict(seat_row)
                 profile = {
-                    "user_identifier": seat_row["user_identifier"],
-                    "display_name": seat_row["display_name"],
-                    "team_name": seat_row["team_name"],
-                    "is_licensed": seat_row["is_licensed"],
-                    "monthly_seat_cost": round(seat_row["monthly_seat_cost"], 2),
+                    "user_identifier": seat_map["user_identifier"],
+                    "display_name": seat_map["display_name"],
+                    "team_name": seat_map["team_name"],
+                    "is_licensed": seat_map["is_licensed"],
+                    "monthly_seat_cost": round(float(seat_map["monthly_seat_cost"]), 2),
+                    "seat_cost_source": seat_map.get("seat_cost_source") or "workspace_default",
+                    "custom_seat_cost_override": bool(seat_map.get("custom_seat_cost_override", False)),
+                    "provider_subscriptions": _parse_provider_subs(seat_map.get("provider_subscriptions")),
                     "first_seen_at": (
-                        seat_row["first_seen_at"].isoformat() if seat_row["first_seen_at"] else None
+                        seat_map["first_seen_at"].isoformat() if seat_map["first_seen_at"] else None
                     ),
                     "last_seen_at": (
-                        seat_row["last_seen_at"].isoformat() if seat_row["last_seen_at"] else None
+                        seat_map["last_seen_at"].isoformat() if seat_map["last_seen_at"] else None
                     ),
-                    "status": "dormant" if seat_row["is_dormant"] else "active",
+                    "status": "dormant" if seat_map["is_dormant"] else "active",
                 }
 
             time_by_day = await self._active_time_days(
@@ -1764,6 +1976,7 @@ class AnalyticsRepository:
         else:
             union_sql = f"{api_select}\nUNION ALL\n{tool_select}"
 
+        count_params = list(params)
         params.append(limit)
         limit_idx = len(params)
         params.append(offset)
@@ -1785,8 +1998,24 @@ class AnalyticsRepository:
                 """,
                 *params,
             )
-
-        total = rows[0]["total_count"] if rows else 0
+            if rows:
+                total = int(rows[0]["total_count"])
+            elif offset > 0:
+                count_row = await conn.fetchrow(
+                    f"""
+                    WITH combined AS (
+                        {union_sql}
+                    ),
+                    filtered AS (
+                        SELECT 1 FROM combined {search_clause}
+                    )
+                    SELECT COUNT(*)::int AS total_count FROM filtered
+                    """,
+                    *count_params,
+                )
+                total = int(count_row["total_count"]) if count_row else 0
+            else:
+                total = 0
         return {
             "total": total,
             "limit": limit,
@@ -1829,6 +2058,7 @@ class AnalyticsRepository:
         team_name_set: bool = False,
         monthly_seat_cost: float | None = None,
         monthly_seat_cost_set: bool = False,
+        use_provider_pricing: bool = False,
         is_licensed: bool | None = None,
         is_licensed_set: bool = False,
         dormant_days: int = 14,
@@ -1837,46 +2067,112 @@ class AnalyticsRepository:
         cutoff_dormant = datetime.now(UTC) - timedelta(days=dormant_days)
         cleaned_display = (display_name or "").strip() or None if display_name_set else None
         cleaned_team = (team_name or "").strip() or "Unassigned" if team_name_set else None
+        apply_manual_cost = monthly_seat_cost_set and monthly_seat_cost is not None and not use_provider_pricing
         cleaned_cost = (
             round(max(0.0, float(monthly_seat_cost)), 2)
-            if (monthly_seat_cost_set and monthly_seat_cost is not None)
+            if apply_manual_cost and monthly_seat_cost is not None
             else None
         )
 
+        from metis.config import settings
+
         created_seat = False
-        async with tenant_connection(self.pool, org_id) as conn:
+        async with tenant_connection(
+            self.pool, org_id, transaction=settings.billing_enabled
+        ) as conn:
+            if settings.billing_enabled and is_licensed_set and is_licensed is True:
+                from metis.cloud.billing import (
+                    SeatLimitExceededError,
+                    get_org_seat_limit,
+                )
+
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('metis.seats:' || $1::text))",
+                    str(org_id),
+                )
+                seat_limit = await get_org_seat_limit(conn, org_id)
+                if seat_limit is not None:
+                    existing_licensed = await conn.fetchval(
+                        """
+                        SELECT is_licensed
+                        FROM seats
+                        WHERE org_id = $1 AND user_identifier = $2
+                        FOR UPDATE
+                        """,
+                        org_id,
+                        user_identifier,
+                    )
+                    needs_new_license = existing_licensed is False or (
+                        existing_licensed is None
+                        and await conn.fetchval(
+                            """
+                            SELECT 1
+                            FROM daily_user_stats
+                            WHERE org_id = $1 AND user_identifier = $2
+                            LIMIT 1
+                            """,
+                            org_id,
+                            user_identifier,
+                        )
+                        is not None
+                    )
+                    if needs_new_license:
+                        licensed_count = int(
+                            await conn.fetchval(
+                                "SELECT COUNT(*) FROM seats WHERE org_id = $1 AND is_licensed = TRUE",
+                                org_id,
+                            )
+                            or 0
+                        )
+                        if licensed_count + 1 > seat_limit:
+                            raise SeatLimitExceededError(
+                                seat_limit=seat_limit,
+                                current_seats=licensed_count,
+                                requested_seats=licensed_count + 1,
+                            )
             row = await conn.fetchrow(
-                """
+                f"""
                 WITH prev AS (
                     SELECT
                         display_name,
                         team_name,
                         monthly_seat_cost::float AS monthly_seat_cost,
-                        is_licensed
+                        is_licensed,
+                        custom_seat_cost_override
                     FROM seats
                     WHERE org_id = $1 AND user_identifier = $2
-                )
+                ),
+                {_seat_fee_ctes(user_clause="AND user_identifier = $2", group_by_user=False)}
                 UPDATE seats s
                 SET
                     display_name = CASE WHEN $3::boolean THEN $4 ELSE s.display_name END,
                     team_name = CASE WHEN $5::boolean THEN $6 ELSE s.team_name END,
                     monthly_seat_cost = CASE WHEN $7::boolean THEN $8 ELSE s.monthly_seat_cost END,
+                    custom_seat_cost_override = CASE
+                        WHEN $12::boolean THEN FALSE
+                        WHEN $7::boolean THEN TRUE
+                        ELSE s.custom_seat_cost_override
+                    END,
                     is_licensed = CASE WHEN $9::boolean THEN $10 ELSE s.is_licensed END
                 FROM prev
+                CROSS JOIN workspace_sub_meta wsm
+                CROSS JOIN user_provider_subs ups
                 WHERE s.org_id = $1 AND s.user_identifier = $2
                 RETURNING
                     s.user_identifier,
                     COALESCE(s.display_name, s.user_identifier) AS display_name,
                     s.team_name,
                     s.is_licensed,
-                    s.monthly_seat_cost::float AS monthly_seat_cost,
+                    s.monthly_seat_cost::float AS raw_monthly_seat_cost,
+                    {_effective_seat_fee_select()},
                     s.first_seen_at,
                     s.last_seen_at,
                     (s.last_seen_at IS NULL OR s.last_seen_at < $11) AS is_dormant,
                     COALESCE(prev.display_name, s.user_identifier) AS prev_display_name,
                     prev.team_name AS prev_team_name,
                     prev.monthly_seat_cost AS prev_monthly_seat_cost,
-                    prev.is_licensed AS prev_is_licensed
+                    prev.is_licensed AS prev_is_licensed,
+                    prev.custom_seat_cost_override AS prev_custom_seat_cost_override
                 """,
                 org_id,
                 user_identifier,
@@ -1884,55 +2180,80 @@ class AnalyticsRepository:
                 cleaned_display,
                 team_name_set,
                 cleaned_team or "Unassigned",
-                monthly_seat_cost_set,
+                apply_manual_cost,
                 cleaned_cost if cleaned_cost is not None else 0.0,
                 is_licensed_set,
                 bool(is_licensed) if is_licensed is not None else True,
                 cutoff_dormant,
+                use_provider_pricing,
             )
 
+            fallback_map: dict[str, Any] = {}
             if row is None:
                 fallback = await conn.fetchrow(
-                    """
-                    SELECT MIN(day) AS first_day, MAX(day) AS last_day
-                    FROM daily_user_stats
-                    WHERE org_id = $1 AND user_identifier = $2
-                    HAVING COUNT(*) > 0
+                    f"""
+                    WITH stats_bounds AS (
+                        SELECT MIN(day) AS first_day, MAX(day) AS last_day
+                        FROM daily_user_stats
+                        WHERE org_id = $1 AND user_identifier = $2
+                        HAVING COUNT(*) > 0
+                    ),
+                    {_seat_fee_ctes(user_clause="AND user_identifier = $2", group_by_user=False)}
+                    SELECT
+                        sb.first_day,
+                        sb.last_day,
+                        wsm.has_provider_subs,
+                        ups.provider_seat_cost,
+                        ups.matched_sub_count,
+                        ups.provider_subscriptions
+                    FROM stats_bounds sb
+                    CROSS JOIN workspace_sub_meta wsm
+                    CROSS JOIN user_provider_subs ups
                     """,
                     org_id,
                     user_identifier,
                 )
                 if fallback is None:
                     return None
+                fallback_map = dict(fallback)
                 created_seat = True
                 first_seen = (
-                    datetime.combine(fallback["first_day"], datetime.min.time(), tzinfo=UTC)
-                    if fallback["first_day"]
+                    datetime.combine(fallback_map["first_day"], datetime.min.time(), tzinfo=UTC)
+                    if fallback_map["first_day"]
                     else None
                 )
                 last_seen = (
-                    datetime.combine(fallback["last_day"], datetime.min.time(), tzinfo=UTC)
-                    if fallback["last_day"]
+                    datetime.combine(fallback_map["last_day"], datetime.min.time(), tzinfo=UTC)
+                    if fallback_map["last_day"]
                     else None
                 )
+                conflict_override_expr = (
+                    "FALSE" if use_provider_pricing else "seats.custom_seat_cost_override"
+                )
                 row = await conn.fetchrow(
-                    """
+                    f"""
                     INSERT INTO seats (
                         org_id, user_identifier, display_name, team_name,
-                        is_licensed, monthly_seat_cost, first_seen_at, last_seen_at
+                        is_licensed, monthly_seat_cost, custom_seat_cost_override,
+                        first_seen_at, last_seen_at
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    VALUES ($1, $2, $3, $4, $5, $6, $13::boolean, $7, $8)
                     ON CONFLICT (org_id, user_identifier) DO UPDATE SET
                         display_name = CASE WHEN $10::boolean THEN EXCLUDED.display_name ELSE seats.display_name END,
                         team_name = CASE WHEN $11::boolean THEN EXCLUDED.team_name ELSE seats.team_name END,
                         is_licensed = CASE WHEN $12::boolean THEN EXCLUDED.is_licensed ELSE seats.is_licensed END,
-                        monthly_seat_cost = CASE WHEN $13::boolean THEN EXCLUDED.monthly_seat_cost ELSE seats.monthly_seat_cost END
+                        monthly_seat_cost = CASE WHEN $13::boolean THEN EXCLUDED.monthly_seat_cost ELSE seats.monthly_seat_cost END,
+                        custom_seat_cost_override = CASE
+                            WHEN $13::boolean THEN TRUE
+                            ELSE {conflict_override_expr}
+                        END
                     RETURNING
                         user_identifier,
                         COALESCE(display_name, user_identifier) AS display_name,
                         team_name,
                         is_licensed,
                         monthly_seat_cost::float AS monthly_seat_cost,
+                        custom_seat_cost_override,
                         first_seen_at,
                         last_seen_at,
                         (last_seen_at IS NULL OR last_seen_at < $9) AS is_dormant
@@ -1949,22 +2270,50 @@ class AnalyticsRepository:
                     display_name_set,
                     team_name_set,
                     is_licensed_set,
-                    monthly_seat_cost_set,
+                    apply_manual_cost,
                 )
 
+        row_map = dict(row)
+        is_override = bool(row_map.get("custom_seat_cost_override", False))
+        raw_manual_cost = float(row_map.get("raw_monthly_seat_cost", row_map["monthly_seat_cost"]))
+        if created_seat:
+            has_subs = bool(fallback_map.get("has_provider_subs", False))
+            matched_count = int(fallback_map.get("matched_sub_count") or 0)
+            provider_cost = float(fallback_map.get("provider_seat_cost") or 0.0)
+            provider_subs = _parse_provider_subs(fallback_map.get("provider_subscriptions"))
+            if is_override:
+                effective_cost = raw_manual_cost
+                seat_source = "custom_override"
+            elif matched_count > 0:
+                effective_cost = provider_cost
+                seat_source = "provider_subscription"
+            elif has_subs:
+                effective_cost = 0.0
+                seat_source = "provider_subscription"
+            else:
+                effective_cost = raw_manual_cost
+                seat_source = "workspace_default"
+        else:
+            effective_cost = float(row_map["monthly_seat_cost"])
+            seat_source = row_map.get("seat_cost_source") or "workspace_default"
+            provider_subs = _parse_provider_subs(row_map.get("provider_subscriptions"))
+
         profile = {
-            "user_identifier": row["user_identifier"],
-            "display_name": row["display_name"],
-            "team_name": row["team_name"],
-            "is_licensed": row["is_licensed"],
-            "monthly_seat_cost": round(row["monthly_seat_cost"], 2),
-            "first_seen_at": row["first_seen_at"].isoformat() if row["first_seen_at"] else None,
-            "last_seen_at": row["last_seen_at"].isoformat() if row["last_seen_at"] else None,
-            "status": "dormant" if row["is_dormant"] else "active",
+            "user_identifier": row_map["user_identifier"],
+            "display_name": row_map["display_name"],
+            "team_name": row_map["team_name"],
+            "is_licensed": row_map["is_licensed"],
+            "monthly_seat_cost": round(effective_cost, 2),
+            "seat_cost_source": seat_source,
+            "custom_seat_cost_override": is_override,
+            "provider_subscriptions": provider_subs,
+            "first_seen_at": row_map["first_seen_at"].isoformat() if row_map["first_seen_at"] else None,
+            "last_seen_at": row_map["last_seen_at"].isoformat() if row_map["last_seen_at"] else None,
+            "status": "dormant" if row_map["is_dormant"] else "active",
         }
 
         if actor is not None:
-            row_keys = set(row.keys())
+            row_keys = set(row_map.keys())
             diff: dict[str, Any] = {}
             summary_parts: list[str] = []
 
@@ -1987,10 +2336,11 @@ class AnalyticsRepository:
                     changes=diff,
                 )
             elif "prev_team_name" in row_keys:
-                prev_display = row["prev_display_name"]
-                prev_team = row["prev_team_name"]
-                prev_cost = round(float(row["prev_monthly_seat_cost"]), 2)
-                prev_licensed = bool(row["prev_is_licensed"])
+                prev_display = row_map["prev_display_name"]
+                prev_team = row_map["prev_team_name"]
+                prev_cost = round(float(row_map["prev_monthly_seat_cost"]), 2)
+                prev_licensed = bool(row_map["prev_is_licensed"])
+                prev_override = bool(row_map.get("prev_custom_seat_cost_override", False))
 
                 if display_name_set and profile["display_name"] != prev_display:
                     diff["display_name"] = {"from": prev_display, "to": profile["display_name"]}
@@ -2000,13 +2350,22 @@ class AnalyticsRepository:
                 if team_name_set and profile["team_name"] != prev_team:
                     diff["team_name"] = {"from": prev_team, "to": profile["team_name"]}
                     summary_parts.append(f'team "{prev_team}" → "{profile["team_name"]}"')
-                if monthly_seat_cost_set and profile["monthly_seat_cost"] != prev_cost:
+                if is_override != prev_override:
+                    diff["custom_seat_cost_override"] = {"from": prev_override, "to": is_override}
+                    if not is_override:
+                        summary_parts.append("switched to automatic provider pricing")
+                rounded_manual = round(raw_manual_cost, 2)
+                if apply_manual_cost and rounded_manual != prev_cost:
                     diff["monthly_seat_cost"] = {
                         "from": prev_cost,
-                        "to": profile["monthly_seat_cost"],
+                        "to": rounded_manual,
                     }
                     summary_parts.append(
-                        f"seat cost ${prev_cost:.2f} → ${profile['monthly_seat_cost']:.2f}/mo"
+                        f"seat cost ${prev_cost:.2f} → ${rounded_manual:.2f}/mo"
+                    )
+                elif is_override and not prev_override:
+                    summary_parts.append(
+                        f"enabled custom seat cost override (${rounded_manual:.2f}/mo)"
                     )
                 if is_licensed_set and profile["is_licensed"] != prev_licensed:
                     diff["is_licensed"] = {"from": prev_licensed, "to": profile["is_licensed"]}
@@ -2015,11 +2374,8 @@ class AnalyticsRepository:
                     )
 
                 if diff:
-                    category = (
-                        "budget"
-                        if list(diff.keys()) == ["monthly_seat_cost"]
-                        else "account"
-                    )
+                    budget_only = set(diff.keys()).issubset({"monthly_seat_cost", "custom_seat_cost_override"})
+                    category = "budget" if budget_only else "account"
                     await self.record_audit_log(
                         org_id=org_id,
                         actor=actor,
@@ -2040,14 +2396,17 @@ class AnalyticsRepository:
         *,
         team_name: str | None,
         monthly_seat_cost: Decimal | None,
+        use_provider_pricing: bool = False,
         actor: str,
     ) -> int | None:
         """Patch existing seats atomically and audit changed fields once per batch."""
         unique_ids = list(dict.fromkeys(identifiers))
+        effective_manual_cost = None if use_provider_pricing else monthly_seat_cost
         async with tenant_connection(self.pool, org_id, transaction=True) as conn:
             existing = await conn.fetch(
                 """
-                SELECT user_identifier, team_name, monthly_seat_cost FROM seats
+                SELECT user_identifier, team_name, monthly_seat_cost, custom_seat_cost_override
+                FROM seats
                 WHERE org_id = $1 AND user_identifier = ANY($2::text[])
                 ORDER BY user_identifier
                 FOR UPDATE
@@ -2062,23 +2421,30 @@ class AnalyticsRepository:
                 """
                 UPDATE seats
                 SET team_name = COALESCE($3::text, team_name),
-                    monthly_seat_cost = COALESCE($4::numeric, monthly_seat_cost)
+                    monthly_seat_cost = COALESCE($4::numeric, monthly_seat_cost),
+                    custom_seat_cost_override = CASE
+                        WHEN $5::boolean THEN FALSE
+                        WHEN $4::numeric IS NOT NULL THEN TRUE
+                        ELSE custom_seat_cost_override
+                    END
                 WHERE org_id = $1 AND user_identifier = ANY($2::text[])
                   AND (($3::text IS NOT NULL AND team_name IS DISTINCT FROM $3)
-                    OR ($4::numeric IS NOT NULL AND monthly_seat_cost IS DISTINCT FROM $4))
-                RETURNING user_identifier, team_name, monthly_seat_cost
+                    OR ($4::numeric IS NOT NULL AND (monthly_seat_cost IS DISTINCT FROM $4 OR NOT custom_seat_cost_override))
+                    OR ($5::boolean AND custom_seat_cost_override IS TRUE))
+                RETURNING user_identifier, team_name, monthly_seat_cost, custom_seat_cost_override
                 """,
                 org_id,
                 unique_ids,
                 team_name,
-                monthly_seat_cost,
+                effective_manual_cost,
+                use_provider_pricing,
             )
             if not rows:
                 return 0
 
             previous = {row["user_identifier"]: row for row in existing}
             changes: dict[str, Any] = {}
-            for key in ("team_name", "monthly_seat_cost"):
+            for key in ("team_name", "monthly_seat_cost", "custom_seat_cost_override"):
                 before = {previous[row["user_identifier"]][key] for row in rows
                           if previous[row["user_identifier"]][key] != row[key]}
                 if before:
@@ -2532,12 +2898,22 @@ class AnalyticsRepository:
         category: str | None = None,
         actor: str | None = None,
         search: str | None = None,
+        sort_by: Literal["occurred_at", "actor", "category", "action"] = "occurred_at",
+        sort_dir: Literal["asc", "desc"] = "desc",
         limit: int = 200,
         offset: int = 0,
     ) -> dict[str, Any]:
         _since_day, _until_day, since_ts, until_ts, span_days = _resolve_date_window(
             days, start_date, end_date, timezone
         )
+        sort_columns = {
+            "occurred_at": "occurred_at",
+            "actor": "LOWER(actor)",
+            "category": "category",
+            "action": "action",
+        }
+        order_col = sort_columns.get(sort_by, "occurred_at")
+        order_dir = "ASC" if sort_dir.lower() == "asc" else "DESC"
         params: list[Any] = [org_id, since_ts]
         clauses = ["org_id = $1", "occurred_at >= $2"]
         summary_params: list[Any] = [org_id, since_ts]
@@ -2590,7 +2966,7 @@ class AnalyticsRepository:
                     changes
                 FROM audit_logs
                 WHERE {where_sql}
-                ORDER BY occurred_at DESC, id DESC
+                ORDER BY {order_col} {order_dir}, id DESC
                 LIMIT ${limit_idx}
                 OFFSET ${offset_idx}
                 """,
@@ -3960,6 +4336,8 @@ class AnalyticsRepository:
         end_date: date | None = None,
         timezone: str = "UTC",
         runtime: dict[str, Any] | None = None,
+        include_snapshots: bool = True,
+        include_dlq_internals: bool = True,
     ) -> dict[str, Any]:
         """Aggregate HTTP bandwidth, pipeline messages, DLQ, admin logins, and snapshots for Metis."""
         since_day, until_day, since_ts, until_ts, window_days = _resolve_date_window(
@@ -4177,25 +4555,29 @@ class AnalyticsRepository:
                 until_ts,
             )
 
-            snapshot_rows = await conn.fetch(
-                """
-                SELECT
-                    captured_at, process_uptime_sec, memory_rss_mb,
-                    cpu_user_sec, cpu_sys_sec, db_pool_size, db_pool_free,
-                    db_pool_max, db_ping_ms, queue_depth, queue_capacity,
-                    stream_connected, worker_state, db_size_bytes
-                FROM (
-                    SELECT *
-                    FROM platform_instance_snapshots
-                    WHERE org_id = $1 AND captured_at >= $2 AND captured_at < $3
-                    ORDER BY captured_at DESC
-                    LIMIT 96
-                ) sub
-                ORDER BY captured_at ASC
-                """,
-                org_id,
-                since_ts,
-                until_ts,
+            snapshot_rows = (
+                await conn.fetch(
+                    """
+                    SELECT
+                        captured_at, process_uptime_sec, memory_rss_mb,
+                        cpu_user_sec, cpu_sys_sec, db_pool_size, db_pool_free,
+                        db_pool_max, db_ping_ms, queue_depth, queue_capacity,
+                        stream_connected, worker_state, db_size_bytes
+                    FROM (
+                        SELECT *
+                        FROM platform_instance_snapshots
+                        WHERE org_id = $1 AND captured_at >= $2 AND captured_at < $3
+                        ORDER BY captured_at DESC
+                        LIMIT 96
+                    ) sub
+                    ORDER BY captured_at ASC
+                    """,
+                    org_id,
+                    since_ts,
+                    until_ts,
+                )
+                if include_snapshots
+                else []
             )
 
         total_reqs = int(http_summary_row["total_requests"] or 0)
@@ -4307,9 +4689,9 @@ class AnalyticsRepository:
             {
                 "id": int(r["id"]),
                 "occurred_at": r["occurred_at"].isoformat(),
-                "source_topic": str(r["source_topic"]),
-                "source_partition": int(r["source_partition"]),
-                "source_offset": int(r["source_offset"]),
+                "source_topic": str(r["source_topic"]) if include_dlq_internals else None,
+                "source_partition": int(r["source_partition"]) if include_dlq_internals else None,
+                "source_offset": int(r["source_offset"]) if include_dlq_internals else None,
                 "error_type": str(r["error_type"]),
                 "signal": str(r["signal"]),
                 "payload_bytes": int(r["payload_bytes"]),
@@ -4970,6 +5352,39 @@ class AnalyticsRepository:
                 """,
                 org_id,
             )
+            provider_subs = await conn.fetch(
+                """
+                WITH provider_users AS (
+                    SELECT
+                        d.agent_type,
+                        COUNT(DISTINCT d.user_identifier)::int AS observed_developers,
+                        COUNT(DISTINCT d.user_identifier) FILTER (WHERE s.is_licensed IS TRUE)::int AS licensed_developers
+                    FROM (
+                        SELECT DISTINCT org_id, user_identifier, agent_type
+                        FROM daily_user_stats
+                        WHERE org_id = $1
+                    ) d
+                    LEFT JOIN seats s
+                      ON s.org_id = d.org_id AND s.user_identifier = d.user_identifier
+                    GROUP BY d.agent_type
+                )
+                SELECT
+                    w.agent_type,
+                    w.plan_name,
+                    w.seat_cost_usd::float AS seat_cost_usd,
+                    w.billing_cycle,
+                    w.monthly_seat_cost_usd::float AS monthly_seat_cost_usd,
+                    w.included_all_models,
+                    w.updated_at,
+                    COALESCE(pu.licensed_developers, 0)::int AS licensed_developers,
+                    COALESCE(pu.observed_developers, 0)::int AS observed_developers
+                FROM workspace_provider_subscriptions w
+                LEFT JOIN provider_users pu ON pu.agent_type = w.agent_type
+                WHERE w.org_id = $1
+                ORDER BY w.agent_type
+                """,
+                org_id,
+            )
             unpriced = await conn.fetch(
                 """
                 SELECT model, agent_type, COUNT(*)::int AS requests,
@@ -4996,9 +5411,108 @@ class AnalyticsRepository:
             )
         return {
             "rules": [dict(row) for row in rules],
+            "provider_subscriptions": [dict(row) for row in provider_subs],
             "unpriced_models": [dict(row) for row in unpriced],
             "schema_observations": [dict(row) for row in observations],
         }
+
+    async def upsert_provider_subscription(
+        self,
+        org_id: UUID,
+        agent_type: str,
+        *,
+        plan_name: str,
+        seat_cost_usd: Decimal,
+        billing_cycle: Literal["monthly", "annual"],
+        included_all_models: bool,
+        connection: asyncpg.Connection,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        await lock_pricing_workspaces(connection, [org_id])
+        prev = await connection.fetchrow(
+            """
+            SELECT plan_name, seat_cost_usd::float AS seat_cost_usd, billing_cycle,
+                   monthly_seat_cost_usd::float AS monthly_seat_cost_usd, included_all_models
+            FROM workspace_provider_subscriptions
+            WHERE org_id = $1 AND agent_type = $2
+            """,
+            org_id,
+            agent_type,
+        )
+        monthly_cost = (
+            (seat_cost_usd / Decimal(12)).quantize(Decimal("0.01"))
+            if billing_cycle == "annual"
+            else seat_cost_usd.quantize(Decimal("0.01"))
+        )
+        row = await connection.fetchrow(
+            """
+            WITH upserted AS (
+                INSERT INTO workspace_provider_subscriptions (
+                    org_id, agent_type, plan_name, seat_cost_usd, billing_cycle,
+                    monthly_seat_cost_usd, included_all_models
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT (org_id, agent_type) DO UPDATE SET
+                    plan_name = EXCLUDED.plan_name,
+                    seat_cost_usd = EXCLUDED.seat_cost_usd,
+                    billing_cycle = EXCLUDED.billing_cycle,
+                    monthly_seat_cost_usd = EXCLUDED.monthly_seat_cost_usd,
+                    included_all_models = EXCLUDED.included_all_models,
+                    updated_at = CASE WHEN (
+                        workspace_provider_subscriptions.plan_name,
+                        workspace_provider_subscriptions.seat_cost_usd,
+                        workspace_provider_subscriptions.billing_cycle,
+                        workspace_provider_subscriptions.monthly_seat_cost_usd,
+                        workspace_provider_subscriptions.included_all_models
+                    ) IS DISTINCT FROM (
+                        EXCLUDED.plan_name,
+                        EXCLUDED.seat_cost_usd,
+                        EXCLUDED.billing_cycle,
+                        EXCLUDED.monthly_seat_cost_usd,
+                        EXCLUDED.included_all_models
+                    ) THEN now() ELSE workspace_provider_subscriptions.updated_at END
+                RETURNING org_id, agent_type, plan_name, seat_cost_usd::float AS seat_cost_usd,
+                          billing_cycle, monthly_seat_cost_usd::float AS monthly_seat_cost_usd,
+                          included_all_models, updated_at
+            ),
+            provider_users AS (
+                SELECT
+                    COUNT(DISTINCT d.user_identifier)::int AS observed_developers,
+                    COUNT(DISTINCT d.user_identifier) FILTER (WHERE s.is_licensed IS TRUE)::int AS licensed_developers
+                FROM (
+                    SELECT DISTINCT org_id, user_identifier
+                    FROM daily_user_stats
+                    WHERE org_id = $1 AND agent_type = $2
+                ) d
+                LEFT JOIN seats s
+                  ON s.org_id = d.org_id AND s.user_identifier = d.user_identifier
+            )
+            SELECT
+                u.agent_type, u.plan_name, u.seat_cost_usd, u.billing_cycle,
+                u.monthly_seat_cost_usd, u.included_all_models, u.updated_at,
+                COALESCE(pu.licensed_developers, 0)::int AS licensed_developers,
+                COALESCE(pu.observed_developers, 0)::int AS observed_developers
+            FROM upserted u
+            CROSS JOIN provider_users pu
+            """,
+            org_id,
+            agent_type,
+            plan_name,
+            seat_cost_usd.quantize(Decimal("0.01")),
+            billing_cycle,
+            monthly_cost,
+            included_all_models,
+        )
+        return dict(row), dict(prev) if prev is not None else None
+
+    async def delete_provider_subscription(
+        self, org_id: UUID, agent_type: str, *, connection: asyncpg.Connection
+    ) -> bool:
+        await lock_pricing_workspaces(connection, [org_id])
+        result = await connection.execute(
+            "DELETE FROM workspace_provider_subscriptions WHERE org_id = $1 AND agent_type = $2",
+            org_id,
+            agent_type,
+        )
+        return result.endswith(" 1")
 
     async def upsert_model_pricing(
         self,

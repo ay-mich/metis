@@ -2,7 +2,7 @@
 info:
   name: Create Billing Portal Session
   type: http
-  seq: 14
+  seq: 17
 http:
   method: POST
   url: '{{base_url}}/api/v1/billing/portal'

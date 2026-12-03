@@ -267,7 +267,7 @@ const TOOLTIPS = {
   },
   monthly_seat_fee: {
     title: "Monthly seat fee",
-    text: "Configured monthly license fee for this developer, displayed in your selected currency (stored in USD).",
+    text: "Effective monthly license cost per developer, automatically summed from configured provider subscriptions they use or overridden per seat.",
   },
   insight_section_links: {
     title: "On this page",
@@ -352,7 +352,7 @@ const TOOLTIPS = {
   },
   reclaimable_spend: {
     title: "Reclaimable Spend",
-    text: "Current standing: estimated monthly subscription spend tied to currently dormant seats, calculated from the monthly seat cost in your imported roster.",
+    text: "Estimated monthly subscription spend tied to currently dormant licensed seats, summed from configured provider subscriptions or manual seat overrides.",
   },
   dormant_threshold: {
     title: "Dormant Threshold",
@@ -500,7 +500,7 @@ const TOOLTIPS = {
   },
   user_recent_activity: {
     title: "Recent Activity Log",
-    text: "Chronological metadata for individual API requests and tool calls. Prompts, assistant responses, code snippets, and tool arguments are never captured.",
+    text: "Chronological metadata for individual API requests and tool calls. Raw prompts and tool arguments stay omitted in Privacy-First mode and are isolated under Prompt Captures when Full Content Capture is enabled.",
   },
   activity_timestamp: {
     title: "Timestamp",
@@ -761,8 +761,8 @@ const TOOLTIPS = {
     text: "Target prompt cache hit percentage shown as the benchmark line on Cache Efficiency and used to estimate savings upside.",
   },
   app_settings_seat_cost: {
-    title: "Default Monthly Seat Cost",
-    text: "Default per-seat monthly license cost in USD used as the baseline for seat cost tracking.",
+    title: "Fallback Monthly Seat Cost",
+    text: "Baseline per-seat monthly fee in USD used when a workspace has not configured provider subscription pricing or a per-developer override.",
   },
 
   // ── User Profile ──────────────────────────────────────────────────────────
@@ -1093,6 +1093,22 @@ const TOOLTIPS = {
     title: "Database Table Storage",
     text: "Largest PostgreSQL tables in this Metis database by total disk footprint (including indexes) and approximate live row counts.",
   },
+  sys_storage_table_name: {
+    title: "Table Name",
+    text: "PostgreSQL relation name in the Metis schema.",
+  },
+  sys_storage_rows: {
+    title: "Approximate Rows",
+    text: "Estimated live tuple count reported by PostgreSQL table statistics.",
+  },
+  sys_storage_bytes: {
+    title: "Disk Size",
+    text: "Total on-disk footprint for this table including its heap, TOAST data, and indexes.",
+  },
+  sys_runtime_config: {
+    title: "Runtime Configuration",
+    text: "Active Metis server version, ingest backend, authentication mode, stream queue state, and retention configuration.",
+  },
   sys_routes_table: {
     title: "Traffic & Bandwidth by Endpoint Group",
     text: "Aggregated HTTP volume, error rates, inbound/outbound bytes, and server latency grouped by Metis route family.",
@@ -1181,6 +1197,10 @@ const TOOLTIPS = {
     title: "Workspace Members & Invitations",
     text: "Manage named team members and pending invitations for the active workspace. Roles control read-only (Viewer) vs administrative access.",
   },
+  workspace_pending_invitations: {
+    title: "Pending Invitations",
+    text: "Unclaimed workspace invitation links. Revoke an invitation to invalidate its link before it is accepted.",
+  },
   workspace_create: {
     title: "Create a workspace",
     text: "Creates a separate workspace that you own. Metis switches to it when creation succeeds.",
@@ -1192,6 +1212,10 @@ const TOOLTIPS = {
   workspace_billing: {
     title: "Hosted Plan & Billing",
     text: "Manage your hosted Metis Cloud subscription and seat tier via Stripe. Self-hosted deployments do not use billing or plan limits.",
+  },
+  workspace_seat_limit: {
+    title: "Licensed Seats & Plan Limit",
+    text: "Active licensed developer seats compared to the maximum seats allowed by your current hosted billing plan.",
   },
   privacy_mode: {
     title: "Telemetry Privacy Mode",
@@ -1273,6 +1297,18 @@ const TOOLTIPS = {
     title: "Correlated Session Tokens",
     text: "Combined input, output, cache read, and cache creation tokens recorded for the same session ID.",
   },
+  captures_session_id: {
+    title: "Session",
+    text: "Coding session identifier linked to captured payloads and API telemetry. Select a session to filter the payload inspector.",
+  },
+  captures_row_count: {
+    title: "Captured Payloads",
+    text: "Count of prompt, response, exchange, and tool-argument records captured in the selected window.",
+  },
+  captures_user_team: {
+    title: "Team",
+    text: "Engineering team assigned to this developer in the workspace roster or via ingest key defaults.",
+  },
   home_prompt_intelligence: {
     title: "Prompt Intelligence Summary",
     text: "High-level summary of opt-in captured prompts, leading developer workflow, and retry signals in this Full Content Capture workspace.",
@@ -1288,6 +1324,46 @@ const TOOLTIPS = {
   setup_unified_uninstall: {
     title: "Local Uninstall",
     text: "Removes only Metis's telemetry keys, TOML blocks, hooks, and shell env markers from local config files. Provider accounts are never modified, and no API key is required.",
+  },
+  workspace_provider_subscriptions: {
+    title: "Provider Subscriptions",
+    text: "Configure flat per-seat subscription plans once per provider (such as Google Pro, Claude Team, or OpenAI Codex) instead of entering fees per user.",
+  },
+  subscription_provider: {
+    title: "Subscription provider",
+    text: "The coding agent whose per-seat subscription plan this rule represents.",
+  },
+  subscription_plan_name: {
+    title: "Plan label",
+    text: "Optional plan name (such as Google Pro, Claude Team, or OpenAI Codex) shown on provider and developer seat breakdowns.",
+  },
+  subscription_seat_cost: {
+    title: "Seat cost (USD)",
+    text: "Price paid per developer seat in USD for the chosen billing cycle. Annual plans are divided by 12 for monthly seat spend calculations.",
+  },
+  subscription_billing_cycle: {
+    title: "Billing cycle",
+    text: "Choose monthly or annual billing for this provider's seat price.",
+  },
+  subscription_include_all_models: {
+    title: "Include all models in subscription",
+    text: "Mark all models used under this provider as included in the subscription unless overridden by an explicit per-model metered rule below.",
+  },
+  subscription_rule_actions: {
+    title: "Subscription rule actions",
+    text: "Edit or remove a provider subscription. Developer monthly seat fees update automatically from observed provider usage.",
+  },
+  seat_cost_mode: {
+    title: "Seat fee pricing mode",
+    text: "Automatic sums the monthly seat fees of configured provider subscriptions this developer uses. Choose custom override only for individual exceptions.",
+  },
+  total_monthly_seat_spend: {
+    title: "Total monthly seat spend",
+    text: "Combined monthly seat cost across all licensed developers in the current view based on configured provider subscriptions or overrides.",
+  },
+  table_rows_per_page: {
+    title: "Rows Per Page",
+    text: "Number of records displayed per page. Switch between 25, 50, or 100 rows and use Prev/Next to browse additional pages.",
   },
 } as const satisfies Record<string, TooltipEntry>;
 

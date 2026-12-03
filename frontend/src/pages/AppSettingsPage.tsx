@@ -31,6 +31,8 @@ interface Props {
   billingEnabled?: boolean;
   isDemo?: boolean;
   activeWorkspace?: WorkspaceSummary | null;
+  billingBanner?: "success" | "canceled" | null;
+  onDismissBillingBanner?: () => void;
   onWorkspacesChanged?: (workspaces: WorkspaceSummary[], selectSlug?: string) => void;
   onWorkspaceDeleted?: (id: string) => void;
   onPrivacyChanged?: () => void;
@@ -49,6 +51,8 @@ export function AppSettingsPage({
   billingEnabled = false,
   isDemo = false,
   activeWorkspace = null,
+  billingBanner = null,
+  onDismissBillingBanner,
   onWorkspacesChanged,
   onWorkspaceDeleted,
   onPrivacyChanged,
@@ -229,7 +233,7 @@ export function AppSettingsPage({
                   value={Number.isNaN(draft.cache_hit_target_pct) ? "" : draft.cache_hit_target_pct}
                   onChange={(event) => update("cache_hit_target_pct", event.target.value === "" ? Number.NaN : Number(event.target.value))} />
               </SettingsRow>
-              <SettingsRow label="Default Monthly Seat Cost (USD)" htmlFor="settings-seat-cost" tooltipKey="app_settings_seat_cost">
+              <SettingsRow label="Fallback Monthly Seat Cost (USD)" htmlFor="settings-seat-cost" tooltipKey="app_settings_seat_cost">
                 <input id="settings-seat-cost" type="number" required min={0} max={10000} step={0.01}
                   className={settingsControlClass}
                   value={Number.isNaN(draft.default_seat_cost_usd) ? "" : draft.default_seat_cost_usd}
@@ -283,6 +287,8 @@ export function AppSettingsPage({
           billingEnabled={billingEnabled}
           isDemo={isDemo}
           activeWorkspace={activeWorkspace}
+          billingBanner={billingBanner}
+          onDismissBillingBanner={onDismissBillingBanner}
           onWorkspacesChanged={onWorkspacesChanged}
           onWorkspaceDeleted={onWorkspaceDeleted}
         />

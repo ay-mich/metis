@@ -22,6 +22,7 @@ import asyncpg
 
 from metis import __version__
 from metis.config import settings
+from metis.tenant import control_connection
 
 logger = logging.getLogger("metis.platform_telemetry")
 
@@ -289,7 +290,10 @@ class PlatformTelemetryCollector:
     ) -> None:
         """Persist an authentication event within the request's telemetry budget."""
         try:
-            async with asyncio.timeout(_AUTH_EVENT_TIMEOUT_SECONDS), self.pool.acquire() as conn:
+            async with (
+                asyncio.timeout(_AUTH_EVENT_TIMEOUT_SECONDS),
+                control_connection(self.pool, transaction=True) as conn,
+            ):
                 await conn.execute(
                     """
                     INSERT INTO platform_auth_events (
@@ -408,7 +412,7 @@ class PlatformTelemetryCollector:
             (org_id, hour, route_group, *vals)
             for (org_id, hour, route_group), vals in buckets.items()
         ]
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with control_connection(self.pool, transaction=True) as conn:
             await conn.executemany(
                 """
                 INSERT INTO platform_http_hourly (
@@ -472,7 +476,7 @@ class PlatformTelemetryCollector:
             (org_id, hour, backend, *vals)
             for (org_id, hour, backend), vals in buckets.items()
         ]
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with control_connection(self.pool, transaction=True) as conn:
             await conn.executemany(
                 """
                 INSERT INTO platform_pipeline_hourly (
@@ -516,7 +520,7 @@ class PlatformTelemetryCollector:
             )
             for s in samples
         ]
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with control_connection(self.pool, transaction=True) as conn:
             await conn.executemany(
                 """
                 INSERT INTO platform_dlq_events (
@@ -537,7 +541,7 @@ class PlatformTelemetryCollector:
 
         t0 = time.perf_counter()
         db_size_bytes = 0
-        async with self.pool.acquire() as conn:
+        async with control_connection(self.pool, transaction=True) as conn:
             db_size_bytes = int(await conn.fetchval("SELECT pg_database_size(current_database())") or 0)
             db_ping_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -641,6 +645,7 @@ async def collect_live_runtime(pool: asyncpg.Pool, worker: Any | None) -> dict[s
         status = "healthy"
 
     return {
+        "scope": "instance",
         "status": status,
         "version": __version__,
         "python_version": platform.python_version(),
@@ -673,3 +678,86 @@ async def collect_live_runtime(pool: asyncpg.Pool, worker: Any | None) -> dict[s
         "dlq_topic": stream.get("dlq_topic"),
         "table_storage": table_storage,
     }
+
+
+async def collect_workspace_runtime(pool: asyncpg.Pool) -> dict[str, Any]:
+    """Return a tenant-safe workspace runtime summary without host, pool, or topic metadata."""
+    db_ok = True
+    try:
+        async with pool.acquire(timeout=2.0) as conn:
+            await conn.fetchval("SELECT 1")
+    except Exception:  # noqa: BLE001
+        db_ok = False
+
+    return {
+        "scope": "workspace",
+        "status": "healthy" if db_ok else "degraded",
+        "version": __version__,
+        "python_version": None,
+        "started_at": None,
+        "process_uptime_sec": None,
+        "memory_rss_mb": None,
+        "cpu_user_sec": None,
+        "cpu_sys_sec": None,
+        "ingest_backend": None,
+        "run_mode": None,
+        "auth_mode": settings.auth_mode.lower(),
+        "retention_days": settings.retention_days,
+        "db_ok": db_ok,
+        "db_ping_ms": None,
+        "db_size_bytes": None,
+        "db_pool_size": None,
+        "db_pool_in_use": None,
+        "db_pool_free": None,
+        "db_pool_max": None,
+        "queue_depth": None,
+        "queue_capacity": None,
+        "uses_stream": None,
+        "stream_connected": None,
+        "worker_state": None,
+        "oldest_unprocessed_event_age_sec": None,
+        "events_topic": None,
+        "usage_topic": None,
+        "metrics_topic": None,
+        "content_topic": None,
+        "dlq_topic": None,
+        "table_storage": [],
+    }
+
+
+def render_prometheus_metrics(runtime: dict[str, Any]) -> str:
+    """Render instance runtime metrics in Prometheus text exposition format (0.0.4)."""
+    up = 1 if runtime.get("status") == "healthy" else 0
+    uptime_sec = float(runtime.get("process_uptime_sec") or 0.0)
+    rss_bytes = round(float(runtime.get("memory_rss_mb") or 0.0) * 1024 * 1024)
+    db_ok = 1 if runtime.get("db_ok") else 0
+    db_ping_ms = float(runtime.get("db_ping_ms") or 0.0)
+    pool_in_use = int(runtime.get("db_pool_in_use") or 0)
+    pool_free = int(runtime.get("db_pool_free") or 0)
+    pool_max = int(runtime.get("db_pool_max") or 0)
+    queue_depth = int(runtime.get("queue_depth") or 0)
+    stream_connected = 1 if runtime.get("stream_connected") else 0
+
+    metrics = [
+        ("metis_up", "gauge", "1 if Metis instance status is healthy, 0 otherwise.", up),
+        ("metis_process_uptime_seconds", "gauge", "Process uptime in seconds.", uptime_sec),
+        ("metis_process_memory_rss_bytes", "gauge", "Process resident set size in bytes.", rss_bytes),
+        ("metis_db_ok", "gauge", "1 if PostgreSQL connectivity check succeeded, 0 otherwise.", db_ok),
+        ("metis_db_ping_ms", "gauge", "PostgreSQL round-trip ping latency in milliseconds.", db_ping_ms),
+        ("metis_db_pool_in_use", "gauge", "PostgreSQL pool connections currently in use.", pool_in_use),
+        ("metis_db_pool_free", "gauge", "PostgreSQL pool idle connections.", pool_free),
+        ("metis_db_pool_max", "gauge", "Maximum PostgreSQL pool size.", pool_max),
+        ("metis_ingest_queue_depth", "gauge", "Current in-memory ingest queue depth.", queue_depth),
+        (
+            "metis_stream_connected",
+            "gauge",
+            "1 if stream broker producer/consumer is connected, 0 otherwise.",
+            stream_connected,
+        ),
+    ]
+    lines: list[str] = []
+    for name, metric_type, help_text, value in metrics:
+        lines.append(f"# HELP {name} {help_text}")
+        lines.append(f"# TYPE {name} {metric_type}")
+        lines.append(f"{name} {value}")
+    return "\n".join(lines) + "\n"

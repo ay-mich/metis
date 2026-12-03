@@ -436,6 +436,10 @@ async def test_auth_event_telemetry_cannot_wait_indefinitely(monkeypatch, stage:
                 await stalled.wait()
             yield self
 
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
         async def execute(self, _query, *_args):
             waiting.set()
             await stalled.wait()

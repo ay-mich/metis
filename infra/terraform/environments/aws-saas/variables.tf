@@ -72,6 +72,62 @@ variable "public_signup_enabled" {
   default = false
 }
 
+variable "operator_emails" {
+  description = "Comma-separated OIDC emails granted instance-wide /system health and /metrics operator access"
+  type        = string
+  default     = ""
+}
+
+variable "max_workspaces_per_user" {
+  description = "Maximum number of workspaces a single user may own"
+  type        = number
+  default     = 5
+
+  validation {
+    condition     = var.max_workspaces_per_user >= 0 && var.max_workspaces_per_user <= 100 && floor(var.max_workspaces_per_user) == var.max_workspaces_per_user
+    error_message = "max_workspaces_per_user must be an integer between 0 and 100."
+  }
+}
+
+variable "max_pending_invitations_per_workspace" {
+  description = "Maximum number of open pending invitations allowed per workspace"
+  type        = number
+  default     = 50
+
+  validation {
+    condition     = var.max_pending_invitations_per_workspace >= 1 && var.max_pending_invitations_per_workspace <= 1000 && floor(var.max_pending_invitations_per_workspace) == var.max_pending_invitations_per_workspace
+    error_message = "max_pending_invitations_per_workspace must be an integer between 1 and 1000."
+  }
+}
+
+variable "ingest_key_cache_ttl_seconds" {
+  description = "In-memory OTLP ingest key cache TTL in seconds (0 disables caching for immediate cross-replica revocation)"
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.ingest_key_cache_ttl_seconds >= 0 && var.ingest_key_cache_ttl_seconds <= 60
+    error_message = "ingest_key_cache_ttl_seconds must be between 0 and 60."
+  }
+}
+
+variable "log_format" {
+  description = "Application log format (json or text)"
+  type        = string
+  default     = "json"
+
+  validation {
+    condition     = contains(["text", "json"], var.log_format)
+    error_message = "log_format must be either text or json."
+  }
+}
+
+variable "metrics_enabled" {
+  description = "Expose Prometheus /metrics endpoint for loopback and authorized operator requests"
+  type        = bool
+  default     = false
+}
+
 variable "billing_enabled" {
   type    = bool
   default = false
@@ -196,6 +252,39 @@ variable "edge_desired_count" {
   }
 }
 
+variable "edge_max_count" {
+  description = "Maximum number of Metis Edge ECS tasks for CPU autoscaling"
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.edge_max_count >= var.edge_desired_count && floor(var.edge_max_count) == var.edge_max_count
+    error_message = "edge_max_count must be an integer >= edge_desired_count."
+  }
+}
+
+variable "edge_cpu" {
+  description = "ECS Fargate CPU units for the Metis Edge task (e.g. 256, 512, 1024, 2048)"
+  type        = string
+  default     = "512"
+
+  validation {
+    condition     = contains(["256", "512", "1024", "2048", "4096", "8192", "16384"], var.edge_cpu)
+    error_message = "edge_cpu must be a valid ECS Fargate CPU unit string."
+  }
+}
+
+variable "edge_memory" {
+  description = "ECS Fargate memory (MiB) for the Metis Edge task"
+  type        = string
+  default     = "1024"
+
+  validation {
+    condition     = can(tonumber(var.edge_memory)) && tonumber(var.edge_memory) >= 512
+    error_message = "edge_memory must be a numeric MiB string >= 512."
+  }
+}
+
 variable "worker_desired_count" {
   description = "Number of Metis Redpanda consumer worker ECS tasks"
   type        = number
@@ -204,6 +293,39 @@ variable "worker_desired_count" {
   validation {
     condition     = var.worker_desired_count >= 1
     error_message = "worker_desired_count must be at least 1."
+  }
+}
+
+variable "worker_max_count" {
+  description = "Maximum number of Metis Worker ECS tasks for CPU autoscaling"
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.worker_max_count >= var.worker_desired_count && floor(var.worker_max_count) == var.worker_max_count
+    error_message = "worker_max_count must be an integer >= worker_desired_count."
+  }
+}
+
+variable "worker_cpu" {
+  description = "ECS Fargate CPU units for the Metis Worker task (e.g. 256, 512, 1024, 2048)"
+  type        = string
+  default     = "512"
+
+  validation {
+    condition     = contains(["256", "512", "1024", "2048", "4096", "8192", "16384"], var.worker_cpu)
+    error_message = "worker_cpu must be a valid ECS Fargate CPU unit string."
+  }
+}
+
+variable "worker_memory" {
+  description = "ECS Fargate memory (MiB) for the Metis Worker task"
+  type        = string
+  default     = "1024"
+
+  validation {
+    condition     = can(tonumber(var.worker_memory)) && tonumber(var.worker_memory) >= 512
+    error_message = "worker_memory must be a numeric MiB string >= 512."
   }
 }
 
@@ -326,4 +448,72 @@ variable "kafka_dlq_topic" {
   description = "Dead-letter queue topic for failed/poison telemetry records"
   type        = string
   default     = "metis.ingest.dlq"
+}
+
+variable "maintenance_secret_arn" {
+  description = "Optional Secrets Manager JSON ARN holding MAINTENANCE_DATABASE_URL for scheduled partition maintenance"
+  type        = string
+  default     = null
+}
+
+variable "db_maintenance_schedule" {
+  description = "EventBridge schedule expression for the daily database partition maintenance task"
+  type        = string
+  default     = "cron(15 3 * * ? *)"
+}
+
+variable "retention_days" {
+  description = "Retention window in days for telemetry partitions"
+  type        = number
+  default     = 90
+
+  validation {
+    condition     = var.retention_days >= 1 && var.retention_days <= 3650 && floor(var.retention_days) == var.retention_days
+    error_message = "retention_days must be an integer between 1 and 3650."
+  }
+}
+
+variable "platform_telemetry_retention_days" {
+  description = "Retention window in days for platform HTTP, pipeline, and instance snapshot telemetry"
+  type        = number
+  default     = 90
+
+  validation {
+    condition     = var.platform_telemetry_retention_days >= 1 && var.platform_telemetry_retention_days <= 3650 && floor(var.platform_telemetry_retention_days) == var.platform_telemetry_retention_days
+    error_message = "platform_telemetry_retention_days must be an integer between 1 and 3650."
+  }
+}
+
+variable "security_event_retention_days" {
+  description = "Retention window in days for authentication and DLQ metadata"
+  type        = number
+  default     = 30
+
+  validation {
+    condition     = var.security_event_retention_days >= 1 && var.security_event_retention_days <= 3650 && floor(var.security_event_retention_days) == var.security_event_retention_days
+    error_message = "security_event_retention_days must be an integer between 1 and 3650."
+  }
+}
+
+variable "audit_log_retention_days" {
+  description = "Retention window in days for workspace Changes audit logs"
+  type        = number
+  default     = 365
+
+  validation {
+    condition     = var.audit_log_retention_days >= 1 && var.audit_log_retention_days <= 3650 && floor(var.audit_log_retention_days) == var.audit_log_retention_days
+    error_message = "audit_log_retention_days must be an integer between 1 and 3650."
+  }
+}
+
+variable "enable_cloudwatch_alarms" {
+  description = "Create baseline CloudWatch alarms for ALB 5XX, RDS CPU/memory/connections/storage, ECS edge/worker health, and maintenance failures"
+  type        = bool
+  default     = true
+}
+
+variable "alarm_sns_topic_arn" {
+  description = "Optional SNS topic ARN notified when baseline CloudWatch alarms trigger or recover"
+  type        = string
+  default     = null
 }

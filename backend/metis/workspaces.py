@@ -227,6 +227,39 @@ async def create_workspace(request: Request, payload: CreateWorkspaceRequest) ->
         )
     slug = payload.slug or _slugify(payload.name)
     async with asyncio.timeout(5), control_connection(request.app.state.pool, transaction=True) as conn:
+        await conn.fetchval(
+            "SELECT id FROM users WHERE id = $1 FOR UPDATE",
+            principal.user_id,
+        )
+        if not settings.public_signup_enabled:
+            has_privileged_membership = await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM org_memberships
+                    WHERE user_id = $1 AND role IN ('owner', 'admin')
+                )
+                """,
+                principal.user_id,
+            )
+            if not has_privileged_membership:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Creating workspaces requires an owner or admin membership when public signup is disabled",
+                )
+        if settings.max_workspaces_per_user == 0:
+            raise HTTPException(
+                status_code=403,
+                detail="Workspace creation is disabled",
+            )
+        owned_count = await conn.fetchval(
+            "SELECT count(*) FROM org_memberships WHERE user_id = $1 AND role = 'owner'",
+            principal.user_id,
+        )
+        if int(owned_count or 0) >= settings.max_workspaces_per_user:
+            raise HTTPException(
+                status_code=403,
+                detail=f"You can own at most {settings.max_workspaces_per_user} workspaces",
+            )
         existing = await conn.fetchval("SELECT 1 FROM organizations WHERE slug = $1", slug)
         if existing:
             if payload.slug is not None:
@@ -249,18 +282,21 @@ async def create_workspace(request: Request, payload: CreateWorkspaceRequest) ->
             org["id"],
             principal.user_id,
         )
-    repo = getattr(request.app.state, "analytics_repo", None)
-    if repo is not None:
-        await repo.record_audit_log(
-            org_id=org["id"],
-            actor=get_current_actor(request),
-            category="system",
-            action="workspace.created",
-            entity_type="workspace",
-            entity_id=org["slug"],
-            summary=f'Created workspace "{org["name"]}"',
-            changes={"name": {"from": None, "to": org["name"]}, "slug": {"from": None, "to": org["slug"]}},
-        )
+        repo = getattr(request.app.state, "analytics_repo", None)
+        if repo is not None:
+            if settings.deployment_mode == "shared":
+                await conn.execute("SELECT set_config('metis.tenant_id', $1, true)", str(org["id"]))
+            await repo.record_audit_log(
+                org_id=org["id"],
+                actor=get_current_actor(request),
+                category="system",
+                action="workspace.created",
+                entity_type="workspace",
+                entity_id=org["slug"],
+                summary=f'Created workspace "{org["name"]}"',
+                changes={"name": {"from": None, "to": org["name"]}, "slug": {"from": None, "to": org["slug"]}},
+                connection=conn,
+            )
     return {
         "id": str(org["id"]),
         "name": org["name"],
@@ -384,7 +420,8 @@ async def create_workspace_invitation(request: Request, payload: InviteMemberReq
     token_hash = hash_api_key(raw_token)
     expires_at = datetime.now(UTC) + timedelta(days=_INVITE_TTL_DAYS)
 
-    async with asyncio.timeout(5), tenant_connection(request.app.state.pool, org_id) as conn:
+    async with asyncio.timeout(5), tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
+        await conn.fetchval("SELECT id FROM organizations WHERE id = $1 FOR UPDATE", org_id)
         already_member = await conn.fetchval(
             """
             SELECT 1
@@ -397,6 +434,36 @@ async def create_workspace_invitation(request: Request, payload: InviteMemberReq
         )
         if already_member:
             raise HTTPException(status_code=409, detail="User is already a member of this workspace")
+        duplicate_pending = await conn.fetchval(
+            """
+            SELECT 1
+            FROM workspace_invitations
+            WHERE org_id = $1 AND email = $2 AND accepted_at IS NULL AND expires_at > NOW()
+            """,
+            org_id,
+            payload.email,
+        )
+        if duplicate_pending:
+            raise HTTPException(
+                status_code=409,
+                detail="An active invitation is already pending for this email address",
+            )
+        pending_count = await conn.fetchval(
+            """
+            SELECT count(*)
+            FROM workspace_invitations
+            WHERE org_id = $1 AND accepted_at IS NULL AND expires_at > NOW()
+            """,
+            org_id,
+        )
+        if int(pending_count or 0) >= settings.max_pending_invitations_per_workspace:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"Workspace has reached the maximum of "
+                    f"{settings.max_pending_invitations_per_workspace} pending invitations"
+                ),
+            )
         row = await conn.fetchrow(
             """
             INSERT INTO workspace_invitations (org_id, email, role, token_hash, invited_by, expires_at)
@@ -410,19 +477,19 @@ async def create_workspace_invitation(request: Request, payload: InviteMemberReq
             invited_by,
             expires_at,
         )
-
-    repo = getattr(request.app.state, "analytics_repo", None)
-    if repo is not None:
-        await repo.record_audit_log(
-            org_id=org_id,
-            actor=get_current_actor(request),
-            category="account",
-            action="workspace.member_invited",
-            entity_type="invitation",
-            entity_id=payload.email,
-            summary=f'Invited {payload.email} as "{payload.role}"',
-            changes={"role": {"from": None, "to": payload.role}},
-        )
+        repo = getattr(request.app.state, "analytics_repo", None)
+        if repo is not None:
+            await repo.record_audit_log(
+                org_id=org_id,
+                actor=get_current_actor(request),
+                category="account",
+                action="workspace.member_invited",
+                entity_type="invitation",
+                entity_id=payload.email,
+                summary=f'Invited {payload.email} as "{payload.role}"',
+                changes={"role": {"from": None, "to": payload.role}},
+                connection=conn,
+            )
 
     invite_url = f"{settings.public_url.rstrip('/')}/?invite={raw_token}"
     return {
@@ -484,19 +551,21 @@ async def accept_workspace_invitation(request: Request, payload: AcceptInvitatio
             "SELECT id, name, slug FROM organizations WHERE id = $1",
             inv["org_id"],
         )
-
-    repo = getattr(request.app.state, "analytics_repo", None)
-    if joined is not None and repo is not None:
-        await repo.record_audit_log(
-            org_id=inv["org_id"],
-            actor=get_current_actor(request),
-            category="account",
-            action="workspace.member_joined",
-            entity_type="membership",
-            entity_id=principal.email,
-            summary=f'{principal.email} joined workspace as "{inv["role"]}"',
-            changes={"role": {"from": None, "to": inv["role"]}},
-        )
+        repo = getattr(request.app.state, "analytics_repo", None)
+        if joined is not None and repo is not None:
+            if settings.deployment_mode == "shared":
+                await conn.execute("SELECT set_config('metis.tenant_id', $1, true)", str(inv["org_id"]))
+            await repo.record_audit_log(
+                org_id=inv["org_id"],
+                actor=get_current_actor(request),
+                category="account",
+                action="workspace.member_joined",
+                entity_type="membership",
+                entity_id=principal.email,
+                summary=f'{principal.email} joined workspace as "{inv["role"]}"',
+                changes={"role": {"from": None, "to": inv["role"]}},
+                connection=conn,
+            )
 
     return {
         "accepted": True,
@@ -521,6 +590,38 @@ async def _member_manager_role(request: Request, conn, org_id: UUID) -> str:
             raise HTTPException(status_code=403, detail="Workspace administrator access required")
         return role
     return "admin"
+
+
+@router.delete("/workspaces/invitations/{invitation_id}")
+async def revoke_workspace_invitation(request: Request, invitation_id: UUID) -> dict:
+    org_id = _active_org_id(request)
+    async with asyncio.timeout(5), tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
+        await _member_manager_role(request, conn, org_id)
+        revoked = await conn.fetchrow(
+            """
+            DELETE FROM workspace_invitations
+            WHERE id = $1 AND org_id = $2 AND accepted_at IS NULL
+            RETURNING email, role
+            """,
+            invitation_id,
+            org_id,
+        )
+        if revoked is None:
+            raise HTTPException(status_code=404, detail="Pending invitation not found")
+        repo = getattr(request.app.state, "analytics_repo", None)
+        if repo is not None:
+            await repo.record_audit_log(
+                org_id=org_id,
+                actor=get_current_actor(request),
+                category="account",
+                action="workspace.invitation_revoked",
+                entity_type="invitation",
+                entity_id=revoked["email"],
+                summary=f'Revoked invitation for {revoked["email"]} ("{revoked["role"]}")',
+                changes={"role": {"from": revoked["role"], "to": None}},
+                connection=conn,
+            )
+    return {"revoked": True, "id": str(invitation_id)}
 
 
 @router.patch("/workspaces/members/{user_id}")
@@ -561,20 +662,19 @@ async def update_workspace_member(
                 user_id,
                 payload.role,
             )
-
-    if current["role"] != payload.role:
-        repo = getattr(request.app.state, "analytics_repo", None)
-        if repo is not None:
-            await repo.record_audit_log(
-                org_id=org_id,
-                actor=get_current_actor(request),
-                category="account",
-                action="workspace.member_updated",
-                entity_type="membership",
-                entity_id=current["email"],
-                summary=f'Updated {current["email"]} role "{current["role"]}" → "{payload.role}"',
-                changes={"role": {"from": current["role"], "to": payload.role}},
-            )
+            repo = getattr(request.app.state, "analytics_repo", None)
+            if repo is not None:
+                await repo.record_audit_log(
+                    org_id=org_id,
+                    actor=get_current_actor(request),
+                    category="account",
+                    action="workspace.member_updated",
+                    entity_type="membership",
+                    entity_id=current["email"],
+                    summary=f'Updated {current["email"]} role "{current["role"]}" → "{payload.role}"',
+                    changes={"role": {"from": current["role"], "to": payload.role}},
+                    connection=conn,
+                )
     return {"user_id": str(user_id), "role": payload.role}
 
 
@@ -612,17 +712,17 @@ async def remove_workspace_member(request: Request, user_id: UUID) -> dict:
             org_id,
             user_id,
         )
-
-    repo = getattr(request.app.state, "analytics_repo", None)
-    if repo is not None:
-        await repo.record_audit_log(
-            org_id=org_id,
-            actor=get_current_actor(request),
-            category="account",
-            action="workspace.member_removed",
-            entity_type="membership",
-            entity_id=current["email"],
-            summary=f'Removed {current["email"]} from workspace',
-            changes={"role": {"from": current["role"], "to": None}},
-        )
+        repo = getattr(request.app.state, "analytics_repo", None)
+        if repo is not None:
+            await repo.record_audit_log(
+                org_id=org_id,
+                actor=get_current_actor(request),
+                category="account",
+                action="workspace.member_removed",
+                entity_type="membership",
+                entity_id=current["email"],
+                summary=f'Removed {current["email"]} from workspace',
+                changes={"role": {"from": current["role"], "to": None}},
+                connection=conn,
+            )
     return {"removed": True, "user_id": str(user_id)}

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Bar,
-  BarChart,
   CartesianGrid,
   ComposedChart,
   Line,
@@ -11,49 +10,43 @@ import {
   YAxis,
 } from "recharts";
 import {
-  Check,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   Code2,
-  Copy,
   DollarSign,
   Eye,
   FileText,
   RefreshCw,
   Repeat,
-  Search,
   ShieldCheck,
   SlidersHorizontal,
-  X,
 } from "lucide-react";
 import { AnalyticsError } from "../components/AnalyticsError";
 import { DeveloperLink } from "../components/DeveloperLink";
+import { InsightBars } from "../components/InsightBars";
 import {
   Button,
+  CaptureFeedCard,
   ChartCard,
   ChartLegend,
   DataTable,
-  InfoTooltip,
   InsightsPanel,
   KpiCard,
   PageHeading,
   type Column,
 } from "../components/ui";
+import type { CaptureTypeFilter } from "../components/CaptureFeedCard";
 import { getAgentLabel } from "../lib/agents";
 import {
   api,
   formatBytes,
   formatMoney,
   formatNumber,
-  formatRelativeTime,
-  type ContentCaptureRow,
   type ContentCaptureSessionRow,
   type ContentCapturesResponse,
   type ContentCaptureUserRow,
 } from "../lib/api";
 import { useChartTheme } from "../lib/chartTheme";
-import { formatDateTime, useAppSettings, useLocalization } from "../lib/localization";
+import { useLocalization } from "../lib/localization";
+import { useServerPagination } from "../lib/useServerPagination";
 
 interface ContentCapturesPageProps {
   days: number;
@@ -65,23 +58,6 @@ interface ContentCapturesPageProps {
   onSelectUser: (userIdentifier: string) => void;
   getUserHref: (userIdentifier: string) => string;
 }
-
-type CaptureTypeFilter = "" | ContentCaptureRow["capture_type"];
-
-const CAPTURE_TYPE_FILTERS: Array<{ id: CaptureTypeFilter; label: string }> = [
-  { id: "", label: "All" },
-  { id: "prompt", label: "Prompt" },
-  { id: "response", label: "Response" },
-  { id: "exchange", label: "Exchange" },
-  { id: "tool_call", label: "Tool Call" },
-];
-
-const CAPTURE_TYPE_STYLES: Record<ContentCaptureRow["capture_type"], string> = {
-  prompt: "bg-indigo-50 text-indigo-700",
-  response: "bg-emerald-50 text-emerald-700",
-  exchange: "bg-violet-50 text-violet-700",
-  tool_call: "bg-amber-50 text-amber-800",
-};
 
 function shortSessionId(sessionId: string): string {
   if (sessionId.length <= 14) return sessionId;
@@ -99,33 +75,25 @@ export function ContentCapturesPage({
   getUserHref,
 }: ContentCapturesPageProps) {
   const chartTheme = useChartTheme();
-  const appSettings = useAppSettings();
   const { formatChartDate } = useLocalization();
   const [captureType, setCaptureType] = useState<CaptureTypeFilter>("");
-  const [searchInput, setSearchInput] = useState("");
-  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
-  const [offset, setOffset] = useState(0);
   const [data, setData] = useState<ContentCapturesResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
-  const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set());
-  const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const pageSize = 100;
-  const filterKey = `${days}|${startDate ?? ""}|${endDate ?? ""}|${provider}|${team}|${captureType}|${debouncedSearch}|${selectedSessionId ?? ""}`;
-  const [prevFilterKey, setPrevFilterKey] = useState(filterKey);
-  if (filterKey !== prevFilterKey) {
-    setPrevFilterKey(filterKey);
-    setOffset(0);
-  }
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDebouncedSearch(searchInput.trim());
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [searchInput]);
+  const {
+    pageSize,
+    offset,
+    searchInput,
+    debouncedSearch,
+    setOffset,
+    setSearchInput,
+    onPageSizeChange,
+  } = useServerPagination({
+    scopeKey: `${days}|${startDate ?? ""}|${endDate ?? ""}|${provider ?? ""}|${team ?? ""}|${captureType}|${selectedSessionId ?? ""}`,
+    total: data?.total_count,
+  });
 
   const load = useCallback(() => {
     let cancelled = false;
@@ -156,7 +124,7 @@ export function ContentCapturesPage({
     return () => {
       cancelled = true;
     };
-  }, [days, startDate, endDate, provider, team, captureType, debouncedSearch, selectedSessionId, offset]);
+  }, [days, startDate, endDate, provider, team, captureType, debouncedSearch, selectedSessionId, pageSize, offset]);
 
   useEffect(() => load(), [load]);
 
@@ -168,48 +136,41 @@ export function ContentCapturesPage({
     return counts;
   }, [data]);
 
-  const toggleExpand = (id: number) => {
-    setExpandedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const copyPayload = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedId(key);
-      window.setTimeout(() => setCopiedId((cur) => (cur === key ? null : cur)), 1500);
-    } catch {
-      setCopiedId(null);
-    }
-  };
-
   const sessionColumns = useMemo<Column<ContentCaptureSessionRow>[]>(
     () => [
       {
         key: "session_id",
         label: "Session",
+        tooltipKey: "captures_session_id",
         sortValue: (r) => r.session_id,
-        render: (r) => (
-          <div className="min-w-0">
-            <span
-              className="font-mono text-[11px] font-medium text-indigo-700"
-              title={r.session_id}
-            >
-              {shortSessionId(r.session_id)}
-            </span>
-            <div className="text-[11px] text-slate-500">
-              {getAgentLabel(r.agent_type)} · {r.model}
+        render: (r) => {
+          const isSelected = selectedSessionId === r.session_id;
+          return (
+            <div className="min-w-0">
+              <button
+                type="button"
+                aria-pressed={isSelected}
+                aria-label={`${isSelected ? "Clear filter for" : "Filter captures by"} session ${r.session_id}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedSessionId((cur) => (cur === r.session_id ? null : r.session_id));
+                }}
+                className="rounded font-mono text-[11px] font-medium text-indigo-700 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                title={r.session_id}
+              >
+                {shortSessionId(r.session_id)}
+              </button>
+              <div className="text-[11px] text-slate-500">
+                {getAgentLabel(r.agent_type)} · {r.model}
+              </div>
             </div>
-          </div>
-        ),
+          );
+        },
       },
       {
         key: "developer",
         label: "Developer",
+        tooltipKey: "developer_profile_link",
         sortValue: (r) => r.display_name || r.user_identifier,
         render: (r) => (
           <div onClick={(e) => e.stopPropagation()}>
@@ -224,6 +185,7 @@ export function ContentCapturesPage({
       {
         key: "captures",
         label: "Captures",
+        tooltipKey: "captures_row_count",
         align: "right",
         sortValue: (r) => r.captures,
         render: (r) => <span className="tabular-nums">{r.captures.toLocaleString()}</span>,
@@ -253,7 +215,7 @@ export function ContentCapturesPage({
         ),
       },
     ],
-    [getUserHref, onSelectUser]
+    [getUserHref, onSelectUser, selectedSessionId]
   );
 
   const userColumns = useMemo<Column<ContentCaptureUserRow>[]>(
@@ -261,6 +223,7 @@ export function ContentCapturesPage({
       {
         key: "developer",
         label: "Developer",
+        tooltipKey: "developer_profile_link",
         sortValue: (r) => r.display_name || r.user_identifier,
         render: (r) => (
           <DeveloperLink
@@ -273,12 +236,14 @@ export function ContentCapturesPage({
       {
         key: "team",
         label: "Team",
+        tooltipKey: "captures_user_team",
         sortValue: (r) => r.team_name,
         render: (r) => <span className="text-slate-600">{r.team_name}</span>,
       },
       {
         key: "captures",
         label: "Captures",
+        tooltipKey: "captures_row_count",
         align: "right",
         sortValue: (r) => r.captures,
         render: (r) => <span className="tabular-nums font-medium">{r.captures.toLocaleString()}</span>,
@@ -537,47 +502,17 @@ export function ContentCapturesPage({
           </div>
         </ChartCard>
 
-        <ChartCard
+        <InsightBars
           title="Prompt Intent Breakdown"
           tooltipKey="captures_intent_chart"
           subtitle="Workflow distribution inferred from prompt content."
-          isEmpty={data.by_intent.length === 0}
+          categoryWidth={156}
+          minHeight={240}
+          allowDecimals={false}
           emptyMessage="No prompt text available to classify developer intent."
-        >
-          <div className="h-60">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={data.by_intent} layout="vertical" margin={{ left: 16 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
-                <XAxis
-                  type="number"
-                  allowDecimals={false}
-                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
-                  stroke={chartTheme.axisStroke}
-                />
-                <YAxis
-                  type="category"
-                  dataKey="label"
-                  width={150}
-                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
-                  stroke={chartTheme.axisStroke}
-                />
-                <Tooltip
-                  contentStyle={chartTheme.tooltipContentStyle}
-                  labelStyle={chartTheme.tooltipLabelStyle}
-                  itemStyle={chartTheme.tooltipItemStyle}
-                  cursor={{ fill: chartTheme.cursorFill }}
-                  formatter={(val: unknown) => [Number(val).toLocaleString(), "Prompts"]}
-                />
-                <Bar
-                  dataKey="captures"
-                  name="Prompts"
-                  fill={chartTheme.series.indigo}
-                  radius={[0, 4, 4, 0]}
-                />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </ChartCard>
+          rows={data.by_intent.map((r) => ({ label: r.label, captures: r.captures }))}
+          series={[{ key: "captures", label: "Prompts", color: "indigo" }]}
+        />
       </div>
 
       {hasLengthBuckets && (
@@ -678,239 +613,27 @@ export function ContentCapturesPage({
       </div>
 
       {/* Payload Inspector */}
-      <section className="rounded-xl border border-slate-200 bg-white shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-5 py-3.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-              <span>Captured Payloads</span>
-              <InfoTooltip tooltipKey="content_captures_table" />
-            </div>
-            {selectedSessionId && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700 ring-1 ring-inset ring-indigo-200">
-                Session: <span className="font-mono">{shortSessionId(selectedSessionId)}</span>
-                <button
-                  type="button"
-                  onClick={() => setSelectedSessionId(null)}
-                  aria-label="Clear session filter"
-                  className="ml-0.5 rounded-full p-0.5 hover:bg-indigo-100"
-                >
-                  <X className="h-3 w-3" aria-hidden="true" />
-                </button>
-              </span>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative flex items-center">
-              <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
-              <input
-                type="search"
-                value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
-                placeholder="Search prompts, responses, models…"
-                aria-label="Search captured payloads"
-                className="w-56 rounded-lg border border-slate-300 bg-white py-1 pl-8 pr-3 text-xs text-slate-800 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none sm:w-64"
-              />
-            </div>
-            <InfoTooltip tooltipKey="captures_search" />
-            <div className="flex flex-wrap items-center gap-1.5">
-              <InfoTooltip tooltipKey="captures_filter_type" />
-              {CAPTURE_TYPE_FILTERS.map((opt) => {
-                const active = captureType === opt.id;
-                const count = opt.id ? (typeCounts[opt.id] ?? 0) : undefined;
-                return (
-                  <button
-                    key={opt.id || "all"}
-                    type="button"
-                    onClick={() => setCaptureType(opt.id)}
-                    className={`rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                      active
-                        ? "bg-slate-900 text-white"
-                        : "bg-slate-100 text-slate-700 hover:bg-slate-200"
-                    }`}
-                  >
-                    {opt.label}
-                    {count !== undefined && count > 0 ? ` (${count})` : ""}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-
-        {data.captures.length === 0 ? (
-          <div className="p-8 text-center text-xs text-slate-500">
-            No captured prompts, responses, or tool calls match the current filters.
-          </div>
-        ) : (
-          <ul className="divide-y divide-slate-100">
-            {data.captures.map((row) => {
-              const expanded = expandedIds.has(row.id);
-              const previewText =
-                row.prompt_text ?? row.response_text ?? row.tool_arguments ?? "";
-              return (
-                <li key={row.id} className="px-5 py-3.5">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="flex min-w-0 flex-1 items-start gap-2">
-                      <button
-                        type="button"
-                        onClick={() => toggleExpand(row.id)}
-                        aria-expanded={expanded}
-                        aria-label={expanded ? "Collapse captured payload" : "Expand captured payload"}
-                        className="mt-0.5 shrink-0 text-slate-400 hover:text-slate-600"
-                      >
-                        {expanded ? (
-                          <ChevronDown className="h-4 w-4" aria-hidden="true" />
-                        ) : (
-                          <ChevronRight className="h-4 w-4" aria-hidden="true" />
-                        )}
-                      </button>
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2 text-xs">
-                          <span
-                            className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                              CAPTURE_TYPE_STYLES[row.capture_type]
-                            }`}
-                          >
-                            {row.capture_type.replace("_", " ")}
-                          </span>
-                          <span className="inline-flex rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
-                            {row.intent_label}
-                          </span>
-                          {row.has_code_context && (
-                            <span className="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-700">
-                              <Code2 className="h-3 w-3" aria-hidden="true" />
-                              Code context
-                            </span>
-                          )}
-                          <span className="font-medium text-slate-900">
-                            {getAgentLabel(row.agent_type)}
-                          </span>
-                          <span className="font-mono text-[11px] text-slate-500">{row.model}</span>
-                          {row.tool_name && (
-                            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700">
-                              {row.tool_name}
-                            </span>
-                          )}
-                          <DeveloperLink
-                            developer={{
-                              user_identifier: row.user_identifier,
-                              display_name: row.display_name,
-                            }}
-                            onSelectUser={onSelectUser}
-                            getUserHref={getUserHref}
-                          />
-                          <span className="text-slate-500">· {row.team_name}</span>
-                        </div>
-                        {!expanded && previewText && (
-                          <button
-                            type="button"
-                            onClick={() => toggleExpand(row.id)}
-                            className="block w-full truncate text-left text-xs text-slate-600 hover:text-slate-900"
-                          >
-                            {previewText}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-3 text-xs tabular-nums text-slate-500">
-                      {row.session_cost_usd > 0 && (
-                        <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-medium text-emerald-700">
-                          {formatMoney(row.session_cost_usd)} session
-                        </span>
-                      )}
-                      {row.session_tokens > 0 && row.session_cost_usd === 0 && (
-                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">
-                          {formatNumber(row.session_tokens)} tok
-                        </span>
-                      )}
-                      <span>{formatBytes(row.content_bytes)}</span>
-                      <span title={formatDateTime(row.occurred_at, appSettings)}>
-                        {formatRelativeTime(row.occurred_at)}
-                      </span>
-                    </div>
-                  </div>
-
-                  {expanded && (
-                    <div className="mt-3 space-y-3 pl-6">
-                      {[
-                        { label: "Prompt", key: `p-${row.id}`, text: row.prompt_text },
-                        { label: "Assistant Response", key: `r-${row.id}`, text: row.response_text },
-                        { label: "Tool Arguments", key: `t-${row.id}`, text: row.tool_arguments },
-                      ]
-                        .filter((block) => Boolean(block.text))
-                        .map((block) => (
-                          <div
-                            key={block.key}
-                            className="rounded-lg border border-slate-200 bg-slate-50 p-3"
-                          >
-                            <div className="mb-1.5 flex items-center justify-between text-xs">
-                              <span className="font-semibold text-slate-700">{block.label}</span>
-                              <button
-                                type="button"
-                                onClick={() => copyPayload(block.key, block.text!)}
-                                className="inline-flex items-center gap-1 font-medium text-indigo-600 hover:text-indigo-800"
-                              >
-                                {copiedId === block.key ? (
-                                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                                ) : (
-                                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                                )}
-                                {copiedId === block.key ? "Copied" : "Copy"}
-                              </button>
-                            </div>
-                            <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-md bg-slate-900 p-3 font-mono text-[11px] leading-relaxed text-slate-100">
-                              {block.text}
-                            </pre>
-                          </div>
-                        ))}
-                    </div>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        )}
-
-        {data.total_count > 0 && (() => {
-          const displayedOffset = data.offset ?? offset;
-          const startRow = data.captures.length === 0 ? 0 : displayedOffset + 1;
-          const endRow = Math.min(displayedOffset + data.captures.length, data.total_count);
-          const canPrev = !loading && displayedOffset > 0;
-          const canNext = !loading && displayedOffset + pageSize < data.total_count;
-          const hasMultiplePages = displayedOffset > 0 || displayedOffset + pageSize < data.total_count;
-          return (
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 px-5 py-3 text-xs text-slate-600">
-              <span className="tabular-nums">
-                Showing {startRow.toLocaleString()}–{endRow.toLocaleString()} of{" "}
-                {data.total_count.toLocaleString()} captured payloads
-              </span>
-              {hasMultiplePages && (
-                <div className="inline-flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={!canPrev}
-                    onClick={() => setOffset((prev) => Math.max(0, prev - pageSize))}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
-                    Previous
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!canNext}
-                    onClick={() => setOffset((prev) => prev + pageSize)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    Next
-                    <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                </div>
-              )}
-            </div>
-          );
-        })()}
-      </section>
+      <CaptureFeedCard
+        title="Captured Payloads"
+        titleTooltipKey="content_captures_table"
+        captures={data.captures}
+        totalCount={data.total_count}
+        offset={data.offset ?? offset}
+        pageSize={pageSize}
+        onOffsetChange={setOffset}
+        onPageSizeChange={onPageSizeChange}
+        loading={loading}
+        search={searchInput}
+        onSearchChange={setSearchInput}
+        captureType={captureType}
+        onCaptureTypeChange={setCaptureType}
+        typeCounts={typeCounts}
+        selectedSessionId={selectedSessionId}
+        onClearSession={() => setSelectedSessionId(null)}
+        showUserLink={true}
+        onSelectUser={onSelectUser}
+        getUserHref={getUserHref}
+      />
     </div>
   );
 }

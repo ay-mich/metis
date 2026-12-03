@@ -24,17 +24,66 @@ from metis.db import (
     run_alembic_migrations,
 )
 from metis.ingest.worker import IngestWorker
-from metis.platform_telemetry import PlatformTelemetryCollector
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+from metis.logging_config import configure_logging
+from metis.platform_telemetry import (
+    PlatformTelemetryCollector,
+    collect_live_runtime,
+    render_prometheus_metrics,
 )
+
+configure_logging(settings.log_format)
 logger = logging.getLogger("metis.worker_main")
 
 
+def _prometheus_label_value(value: object) -> str:
+    return str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def _render_worker_metrics(worker: IngestWorker, runtime: dict[str, object]) -> str:
+    base = render_prometheus_metrics(runtime)
+    consumer = getattr(worker, "_consumer", None)
+    progress = (
+        consumer.progress_status()
+        if consumer is not None
+        else {"worker_state": "unhealthy", "healthy": False}
+    )
+    queue = getattr(worker, "queue", None)
+    queue_capacity = queue.maxsize if queue is not None else settings.ingest_queue_size
+    worker_healthy = 1 if progress.get("healthy") else 0
+    worker_state = _prometheus_label_value(progress.get("worker_state") or "unknown")
+    lag_sec = float(progress.get("oldest_unprocessed_event_age_sec") or 0.0)
+    messages_consumed = int(progress.get("messages_consumed") or 0)
+    dlq_count = int(progress.get("dlq_count") or 0)
+    offset_commit_failures = int(progress.get("offset_commit_failures") or 0)
+
+    extra = [
+        "# HELP metis_worker_healthy 1 if the standalone ingest worker consumer is healthy, 0 otherwise.",
+        "# TYPE metis_worker_healthy gauge",
+        f"metis_worker_healthy {worker_healthy}",
+        "# HELP metis_worker_state Current standalone ingest worker state.",
+        "# TYPE metis_worker_state gauge",
+        f'metis_worker_state{{state="{worker_state}"}} 1',
+        "# HELP metis_ingest_queue_capacity Configured maximum in-memory ingest queue capacity.",
+        "# TYPE metis_ingest_queue_capacity gauge",
+        f"metis_ingest_queue_capacity {queue_capacity}",
+        "# HELP metis_worker_lag_seconds Age in seconds of the oldest unprocessed stream event.",
+        "# TYPE metis_worker_lag_seconds gauge",
+        f"metis_worker_lag_seconds {lag_sec}",
+        "# HELP metis_worker_messages_consumed_total Total stream messages consumed by this worker.",
+        "# TYPE metis_worker_messages_consumed_total counter",
+        f"metis_worker_messages_consumed_total {messages_consumed}",
+        "# HELP metis_worker_dlq_events_total Total events routed to the DLQ by this worker.",
+        "# TYPE metis_worker_dlq_events_total counter",
+        f"metis_worker_dlq_events_total {dlq_count}",
+        "# HELP metis_worker_offset_commit_failures_total Total stream offset commit failures in this worker.",
+        "# TYPE metis_worker_offset_commit_failures_total counter",
+        f"metis_worker_offset_commit_failures_total {offset_commit_failures}",
+    ]
+    return base + "\n".join(extra) + "\n"
+
+
 async def _start_worker_health_server(worker: IngestWorker, port: int) -> asyncio.Server | None:
-    """Expose lightweight HTTP /healthz and /livez for Docker/ECS worker supervision."""
+    """Expose lightweight HTTP /healthz, /livez, and /metrics for Docker/ECS worker supervision."""
     if port <= 0:
         return None
 
@@ -42,25 +91,43 @@ async def _start_worker_health_server(worker: IngestWorker, port: int) -> asynci
         try:
             raw_line = await asyncio.wait_for(reader.readline(), timeout=2.0)
             parts = raw_line.decode("ascii", errors="ignore").split()
-            path = parts[1] if len(parts) >= 2 else "/healthz"
-            if path == "/livez":
-                status_code = 200
-                payload = {"status": "ok"}
-            else:
-                consumer = worker._consumer
-                progress = (
-                    consumer.progress_status()
-                    if consumer is not None
-                    else {"worker_state": "unhealthy", "healthy": False}
-                )
-                status_code = 200 if progress.get("healthy") else 503
-                payload = {"status": "ok" if status_code == 200 else "unhealthy", **progress}
+            raw_target = parts[1] if len(parts) >= 2 else "/healthz"
+            path = raw_target.split("?", 1)[0]
 
-            body = json.dumps(payload).encode("utf-8")
-            reason = "OK" if status_code == 200 else "Service Unavailable"
+            if path == "/metrics":
+                if not settings.metrics_enabled:
+                    status_code = 404
+                    reason = "Not Found"
+                    content_type = "application/json"
+                    body = json.dumps({"detail": "Not found"}).encode("utf-8")
+                else:
+                    pool = getattr(worker, "pool", None)
+                    runtime = await collect_live_runtime(pool, worker)
+                    status_code = 200
+                    reason = "OK"
+                    content_type = "text/plain; version=0.0.4; charset=utf-8"
+                    body = _render_worker_metrics(worker, runtime).encode("utf-8")
+            else:
+                if path == "/livez":
+                    status_code = 200
+                    payload = {"status": "ok"}
+                else:
+                    consumer = worker._consumer
+                    progress = (
+                        consumer.progress_status()
+                        if consumer is not None
+                        else {"worker_state": "unhealthy", "healthy": False}
+                    )
+                    status_code = 200 if progress.get("healthy") else 503
+                    payload = {"status": "ok" if status_code == 200 else "unhealthy", **progress}
+
+                reason = "OK" if status_code == 200 else "Service Unavailable"
+                content_type = "application/json"
+                body = json.dumps(payload).encode("utf-8")
+
             resp = (
                 f"HTTP/1.1 {status_code} {reason}\r\n"
-                f"Content-Type: application/json\r\n"
+                f"Content-Type: {content_type}\r\n"
                 f"Content-Length: {len(body)}\r\n"
                 f"Connection: close\r\n\r\n"
             ).encode("ascii") + body

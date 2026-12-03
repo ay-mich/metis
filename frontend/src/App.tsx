@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { AnalyticsError } from "./components/AnalyticsError";
+import { AlertBanner, Button } from "./components/ui";
 import { ReportExportContext } from "./components/ReportExportLink";
 import { SettingsLayout } from "./components/SettingsLayout";
 import { ApiKeysSettings } from "./components/ApiKeysSettings";
@@ -104,14 +105,31 @@ const SETTINGS_TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: "exports", label: "Data Exports" },
 ];
 
+function parseBillingParam(search: string): "success" | "canceled" | null {
+  const billing = new URLSearchParams(search).get("billing");
+  return billing === "success" || billing === "canceled" ? billing : null;
+}
+
+function parseOidcErrorParam(search: string): string | null {
+  const params = new URLSearchParams(search);
+  const err = params.get("error")?.trim();
+  const desc = params.get("error_description")?.trim();
+  if (!err && !desc) return null;
+  if (desc && err && desc !== err) return `${desc} (${err})`;
+  return desc || err || null;
+}
+
 function getInitialRoute(): RouteState {
   const savedWs = window.localStorage.getItem("metis_workspace");
   const fallbackWs: WorkspaceMode = savedWs === "demo" ? "demo" : "live";
-  const initial = parseRouteFromLocation(
+  let initial = parseRouteFromLocation(
     window.location.pathname,
     window.location.search,
     fallbackWs
   );
+  if (initial.tab === "settings" && parseBillingParam(window.location.search)) {
+    initial = { ...initial, settingsSection: "workspace" };
+  }
   setApiWorkspace(initial.workspace);
   window.localStorage.setItem("metis_workspace", initial.workspace);
   return initial;
@@ -156,7 +174,15 @@ export default function App() {
   const [oidcEnabled, setOidcEnabled] = useState(false);
   const [oidcProviderName, setOidcProviderName] = useState("Google");
   const [passwordEnabled, setPasswordEnabled] = useState(true);
+  const [publicSignupEnabled, setPublicSignupEnabled] = useState(false);
   const [billingEnabled, setBillingEnabled] = useState(false);
+  const [billingBanner, setBillingBanner] = useState<"success" | "canceled" | null>(() =>
+    parseBillingParam(window.location.search)
+  );
+  const [oidcError, setOidcError] = useState<string | null>(() =>
+    parseOidcErrorParam(window.location.search)
+  );
+  const [inviteError, setInviteError] = useState<string | null>(null);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [activeWorkspaceSlug, setActiveWorkspaceSlug] = useState<string | null>(null);
@@ -530,17 +556,21 @@ export default function App() {
     setAuthError(false);
     api
       .authStatus()
-      .then((res) => {
+      .then(async (res) => {
         const isDemo = Boolean(res.demo_mode);
         setAuthMode(res.auth_mode);
         setOidcEnabled(Boolean(res.oidc_enabled));
         setOidcProviderName(res.oidc_provider_name || "Google");
         setPasswordEnabled(res.password_enabled ?? res.auth_mode === "password");
+        setPublicSignupEnabled(Boolean(res.public_signup_enabled));
         setBillingEnabled(Boolean(res.billing_enabled));
         setAuthUser(res.user ?? null);
         setAuthenticated(res.authenticated);
         setRole(res.role);
         setDemoMode(isDemo);
+        if (res.authenticated) {
+          setOidcError(null);
+        }
         const activeMode = !res.authenticated || isDemo ? workspaceRef.current : "live";
         if (activeMode !== workspaceRef.current) {
           workspaceRef.current = activeMode;
@@ -552,28 +582,36 @@ export default function App() {
         if (res.authenticated && res.user) {
           const url = new URL(window.location.href);
           const invite = url.searchParams.get("invite") ?? sessionStorage.getItem("metis_pending_invite");
-          const accepted = invite
-            ? api.acceptWorkspaceInvitation(invite).catch(() => null)
-            : Promise.resolve(null);
-          return accepted.then(async (invitation) => {
-            if (invite) {
+          let invitation: Awaited<ReturnType<typeof api.acceptWorkspaceInvitation>> | null = null;
+          if (invite) {
+            try {
+              invitation = await api.acceptWorkspaceInvitation(invite);
+              setInviteError(null);
+            } catch (err) {
+              setInviteError(
+                err instanceof ApiError
+                  ? err.message
+                  : "Could not accept the workspace invitation."
+              );
+            } finally {
               sessionStorage.removeItem("metis_pending_invite");
               url.searchParams.delete("invite");
               window.history.replaceState(null, "", url.pathname + url.search);
             }
-            const result = await api.workspaces();
-            setWorkspaces(result.workspaces);
-            const saved = invitation?.workspace.slug ?? window.localStorage.getItem("metis_workspace_slug");
-            const chosen = result.workspaces.find((workspace) => workspace.slug === saved) ?? result.workspaces[0];
-            if (chosen) selectNamedWorkspace(chosen, !invitation);
-            else {
-              setApiWorkspaceSlug(null);
-              setActiveWorkspaceSlug(null);
-              window.localStorage.removeItem("metis_workspace_slug");
-              setRole("viewer");
-            }
-            setAuthChecked(true);
-          });
+          }
+          const result = await api.workspaces();
+          setWorkspaces(result.workspaces);
+          const saved = invitation?.workspace.slug ?? window.localStorage.getItem("metis_workspace_slug");
+          const chosen = result.workspaces.find((workspace) => workspace.slug === saved) ?? result.workspaces[0];
+          if (chosen) selectNamedWorkspace(chosen, !invitation);
+          else {
+            setApiWorkspaceSlug(null);
+            setActiveWorkspaceSlug(null);
+            window.localStorage.removeItem("metis_workspace_slug");
+            setRole("viewer");
+          }
+          setAuthChecked(true);
+          return;
         }
         if (res.authenticated) {
           loadTeams();
@@ -638,6 +676,7 @@ export default function App() {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginError(null);
+    setOidcError(null);
     try {
       const session = await api.login(password);
       setAuthenticated(session.authenticated);
@@ -710,10 +749,19 @@ export default function App() {
           <p className="mt-1 text-xs text-slate-400">
             Sign in to view AI coding agent analytics.
           </p>
+          {oidcError && (
+            <p
+              role="alert"
+              className="mt-3 rounded-lg border border-rose-500/40 bg-rose-950/50 px-3 py-2 text-xs text-rose-300"
+            >
+              {oidcError}
+            </p>
+          )}
           {oidcEnabled && (
             <a
               href={`/api/v1/auth/oidc/start?redirect_to=${encodeURIComponent(buildUrlFromRoute(route))}`}
               onClick={() => {
+                setOidcError(null);
                 const invite = new URLSearchParams(window.location.search).get("invite");
                 if (invite) sessionStorage.setItem("metis_pending_invite", invite);
               }}
@@ -925,9 +973,9 @@ export default function App() {
       </nav>
 
       {/* Account & Workspace Switcher Group */}
-      {(authUser || authMode !== "none" || demoMode || workspaces.length > 1) && (
+      {(authUser || authMode !== "none" || demoMode || workspaces.length > 0) && (
         <div className="border-t border-slate-800 px-3 py-3 text-[11px] text-slate-400 space-y-2.5">
-          {(demoMode || workspaces.length > 1) && (
+          {(demoMode || workspaces.length > 1) ? (
             <div className="px-1">
               <label
                 htmlFor={`ws-select-${surface}`}
@@ -957,7 +1005,27 @@ export default function App() {
                 {demoMode && <option value="demo">Acme Corp (Demo)</option>}
               </select>
             </div>
-          )}
+          ) : workspaces.length === 1 ? (
+            (() => {
+              const singleWs = activeWorkspace ?? workspaces[0];
+              return (
+                <div className="px-1">
+                  <div className="mb-1 flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    <span>Workspace</span>
+                    <InfoTooltip tooltipKey="workspace_switcher" />
+                  </div>
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-800/60 px-2.5 py-1.5 text-xs text-slate-100">
+                    <span className="truncate font-medium" title={singleWs.name}>
+                      {singleWs.name}
+                    </span>
+                    <span className="shrink-0 rounded bg-slate-700/80 px-1.5 py-0.5 text-[10px] font-medium capitalize text-slate-200">
+                      {singleWs.role}
+                    </span>
+                  </div>
+                </div>
+              );
+            })()
+          ) : null}
 
           {(authUser || authMode !== "none") && (
             <div className="flex items-center gap-1.5">
@@ -1095,7 +1163,9 @@ export default function App() {
             )}
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            {((tab !== "setup" && tab !== "telemetry" && tab !== "keys" && tab !== "settings" && tab !== "profile") || selectedUser || selectedTool || selectedModel || selectedClient) && !selectedProvider && (
+            {!(authUser && workspace === "live" && workspaces.length === 0) &&
+              ((tab !== "setup" && tab !== "telemetry" && tab !== "keys" && tab !== "settings" && tab !== "profile") || selectedUser || selectedTool || selectedModel || selectedClient) &&
+              !selectedProvider && (
               <>
                 {(selectedUser || selectedTool || selectedModel || (tab !== "changes" && tab !== "system")) && !selectedClient && availableAgents.length > 0 && (
                   <div className="inline-flex items-center gap-1">
@@ -1163,10 +1233,54 @@ export default function App() {
           className="mx-auto w-full max-w-7xl flex-1 p-4 focus:outline-none sm:p-6"
           key={`${workspace}:${activeWorkspaceSlug ?? ""}:${reportCalendarKey}`}
         >
+          {inviteError && (
+            <div className="mb-4">
+              <AlertBanner
+                variant="rose"
+                action={
+                  <button
+                    type="button"
+                    onClick={() => setInviteError(null)}
+                    aria-label="Dismiss invitation error"
+                    className="rounded p-1 opacity-70 hover:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                }
+              >
+                <span role="alert">{inviteError}</span>
+              </AlertBanner>
+            </div>
+          )}
           <ReportExportContext.Provider value={exportLink}>
           {authUser && workspace === "live" && workspaces.length === 0 ? (
-            <WorkspaceAccessSettings authUser={authUser} billingEnabled={false} isDemo={false}
-              activeWorkspace={null} onWorkspacesChanged={handleWorkspacesChanged} />
+            publicSignupEnabled ? (
+              <WorkspaceAccessSettings
+                authUser={authUser}
+                billingEnabled={false}
+                isDemo={false}
+                activeWorkspace={null}
+                onWorkspacesChanged={handleWorkspacesChanged}
+              />
+            ) : (
+              <section className="mx-auto max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
+                <h1 className="text-base font-semibold text-slate-900">No workspace access</h1>
+                <p className="mt-2 text-xs leading-relaxed text-slate-600">
+                  Your account ({authUser.email}) is signed in, but you do not belong to any workspace yet.
+                  Ask a workspace owner or administrator to send you an invitation link.
+                </p>
+                <div className="mt-4 flex flex-wrap items-center gap-2">
+                  <Button variant="primary" onClick={checkAuth}>
+                    Refresh access
+                  </Button>
+                  {authMode !== "none" && (
+                    <Button variant="secondary" onClick={handleLogout}>
+                      Sign out
+                    </Button>
+                  )}
+                </div>
+              </section>
+            )
           ) : !isAdmin && adminRoute ? (
             <p role="alert" className="text-sm text-slate-600">This page requires administrator access.</p>
           ) : selectedUser ? (
@@ -1424,6 +1538,8 @@ export default function App() {
                       billingEnabled={billingEnabled}
                       isDemo={workspace === "demo"}
                       activeWorkspace={activeWorkspace}
+                      billingBanner={billingBanner}
+                      onDismissBillingBanner={() => setBillingBanner(null)}
                       onWorkspacesChanged={handleWorkspacesChanged}
                       onWorkspaceDeleted={handleWorkspaceDeleted}
                       onPrivacyChanged={() => loadSetup(workspace === "demo" || !isAdmin)}

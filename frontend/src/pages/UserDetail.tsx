@@ -1,10 +1,10 @@
 import { ReportExportLink } from "../components/ReportExportLink";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { InsightBars } from "../components/InsightBars";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Area,
   AreaChart,
   Bar,
-  BarChart,
   CartesianGrid,
   ComposedChart,
   Line,
@@ -18,8 +18,6 @@ import {
   ArrowLeft,
   Calendar,
   Check,
-  ChevronDown,
-  ChevronRight,
   Clock,
   DollarSign,
   Eye,
@@ -31,24 +29,32 @@ import {
 import {
   api,
   formatActiveTimeSource,
-  formatBytes,
   formatCacheSavings,
   formatCostCoverage,
   formatKnownCost,
   formatNumber,
   formatMoney,
-  formatRelativeTime,
   knownCost,
   type ContentCapturesResponse,
   type PrivacyMode,
+  type UserDetailResponse,
 } from "../lib/api";
 import { AnalyticsError } from "../components/AnalyticsError";
 import { getAgentLabel } from "../lib/agents";
-import { formatDate, formatDateTime, useAppSettings, useLocalization } from "../lib/localization";
+import { formatDate, useAppSettings, useLocalization } from "../lib/localization";
 import { useAnalyticsData } from "../lib/useAnalyticsData";
+import { useServerPagination } from "../lib/useServerPagination";
 import { formatMoneyAxis } from "../lib/money";
 import { useChartTheme } from "../lib/chartTheme";
-import { ChartCard, InfoTooltip, KpiCard } from "../components/ui";
+import {
+  CaptureFeedCard,
+  ChartCard,
+  DataTable,
+  InfoTooltip,
+  KpiCard,
+  type Column,
+} from "../components/ui";
+import type { CaptureTypeFilter } from "../components/CaptureFeedCard";
 import { UserActivityTable } from "../components/UserActivityTable";
 
 interface Props {
@@ -98,6 +104,7 @@ export function UserDetail({
   const [editing, setEditing] = useState(false);
   const [editDisplayName, setEditDisplayName] = useState("");
   const [editTeamName, setEditTeamName] = useState("");
+  const [editUseCustomCost, setEditUseCustomCost] = useState(false);
   const [editSeatCost, setEditSeatCost] = useState("0");
   const [editLicensed, setEditLicensed] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -105,15 +112,42 @@ export function UserDetail({
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const saveNoticeTimerRef = useRef<number | null>(null);
   const [userCaptures, setUserCaptures] = useState<ContentCapturesResponse | null>(null);
-  const [expandedCaptureIds, setExpandedCaptureIds] = useState<Set<number>>(() => new Set());
+  const [capturesLoading, setCapturesLoading] = useState(false);
+  const [hasAnyCaptures, setHasAnyCaptures] = useState(false);
+  const [captureType, setCaptureType] = useState<CaptureTypeFilter>("");
 
-  const showPromptProfile = privacyMode === "full_capture" && canViewCaptures;
+  const captureScopeKey = `${userIdentifier}|${days}|${startDate ?? ""}|${endDate ?? ""}|${agent}`;
+  const [prevCaptureScopeKey, setPrevCaptureScopeKey] = useState(captureScopeKey);
+  if (captureScopeKey !== prevCaptureScopeKey) {
+    setPrevCaptureScopeKey(captureScopeKey);
+    setUserCaptures(null);
+    setHasAnyCaptures(false);
+    setCaptureType("");
+  }
+
+  const {
+    pageSize: capturePageSize,
+    offset: captureOffset,
+    searchInput: captureSearchInput,
+    debouncedSearch: debouncedCaptureSearch,
+    setOffset: setCaptureOffset,
+    setSearchInput: setCaptureSearchInput,
+    onPageSizeChange: onCapturePageSizeChange,
+  } = useServerPagination({
+    scopeKey: `${captureScopeKey}|${captureType}`,
+    resetKey: captureScopeKey,
+    total: userCaptures?.total_count,
+  });
+
   useEffect(() => {
-    if (!showPromptProfile) {
+    if (!canViewCaptures) {
       setUserCaptures(null);
+      setHasAnyCaptures(false);
+      setCapturesLoading(false);
       return;
     }
     let cancelled = false;
+    setCapturesLoading(true);
     api
       .contentCaptures({
         days,
@@ -121,23 +155,44 @@ export function UserDetail({
         end_date: endDate || undefined,
         provider: agent || undefined,
         user_identifier: userIdentifier,
-        limit: 15,
+        capture_type: captureType || undefined,
+        search: debouncedCaptureSearch || undefined,
+        limit: capturePageSize,
+        offset: captureOffset,
       })
       .then((res) => {
-        if (!cancelled) setUserCaptures(res);
+        if (!cancelled) {
+          setUserCaptures(res);
+          if (res.total_count > 0) setHasAnyCaptures(true);
+        }
       })
       .catch(() => {
         if (!cancelled) setUserCaptures(null);
+      })
+      .finally(() => {
+        if (!cancelled) setCapturesLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [showPromptProfile, days, startDate, endDate, agent, userIdentifier]);
+  }, [
+    canViewCaptures,
+    days,
+    startDate,
+    endDate,
+    agent,
+    userIdentifier,
+    captureType,
+    debouncedCaptureSearch,
+    capturePageSize,
+    captureOffset,
+  ]);
 
   const formId = useId();
   const teamListId = `${formId}-teams`;
   const displayNameId = `${formId}-display-name`;
   const teamInputId = `${formId}-team`;
+  const costModeId = `${formId}-cost-mode`;
   const costInputId = `${formId}-cost`;
   const licensedInputId = `${formId}-licensed`;
   const editHeadingId = `${formId}-heading`;
@@ -160,6 +215,72 @@ export function UserDetail({
       document.title = `${data.profile.display_name} | Metis`;
     }
   }, [data?.profile]);
+
+  const toolColumns = useMemo<Column<UserDetailResponse["top_tools"][number]>[]>(
+    () => [
+      {
+        key: "tool_name",
+        label: "Tool",
+        sortValue: (t) => t.tool_name,
+        cellClassName: "font-mono font-medium text-slate-900",
+        render: (t) => t.tool_name,
+      },
+      {
+        key: "calls",
+        label: "Calls",
+        tooltipKey: "tool_calls_count",
+        align: "right",
+        sortValue: (t) => t.calls,
+        cellClassName: "tabular-nums",
+        render: (t) => t.calls.toLocaleString(),
+      },
+      {
+        key: "accepted",
+        label: "Accepted",
+        tooltipKey: "tool_accepted",
+        align: "right",
+        sortValue: (t) => t.accepted,
+        cellClassName: "tabular-nums text-emerald-700",
+        render: (t) => t.accepted.toLocaleString(),
+      },
+      {
+        key: "rejected",
+        label: "Rejected",
+        tooltipKey: "tool_rejected",
+        align: "right",
+        sortValue: (t) => t.rejected,
+        cellClassName: "tabular-nums text-amber-700",
+        render: (t) => t.rejected.toLocaleString(),
+      },
+      {
+        key: "accept_rate_pct",
+        label: "Accept Rate",
+        tooltipKey: "tool_accept_rate",
+        align: "right",
+        sortValue: (t) => t.accept_rate_pct,
+        cellClassName: "tabular-nums",
+        render: (t) => (t.accept_rate_pct !== null ? `${t.accept_rate_pct}%` : "—"),
+      },
+      {
+        key: "avg_duration_ms",
+        label: "Avg Duration",
+        tooltipKey: "tool_avg_duration",
+        align: "right",
+        sortValue: (t) => t.avg_duration_ms,
+        cellClassName: "tabular-nums text-slate-600",
+        render: (t) => `${t.avg_duration_ms.toLocaleString()} ms`,
+      },
+    ],
+    []
+  );
+
+  const captureTypeCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const row of userCaptures?.by_type ?? []) {
+      counts[row.capture_type] = row.captures;
+    }
+    return counts;
+  }, [userCaptures]);
 
   if (!failed && !data) {
     return (
@@ -198,6 +319,7 @@ export function UserDetail({
     const { profile: p } = data;
     setEditDisplayName(p.display_name === p.user_identifier ? "" : p.display_name);
     setEditTeamName(p.team_name);
+    setEditUseCustomCost(Boolean(p.custom_seat_cost_override));
     setEditSeatCost(String(p.monthly_seat_cost));
     setEditLicensed(p.is_licensed);
     setSaveError(null);
@@ -210,21 +332,30 @@ export function UserDetail({
     setSaveError(null);
     setSaveNotice(null);
 
-    const trimmedCost = editSeatCost.trim();
-    const parsedCost = Number(trimmedCost);
-    if (trimmedCost === "" || !Number.isFinite(parsedCost) || parsedCost < 0) {
-      setSaveError("Monthly seat cost must be a valid non-negative number.");
-      return;
+    let parsedCost: number | undefined;
+    if (editUseCustomCost) {
+      const trimmedCost = editSeatCost.trim();
+      const candidate = Number(trimmedCost);
+      if (trimmedCost === "" || !Number.isFinite(candidate) || candidate < 0) {
+        setSaveError("Monthly seat cost must be a valid non-negative number.");
+        return;
+      }
+      parsedCost = candidate;
     }
 
     setSaving(true);
     try {
-      await api.updateUserProfile(userIdentifier, {
+      const payload: Parameters<typeof api.updateUserProfile>[1] = {
         display_name: editDisplayName.trim() || null,
         team_name: editTeamName.trim() || "Unassigned",
-        monthly_seat_cost: parsedCost,
         is_licensed: editLicensed,
-      });
+      };
+      if (editUseCustomCost && parsedCost !== undefined) {
+        payload.monthly_seat_cost = parsedCost;
+      } else if (data.profile.custom_seat_cost_override) {
+        payload.use_provider_pricing = true;
+      }
+      await api.updateUserProfile(userIdentifier, payload);
       retry();
       setEditing(false);
       setSaveNotice("Developer settings updated.");
@@ -295,8 +426,19 @@ export function UserDetail({
               {profile.team_name}
             </span>
             {profile.is_licensed && (
-              <span className="inline-flex items-center rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700">
+              <span className="inline-flex flex-wrap items-center gap-1 rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700 tabular-nums">
                 Licensed · {formatMoney(profile.monthly_seat_cost)}/mo
+                {profile.custom_seat_cost_override ? (
+                  <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                    Custom
+                  </span>
+                ) : (profile.provider_subscriptions?.length ?? 0) > 0 ? (
+                  <span className="text-indigo-500">
+                    ({profile.provider_subscriptions!
+                      .map((sub) => `${getAgentLabel(sub.agent_type)} ${formatMoney(sub.monthly_seat_cost_usd)}`)
+                      .join(" + ")})
+                  </span>
+                ) : null}
               </span>
             )}
           </div>
@@ -415,23 +557,53 @@ export function UserDetail({
               </div>
 
               <div className="flex flex-col gap-1">
-                <label htmlFor={costInputId} className="text-xs font-medium text-slate-700">
-                  Monthly Seat Cost (USD)
+                <label htmlFor={costModeId} className="inline-flex items-center gap-1 text-xs font-medium text-slate-700">
+                  Seat Fee Pricing
+                  <InfoTooltip tooltipKey="seat_cost_mode" />
                 </label>
-                <input
-                  id={costInputId}
-                  name="monthly_seat_cost"
-                  type="text"
-                  inputMode="decimal"
-                  value={editSeatCost}
+                <select
+                  id={costModeId}
+                  value={editUseCustomCost ? "custom" : "automatic"}
                   onChange={(e) => {
-                    setEditSeatCost(e.target.value);
+                    setEditUseCustomCost(e.target.value === "custom");
                     if (saveError) setSaveError(null);
                   }}
-                  aria-invalid={saveError ? "true" : undefined}
-                  enterKeyHint="done"
-                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs tabular-nums text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600"
-                />
+                  className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600"
+                >
+                  <option value="automatic">Automatic (from provider subscriptions)</option>
+                  <option value="custom">Custom monthly override (USD)</option>
+                </select>
+                {editUseCustomCost ? (
+                  <div className="mt-1 flex flex-col gap-1">
+                    <label htmlFor={costInputId} className="text-[11px] font-medium text-slate-600">
+                      Custom Monthly Seat Cost (USD)
+                    </label>
+                    <input
+                      id={costInputId}
+                      name="monthly_seat_cost"
+                      type="text"
+                      inputMode="decimal"
+                      value={editSeatCost}
+                      onChange={(e) => {
+                        setEditSeatCost(e.target.value);
+                        if (saveError) setSaveError(null);
+                      }}
+                      aria-invalid={saveError ? "true" : undefined}
+                      enterKeyHint="done"
+                      className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs tabular-nums text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600"
+                    />
+                  </div>
+                ) : (
+                  <p className="mt-1 text-[11px] text-slate-500 tabular-nums">
+                    {(profile.provider_subscriptions?.length ?? 0) > 0
+                      ? `Calculated from ${profile.provider_subscriptions!
+                          .map((sub) => `${getAgentLabel(sub.agent_type)} (${formatMoney(sub.monthly_seat_cost_usd)}/mo)`)
+                          .join(" + ")}. Manage rates in Settings → Analytics.`
+                      : profile.seat_cost_source === "provider_subscription"
+                        ? "USD 0.00/mo (no subscribed provider telemetry matched for this developer)."
+                        : "Calculated from workspace fallback seat rate. Configure provider plans in Settings → Analytics."}
+                  </p>
+                )}
               </div>
             </div>
 
@@ -800,47 +972,22 @@ export function UserDetail({
 
       {/* Model Breakdown + Surfaces & Errors */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        <ChartCard
+        <InsightBars
           title="Spend by Model"
           tooltipKey="spend_by_model"
           className="lg:col-span-2"
-          isEmpty={modelCostData.length === 0}
+          categoryWidth={156}
+          minHeight={208}
           emptyMessage={
             data.by_model.length === 0
               ? `No model usage ${windowPhrase}.`
               : `No priced model requests ${windowPhrase}.`
           }
-        >
-          <div className="h-52">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={modelCostData} layout="vertical" margin={{ left: 12 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
-                <XAxis
-                  type="number"
-                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
-                  stroke={chartTheme.axisStroke}
-                  tickFormatter={formatMoneyAxis}
-                />
-                <YAxis
-                  type="category"
-                  dataKey="model"
-                  width={130}
-                  tick={{ fontSize: 10, fill: chartTheme.tickFill }}
-                  stroke={chartTheme.axisStroke}
-                  tickFormatter={(v: string) => v.replace("claude-", "").slice(0, 20)}
-                />
-                <Tooltip
-                  contentStyle={chartTheme.tooltipContentStyle}
-                  labelStyle={chartTheme.tooltipLabelStyle}
-                  itemStyle={chartTheme.tooltipItemStyle}
-                  cursor={{ fill: chartTheme.cursorFill }}
-                  formatter={(val: number) => [formatMoney(val), "Spend"]}
-                />
-                <Bar dataKey="cost_usd" name="Known spend" fill={chartTheme.series.indigoSoft} radius={[0, 4, 4, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </ChartCard>
+          rows={modelCostData.map((r) => ({ label: r.model, cost_usd: r.cost_usd }))}
+          series={[{ key: "cost_usd", label: "Known spend", color: "indigoSoft" }]}
+          formatAxis={formatMoneyAxis}
+          formatValue={formatMoney}
+        />
 
         <div className="space-y-6">
           <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
@@ -886,212 +1033,128 @@ export function UserDetail({
       </div>
 
       {/* Tool Usage Table */}
-      <div className="rounded-xl border border-slate-200 bg-white shadow-xs">
-        <div className="flex items-center border-b border-slate-200 px-5 py-3.5">
-          <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-            <span>Tool Usage &amp; Accept Rates</span>
-            <InfoTooltip tooltipKey="top_tool_calls" />
-          </h2>
-        </div>
-        <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Tool usage breakdown">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-slate-200 bg-slate-50 text-slate-500">
-              <tr>
-                <th scope="col" className="px-5 py-2.5 font-medium">
-                  Tool
-                </th>
-                <th scope="col" className="px-4 py-2.5 text-right font-medium">
-                  <span className="inline-flex items-center gap-1">
-                    Calls <InfoTooltip tooltipKey="tool_calls_count" />
-                  </span>
-                </th>
-                <th scope="col" className="px-4 py-2.5 text-right font-medium">
-                  <span className="inline-flex items-center gap-1">
-                    Accepted <InfoTooltip tooltipKey="tool_accepted" />
-                  </span>
-                </th>
-                <th scope="col" className="px-4 py-2.5 text-right font-medium">
-                  <span className="inline-flex items-center gap-1">
-                    Rejected <InfoTooltip tooltipKey="tool_rejected" />
-                  </span>
-                </th>
-                <th scope="col" className="px-4 py-2.5 text-right font-medium">
-                  <span className="inline-flex items-center gap-1">
-                    Accept Rate <InfoTooltip tooltipKey="tool_accept_rate" />
-                  </span>
-                </th>
-                <th scope="col" className="px-5 py-2.5 text-right font-medium">
-                  <span className="inline-flex items-center gap-1">
-                    Avg Duration <InfoTooltip tooltipKey="tool_avg_duration" />
-                  </span>
-                </th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {data.top_tools.map((t) => (
-                <tr key={t.tool_name} className="hover:bg-slate-50/70">
-                  <td className="px-5 py-2.5 font-mono font-medium text-slate-900">
-                    {t.tool_name}
-                  </td>
-                  <td className="px-4 py-2.5 text-right tabular-nums">
-                    {t.calls.toLocaleString()}
-                  </td>
-                  <td className="px-4 py-2.5 text-right tabular-nums text-emerald-700">
-                    {t.accepted.toLocaleString()}
-                  </td>
-                  <td className="px-4 py-2.5 text-right tabular-nums text-amber-700">
-                    {t.rejected.toLocaleString()}
-                  </td>
-                  <td className="px-4 py-2.5 text-right tabular-nums">
-                    {t.accept_rate_pct !== null ? `${t.accept_rate_pct}%` : "—"}
-                  </td>
-                  <td className="px-5 py-2.5 text-right tabular-nums text-slate-600">
-                    {t.avg_duration_ms.toLocaleString()} ms
-                  </td>
-                </tr>
-              ))}
-              {data.top_tools.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="px-5 py-6 text-center text-slate-400">
-                    No tool calls recorded {windowPhrase}.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {showPromptProfile && userCaptures && userCaptures.total_count > 0 && (
-        <section className="rounded-xl border border-slate-200 bg-white shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5">
-            <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-              <Eye className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-              <span>Prompt &amp; Capture Profile</span>
-              <InfoTooltip tooltipKey="user_prompt_profile" />
-            </h2>
-            <div className="flex flex-wrap items-center gap-3 text-xs tabular-nums text-slate-600">
-              <span>
-                <strong className="text-slate-900">{userCaptures.total_count.toLocaleString()}</strong> payloads
-              </span>
-              {userCaptures.summary.avg_prompt_chars > 0 && (
+      <DataTable
+        title="Tool Usage & Accept Rates"
+        titleTooltipKey="top_tool_calls"
+        rows={data.top_tools}
+        columns={toolColumns}
+        rowKey={(t) => t.tool_name}
+        defaultSortKey="calls"
+        defaultSortDir="desc"
+        searchPlaceholder="Search tools…"
+        itemLabel="tools"
+        emptyMessage={`No tool calls recorded ${windowPhrase}.`}
+        subHeader={
+          data.top_tools.length > 0 ? (() => {
+            const totalAccepted = data.top_tools.reduce((acc, t) => acc + t.accepted, 0);
+            const totalRejected = data.top_tools.reduce((acc, t) => acc + t.rejected, 0);
+            const totalDecisions = totalAccepted + totalRejected;
+            const acceptRatePct =
+              totalDecisions > 0 ? Number(((totalAccepted / totalDecisions) * 100).toFixed(1)) : null;
+            return (
+              <div className="flex flex-wrap items-center gap-4 border-b border-slate-100 bg-slate-50/50 px-5 py-2 text-xs tabular-nums text-slate-600">
                 <span>
-                  Avg{" "}
-                  <strong className="text-slate-900">
-                    {userCaptures.summary.avg_prompt_chars.toLocaleString()}
-                  </strong>{" "}
-                  chars
+                  <strong className="text-slate-900">{data.top_tools.length.toLocaleString()}</strong> distinct tools
                 </span>
-              )}
-              {userCaptures.insights.metrics.dominant_intent && (
                 <span>
-                  Top intent:{" "}
-                  <strong className="text-slate-900">
-                    {userCaptures.insights.metrics.dominant_intent}
-                  </strong>
+                  <strong className="text-slate-900">{summary.tool_calls.toLocaleString()}</strong> total calls
                 </span>
-              )}
-              {userCaptures.summary.duplicate_prompt_count > 0 && (
-                <span>
-                  Retry rate:{" "}
-                  <strong className="text-slate-900">
-                    {userCaptures.summary.duplicate_prompt_rate_pct.toFixed(1)}%
-                  </strong>
-                </span>
-              )}
-            </div>
-          </div>
-
-          {userCaptures.by_intent.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-100 px-5 py-2.5">
-              {userCaptures.by_intent.map((intentRow) => (
-                <span
-                  key={intentRow.intent}
-                  className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700"
-                >
-                  <span>{intentRow.label}</span>
-                  <span className="tabular-nums text-slate-500">
-                    {intentRow.share_pct.toFixed(0)}%
+                {acceptRatePct !== null && (
+                  <span>
+                    Accept rate:{" "}
+                    <strong className="text-slate-900">{acceptRatePct}%</strong>
                   </span>
-                </span>
-              ))}
-            </div>
-          )}
+                )}
+              </div>
+            );
+          })() : undefined
+        }
+      />
 
-          <ul className="divide-y divide-slate-100">
-            {userCaptures.captures.map((cap) => {
-              const expanded = expandedCaptureIds.has(cap.id);
-              const preview = cap.prompt_text ?? cap.response_text ?? cap.tool_arguments ?? "";
-              return (
-                <li key={cap.id} className="px-5 py-3">
-                  <div className="flex items-start justify-between gap-3">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setExpandedCaptureIds((prev) => {
-                          const next = new Set(prev);
-                          if (next.has(cap.id)) next.delete(cap.id);
-                          else next.add(cap.id);
-                          return next;
-                        })
-                      }
-                      aria-expanded={expanded}
-                      className="flex min-w-0 flex-1 items-start gap-2 text-left"
+      {canViewCaptures &&
+        userCaptures &&
+        (userCaptures.total_count > 0 ||
+          hasAnyCaptures ||
+          captureType !== "" ||
+          debouncedCaptureSearch !== "") && (
+          <CaptureFeedCard
+            key={userIdentifier}
+            title="Prompt & Capture Profile"
+            titleTooltipKey="user_prompt_profile"
+            icon={<Eye className="h-4 w-4 text-indigo-600" aria-hidden="true" />}
+            captures={userCaptures.captures}
+            totalCount={userCaptures.total_count}
+            offset={userCaptures.offset ?? captureOffset}
+            pageSize={capturePageSize}
+            onOffsetChange={setCaptureOffset}
+            onPageSizeChange={onCapturePageSizeChange}
+            loading={capturesLoading}
+            search={captureSearchInput}
+            onSearchChange={setCaptureSearchInput}
+            captureType={captureType}
+            onCaptureTypeChange={(nextType) => {
+              setCaptureType(nextType);
+              setCaptureOffset(0);
+            }}
+            typeCounts={captureTypeCounts}
+            subHeader={
+              userCaptures.by_intent.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {userCaptures.by_intent.map((intentRow) => (
+                    <span
+                      key={intentRow.intent}
+                      className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700"
                     >
-                      {expanded ? (
-                        <ChevronDown className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
-                      ) : (
-                        <ChevronRight className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
-                      )}
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2 text-xs">
-                          <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
-                            {cap.capture_type.replace("_", " ")}
-                          </span>
-                          <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
-                            {cap.intent_label}
-                          </span>
-                          <span className="font-medium text-slate-900">
-                            {getAgentLabel(cap.agent_type)}
-                          </span>
-                          <span className="font-mono text-[11px] text-slate-500">{cap.model}</span>
-                        </div>
-                        {!expanded && preview && (
-                          <p className="truncate text-xs text-slate-600">{preview}</p>
-                        )}
-                      </div>
-                    </button>
-                    <div className="flex shrink-0 items-center gap-2.5 text-xs tabular-nums text-slate-500">
-                      <span>{formatBytes(cap.content_bytes)}</span>
-                      <span title={formatDateTime(cap.occurred_at, appSettings)}>
-                        {formatRelativeTime(cap.occurred_at)}
+                      <span>{intentRow.label}</span>
+                      <span className="tabular-nums text-slate-500">
+                        {intentRow.share_pct.toFixed(0)}%
                       </span>
-                    </div>
-                  </div>
-                  {expanded && (
-                    <div className="mt-2.5 space-y-2 pl-6">
-                      {[
-                        { label: "Prompt", key: "prompt", text: cap.prompt_text },
-                        { label: "Assistant Response", key: "response", text: cap.response_text },
-                        { label: "Tool Arguments", key: "tool", text: cap.tool_arguments },
-                      ]
-                        .filter((block) => Boolean(block.text))
-                        .map((block) => (
-                          <div key={block.key} className="rounded-lg border border-slate-200 bg-slate-50 p-2.5">
-                            <div className="mb-1 text-[11px] font-semibold text-slate-700">{block.label}</div>
-                            <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded bg-slate-900 p-2.5 font-mono text-[11px] text-slate-100">
-                              {block.text}
-                            </pre>
-                          </div>
-                        ))}
-                    </div>
+                    </span>
+                  ))}
+                </div>
+              ) : undefined
+            }
+            headerStats={
+              userCaptures.summary.avg_prompt_chars > 0 ||
+              Boolean(userCaptures.insights.metrics.dominant_intent) ||
+              userCaptures.summary.duplicate_prompt_count > 0 ||
+              (userCaptures.privacy_mode ?? privacyMode) === "privacy_first" ? (
+                <div className="flex flex-wrap items-center gap-3 text-xs tabular-nums text-slate-600">
+                  {(userCaptures.privacy_mode ?? privacyMode) === "privacy_first" && (
+                    <span className="inline-flex items-center rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
+                      Privacy-First (archived captures)
+                    </span>
                   )}
-                </li>
-              );
-            })}
-          </ul>
-        </section>
-      )}
+                  {userCaptures.summary.avg_prompt_chars > 0 && (
+                    <span>
+                      Avg{" "}
+                      <strong className="text-slate-900">
+                        {userCaptures.summary.avg_prompt_chars.toLocaleString()}
+                      </strong>{" "}
+                      chars
+                    </span>
+                  )}
+                  {userCaptures.insights.metrics.dominant_intent && (
+                    <span>
+                      Top intent:{" "}
+                      <strong className="text-slate-900">
+                        {userCaptures.insights.metrics.dominant_intent}
+                      </strong>
+                    </span>
+                  )}
+                  {userCaptures.summary.duplicate_prompt_count > 0 && (
+                    <span>
+                      Retry rate:{" "}
+                      <strong className="text-slate-900">
+                        {userCaptures.summary.duplicate_prompt_rate_pct.toFixed(1)}%
+                      </strong>
+                    </span>
+                  )}
+                </div>
+              ) : undefined
+            }
+          />
+        )}
 
       {/* Recent Activity Log (API Requests & Tool Calls) */}
       <UserActivityTable

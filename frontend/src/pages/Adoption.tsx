@@ -19,7 +19,7 @@ import { useChartTheme } from "../lib/chartTheme";
 import { AnalyticsError } from "../components/AnalyticsError";
 import { InsightHeading } from "../components/InsightHeading";
 import { useAnalyticsData } from "../lib/useAnalyticsData";
-import { AdoptionMaturityCohorts, AdoptionPatterns } from "./AdoptionPatterns";
+import { AdoptionPatterns } from "./AdoptionPatterns";
 
 interface Props {
   days: number;
@@ -49,29 +49,31 @@ export function Adoption({ interval: activeInterval = "week", ...filters }: Prop
       <InsightHeading
         page="adoption"
         sections={[
-          { id: "adoption-cohorts", label: "Maturity cohorts" },
-          { id: "adoption-tools", label: "Tool usage" },
           { id: "adoption-patterns", label: "Activity patterns" },
+          { id: "adoption-cohorts", label: "Maturity cohorts" },
           { id: "adoption-retention", label: "First-use retention" },
+          { id: "adoption-tools", label: "Tool usage" },
         ]}
       />
-      <AdoptionReport {...filters} interval={activeInterval} afterSummary={
-        <section id="adoption-cohorts" className="scroll-mt-6" tabIndex={-1} aria-label="Adoption maturity cohorts">
-          {failed ? <AnalyticsError retry={retry}>Could not load adoption cohorts and activity patterns.</AnalyticsError>
-            : patterns ? <AdoptionMaturityCohorts cohorts={patterns.cohorts} />
-            : <p role="status" className="py-4 text-sm text-slate-500">Loading adoption cohorts…</p>}
-        </section>
-      } />
-
-      {patterns && <section id="adoption-patterns" className="scroll-mt-6" tabIndex={-1} aria-label="Activity patterns">
-        <AdoptionPatterns {...patterns} />
-      </section>}
+      <AdoptionReport
+        {...filters}
+        interval={activeInterval}
+        afterTrends={
+          failed ? (
+            <AnalyticsError retry={retry}>Could not load adoption cohorts and activity patterns.</AnalyticsError>
+          ) : patterns ? (
+            <AdoptionPatterns {...patterns} />
+          ) : (
+            <p role="status" className="py-4 text-sm text-slate-500">Loading adoption patterns…</p>
+          )
+        }
+      />
     </div>
   );
 }
 
-function AdoptionReport({ days, startDate, endDate, team, agent, interval, onSelectTool, getToolHref, afterSummary }:
-  Props & { interval: AdoptionInterval; afterSummary: ReactNode }) {
+function AdoptionReport({ days, startDate, endDate, team, agent, interval, onSelectTool, getToolHref, afterTrends }:
+  Props & { interval: AdoptionInterval; afterTrends: ReactNode }) {
   const chartTheme = useChartTheme();
   const { formatChartDate } = useLocalization();
   const load = useCallback(
@@ -206,7 +208,7 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval, onSel
     return <div className="space-y-6">
       {failed ? <AnalyticsError retry={retry}>Could not load adoption metrics.</AnalyticsError>
         : <p role="status" className="text-sm text-slate-500">Loading adoption metrics…</p>}
-      {afterSummary}
+      {afterTrends}
     </div>;
   }
 
@@ -279,8 +281,6 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval, onSel
           icon={<AlertTriangle className="h-4 w-4" />}
         />
       </div>
-
-      {afterSummary}
 
       {data.insights && (
         <InsightsPanel
@@ -446,7 +446,9 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval, onSel
         </ChartCard>
       )}
 
-      <section id="adoption-tools" tabIndex={-1} aria-label="Tool usage">
+      {afterTrends}
+
+      <section id="adoption-tools" className="scroll-mt-6" tabIndex={-1} aria-label="Tool usage">
         <DataTable
           title="Top Tool Calls & Accept Rates"
           titleTooltipKey="top_tool_calls"

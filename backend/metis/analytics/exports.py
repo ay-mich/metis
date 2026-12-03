@@ -65,7 +65,7 @@ _FILE_COLUMNS = {
     ),
     "seat-summary": (
         "licensed_seats active_7d active_30d dormant_seats dormant_threshold_days "
-        "utilization_pct reclaimable_monthly_usd"
+        "utilization_pct reclaimable_monthly_usd total_monthly_seat_spend_usd"
     ),
     "spend-summary": f"total_cost_usd total_requests total_tokens {_PROMPT_TOKENS} {_COVERAGE}",
     "spend-daily": f"day {_SPEND} {_PROMPT_TOKENS}",

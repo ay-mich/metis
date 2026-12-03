@@ -236,7 +236,8 @@ class PartitionManager:
         cutoff_time = datetime.combine(cutoff, datetime.min.time(), tzinfo=UTC)
         dropped: list[str] = []
 
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute("SELECT set_config('metis.control_plane', 'on', true)")
             await self._prune_platform_telemetry(conn, now)
             await conn.execute(
                 """
@@ -312,6 +313,12 @@ class PartitionManager:
             now - timedelta(days=settings.audit_log_retention_days),
         )
         await conn.execute("DELETE FROM dashboard_sessions WHERE expires_at <= $1", now)
+        await conn.execute("DELETE FROM oidc_auth_states WHERE expires_at <= $1", now)
+        await conn.execute(
+            "DELETE FROM workspace_invitations WHERE expires_at <= $1 OR (accepted_at IS NOT NULL AND accepted_at < $2)",
+            now,
+            security_cutoff,
+        )
 
     def start_daily_loop(self) -> None:
         if self._task is None:

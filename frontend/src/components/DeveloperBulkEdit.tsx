@@ -55,6 +55,7 @@ function EditDialog({ identifiers, teams, onClose, onSaved }: {
   const id = useId();
   const [changeTeam, setChangeTeam] = useState(false);
   const [changeCost, setChangeCost] = useState(false);
+  const [costMode, setCostMode] = useState<"auto" | "custom">("auto");
   const [team, setTeam] = useState("");
   const [cost, setCost] = useState("");
   const [saving, setSaving] = useState(false);
@@ -71,7 +72,8 @@ function EditDialog({ identifiers, teams, onClose, onSaved }: {
       const result = await api.bulkUpdateDevelopers({
         identifiers,
         team_name: changeTeam ? team.trim() : undefined,
-        monthly_seat_cost: changeCost ? Number(cost) : undefined,
+        monthly_seat_cost: changeCost && costMode === "custom" ? Number(cost) : undefined,
+        use_provider_pricing: changeCost && costMode === "auto" ? true : undefined,
       });
       ref.current?.close();
       onSaved(result.updated);
@@ -113,9 +115,22 @@ function EditDialog({ identifiers, teams, onClose, onSaved }: {
               <input type="checkbox" id={`${id}-change-cost`} checked={changeCost}
                 onChange={(event) => setChangeCost(event.target.checked)} className="h-4 w-4 accent-indigo-600" />
               {changeCost && (
-                <input type="number" aria-label="Monthly seat fee in USD" placeholder="USD" required
-                  min={0} max={99999999.99} step={0.01} value={cost}
-                  onChange={(event) => setCost(event.target.value)} className={settingsControlClass} />
+                <div className="space-y-2">
+                  <select
+                    aria-label="Seat fee pricing mode"
+                    value={costMode}
+                    onChange={(event) => setCostMode(event.target.value === "custom" ? "custom" : "auto")}
+                    className={settingsControlClass}
+                  >
+                    <option value="auto">Use automatic provider pricing</option>
+                    <option value="custom">Set custom monthly override (USD)</option>
+                  </select>
+                  {costMode === "custom" && (
+                    <input type="number" aria-label="Monthly seat fee in USD" placeholder="USD" required
+                      min={0} max={99999999.99} step={0.01} value={cost}
+                      onChange={(event) => setCost(event.target.value)} className={settingsControlClass} />
+                  )}
+                </div>
               )}
             </div>
           </SettingsRow>

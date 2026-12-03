@@ -21,3 +21,17 @@ id = "generic-api-key"
   condition = "AND"
   paths = ['''(?:^|/)frontend/src/pages/(?:Mcp|DeepInsights)\.tsx$''']
   regexes = ['''^(?:p95_duration_ms|hotspot_p95_duration)$''']
+
+  [[rules.allowlists]]
+  description = "Reviewed synthetic Stripe fixtures in historical commits"
+  condition = "AND"
+  paths = ['''(?:^|/)backend/tests/test_multi_tenant_auth_and_billing\.py$''']
+  regexes = ['''^(?:whsec_(?:cloud_)?test_secret_[0-9]+|sk_test_0123456789)$''']
+
+[[rules]]
+id = "stripe-access-token"
+  [[rules.allowlists]]
+  description = "Reviewed synthetic Stripe test key fixture in historical commits"
+  condition = "AND"
+  paths = ['''(?:^|/)backend/tests/test_multi_tenant_auth_and_billing\.py$''']
+  regexes = ['''^sk_test_0123456789$''']

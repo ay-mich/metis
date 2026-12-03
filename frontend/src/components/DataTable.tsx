@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, ArrowUpDown, Search, X } from "lucide-react";
 import { InfoTooltip } from "./InfoTooltip";
+import { DEFAULT_PAGE_SIZE, PAGE_SIZE_OPTIONS, TablePagination } from "./TablePagination";
 import type { TooltipKey } from "../lib/tooltips";
 
 export interface Column<T> {
@@ -8,6 +9,7 @@ export interface Column<T> {
   label: string;
   tooltipKey?: TooltipKey;
   align?: "left" | "right";
+  defaultSortDir?: "asc" | "desc";
   /** Value used for sorting AND default full-row search. */
   sortValue?: (row: T) => string | number | null | undefined;
   /** Optional extra search text (if omitted, sortValue is searched). */
@@ -25,9 +27,21 @@ interface RowSelection<T> {
   selectAllLabel?: string;
 }
 
+export interface ServerPagination {
+  total: number;
+  offset: number;
+  pageSize: number;
+  onOffsetChange: (nextOffset: number) => void;
+  onPageSizeChange: (nextSize: number) => void;
+  loading?: boolean;
+  hideIfSinglePage?: boolean;
+}
+
 interface DataTableProps<T> {
   title?: string;
   titleTooltipKey?: TooltipKey;
+  headerBadge?: ReactNode;
+  subHeader?: ReactNode;
   rows: T[];
   columns: Column<T>[];
   rowKey: (row: T) => string;
@@ -40,11 +54,28 @@ interface DataTableProps<T> {
   onRowClick?: (row: T) => void;
   selection?: RowSelection<T>;
   selectAllLabel?: string;
+  defaultPageSize?: number;
+  pageSizeOptions?: readonly number[];
+  paginate?: boolean;
+  itemLabel?: string;
+  searchValue?: string;
+  onSearchChange?: (value: string) => void;
+  sortState?: { key: string; dir: "asc" | "desc" };
+  onSortChange?: (key: string, dir: "asc" | "desc") => void;
+  serverPagination?: ServerPagination;
+  loading?: boolean;
+  loadingMessage?: string;
+  error?: string | null;
+  onRetry?: () => void;
+  tableClassName?: string;
+  caption?: string;
 }
 
 export function DataTable<T>({
   title,
   titleTooltipKey,
+  headerBadge,
+  subHeader,
   rows,
   columns,
   rowKey,
@@ -57,23 +88,64 @@ export function DataTable<T>({
   onRowClick,
   selection,
   selectAllLabel,
+  defaultPageSize = DEFAULT_PAGE_SIZE,
+  pageSizeOptions = PAGE_SIZE_OPTIONS,
+  paginate = true,
+  itemLabel = "rows",
+  searchValue,
+  onSearchChange,
+  sortState,
+  onSortChange,
+  serverPagination,
+  loading = false,
+  loadingMessage = "Loading…",
+  error = null,
+  onRetry,
+  tableClassName,
+  caption,
 }: DataTableProps<T>) {
-  const [search, setSearch] = useState("");
-  const [sortKey, setSortKey] = useState<string | null>(defaultSortKey ?? null);
-  const [sortDir, setSortDir] = useState<"asc" | "desc">(defaultSortDir);
+  const [internalSearch, setInternalSearch] = useState("");
+  const [internalSortKey, setInternalSortKey] = useState<string | null>(defaultSortKey ?? null);
+  const [internalSortDir, setInternalSortDir] = useState<"asc" | "desc">(defaultSortDir);
+  const [clientPageSize, setClientPageSize] = useState(defaultPageSize);
+  const [clientOffset, setClientOffset] = useState(0);
+  const [sortAnnouncement, setSortAnnouncement] = useState("");
 
-  const handleSort = (col: Column<T>) => {
-    if (!col.sortValue) return;
-    if (sortKey === col.key) {
-      setSortDir((prev) => (prev === "asc" ? "desc" : "asc"));
+  const isControlledSearch = searchValue !== undefined && onSearchChange !== undefined;
+  const isControlledSort = sortState !== undefined && onSortChange !== undefined;
+
+  const activeSearch = isControlledSearch ? searchValue : internalSearch;
+  const activeSortKey = isControlledSort ? sortState.key : internalSortKey;
+  const activeSortDir = isControlledSort ? sortState.dir : internalSortDir;
+
+  const updateSearch = (nextValue: string) => {
+    if (isControlledSearch) {
+      onSearchChange(nextValue);
     } else {
-      setSortKey(col.key);
-      setSortDir(col.align === "right" ? "desc" : "asc");
+      setInternalSearch(nextValue);
+      setClientOffset(0);
     }
   };
 
+  const handleSort = (col: Column<T>) => {
+    const sortable = isControlledSort ? Boolean(col.sortValue || onSortChange) : Boolean(col.sortValue);
+    if (!sortable) return;
+    const defaultDir = col.defaultSortDir ?? (col.align === "right" ? "desc" : "asc");
+    const nextDir: "asc" | "desc" =
+      activeSortKey === col.key ? (activeSortDir === "asc" ? "desc" : "asc") : defaultDir;
+
+    if (isControlledSort) {
+      onSortChange(col.key, nextDir);
+    } else {
+      setInternalSortKey(col.key);
+      setInternalSortDir(nextDir);
+      setClientOffset(0);
+    }
+    setSortAnnouncement(`Sorted by ${col.label}, ${nextDir === "asc" ? "ascending" : "descending"}`);
+  };
+
   const processedRows = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = isControlledSearch ? "" : activeSearch.trim().toLowerCase();
     let list = rows;
 
     if (q) {
@@ -89,11 +161,11 @@ export function DataTable<T>({
       );
     }
 
-    if (sortKey) {
-      const activeCol = columns.find((c) => c.key === sortKey);
+    if (!isControlledSort && activeSortKey) {
+      const activeCol = columns.find((c) => c.key === activeSortKey);
       if (activeCol?.sortValue) {
         const getter = activeCol.sortValue;
-        const mult = sortDir === "asc" ? 1 : -1;
+        const mult = activeSortDir === "asc" ? 1 : -1;
         list = [...list].sort((a, b) => {
           const av = getter(a);
           const bv = getter(b);
@@ -103,20 +175,34 @@ export function DataTable<T>({
           if (typeof av === "number" && typeof bv === "number") {
             return (av - bv) * mult;
           }
-          return String(av).localeCompare(String(bv), undefined, {
-            numeric: true,
-            sensitivity: "base",
-          }) * mult;
+          return (
+            String(av).localeCompare(String(bv), undefined, {
+              numeric: true,
+              sensitivity: "base",
+            }) * mult
+          );
         });
       }
     }
 
     return list;
-  }, [rows, columns, search, sortKey, sortDir]);
+  }, [rows, columns, activeSearch, activeSortKey, activeSortDir, isControlledSearch, isControlledSort]);
+
+  const useClientPagination = paginate && !serverPagination;
+  const maxClientOffset =
+    processedRows.length === 0
+      ? 0
+      : Math.floor((processedRows.length - 1) / clientPageSize) * clientPageSize;
+  const effectiveClientOffset = Math.min(clientOffset, maxClientOffset);
+
+  const visibleRows = useMemo(() => {
+    if (!useClientPagination) return processedRows;
+    return processedRows.slice(effectiveClientOffset, effectiveClientOffset + clientPageSize);
+  }, [useClientPagination, processedRows, effectiveClientOffset, clientPageSize]);
 
   const selectVisible = useRef<HTMLInputElement>(null);
   const selectable = selection
-    ? processedRows.filter((row) => selection.isSelectable?.(row) ?? true)
+    ? visibleRows.filter((row) => selection.isSelectable?.(row) ?? true)
     : [];
   const selectedVisible = selectable.filter((row) => selection?.selected.has(rowKey(row))).length;
   const allVisibleSelected = selectable.length > 0 && selectedVisible === selectable.length;
@@ -137,16 +223,19 @@ export function DataTable<T>({
     selection.onChange(next);
   };
 
+  const colSpan = columns.length + (selection ? 1 : 0);
+
   return (
     <div className="min-w-0 rounded-xl border border-slate-200 bg-white shadow-xs">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-3.5">
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           {title && (
             <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
               <span>{title}</span>
               {titleTooltipKey && <InfoTooltip tooltipKey={titleTooltipKey} />}
             </h2>
           )}
+          {headerBadge}
           {toolbarLeft}
         </div>
 
@@ -159,167 +248,252 @@ export function DataTable<T>({
             />
             <input
               type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              value={activeSearch}
+              onChange={(e) => updateSearch(e.target.value)}
               placeholder={searchPlaceholder}
               aria-label={searchPlaceholder}
               className="w-52 rounded-md border border-slate-300 bg-white py-1.5 pl-8 pr-7 text-xs text-slate-800 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none"
             />
-            {search && (
+            {activeSearch && (
               <button
                 type="button"
-                onClick={() => setSearch("")}
+                onClick={() => updateSearch("")}
                 aria-label="Clear search"
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded text-slate-400 hover:text-slate-600 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
               >
-                <X className="h-3.5 w-3.5" />
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
             )}
           </div>
           <span className="text-[11px] tabular-nums text-slate-400">
-            {processedRows.length === rows.length
-              ? `${rows.length} rows`
-              : `${processedRows.length} of ${rows.length}`}
+            {serverPagination
+              ? `${serverPagination.total.toLocaleString()} ${itemLabel}`
+              : processedRows.length === rows.length
+                ? `${rows.length.toLocaleString()} ${itemLabel}`
+                : `${processedRows.length.toLocaleString()} of ${rows.length.toLocaleString()}`}
           </span>
         </div>
       </div>
 
-      <div
-        tabIndex={0}
-        role="region"
-        aria-label={title ? `${title} table` : "Data table"}
-        className="overflow-x-auto focus-visible:outline-2 focus-visible:outline-indigo-600"
-      >
-        <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-200 bg-slate-50 text-slate-500">
-            <tr>
-              {selection && (
-                <th scope="col" className="w-9 py-3 pl-3 pr-1">
-                  <input ref={selectVisible} type="checkbox" aria-label={selection.selectAllLabel ?? selectAllLabel ?? "Select all visible rows"}
-                    checked={allVisibleSelected} disabled={selectable.length === 0}
-                    onChange={(event) => selectRows(selectable, event.target.checked)}
-                    className="h-4 w-4 accent-indigo-600" />
-                </th>
-              )}
-              {columns.map((col, idx) => {
-                const isSorted = sortKey === col.key;
-                const sortable = Boolean(col.sortValue);
-                const pad = selection ? "px-2 sm:px-4" :
-                  idx === 0
-                    ? "px-5"
-                    : idx === columns.length - 1
+      {subHeader}
+
+      <div role="status" className="sr-only">
+        {sortAnnouncement}
+      </div>
+
+      {error ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 px-5 py-6 text-xs text-rose-700"
+        >
+          <span>{error}</span>
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 font-medium text-rose-700 hover:bg-rose-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      ) : (
+        <div
+          tabIndex={0}
+          role="region"
+          aria-label={title ? `${title} table` : "Data table"}
+          className="overflow-x-auto focus-visible:outline-2 focus-visible:outline-indigo-600"
+        >
+          <table className={`w-full text-left text-xs ${tableClassName ?? ""}`}>
+            {caption && <caption className="sr-only">{caption}</caption>}
+            <thead className="border-b border-slate-200 bg-slate-50 text-slate-500">
+              <tr>
+                {selection && (
+                  <th scope="col" className="w-9 py-3 pl-3 pr-1">
+                    <input
+                      ref={selectVisible}
+                      type="checkbox"
+                      aria-label={selection.selectAllLabel ?? selectAllLabel ?? "Select all visible rows"}
+                      checked={allVisibleSelected}
+                      disabled={selectable.length === 0}
+                      onChange={(event) => selectRows(selectable, event.target.checked)}
+                      className="h-4 w-4 accent-indigo-600"
+                    />
+                  </th>
+                )}
+                {columns.map((col, idx) => {
+                  const isSorted = activeSortKey === col.key;
+                  const sortable = Boolean(col.sortValue);
+                  const pad = selection
+                    ? "px-2 sm:px-4"
+                    : idx === 0 || idx === columns.length - 1
                       ? "px-5"
                       : "px-4";
-                return (
-                  <th
-                    key={col.key}
-                    scope="col"
-                    aria-sort={
-                      sortable
-                        ? isSorted
-                          ? sortDir === "asc"
-                            ? "ascending"
-                            : "descending"
-                          : "none"
+                  return (
+                    <th
+                      key={col.key}
+                      scope="col"
+                      aria-sort={
+                        sortable
+                          ? isSorted
+                            ? activeSortDir === "asc"
+                              ? "ascending"
+                              : "descending"
+                            : "none"
+                          : undefined
+                      }
+                      className={`${pad} py-3 font-medium ${
+                        col.align === "right" ? "text-right" : "text-left"
+                      } ${col.headerClassName ?? ""}`}
+                    >
+                      <div
+                        className={`inline-flex items-center gap-1 ${
+                          col.align === "right" ? "justify-end" : ""
+                        }`}
+                      >
+                        {sortable ? (
+                          <button
+                            type="button"
+                            onClick={() => handleSort(col)}
+                            className={`inline-flex items-center gap-1 rounded font-medium transition hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
+                              isSorted ? "text-indigo-700" : "text-slate-500"
+                            } ${col.align === "right" ? "flex-row-reverse" : ""}`}
+                          >
+                            <span>{col.label}</span>
+                            {isSorted ? (
+                              activeSortDir === "asc" ? (
+                                <ArrowUp className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              ) : (
+                                <ArrowDown className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              )
+                            ) : (
+                              <ArrowUpDown className="h-3 w-3 shrink-0 opacity-60" aria-hidden="true" />
+                            )}
+                          </button>
+                        ) : (
+                          <span>{col.label}</span>
+                        )}
+                        {col.tooltipKey && <InfoTooltip tooltipKey={col.tooltipKey} />}
+                      </div>
+                    </th>
+                  );
+                })}
+              </tr>
+            </thead>
+            <tbody
+              className={`divide-y divide-slate-100 transition-opacity ${
+                loading && visibleRows.length > 0 ? "opacity-55" : ""
+              }`}
+            >
+              {loading && visibleRows.length === 0 ? (
+                <tr>
+                  <td colSpan={colSpan} className="px-5 py-8 text-center text-slate-400">
+                    {loadingMessage}
+                  </td>
+                </tr>
+              ) : visibleRows.length === 0 ? (
+                <tr>
+                  <td colSpan={colSpan} className="px-5 py-8 text-center text-slate-400">
+                    {emptyMessage}
+                  </td>
+                </tr>
+              ) : (
+                visibleRows.map((row) => (
+                  <tr
+                    key={rowKey(row)}
+                    tabIndex={onRowClick ? 0 : undefined}
+                    onClick={
+                      onRowClick
+                        ? () => {
+                            if (!window.getSelection()?.toString()) {
+                              onRowClick(row);
+                            }
+                          }
                         : undefined
                     }
-                    className={`${pad} py-3 font-medium ${
-                      col.align === "right" ? "text-right" : "text-left"
-                    } ${col.headerClassName ?? ""}`}
-                  >
-                    <div
-                      className={`inline-flex items-center gap-1 ${
-                        col.align === "right" ? "justify-end" : ""
-                      }`}
-                    >
-                      {sortable ? (
-                        <button
-                          type="button"
-                          onClick={() => handleSort(col)}
-                          className={`inline-flex items-center gap-1 font-medium transition hover:text-slate-900 ${
-                            isSorted ? "text-indigo-700" : "text-slate-500"
-                          } ${col.align === "right" ? "flex-row-reverse" : ""}`}
-                        >
-                          <span>{col.label}</span>
-                          {isSorted ? (
-                            sortDir === "asc" ? (
-                              <ArrowUp className="h-3 w-3 shrink-0" />
-                            ) : (
-                              <ArrowDown className="h-3 w-3 shrink-0" />
-                            )
-                          ) : (
-                            <ArrowUpDown className="h-3 w-3 shrink-0 opacity-60" />
-                          )}
-                        </button>
-                      ) : (
-                        <span>{col.label}</span>
-                      )}
-                      {col.tooltipKey && <InfoTooltip tooltipKey={col.tooltipKey} />}
-                    </div>
-                  </th>
-                );
-              })}
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100">
-            {processedRows.length === 0 ? (
-              <tr>
-                <td colSpan={columns.length + (selection ? 1 : 0)} className="px-5 py-8 text-center text-slate-400">
-                  {emptyMessage}
-                </td>
-              </tr>
-            ) : (
-              processedRows.map((row) => (
-                <tr
-                  key={rowKey(row)}
-                  onClick={
-                    onRowClick
-                      ? () => {
-                          if (!window.getSelection()?.toString()) {
-                            onRowClick(row);
+                    onKeyDown={
+                      onRowClick
+                        ? (e) => {
+                            if (e.target !== e.currentTarget) return;
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              onRowClick(row);
+                            }
                           }
-                        }
-                      : undefined
-                  }
-                  className={
-                    onRowClick
-                      ? "group cursor-pointer hover:bg-indigo-50/40"
-                      : "hover:bg-slate-50/70"
-                  }
-                >
-                  {selection && (
-                    <td className="py-3 pl-3 pr-1" onClick={(event) => event.stopPropagation()}>
-                      <input type="checkbox" aria-label={`Select ${selection.getLabel(row)}`}
-                        checked={selection.selected.has(rowKey(row))}
-                        disabled={selection.isSelectable?.(row) === false}
-                        onChange={(event) => selectRows([row], event.target.checked)}
-                        className="h-4 w-4 accent-indigo-600 disabled:opacity-40" />
-                    </td>
-                  )}
-                  {columns.map((col, idx) => {
-                    const pad = selection ? "px-2 sm:px-4" :
-                      idx === 0
-                        ? "px-5"
-                        : idx === columns.length - 1
+                        : undefined
+                    }
+                    className={
+                      onRowClick
+                        ? "group cursor-pointer hover:bg-indigo-50/40 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-indigo-600"
+                        : "hover:bg-slate-50/70"
+                    }
+                  >
+                    {selection && (
+                      <td className="py-3 pl-3 pr-1" onClick={(event) => event.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${selection.getLabel(row)}`}
+                          checked={selection.selected.has(rowKey(row))}
+                          disabled={selection.isSelectable?.(row) === false}
+                          onChange={(event) => selectRows([row], event.target.checked)}
+                          className="h-4 w-4 accent-indigo-600 disabled:opacity-40"
+                        />
+                      </td>
+                    )}
+                    {columns.map((col, idx) => {
+                      const pad = selection
+                        ? "px-2 sm:px-4"
+                        : idx === 0 || idx === columns.length - 1
                           ? "px-5"
                           : "px-4";
-                    return (
-                      <td
-                        key={col.key}
-                        className={`${pad} py-3 ${
-                          col.align === "right" ? "text-right" : "text-left"
-                        } ${col.cellClassName ?? ""}`}
-                      >
-                        {col.render(row)}
-                      </td>
-                    );
-                  })}
-                </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+                      return (
+                        <td
+                          key={col.key}
+                          className={`${pad} py-3 ${
+                            col.align === "right" ? "text-right" : "text-left"
+                          } ${col.cellClassName ?? ""}`}
+                        >
+                          {col.render(row)}
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {serverPagination ? (
+        <TablePagination
+          total={serverPagination.total}
+          offset={serverPagination.offset}
+          pageSize={serverPagination.pageSize}
+          itemCount={visibleRows.length}
+          onOffsetChange={serverPagination.onOffsetChange}
+          onPageSizeChange={serverPagination.onPageSizeChange}
+          pageSizeOptions={pageSizeOptions}
+          itemLabel={itemLabel}
+          loading={serverPagination.loading ?? loading}
+          hideIfSinglePage={serverPagination.hideIfSinglePage ?? true}
+        />
+      ) : useClientPagination ? (
+        <TablePagination
+          total={processedRows.length}
+          offset={effectiveClientOffset}
+          pageSize={clientPageSize}
+          itemCount={visibleRows.length}
+          onOffsetChange={setClientOffset}
+          onPageSizeChange={(nextSize) => {
+            setClientPageSize(nextSize);
+            setClientOffset(0);
+          }}
+          pageSizeOptions={pageSizeOptions}
+          itemLabel={itemLabel}
+          hideIfSinglePage={true}
+        />
+      ) : null}
     </div>
   );
 }

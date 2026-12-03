@@ -4,6 +4,7 @@ import { api, type ModelPricingRule } from "../lib/api";
 import { useLocalization } from "../lib/localization";
 import { useAnalyticsData } from "../lib/useAnalyticsData";
 import { AnalyticsError } from "./AnalyticsError";
+import { ProviderSubscriptionPricing } from "./ProviderSubscriptionPricing";
 import { Button, InfoTooltip, SettingsRow, SettingsSection, settingsControlClass } from "./ui";
 
 const rates = [
@@ -67,8 +68,16 @@ export function ModelPricingSettings() {
   }
 
   return (
-    <SettingsSection title="Model Pricing" tooltipKey="workspace_model_pricing"
-      description="These rules apply to model cost estimates in Spend and Cache Efficiency. Use the terms for the billing method you actually use.">
+    <div className="space-y-6">
+      <ProviderSubscriptionPricing
+        subscriptions={data?.provider_subscriptions ?? []}
+        loading={!data && !failed}
+        failed={failed}
+        onRetry={retry}
+        onChanged={retry}
+      />
+      <SettingsSection title="Model Pricing" tooltipKey="workspace_model_pricing"
+        description="Set token rates for metered API access or mark specific models as subscription-included. Explicit per-model rules override a provider subscription's include-all-models default.">
       {failed && <AnalyticsError retry={retry}>Could not load model pricing.</AnalyticsError>}
       {!data && !failed && <p role="status" className="text-xs text-slate-500">Loading model pricing…</p>}
       {data && <>
@@ -154,8 +163,12 @@ export function ModelPricingSettings() {
         )}
         {data.schema_observations.length > 0 && (
           <details className="text-xs">
-            <summary className="cursor-pointer font-medium">Recent exporter signals</summary>
-            <InfoTooltip tooltipKey="workspace_exporter_observations" />
+            <summary className="cursor-pointer font-medium">
+              <span className="inline-flex items-center gap-1.5">
+                <span>Recent exporter signals</span>
+                <InfoTooltip tooltipKey="workspace_exporter_observations" />
+              </span>
+            </summary>
             <ul className="mt-2 space-y-1">
               {data.schema_observations.map((row) => (
                 <li key={JSON.stringify(row)} className="break-all">
@@ -170,6 +183,7 @@ export function ModelPricingSettings() {
       </>}
       {status && <p role="status" className="text-xs text-emerald-700">{status}</p>}
       {error && <p role="alert" className="text-xs text-rose-700">{error}</p>}
-    </SettingsSection>
+      </SettingsSection>
+    </div>
   );
 }

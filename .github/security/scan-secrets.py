@@ -14,14 +14,51 @@ GITLEAKS = (
 )
 
 
+def _worktree_git_paths(repo: Path) -> list[Path]:
+    """Return external git metadata directories when scanning a linked worktree."""
+    if not (repo / ".git").is_file():
+        return []
+    paths: list[Path] = []
+    for flag in ("--git-dir", "--git-common-dir"):
+        raw = subprocess.check_output(
+            ["git", "rev-parse", flag], cwd=repo, text=True
+        ).strip()
+        resolved = (repo / raw).resolve()
+        if resolved != repo and not resolved.is_relative_to(repo) and resolved not in paths:
+            paths.append(resolved)
+    return paths
+
+
 def scan(target: Path, report_dir: Path, mode: str) -> int:
     report = report_dir / f"{mode}.json"
+    extra_git_dirs = _worktree_git_paths(target) if mode == "git" else []
+    if extra_git_dirs:
+        # Linked worktrees reference a gitdir/commondir outside the worktree root;
+        # mount both the worktree and external git dirs at matching container paths.
+        container_repo = str(target)
+        mounts = ["-v", f"{target}:{container_repo}:ro"]
+        for git_path in extra_git_dirs:
+            if not any(git_path.is_relative_to(p) for p in extra_git_dirs if p != git_path):
+                mounts.extend(["-v", f"{git_path}:{git_path}:ro"])
+        safe_dirs = [container_repo, *(str(p) for p in extra_git_dirs)]
+    else:
+        container_repo = "/repo"
+        mounts = ["-v", f"{target}:/repo:ro"]
+        safe_dirs = [container_repo]
+
+    git_config_env: list[str] = ["-e", f"GIT_CONFIG_COUNT={len(safe_dirs)}"]
+    for idx, safe_dir in enumerate(safe_dirs):
+        git_config_env.extend([
+            "-e", f"GIT_CONFIG_KEY_{idx}=safe.directory",
+            "-e", f"GIT_CONFIG_VALUE_{idx}={safe_dir}",
+        ])
+
     args = [
         "docker", "run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}",
-        "-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory",
-        "-e", "GIT_CONFIG_VALUE_0=/repo", "-v", f"{target}:/repo:ro",
-        "-v", f"{report_dir}:/reports", "-w", "/repo", GITLEAKS, mode,
-        "--config", "/repo/.gitleaks.toml", "--redact=100", "--no-banner",
+        *git_config_env,
+        *mounts,
+        "-v", f"{report_dir}:/reports", "-w", container_repo, GITLEAKS, mode,
+        "--config", f"{container_repo}/.gitleaks.toml", "--redact=100", "--no-banner",
         "--ignore-gitleaks-allow", "--report-format", "json", "--report-path", f"/reports/{mode}.json",
     ]
     if mode == "git":

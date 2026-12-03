@@ -20,6 +20,32 @@ services:
     image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     security_opt: [no-new-privileges:true]
     restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=768MB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=128MB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_io_concurrency=200
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - wal_compression=pglz
+      - -c
+      - autovacuum_vacuum_scale_factor=0.05
+      - -c
+      - autovacuum_analyze_scale_factor=0.02
+      - -c
+      - log_min_duration_statement=500
+      - -c
+      - idle_in_transaction_session_timeout=60000
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-metis}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-metis}
@@ -116,6 +142,9 @@ services:
       OIDC_BOOTSTRAP_OWNER_EMAIL: ${OIDC_BOOTSTRAP_OWNER_EMAIL:-}
       PUBLIC_SIGNUP_ENABLED: ${PUBLIC_SIGNUP_ENABLED:-false}
       BILLING_ENABLED: ${BILLING_ENABLED:-false}
+      OPERATOR_EMAILS: ${OPERATOR_EMAILS:-}
+      MAX_WORKSPACES_PER_USER: ${MAX_WORKSPACES_PER_USER:-5}
+      MAX_PENDING_INVITATIONS_PER_WORKSPACE: ${MAX_PENDING_INVITATIONS_PER_WORKSPACE:-50}
       STRIPE_SECRET_KEY: ${STRIPE_SECRET_KEY:-}
       STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
       STRIPE_PRICE_ID_PRO: ${STRIPE_PRICE_ID_PRO:-}
@@ -134,10 +163,15 @@ services:
       INGEST_MAX_EVENTS_PER_REQUEST: ${INGEST_MAX_EVENTS_PER_REQUEST:-5000}
       PUBLIC_URL: ${PUBLIC_URL:-http://localhost:${METIS_PORT:-8000}}
       METIS_DEMO_MODE: ${METIS_DEMO_MODE:-false}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+      METRICS_ENABLED: ${METRICS_ENABLED:-false}
 
   metis-worker:
     <<: *metis-runtime
     image: ${METIS_IMAGE:-metis-app:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
     restart: unless-stopped
     depends_on:
       postgres:
@@ -174,6 +208,8 @@ services:
       STREAM_MAX_RETRIES: ${STREAM_MAX_RETRIES:-3}
       KAFKA_REPLICATION_FACTOR: ${KAFKA_REPLICATION_FACTOR:-1}
       KAFKA_AUTO_CREATE_TOPICS: ${KAFKA_AUTO_CREATE_TOPICS:-true}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+      METRICS_ENABLED: ${METRICS_ENABLED:-false}
 
   metis-db-admin:
     <<: *metis-runtime

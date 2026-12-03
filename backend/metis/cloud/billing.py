@@ -7,15 +7,18 @@ import json
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
+import asyncpg
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from metis.analytics.router import _get_org_id
+from metis.auth import get_current_principal
 from metis.config import settings
 from metis.dashboard_security import require_dashboard_access
+from metis.ingest.router import SlidingWindowRateLimiter, _client_ip
 from metis.tenant import control_connection, tenant_connection
 
 router = APIRouter(
@@ -33,6 +36,106 @@ _PLAN_SEAT_LIMITS: dict[str, int | None] = {
     "team": 250,
     "enterprise": None,
 }
+
+
+class SeatLimitExceededError(Exception):
+    """Raised when an operation would exceed a workspace's licensed seat limit."""
+
+    def __init__(
+        self,
+        seat_limit: int,
+        current_seats: int,
+        requested_seats: int,
+        message: str | None = None,
+    ) -> None:
+        self.seat_limit = seat_limit
+        self.current_seats = current_seats
+        self.requested_seats = requested_seats
+        super().__init__(
+            message
+            or f"Seat limit reached ({current_seats}/{seat_limit} licensed seats used; "
+            f"requested {requested_seats}). Upgrade your workspace plan to add more licensed seats."
+        )
+
+
+def resolve_effective_seat_limit(
+    plan: str | None,
+    seat_limit: int | None,
+    status: str | None,
+) -> int | None:
+    """Compute the effective licensed seat cap from subscription plan, limit, and status."""
+    if status not in ("active", "trialing"):
+        return _PLAN_SEAT_LIMITS["free"]
+    if plan == "enterprise":
+        return int(seat_limit) if seat_limit is not None else None
+    if seat_limit is not None:
+        return int(seat_limit)
+    return _PLAN_SEAT_LIMITS.get(plan or "free", _PLAN_SEAT_LIMITS["free"])
+
+
+async def get_org_seat_limit(conn: asyncpg.Connection, org_id: UUID) -> int | None:
+    """Return the workspace's licensed seat limit, or None when billing/limit is unbounded."""
+    if not settings.billing_enabled:
+        return None
+    row = await conn.fetchrow(
+        "SELECT plan, seat_limit, status FROM org_subscriptions WHERE org_id = $1",
+        org_id,
+    )
+    if row is None:
+        return _PLAN_SEAT_LIMITS["free"]
+    row_map = dict(row)
+    return resolve_effective_seat_limit(
+        row_map.get("plan", "free"),
+        row_map["seat_limit"],
+        row_map.get("status", "active"),
+    )
+
+
+async def _require_billing_owner(
+    request: Request, conn: asyncpg.Connection, org_id: UUID
+) -> None:
+    principal = get_current_principal(request)
+    if principal is not None and principal.user_id is not None:
+        role = await conn.fetchval(
+            "SELECT role FROM org_memberships WHERE org_id = $1 AND user_id = $2",
+            org_id,
+            principal.user_id,
+        )
+        if role != "owner":
+            raise HTTPException(
+                status_code=403,
+                detail="Only workspace owners can manage billing",
+            )
+
+
+def check_billing_webhook_rate_limit(request: Request) -> None:
+    if getattr(request.state, "billing_webhook_rate_limited", False):
+        return
+    per_ip_limit = settings.billing_webhook_rate_limit_per_min
+    global_limit = settings.billing_webhook_global_rate_limit_per_min
+    ip_limiter: SlidingWindowRateLimiter | None = getattr(
+        request.app.state, "billing_webhook_ip_limiter", None
+    )
+    if ip_limiter is None or ip_limiter.max_requests != per_ip_limit:
+        ip_limiter = SlidingWindowRateLimiter(per_ip_limit)
+        request.app.state.billing_webhook_ip_limiter = ip_limiter
+    global_limiter: SlidingWindowRateLimiter | None = getattr(
+        request.app.state, "billing_webhook_global_limiter", None
+    )
+    if global_limiter is None or global_limiter.max_requests != global_limit:
+        global_limiter = SlidingWindowRateLimiter(global_limit, max_buckets=1)
+        request.app.state.billing_webhook_global_limiter = global_limiter
+
+    client_ip = _client_ip(request)
+    if not ip_limiter.can_allow(client_ip) or not global_limiter.can_allow("global"):
+        raise HTTPException(
+            status_code=429,
+            detail="Billing webhook rate limit exceeded",
+            headers={"Retry-After": "60"},
+        )
+    ip_limiter.allow(client_ip)
+    global_limiter.allow("global")
+    request.state.billing_webhook_rate_limited = True
 
 
 class CreateCheckoutRequest(BaseModel):
@@ -140,59 +243,140 @@ async def billing_status(request: Request) -> dict:
             """,
             org_id,
         )
+        licensed_seats = int(
+            await conn.fetchval(
+                "SELECT COUNT(*) FROM seats WHERE org_id = $1 AND is_licensed = TRUE",
+                org_id,
+            )
+            or 0
+        )
     if row is None:
         return {
             "billing_enabled": True,
             "plan": "free",
             "status": "active",
             "seat_limit": _PLAN_SEAT_LIMITS["free"],
+            "licensed_seats": licensed_seats,
             "current_period_end": None,
             "has_customer": False,
         }
+    seat_limit = resolve_effective_seat_limit(
+        row["plan"],
+        row["seat_limit"],
+        row["status"],
+    )
     return {
         "billing_enabled": True,
         "plan": row["plan"],
         "status": row["status"],
-        "seat_limit": row["seat_limit"],
+        "seat_limit": seat_limit,
+        "licensed_seats": licensed_seats,
         "current_period_end": row["current_period_end"].isoformat() if row["current_period_end"] else None,
         "has_customer": bool(row["has_customer"]),
     }
 
 
+async def _clear_checkout_attempt(pool: asyncpg.Pool, org_id: UUID, attempt: UUID) -> None:
+    async with asyncio.timeout(5), tenant_connection(pool, org_id, transaction=True) as conn:
+        await conn.execute(
+            """
+            UPDATE org_subscriptions
+            SET checkout_attempt = NULL,
+                checkout_plan = NULL,
+                checkout_expires_at = NULL
+            WHERE org_id = $1 AND checkout_attempt = $2
+            """,
+            org_id,
+            attempt,
+        )
+
+
 @router.post("/checkout")
 async def create_checkout_session(request: Request, payload: CreateCheckoutRequest) -> dict:
     _require_billing_enabled()
-    price_id = (
-        settings.stripe_price_id_pro if payload.plan == "pro" else settings.stripe_price_id_team
-    )
-    if not price_id:
-        raise HTTPException(status_code=503, detail=f"Stripe price ID for {payload.plan} is not configured")
     org_id = _get_org_id(request)
-    async with asyncio.timeout(50), tenant_connection(
-        request.app.state.pool, org_id, transaction=True
-    ) as conn:
+    pool = request.app.state.pool
+
+    # Short TX 1: verify owner access, ensure org_subscriptions row, read stripe_customer_id.
+    async with asyncio.timeout(5), tenant_connection(pool, org_id, transaction=True) as conn:
+        await _require_billing_owner(request, conn, org_id)
+        price_id = (
+            settings.stripe_price_id_pro if payload.plan == "pro" else settings.stripe_price_id_team
+        )
+        if not price_id:
+            raise HTTPException(
+                status_code=503, detail=f"Stripe price ID for {payload.plan} is not configured"
+            )
         await conn.execute(
-            "INSERT INTO org_subscriptions (org_id) VALUES ($1) ON CONFLICT (org_id) DO NOTHING", org_id
+            """
+            INSERT INTO org_subscriptions (org_id, seat_limit)
+            VALUES ($1, $2)
+            ON CONFLICT (org_id) DO NOTHING
+            """,
+            org_id,
+            _PLAN_SEAT_LIMITS["free"],
         )
         row = await conn.fetchrow(
             """
-            SELECT stripe_customer_id, checkout_attempt, checkout_plan, checkout_expires_at
-            FROM org_subscriptions WHERE org_id = $1 FOR UPDATE
+            SELECT stripe_customer_id, stripe_subscription_id, status
+            FROM org_subscriptions
+            WHERE org_id = $1
             """,
             org_id,
         )
-        customer_id = row["stripe_customer_id"]
-        if customer_id is None:
-            customer = await _stripe_request(
-                "POST", "/customers", {"metadata[org_id]": str(org_id)},
-                idempotency_key=f"metis-customer-{org_id}",
+        if (
+            row is not None
+            and row["stripe_subscription_id"] is not None
+            and row["status"] != "canceled"
+        ):
+            raise HTTPException(
+                status_code=409, detail="Manage the existing subscription in the billing portal"
             )
-            customer_id = customer["id"]
-            await conn.execute(
-                "UPDATE org_subscriptions SET stripe_customer_id = $2 WHERE org_id = $1", org_id, customer_id
+        customer_id = row["stripe_customer_id"] if row is not None else None
+
+    # Outbound Stripe calls run outside any database connection or transaction.
+    if customer_id is None:
+        customer = await _stripe_request(
+            "POST",
+            "/customers",
+            {"metadata[org_id]": str(org_id)},
+            idempotency_key=f"metis-customer-{org_id}",
+        )
+        customer_id = customer["id"]
+    if await _current_subscription(customer_id) is not None:
+        raise HTTPException(
+            status_code=409, detail="Manage the existing subscription in the billing portal"
+        )
+
+    # Short TX 2: save customer ID, lock row FOR UPDATE, verify no active sub, reserve checkout.
+    async with asyncio.timeout(5), tenant_connection(pool, org_id, transaction=True) as conn:
+        await conn.execute(
+            """
+            UPDATE org_subscriptions
+            SET stripe_customer_id = COALESCE(stripe_customer_id, $2)
+            WHERE org_id = $1
+            """,
+            org_id,
+            customer_id,
+        )
+        row = await conn.fetchrow(
+            """
+            SELECT stripe_customer_id, stripe_subscription_id, status,
+                   checkout_attempt, checkout_plan, checkout_expires_at
+            FROM org_subscriptions
+            WHERE org_id = $1
+            FOR UPDATE
+            """,
+            org_id,
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="Workspace subscription record not found")
+        if row["stripe_customer_id"] is not None:
+            customer_id = row["stripe_customer_id"]
+        if row["stripe_subscription_id"] is not None and row["status"] != "canceled":
+            raise HTTPException(
+                status_code=409, detail="Manage the existing subscription in the billing portal"
             )
-        if await _current_subscription(customer_id) is not None:
-            raise HTTPException(status_code=409, detail="Manage the existing subscription in the billing portal")
 
         now = datetime.now(UTC)
         attempt = row["checkout_attempt"]
@@ -206,27 +390,37 @@ async def create_checkout_session(request: Request, payload: CreateCheckoutReque
                 SET checkout_attempt = $2, checkout_plan = $3, checkout_expires_at = $4
                 WHERE org_id = $1
                 """,
-                org_id, attempt, payload.plan, expires,
+                org_id,
+                attempt,
+                payload.plan,
+                expires,
             )
         elif row["checkout_plan"] != payload.plan:
-            raise HTTPException(status_code=409, detail="A checkout for another plan is already pending")
+            raise HTTPException(
+                status_code=409, detail="A checkout for another plan is already pending"
+            )
 
     base_url = settings.public_url.rstrip("/")
-    session = await _stripe_request(
-        "POST", "/checkout/sessions",
-        {
-            "mode": "subscription",
-            "customer": customer_id,
-            "expires_at": str(int(expires.timestamp())),
-            "line_items[0][price]": price_id,
-            "line_items[0][quantity]": "1",
-            "client_reference_id": str(org_id),
-            "success_url": f"{base_url}/settings?billing=success",
-            "cancel_url": f"{base_url}/settings?billing=canceled",
-        },
-        idempotency_key=f"metis-checkout-{attempt}",
-    )
+    try:
+        session = await _stripe_request(
+            "POST", "/checkout/sessions",
+            {
+                "mode": "subscription",
+                "customer": customer_id,
+                "expires_at": str(int(expires.timestamp())),
+                "line_items[0][price]": price_id,
+                "line_items[0][quantity]": "1",
+                "client_reference_id": str(org_id),
+                "success_url": f"{base_url}/settings?billing=success",
+                "cancel_url": f"{base_url}/settings?billing=canceled",
+            },
+            idempotency_key=f"metis-checkout-{attempt}",
+        )
+    except Exception:
+        await _clear_checkout_attempt(pool, org_id, attempt)
+        raise
     if not session.get("url"):
+        await _clear_checkout_attempt(pool, org_id, attempt)
         raise HTTPException(status_code=409, detail="Checkout is complete or no longer available")
     return {"checkout_url": session["url"]}
 
@@ -236,6 +430,7 @@ async def create_billing_portal_session(request: Request) -> dict:
     _require_billing_enabled()
     org_id = _get_org_id(request)
     async with asyncio.timeout(3), tenant_connection(request.app.state.pool, org_id) as conn:
+        await _require_billing_owner(request, conn, org_id)
         customer_id = await conn.fetchval(
             "SELECT stripe_customer_id FROM org_subscriptions WHERE org_id = $1",
             org_id,
@@ -255,6 +450,7 @@ async def create_billing_portal_session(request: Request) -> dict:
 @webhook_router.post("/webhook")
 async def stripe_webhook(request: Request) -> dict:
     _require_billing_enabled()
+    check_billing_webhook_rate_limit(request)
     raw_body = await request.body()
     sig_header = request.headers.get("stripe-signature", "")
     if not verify_stripe_signature(raw_body, sig_header, settings.stripe_webhook_secret):
@@ -280,25 +476,40 @@ async def stripe_webhook(request: Request) -> dict:
 
     pool = request.app.state.pool
     async with asyncio.timeout(3), control_connection(pool) as conn:
-        org_id = await conn.fetchval(
-            "SELECT org_id FROM org_subscriptions WHERE stripe_customer_id = $1", customer_id
+        lookup = await conn.fetchrow(
+            """
+            SELECT org_id, NOW() AS fetch_started_at
+            FROM org_subscriptions
+            WHERE stripe_customer_id = $1
+            """,
+            customer_id,
         )
-    if org_id is None:
+    if lookup is None:
         return {"received": True}
+    org_id = lookup["org_id"]
+    fetch_started_at = lookup["fetch_started_at"]
 
-    # Hold the row lock while fetching current state, so concurrent deliveries
-    # cannot apply an older view obtained before another request committed.
-    async with asyncio.timeout(25), tenant_connection(pool, org_id, transaction=True) as conn:
+    # Fetch authoritative Stripe subscription state outside any DB transaction.
+    subscription = await _current_subscription(customer_id)
+
+    async with asyncio.timeout(5), tenant_connection(pool, org_id, transaction=True) as conn:
         previous = await conn.fetchrow(
             """
-            SELECT plan, status, seat_limit, current_period_end, stripe_subscription_id, checkout_attempt
-            FROM org_subscriptions WHERE org_id = $1 AND stripe_customer_id = $2 FOR UPDATE
+            SELECT plan, status, seat_limit, current_period_end,
+                   stripe_subscription_id, checkout_attempt, updated_at
+            FROM org_subscriptions
+            WHERE org_id = $1 AND stripe_customer_id = $2
+            FOR UPDATE
             """,
-            org_id, customer_id,
+            org_id,
+            customer_id,
         )
         if previous is None:
             return {"received": True}
-        subscription = await _current_subscription(customer_id)
+        # Guard against concurrent slower deliveries overwriting a newer committed state.
+        if previous["updated_at"] is not None and previous["updated_at"] > fetch_started_at:
+            return {"received": True}
+
         status = "canceled"
         plan = "free"
         period_end = None
@@ -306,9 +517,14 @@ async def stripe_webhook(request: Request) -> dict:
         if subscription is not None:
             subscription_id = subscription["id"]
             stripe_status = subscription["status"]
-            status = stripe_status if stripe_status in {"active", "trialing", "past_due", "incomplete"} else "past_due"
+            status = (
+                stripe_status
+                if stripe_status in {"active", "trialing", "past_due", "incomplete"}
+                else "past_due"
+            )
             item = next(iter(subscription.get("items", {}).get("data", [])), {})
-            plan = _plan_from_price_id(item.get("price", {}).get("id"))
+            if stripe_status in {"active", "trialing"}:
+                plan = _plan_from_price_id(item.get("price", {}).get("id"))
             timestamp = item.get("current_period_end") or subscription.get("current_period_end")
             if timestamp:
                 period_end = datetime.fromtimestamp(timestamp, tz=UTC)

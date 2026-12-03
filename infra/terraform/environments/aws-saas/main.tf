@@ -13,6 +13,8 @@ locals {
   dashboard_sources       = var.enable_public_dashboard ? ["0.0.0.0/0"] : var.dashboard_cidrs
   ingest_sources          = distinct(concat(var.dashboard_cidrs, var.ingest_cidrs))
   webhook_sources         = var.billing_enabled ? distinct(var.stripe_webhook_cidrs) : []
+  enable_maintenance      = var.enable_application && var.maintenance_secret_arn != null
+  alarm_actions           = var.alarm_sns_topic_arn == null ? [] : [var.alarm_sns_topic_arn]
 }
 
 data "aws_subnet" "alb" {
@@ -72,6 +74,15 @@ resource "aws_security_group" "ecs_worker" {
   lifecycle { create_before_destroy = true }
 }
 
+resource "aws_security_group" "ecs_maintenance" {
+  count       = local.enable_maintenance ? 1 : 0
+  name        = "${local.name_prefix}-ecs-maintenance-restricted"
+  description = "Metis ECS Fargate scheduled maintenance task (egress only)"
+  vpc_id      = var.vpc_id
+
+  lifecycle { create_before_destroy = true }
+}
+
 resource "aws_security_group" "rds" {
   name        = "${local.name_prefix}-rds-restricted"
   description = "PostgreSQL access for the runtime and maintenance roles"
@@ -84,6 +95,7 @@ resource "aws_vpc_security_group_ingress_rule" "rds" {
   for_each = merge(
     local.task_security_groups,
     var.database_admin_security_group_id == null ? {} : { admin = var.database_admin_security_group_id },
+    local.enable_maintenance ? { maintenance = aws_security_group.ecs_maintenance[0].id } : {},
   )
   security_group_id            = aws_security_group.rds.id
   referenced_security_group_id = each.value
@@ -152,6 +164,36 @@ resource "aws_vpc_security_group_egress_rule" "task_to_kafka" {
   description       = "SASL over TLS to the configured Kafka broker"
 }
 
+resource "aws_vpc_security_group_egress_rule" "maintenance_to_rds" {
+  count                        = local.enable_maintenance ? 1 : 0
+  security_group_id            = aws_security_group.ecs_maintenance[0].id
+  referenced_security_group_id = aws_security_group.rds.id
+  from_port                    = 5432
+  to_port                      = 5432
+  ip_protocol                  = "tcp"
+  description                  = "PostgreSQL from scheduled maintenance task to private Metis database"
+}
+
+resource "aws_vpc_security_group_egress_rule" "maintenance_to_aws_endpoints" {
+  for_each          = local.enable_maintenance ? toset(var.service_https_egress_cidrs) : toset([])
+  security_group_id = aws_security_group.ecs_maintenance[0].id
+  cidr_ipv4         = each.value
+  from_port         = 443
+  to_port           = 443
+  ip_protocol       = "tcp"
+  description       = "HTTPS from scheduled maintenance task to authorized service endpoints"
+}
+
+resource "aws_vpc_security_group_egress_rule" "maintenance_to_aws_prefix_lists" {
+  for_each          = local.enable_maintenance ? toset(var.service_https_prefix_list_ids) : toset([])
+  security_group_id = aws_security_group.ecs_maintenance[0].id
+  prefix_list_id    = each.value
+  from_port         = 443
+  to_port           = 443
+  ip_protocol       = "tcp"
+  description       = "HTTPS from scheduled maintenance task to authorized AWS managed prefix lists"
+}
+
 resource "aws_db_subnet_group" "postgres" {
   name       = "${local.name_prefix}-pg-subnets"
   subnet_ids = var.private_subnet_ids
@@ -165,29 +207,74 @@ resource "aws_db_parameter_group" "postgres" {
     name  = "rds.force_ssl"
     value = "1"
   }
+
+  parameter {
+    name  = "random_page_cost"
+    value = "1.1"
+  }
+
+  parameter {
+    name  = "effective_io_concurrency"
+    value = "200"
+  }
+
+  parameter {
+    name  = "work_mem"
+    value = "16384"
+  }
+
+  parameter {
+    name  = "checkpoint_completion_target"
+    value = "0.9"
+  }
+
+  parameter {
+    name  = "autovacuum_vacuum_scale_factor"
+    value = "0.05"
+  }
+
+  parameter {
+    name  = "autovacuum_analyze_scale_factor"
+    value = "0.02"
+  }
+
+  parameter {
+    name  = "log_min_duration_statement"
+    value = "500"
+  }
+
+  parameter {
+    name  = "idle_in_transaction_session_timeout"
+    value = "60000"
+  }
 }
 
 resource "aws_db_instance" "postgres" {
-  identifier                  = "${local.name_prefix}-postgres"
-  engine                      = "postgres"
-  engine_version              = "16"
-  auto_minor_version_upgrade  = true
-  instance_class              = var.db_instance_class
-  allocated_storage           = 100
-  max_allocated_storage       = 1000
-  storage_encrypted           = true
-  multi_az                    = var.environment == "prod"
-  publicly_accessible         = false
-  db_name                     = "metis"
-  username                    = var.db_username
-  manage_master_user_password = true
-  parameter_group_name        = aws_db_parameter_group.postgres.name
-  db_subnet_group_name        = aws_db_subnet_group.postgres.name
-  vpc_security_group_ids      = [aws_security_group.rds.id]
-  backup_retention_period     = 14
-  deletion_protection         = var.environment == "prod"
-  skip_final_snapshot         = var.environment != "prod"
-  final_snapshot_identifier   = var.environment == "prod" ? "${local.name_prefix}-postgres-final" : null
+  identifier                            = "${local.name_prefix}-postgres"
+  engine                                = "postgres"
+  engine_version                        = "16"
+  auto_minor_version_upgrade            = true
+  instance_class                        = var.db_instance_class
+  storage_type                          = "gp3"
+  allocated_storage                     = 100
+  max_allocated_storage                 = 1000
+  storage_encrypted                     = true
+  performance_insights_enabled          = true
+  performance_insights_retention_period = 7
+  multi_az                              = var.environment == "prod"
+  publicly_accessible                   = false
+  db_name                               = "metis"
+  username                              = var.db_username
+  manage_master_user_password           = true
+  parameter_group_name                  = aws_db_parameter_group.postgres.name
+  db_subnet_group_name                  = aws_db_subnet_group.postgres.name
+  vpc_security_group_ids                = [aws_security_group.rds.id]
+  backup_retention_period               = 14
+  copy_tags_to_snapshot                 = true
+  enabled_cloudwatch_logs_exports       = ["postgresql"]
+  deletion_protection                   = var.environment == "prod"
+  skip_final_snapshot                   = var.environment != "prod"
+  final_snapshot_identifier             = var.environment == "prod" ? "${local.name_prefix}-postgres-final" : null
 }
 
 resource "aws_cloudwatch_log_group" "metis" {
@@ -338,7 +425,8 @@ moved {
 }
 
 resource "aws_lb_listener_rule" "ingest" {
-  for_each     = { for i, group in chunklist(local.ingest_sources, 1) : tostring(i) => group }
+  # ALB supports up to three matches per source-IP condition.
+  for_each     = { for i, group in chunklist(local.ingest_sources, 3) : tostring(i) => group }
   listener_arn = aws_lb_listener.https.arn
   priority     = 10 + tonumber(each.key)
 
@@ -353,6 +441,29 @@ resource "aws_lb_listener_rule" "ingest" {
 
   condition {
     http_request_method { values = ["POST"] }
+  }
+
+  condition {
+    source_ip { values = each.value }
+  }
+}
+
+resource "aws_lb_listener_rule" "agent_config" {
+  for_each     = { for i, group in chunklist(local.ingest_sources, 3) : tostring(i) => group }
+  listener_arn = aws_lb_listener.https.arn
+  priority     = 500 + tonumber(each.key)
+
+  action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.edge.arn
+  }
+
+  condition {
+    path_pattern { values = ["/v1/agent-config"] }
+  }
+
+  condition {
+    http_request_method { values = ["GET"] }
   }
 
   condition {
@@ -434,6 +545,8 @@ locals {
     { name = "KAFKA_CONSUMER_GROUP", value = "${local.name_prefix}-workers" },
     { name = "KAFKA_STREAM_ID", value = local.name_prefix },
     { name = "KAFKA_AUTO_CREATE_TOPICS", value = "false" },
+    { name = "LOG_FORMAT", value = var.log_format },
+    { name = "METRICS_ENABLED", value = tostring(var.metrics_enabled) },
   ]
 
   edge_env = concat(local.common_env, [
@@ -444,8 +557,12 @@ locals {
     { name = "OIDC_PROVIDER_NAME", value = var.oidc_provider_name },
     { name = "OIDC_ALLOWED_DOMAINS", value = var.oidc_allowed_domains },
     { name = "OIDC_BOOTSTRAP_OWNER_EMAIL", value = var.oidc_bootstrap_owner_email },
+    { name = "OPERATOR_EMAILS", value = var.operator_emails },
     { name = "PUBLIC_SIGNUP_ENABLED", value = tostring(var.public_signup_enabled) },
+    { name = "MAX_WORKSPACES_PER_USER", value = tostring(var.max_workspaces_per_user) },
+    { name = "MAX_PENDING_INVITATIONS_PER_WORKSPACE", value = tostring(var.max_pending_invitations_per_workspace) },
     { name = "BILLING_ENABLED", value = tostring(var.billing_enabled) },
+    { name = "INGEST_KEY_CACHE_TTL_SECONDS", value = tostring(var.ingest_key_cache_ttl_seconds) },
     { name = "TRUSTED_PROXY_CIDRS", value = join(",", local.trusted_proxy_cidrs) },
   ])
 
@@ -489,8 +606,8 @@ resource "aws_ecs_task_definition" "edge" {
   family                   = "${local.name_prefix}-edge"
   network_mode             = "awsvpc"
   requires_compatibilities = ["FARGATE"]
-  cpu                      = "512"
-  memory                   = "1024"
+  cpu                      = var.edge_cpu
+  memory                   = var.edge_memory
   execution_role_arn       = aws_iam_role.ecs_execution["edge"].arn
 
   runtime_platform {
@@ -528,8 +645,8 @@ resource "aws_ecs_task_definition" "worker" {
   family                   = "${local.name_prefix}-worker"
   network_mode             = "awsvpc"
   requires_compatibilities = ["FARGATE"]
-  cpu                      = "512"
-  memory                   = "1024"
+  cpu                      = var.worker_cpu
+  memory                   = var.worker_memory
   execution_role_arn       = aws_iam_role.ecs_execution["worker"].arn
 
   runtime_platform {
@@ -563,6 +680,13 @@ resource "aws_ecs_task_definition" "worker" {
       }
     }
   })])
+
+  lifecycle {
+    precondition {
+      condition     = var.metis_image != null
+      error_message = "Set a scanned and attested Metis image by digest before enabling the application."
+    }
+  }
 }
 
 resource "aws_ecs_service" "edge" {
@@ -590,9 +714,14 @@ resource "aws_ecs_service" "edge" {
     container_port   = 8000
   }
 
+  lifecycle {
+    ignore_changes = [desired_count]
+  }
+
   depends_on = [
     aws_lb_listener_rule.dashboard,
     aws_lb_listener_rule.ingest,
+    aws_lb_listener_rule.agent_config,
     aws_lb_listener_rule.stripe_webhook,
     aws_lb_listener_rule.reject_unapproved_ingest,
     aws_iam_role_policy.ecs_secrets,
@@ -622,6 +751,10 @@ resource "aws_ecs_service" "worker" {
   network_configuration {
     subnets         = var.private_subnet_ids
     security_groups = [aws_security_group.ecs_worker.id]
+  }
+
+  lifecycle {
+    ignore_changes = [desired_count]
   }
 
   depends_on = [
@@ -654,4 +787,425 @@ moved {
 moved {
   from = aws_ecs_service.worker
   to   = aws_ecs_service.worker[0]
+}
+
+resource "aws_appautoscaling_target" "edge" {
+  count              = var.enable_application ? 1 : 0
+  max_capacity       = var.edge_max_count
+  min_capacity       = var.edge_desired_count
+  resource_id        = "service/${aws_ecs_cluster.metis.name}/${aws_ecs_service.edge[0].name}"
+  scalable_dimension = "ecs:service:DesiredCount"
+  service_namespace  = "ecs"
+}
+
+resource "aws_appautoscaling_policy" "edge_cpu" {
+  count              = var.enable_application ? 1 : 0
+  name               = "${local.name_prefix}-edge-cpu"
+  policy_type        = "TargetTrackingScaling"
+  resource_id        = aws_appautoscaling_target.edge[0].resource_id
+  scalable_dimension = aws_appautoscaling_target.edge[0].scalable_dimension
+  service_namespace  = aws_appautoscaling_target.edge[0].service_namespace
+
+  target_tracking_scaling_policy_configuration {
+    predefined_metric_specification {
+      predefined_metric_type = "ECSServiceAverageCPUUtilization"
+    }
+    target_value       = 70
+    scale_in_cooldown  = 300
+    scale_out_cooldown = 60
+  }
+}
+
+resource "aws_appautoscaling_target" "worker" {
+  count              = var.enable_application ? 1 : 0
+  max_capacity       = var.worker_max_count
+  min_capacity       = var.worker_desired_count
+  resource_id        = "service/${aws_ecs_cluster.metis.name}/${aws_ecs_service.worker[0].name}"
+  scalable_dimension = "ecs:service:DesiredCount"
+  service_namespace  = "ecs"
+}
+
+resource "aws_appautoscaling_policy" "worker_cpu" {
+  count              = var.enable_application ? 1 : 0
+  name               = "${local.name_prefix}-worker-cpu"
+  policy_type        = "TargetTrackingScaling"
+  resource_id        = aws_appautoscaling_target.worker[0].resource_id
+  scalable_dimension = aws_appautoscaling_target.worker[0].scalable_dimension
+  service_namespace  = aws_appautoscaling_target.worker[0].service_namespace
+
+  target_tracking_scaling_policy_configuration {
+    predefined_metric_specification {
+      predefined_metric_type = "ECSServiceAverageCPUUtilization"
+    }
+    target_value       = 70
+    scale_in_cooldown  = 300
+    scale_out_cooldown = 60
+  }
+}
+
+resource "aws_iam_role" "ecs_maintenance_execution" {
+  count = local.enable_maintenance ? 1 : 0
+  name  = "${local.name_prefix}-maintenance-exec"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ecs-tasks.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+      Condition = {
+        StringEquals = { "aws:SourceAccount" = data.aws_caller_identity.current.account_id }
+      }
+    }]
+  })
+
+  lifecycle {
+    precondition {
+      condition     = length(var.service_https_egress_cidrs) + length(var.service_https_prefix_list_ids) > 0
+      error_message = "Scheduled database maintenance requires explicit HTTPS egress destinations for ECR and Secrets Manager."
+    }
+  }
+}
+
+resource "aws_iam_role_policy_attachment" "ecs_maintenance_execution_managed" {
+  count      = local.enable_maintenance ? 1 : 0
+  role       = aws_iam_role.ecs_maintenance_execution[0].name
+  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+}
+
+resource "aws_iam_role_policy" "ecs_maintenance_secrets" {
+  count = local.enable_maintenance ? 1 : 0
+  name  = "${local.name_prefix}-maintenance-secrets"
+  role  = aws_iam_role.ecs_maintenance_execution[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = concat([{
+      Effect   = "Allow"
+      Action   = ["secretsmanager:GetSecretValue"]
+      Resource = [var.maintenance_secret_arn]
+      }], length(var.runtime_secret_kms_key_arns) == 0 ? [] : [{
+      Effect   = "Allow"
+      Action   = ["kms:Decrypt"]
+      Resource = var.runtime_secret_kms_key_arns
+      Condition = {
+        StringEquals = { "kms:ViaService" = "secretsmanager.${var.aws_region}.amazonaws.com" }
+      }
+    }])
+  })
+}
+
+resource "aws_ecs_task_definition" "maintenance" {
+  count                    = local.enable_maintenance ? 1 : 0
+  family                   = "${local.name_prefix}-maintenance"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = "256"
+  memory                   = "512"
+  execution_role_arn       = aws_iam_role.ecs_maintenance_execution[0].arn
+
+  runtime_platform {
+    operating_system_family = "LINUX"
+    cpu_architecture        = var.cpu_architecture
+  }
+
+  volume { name = "scratch" }
+
+  container_definitions = jsonencode([merge(local.runtime, {
+    name    = "metis-maintenance"
+    command = ["python", "-m", "metis.db_admin", "maintain"]
+    environment = [
+      { name = "METIS_MANAGE_SCHEMA", value = "false" },
+      { name = "RETENTION_DAYS", value = tostring(var.retention_days) },
+      { name = "PLATFORM_TELEMETRY_RETENTION_DAYS", value = tostring(var.platform_telemetry_retention_days) },
+      { name = "SECURITY_EVENT_RETENTION_DAYS", value = tostring(var.security_event_retention_days) },
+      { name = "AUDIT_LOG_RETENTION_DAYS", value = tostring(var.audit_log_retention_days) },
+    ]
+    secrets = [{
+      name      = "MAINTENANCE_DATABASE_URL"
+      valueFrom = "${var.maintenance_secret_arn}:MAINTENANCE_DATABASE_URL::"
+    }]
+    logConfiguration = {
+      logDriver = "awslogs"
+      options = {
+        "awslogs-group"         = aws_cloudwatch_log_group.metis.name
+        "awslogs-region"        = var.aws_region
+        "awslogs-stream-prefix" = "maintenance"
+      }
+    }
+  })])
+
+  lifecycle {
+    precondition {
+      condition     = var.metis_image != null
+      error_message = "Set a scanned and attested Metis image by digest before enabling scheduled maintenance."
+    }
+  }
+}
+
+resource "aws_cloudwatch_event_rule" "db_maintenance" {
+  count               = local.enable_maintenance ? 1 : 0
+  name                = "${local.name_prefix}-db-maintenance"
+  description         = "Daily Metis PostgreSQL partition and retention maintenance"
+  schedule_expression = var.db_maintenance_schedule
+}
+
+resource "aws_iam_role" "events_maintenance" {
+  count = local.enable_maintenance ? 1 : 0
+  name  = "${local.name_prefix}-events-maintenance"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "events.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+      Condition = {
+        StringEquals = { "aws:SourceAccount" = data.aws_caller_identity.current.account_id }
+        ArnEquals    = { "aws:SourceArn" = aws_cloudwatch_event_rule.db_maintenance[0].arn }
+      }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy" "events_maintenance" {
+  count = local.enable_maintenance ? 1 : 0
+  name  = "${local.name_prefix}-events-maintenance"
+  role  = aws_iam_role.events_maintenance[0].id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["ecs:RunTask"]
+        Resource = [aws_ecs_task_definition.maintenance[0].arn]
+        Condition = {
+          ArnEquals = { "ecs:cluster" = aws_ecs_cluster.metis.arn }
+        }
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["iam:PassRole"]
+        Resource = [aws_iam_role.ecs_maintenance_execution[0].arn]
+        Condition = {
+          StringEquals = { "iam:PassedToService" = "ecs-tasks.amazonaws.com" }
+        }
+      }
+    ]
+  })
+}
+
+resource "aws_cloudwatch_event_target" "db_maintenance" {
+  count     = local.enable_maintenance ? 1 : 0
+  rule      = aws_cloudwatch_event_rule.db_maintenance[0].name
+  target_id = "metis-db-maintenance"
+  arn       = aws_ecs_cluster.metis.arn
+  role_arn  = aws_iam_role.events_maintenance[0].arn
+
+  ecs_target {
+    task_definition_arn = aws_ecs_task_definition.maintenance[0].arn
+    task_count          = 1
+    launch_type         = "FARGATE"
+
+    network_configuration {
+      subnets          = var.private_subnet_ids
+      security_groups  = [aws_security_group.ecs_maintenance[0].id]
+      assign_public_ip = false
+    }
+  }
+
+  depends_on = [
+    aws_iam_role_policy.ecs_maintenance_secrets,
+    aws_iam_role_policy_attachment.ecs_maintenance_execution_managed,
+    aws_iam_role_policy.events_maintenance,
+    aws_db_instance.postgres,
+    aws_vpc_security_group_egress_rule.maintenance_to_rds,
+    aws_vpc_security_group_egress_rule.maintenance_to_aws_endpoints,
+    aws_vpc_security_group_egress_rule.maintenance_to_aws_prefix_lists,
+    aws_vpc_security_group_ingress_rule.rds,
+  ]
+}
+
+resource "aws_cloudwatch_metric_alarm" "alb_5xx" {
+  count               = var.enable_cloudwatch_alarms ? 1 : 0
+  alarm_name          = "${local.name_prefix}-alb-5xx"
+  alarm_description   = "Metis ALB or Edge target 5XX responses exceeded threshold"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 2
+  threshold           = 5
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.alarm_actions
+  ok_actions          = local.alarm_actions
+
+  metric_query {
+    id          = "total_5xx"
+    expression  = "target_5xx + elb_5xx"
+    label       = "Total 5XX Errors"
+    return_data = true
+  }
+
+  metric_query {
+    id = "target_5xx"
+    metric {
+      metric_name = "HTTPCode_Target_5XX_Count"
+      namespace   = "AWS/ApplicationELB"
+      period      = 60
+      stat        = "Sum"
+      dimensions = {
+        LoadBalancer = aws_lb.metis.arn_suffix
+      }
+    }
+  }
+
+  metric_query {
+    id = "elb_5xx"
+    metric {
+      metric_name = "HTTPCode_ELB_5XX_Count"
+      namespace   = "AWS/ApplicationELB"
+      period      = 60
+      stat        = "Sum"
+      dimensions = {
+        LoadBalancer = aws_lb.metis.arn_suffix
+      }
+    }
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "rds_cpu_high" {
+  count               = var.enable_cloudwatch_alarms ? 1 : 0
+  alarm_name          = "${local.name_prefix}-rds-cpu-high"
+  alarm_description   = "Metis RDS PostgreSQL CPU utilization exceeded 80%"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 3
+  metric_name         = "CPUUtilization"
+  namespace           = "AWS/RDS"
+  period              = 300
+  statistic           = "Average"
+  threshold           = 80
+  treat_missing_data  = "missing"
+  alarm_actions       = local.alarm_actions
+  ok_actions          = local.alarm_actions
+
+  dimensions = {
+    DBInstanceIdentifier = aws_db_instance.postgres.identifier
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "rds_free_storage_low" {
+  count               = var.enable_cloudwatch_alarms ? 1 : 0
+  alarm_name          = "${local.name_prefix}-rds-free-storage-low"
+  alarm_description   = "Metis RDS PostgreSQL free storage dropped below 10 GiB"
+  comparison_operator = "LessThanThreshold"
+  evaluation_periods  = 2
+  metric_name         = "FreeStorageSpace"
+  namespace           = "AWS/RDS"
+  period              = 300
+  statistic           = "Average"
+  threshold           = 10737418240
+  treat_missing_data  = "missing"
+  alarm_actions       = local.alarm_actions
+  ok_actions          = local.alarm_actions
+
+  dimensions = {
+    DBInstanceIdentifier = aws_db_instance.postgres.identifier
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "edge_unhealthy_hosts" {
+  count               = var.enable_cloudwatch_alarms ? 1 : 0
+  alarm_name          = "${local.name_prefix}-edge-unhealthy-hosts"
+  alarm_description   = "Metis ALB target group reported unhealthy ECS edge tasks"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 2
+  metric_name         = "UnHealthyHostCount"
+  namespace           = "AWS/ApplicationELB"
+  period              = 60
+  statistic           = "Maximum"
+  threshold           = 0
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.alarm_actions
+  ok_actions          = local.alarm_actions
+
+  dimensions = {
+    TargetGroup  = aws_lb_target_group.edge.arn_suffix
+    LoadBalancer = aws_lb.metis.arn_suffix
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "rds_freeable_memory_low" {
+  count               = var.enable_cloudwatch_alarms ? 1 : 0
+  alarm_name          = "${local.name_prefix}-rds-freeable-memory-low"
+  alarm_description   = "Metis RDS PostgreSQL freeable memory dropped below 256 MiB"
+  comparison_operator = "LessThanThreshold"
+  evaluation_periods  = 3
+  metric_name         = "FreeableMemory"
+  namespace           = "AWS/RDS"
+  period              = 300
+  statistic           = "Average"
+  threshold           = 268435456
+  treat_missing_data  = "missing"
+  alarm_actions       = local.alarm_actions
+  ok_actions          = local.alarm_actions
+
+  dimensions = {
+    DBInstanceIdentifier = aws_db_instance.postgres.identifier
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "rds_connections_high" {
+  count               = var.enable_cloudwatch_alarms ? 1 : 0
+  alarm_name          = "${local.name_prefix}-rds-connections-high"
+  alarm_description   = "Metis RDS PostgreSQL database connections exceeded threshold"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 3
+  metric_name         = "DatabaseConnections"
+  namespace           = "AWS/RDS"
+  period              = 300
+  statistic           = "Average"
+  threshold           = 80
+  treat_missing_data  = "missing"
+  alarm_actions       = local.alarm_actions
+  ok_actions          = local.alarm_actions
+
+  dimensions = {
+    DBInstanceIdentifier = aws_db_instance.postgres.identifier
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "worker_running_tasks_low" {
+  count               = var.enable_cloudwatch_alarms && var.enable_application ? 1 : 0
+  alarm_name          = "${local.name_prefix}-worker-running-tasks-low"
+  alarm_description   = "Metis ECS worker running task count dropped below configured desired floor"
+  comparison_operator = "LessThanThreshold"
+  evaluation_periods  = 3
+  metric_name         = "RunningTaskCount"
+  namespace           = "ECS/ContainerInsights"
+  period              = 60
+  statistic           = "Minimum"
+  threshold           = var.worker_desired_count
+  treat_missing_data  = "missing"
+  alarm_actions       = local.alarm_actions
+  ok_actions          = local.alarm_actions
+
+  dimensions = {
+    ClusterName = aws_ecs_cluster.metis.name
+    ServiceName = aws_ecs_service.worker[0].name
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "db_maintenance_failed_invocations" {
+  count               = var.enable_cloudwatch_alarms && local.enable_maintenance ? 1 : 0
+  alarm_name          = "${local.name_prefix}-db-maintenance-failed-invocations"
+  alarm_description   = "Metis EventBridge scheduled database maintenance reported failed invocations"
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "FailedInvocations"
+  namespace           = "AWS/Events"
+  period              = 300
+  statistic           = "Sum"
+  threshold           = 0
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = local.alarm_actions
+  ok_actions          = local.alarm_actions
+
+  dimensions = {
+    RuleName = aws_cloudwatch_event_rule.db_maintenance[0].name
+  }
 }

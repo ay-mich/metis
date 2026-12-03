@@ -2,7 +2,7 @@
 info:
   name: Upsert Model Pricing
   type: http
-  seq: 21
+  seq: 24
 http:
   method: PUT
   url: '{{base_url}}/api/v1/pricing'

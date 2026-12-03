@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Check, Copy, CreditCard, Plus, Trash2, UserPlus } from "lucide-react";
-import { AlertBanner, Button, SettingsSection, settingsControlClass } from "./ui";
+import { Check, Copy, CreditCard, Plus, Trash2, UserPlus, X } from "lucide-react";
+import { AlertBanner, Button, InfoTooltip, SettingsSection, settingsControlClass } from "./ui";
 import {
   api,
   ApiError,
@@ -16,6 +16,8 @@ interface Props {
   billingEnabled: boolean;
   isDemo: boolean;
   activeWorkspace: WorkspaceSummary | null;
+  billingBanner?: "success" | "canceled" | null;
+  onDismissBillingBanner?: () => void;
   onWorkspacesChanged?: (workspaces: WorkspaceSummary[], selectSlug?: string) => void;
   onWorkspaceDeleted?: (id: string) => void;
 }
@@ -25,6 +27,8 @@ export function WorkspaceAccessSettings({
   billingEnabled,
   isDemo,
   activeWorkspace,
+  billingBanner = null,
+  onDismissBillingBanner,
   onWorkspacesChanged,
   onWorkspaceDeleted,
 }: Props) {
@@ -36,6 +40,7 @@ export function WorkspaceAccessSettings({
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState<"viewer" | "admin">("viewer");
   const [inviting, setInviting] = useState(false);
+  const [revokingInviteId, setRevokingInviteId] = useState<string | null>(null);
   const [createdInviteUrl, setCreatedInviteUrl] = useState<string | null>(null);
   const [copiedInvite, setCopiedInvite] = useState(false);
 
@@ -49,6 +54,7 @@ export function WorkspaceAccessSettings({
   const [deletingWs, setDeletingWs] = useState(false);
 
   const [billing, setBilling] = useState<BillingStatusResponse | null>(null);
+  const [billingLoading, setBillingLoading] = useState(false);
   const [billingBusy, setBillingBusy] = useState(false);
   const [billingError, setBillingError] = useState<string | null>(null);
 
@@ -72,11 +78,30 @@ export function WorkspaceAccessSettings({
   }, [loadMembers]);
 
   useEffect(() => {
-    if (!billingEnabled || (authUser && !activeWorkspace) || isDemo) return;
+    if (!billingEnabled || (authUser && !activeWorkspace) || isDemo) {
+      setBilling(null);
+      setBillingLoading(false);
+      setBillingError(null);
+      return;
+    }
+    let cancelled = false;
+    setBilling(null);
+    setBillingLoading(true);
+    setBillingError(null);
     api
       .billingStatus()
-      .then(setBilling)
-      .catch(() => setBillingError("Could not load billing status."));
+      .then((res) => {
+        if (!cancelled) setBilling(res);
+      })
+      .catch(() => {
+        if (!cancelled) setBillingError("Could not load billing status.");
+      })
+      .finally(() => {
+        if (!cancelled) setBillingLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [activeWorkspace, authUser, billingEnabled, isDemo]);
 
   if (isDemo) return null;
@@ -112,12 +137,28 @@ export function WorkspaceAccessSettings({
 
   async function handleRemoveMember(userId: string, email: string) {
     setMembersError(null);
+    setMemberNotice(null);
     try {
       await api.removeWorkspaceMember(userId);
       setMemberNotice(`Removed ${email} from workspace.`);
       await loadMembers();
     } catch (err) {
       setMembersError(err instanceof ApiError ? err.message : "Could not remove member.");
+    }
+  }
+
+  async function handleRevokeInvitation(invitationId: string, email: string) {
+    setRevokingInviteId(invitationId);
+    setMembersError(null);
+    setMemberNotice(null);
+    try {
+      await api.revokeWorkspaceInvitation(invitationId);
+      setMemberNotice(`Revoked invitation for ${email}.`);
+      await loadMembers();
+    } catch (err) {
+      setMembersError(err instanceof ApiError ? err.message : "Could not revoke invitation.");
+    } finally {
+      setRevokingInviteId(null);
     }
   }
 
@@ -211,6 +252,8 @@ export function WorkspaceAccessSettings({
 
   if (authUser && !activeWorkspace) return createWorkspaceSection;
 
+  const isOwner = activeWorkspace?.role === "owner";
+
   return (
     <div className="space-y-5">
       {authUser && activeWorkspace && (
@@ -300,55 +343,90 @@ export function WorkspaceAccessSettings({
               ) : members.length === 0 ? (
                 <p className="p-3 text-xs text-slate-500">No named members recorded yet.</p>
               ) : (
-                members.map((member) => (
-                  <div
-                    key={member.user_id}
-                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-xs"
-                  >
-                    <div>
-                      <div className="font-medium text-slate-900">{member.display_name}</div>
-                      <div className="text-slate-500">{member.email}</div>
+                members.map((member) => {
+                  const disableOwnerControls = !isOwner && member.role === "owner";
+                  return (
+                    <div
+                      key={member.user_id}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5 text-xs"
+                    >
+                      <div>
+                        <div className="font-medium text-slate-900">{member.display_name}</div>
+                        <div className="text-slate-500">{member.email}</div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <select
+                          aria-label={`Role for ${member.email}`}
+                          value={member.role}
+                          disabled={disableOwnerControls}
+                          title={
+                            disableOwnerControls
+                              ? "Only workspace owners can change owner roles"
+                              : undefined
+                          }
+                          onChange={(e) =>
+                            void handleRoleChange(
+                              member.user_id,
+                              e.target.value as "owner" | "admin" | "viewer"
+                            )
+                          }
+                          className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          {isOwner ? (
+                            <option value="owner">Owner</option>
+                          ) : member.role === "owner" ? (
+                            <option value="owner" disabled>
+                              Owner
+                            </option>
+                          ) : null}
+                          <option value="admin">Admin</option>
+                          <option value="viewer">Viewer</option>
+                        </select>
+                        <button
+                          type="button"
+                          disabled={disableOwnerControls}
+                          title={
+                            disableOwnerControls
+                              ? "Only workspace owners can remove owners"
+                              : undefined
+                          }
+                          onClick={() => void handleRemoveMember(member.user_id, member.email)}
+                          aria-label={`Remove ${member.email} from workspace`}
+                          className="rounded p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <select
-                        aria-label={`Role for ${member.email}`}
-                        value={member.role}
-                        onChange={(e) =>
-                          void handleRoleChange(
-                            member.user_id,
-                            e.target.value as "owner" | "admin" | "viewer"
-                          )
-                        }
-                        className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs text-slate-800"
-                      >
-                        <option value="owner">Owner</option>
-                        <option value="admin">Admin</option>
-                        <option value="viewer">Viewer</option>
-                      </select>
-                      <button
-                        type="button"
-                        onClick={() => void handleRemoveMember(member.user_id, member.email)}
-                        aria-label={`Remove ${member.email} from workspace`}
-                        className="rounded p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                    </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
 
             {invitations.length > 0 && (
               <div>
-                <div className="mb-1.5 text-xs font-medium text-slate-700">Pending Invitations</div>
+                <div className="mb-1.5 flex items-center gap-1 text-xs font-medium text-slate-700">
+                  <span>Pending Invitations</span>
+                  <InfoTooltip tooltipKey="workspace_pending_invitations" />
+                </div>
                 <ul className="divide-y divide-slate-200 rounded-lg border border-slate-200 text-xs">
                   {invitations.map((inv) => (
-                    <li key={inv.id} className="flex items-center justify-between px-3 py-2">
+                    <li key={inv.id} className="flex items-center justify-between gap-2 px-3 py-2">
                       <span className="text-slate-800">{inv.email}</span>
-                      <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium capitalize text-slate-600">
-                        {inv.role}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium capitalize text-slate-600">
+                          {inv.role}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={revokingInviteId === inv.id}
+                          onClick={() => void handleRevokeInvitation(inv.id, inv.email)}
+                          aria-label={`Revoke invitation for ${inv.email}`}
+                          className="rounded p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
                     </li>
                   ))}
                 </ul>
@@ -367,55 +445,101 @@ export function WorkspaceAccessSettings({
           description="Manage your Metis Cloud subscription and Stripe billing details for this workspace."
         >
           <div className="space-y-3 text-xs">
+            {billingBanner && (
+              <AlertBanner
+                variant={billingBanner === "success" ? "emerald" : "amber"}
+                action={
+                  onDismissBillingBanner && (
+                    <button
+                      type="button"
+                      onClick={onDismissBillingBanner}
+                      aria-label="Dismiss billing notice"
+                      className="rounded p-1 opacity-70 hover:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  )
+                }
+              >
+                <span role="status">
+                  {billingBanner === "success"
+                    ? "Stripe checkout completed. Your workspace plan and seat limits will reflect the latest subscription status."
+                    : "Stripe checkout was canceled. No changes were made to your workspace plan."}
+                </span>
+              </AlertBanner>
+            )}
             {billingError && (
               <AlertBanner variant="rose">
                 <span role="alert">{billingError}</span>
               </AlertBanner>
             )}
-            <dl className="grid gap-3 sm:grid-cols-3">
-              <div className="rounded-lg bg-slate-50 p-3">
-                <dt className="text-slate-500">Current Plan</dt>
-                <dd className="mt-0.5 text-sm font-semibold capitalize text-slate-900">
-                  {billing?.plan ?? "free"}
-                </dd>
-              </div>
-              <div className="rounded-lg bg-slate-50 p-3">
-                <dt className="text-slate-500">Status</dt>
-                <dd className="mt-0.5 text-sm font-semibold capitalize text-slate-900">
-                  {billing?.status ?? "active"}
-                </dd>
-              </div>
-              <div className="rounded-lg bg-slate-50 p-3">
-                <dt className="text-slate-500">Seat Limit</dt>
-                <dd className="mt-0.5 text-sm font-semibold tabular-nums text-slate-900">
-                  {billing?.seat_limit != null ? billing.seat_limit.toLocaleString() : "Unlimited"}
-                </dd>
-              </div>
-            </dl>
-            <div className="flex flex-wrap gap-2">
-              {billing?.plan === "free" && (
-                <>
-                  <Button
-                    variant="primary"
-                    disabled={billingBusy}
-                    onClick={() => void handleCheckout("pro")}
-                  >
-                    <CreditCard className="h-3.5 w-3.5" aria-hidden="true" /> Upgrade to Pro
-                  </Button>
-                  <Button
-                    disabled={billingBusy}
-                    onClick={() => void handleCheckout("team")}
-                  >
-                    Upgrade to Team
-                  </Button>
-                </>
-              )}
-              {billing?.has_customer && (
-                <Button disabled={billingBusy} onClick={() => void handlePortal()}>
-                  <CreditCard className="h-3.5 w-3.5" aria-hidden="true" /> Manage Billing in Stripe
-                </Button>
-              )}
-            </div>
+            {billingLoading || !billing ? (
+              !billingError && (
+                <p role="status" className="text-xs text-slate-500">
+                  Loading billing status…
+                </p>
+              )
+            ) : (
+              <>
+                <dl className="grid gap-3 sm:grid-cols-3">
+                  <div className="rounded-lg bg-slate-50 p-3">
+                    <dt className="text-slate-500">Current Plan</dt>
+                    <dd className="mt-0.5 text-sm font-semibold capitalize text-slate-900">
+                      {billing.plan}
+                    </dd>
+                  </div>
+                  <div className="rounded-lg bg-slate-50 p-3">
+                    <dt className="text-slate-500">Status</dt>
+                    <dd className="mt-0.5 text-sm font-semibold capitalize text-slate-900">
+                      {billing.status}
+                    </dd>
+                  </div>
+                  <div className="rounded-lg bg-slate-50 p-3">
+                    <dt className="flex items-center gap-1 text-slate-500">
+                      <span>Seat Limit</span>
+                      <InfoTooltip tooltipKey="workspace_seat_limit" />
+                    </dt>
+                    <dd className="mt-0.5 text-sm font-semibold tabular-nums text-slate-900">
+                      {billing.licensed_seats != null
+                        ? `${billing.licensed_seats.toLocaleString()} / ${
+                            billing.seat_limit != null ? billing.seat_limit.toLocaleString() : "Unlimited"
+                          }`
+                        : billing.seat_limit != null
+                          ? billing.seat_limit.toLocaleString()
+                          : "Unlimited"}
+                    </dd>
+                  </div>
+                </dl>
+                {!authUser || isOwner ? (
+                  <div className="flex flex-wrap gap-2">
+                    {billing.plan === "free" && (
+                      <>
+                        <Button
+                          variant="primary"
+                          disabled={billingBusy}
+                          onClick={() => void handleCheckout("pro")}
+                        >
+                          <CreditCard className="h-3.5 w-3.5" aria-hidden="true" /> Upgrade to Pro
+                        </Button>
+                        <Button
+                          disabled={billingBusy}
+                          onClick={() => void handleCheckout("team")}
+                        >
+                          Upgrade to Team
+                        </Button>
+                      </>
+                    )}
+                    {billing.has_customer && (
+                      <Button disabled={billingBusy} onClick={() => void handlePortal()}>
+                        <CreditCard className="h-3.5 w-3.5" aria-hidden="true" /> Manage Billing in Stripe
+                      </Button>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-500">Only workspace owners can manage billing.</p>
+                )}
+              </>
+            )}
           </div>
         </SettingsSection>
       )}

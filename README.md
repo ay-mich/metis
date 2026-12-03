@@ -1,10 +1,11 @@
 # Metis
 
-**Open-source, privacy-first, self-hostable analytics dashboard for AI coding agents** — starting with **Claude Code** (Terminal CLI & Desktop) on Team/Enterprise plans.
+**Open-source, privacy-first by default, self-hostable analytics dashboard for AI coding agents** — across Claude Code, OpenAI Codex, Gemini CLI & Antigravity, GitHub Copilot, OpenCode, Cursor, Cline, and OpenRouter.
 
-- **Zero Proxy**: Native OpenTelemetry (OTLP/HTTP) receiver (`http/protobuf`, `http/json`, `gzip`) across Claude Code, OpenAI Codex, Gemini CLI, GitHub Copilot, OpenCode, Cursor, Cline, and OpenRouter.
-- **Privacy-First**: Strict server-side attribute allowlist strips raw prompts, assistant responses, code, and tool arguments in memory **before** anything is published to Redpanda or persisted to PostgreSQL.
-- **Resilient Streaming Ingest**: Stateless FastAPI OTLP Edge publishes sanitized batches to **Redpanda** (Kafka protocol, partitioned by `org_id`) with dedicated consumer workers (`metis-worker`), exponential-backoff retries, manual offset commits, and a Dead-Letter Queue (`metis.otlp.dlq`).
+- **Zero Proxy**: Native OpenTelemetry (OTLP/HTTP) receiver (`http/protobuf`, `http/json`, `gzip`) across every supported coding agent.
+- **Configurable Privacy (Onboarding Choice)**: Defaults to **Privacy-First** (strict server-side attribute allowlist strips raw prompts, assistant responses, code snippets, and tool arguments in memory at the HTTP edge before Redpanda or PostgreSQL). Workspaces can optionally opt into **Full Content Capture** during onboarding or in Workspace Settings to isolate captured payloads in `metis.content.captures` / `content_captures` (1–90d retention) and unlock Prompt Intelligence.
+- **Unified Workspace Installer**: `install-metis.sh` syncs with `GET /v1/agent-config` using one ingest key to configure every active local agent with the workspace's privacy mode, prune disabled agents, and remove all local Metis config with `--uninstall`.
+- **Resilient Domain-Split Streaming Ingest**: Stateless FastAPI OTLP Edge publishes UTF-8 JSON v2 batch envelopes (`gzip`-compressed on the wire) to 4 **Redpanda** topics (`metis.usage.events`, `metis.metrics.points`, `metis.content.captures`, `metis.ingest.dlq`), processed by dedicated consumer workers (`metis-worker`) with exponential-backoff retries, manual offset commits, and unified Edge + Stream DLQ metadata.
 - **Insights**: Seat Utilization with developer profiles, Spend, Cache Efficiency, Adoption, Productivity & MCP, Reasoning Tokens, Model Right-Sizing, Latency Percentiles, and Client Version Drift.
 - **Local and shared deployment**: `docker compose up` for loopback development, a shared HTTPS overlay, and local Docker and AWS ECS Fargate configurations under [infra/terraform/](./infra/terraform/README.md).
 
@@ -78,7 +79,7 @@ Use **Export data** on a report to open **Application Settings → Data Exports*
 
 **Agent Setup → All-provider telemetry** compares adapter coverage, registered metric names, and observed signals across the workspace. Provider details show the same core coverage, with request counts broken down by client surface and token usage. Spend, Reliability, MCP, and Productivity chart exporter measurements alongside request and tool event reports. Overlapping exporters and event counters keep their own values and sources.
 
-Codex setup enables a trace timing exporter alongside logs and metrics. OpenCode setup collects log events and flushes aggregate metrics every 15 seconds. For VS Code's separate [Copilot Agent Host exporter](https://code.visualstudio.com/docs/agents/guides/monitoring-agents#configure-dynamic-headers), configure the Metis endpoint and an ingest authorization header through the managed headers provider, with content capture disabled. The ordinary Copilot Chat extension uses its own Metis setup settings.
+Codex setup enables a trace timing exporter alongside logs and metrics. OpenCode setup collects log events (enabling `capturePromptInLogs` only when the workspace uses Full Content Capture) and flushes aggregate metrics every 15 seconds. For VS Code's separate [Copilot Agent Host exporter](https://code.visualstudio.com/docs/agents/guides/monitoring-agents#configure-dynamic-headers), configure the Metis endpoint and an ingest authorization header through the managed headers provider; client content capture follows the workspace's privacy mode (`captureContent` in VS Code / `logPrompts` in Gemini CLI / `OTEL_LOG_USER_PROMPTS` in Claude Code).
 
 Select rows in **Developer Spend** or the **Developer Roster** and choose **Edit selected** to update their team or USD monthly seat fee. Bulk edits apply to seats in the active workspace and are recorded in **Changes**.
 
@@ -126,4 +127,4 @@ Schedule a brief maintenance window for shared deployments upgrading through mig
 
 ## License
 
-Apache-2.0 — see [LICENSE](./LICENSE).
+AGPL-3.0 — see [LICENSE](./LICENSE).

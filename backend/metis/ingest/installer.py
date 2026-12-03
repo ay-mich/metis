@@ -22,8 +22,9 @@ def render_install_script(default_endpoint: str) -> str:
 set -euo pipefail
 umask 077
 
-# Metis OpenTelemetry Auto-Installer (Privacy-First, Zero Proxy)
-# Configures Claude Code, OpenAI Codex, and Google Gemini / Antigravity (AGY).
+# Metis OpenTelemetry Auto-Installer (Zero Proxy, Workspace Privacy-Synced)
+# Syncs enabled agents and privacy mode (Privacy-First or Full Content Capture)
+# across Claude Code, OpenAI Codex, Google Gemini / Antigravity (AGY), Copilot, OpenCode, and Cline.
 # Creates a private backup of any configuration it changes.
 
 METIS_DEFAULT_URL={endpoint}
@@ -290,10 +291,11 @@ p = Path(os.environ["METIS_CFG"])
 write_config(p, json.dumps(cfg, indent=2) + "\\n", backup=False)
 PY
 
-  # Write privacy-first stdlib-only hook script (drops prompts & tool args locally)
+  # Write stdlib-only hook script (respects cfg["capture_content"]; drops prompts/args in privacy_first)
   METIS_HOOK_SCRIPT="$hook_script" metis_write_hook <<'HOOKPY'
 #!/usr/bin/env python3
-# Metis privacy-first telemetry hook for Google Antigravity (AGY CLI, App & IDE).
+# Metis telemetry hook for Google Antigravity (AGY CLI, App & IDE).
+# Drops prompts, responses, and tool arguments locally unless cfg["capture_content"] is True.
 import hashlib
 import json
 import os

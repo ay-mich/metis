@@ -36,6 +36,22 @@ resource "docker_container" "postgres" {
   restart       = "unless-stopped"
   security_opts = ["no-new-privileges:true"]
 
+  command = [
+    "postgres",
+    "-c", "shared_buffers=256MB",
+    "-c", "effective_cache_size=768MB",
+    "-c", "work_mem=16MB",
+    "-c", "maintenance_work_mem=128MB",
+    "-c", "random_page_cost=1.1",
+    "-c", "effective_io_concurrency=200",
+    "-c", "checkpoint_completion_target=0.9",
+    "-c", "wal_compression=pglz",
+    "-c", "autovacuum_vacuum_scale_factor=0.05",
+    "-c", "autovacuum_analyze_scale_factor=0.02",
+    "-c", "log_min_duration_statement=500",
+    "-c", "idle_in_transaction_session_timeout=60000",
+  ]
+
   env = [
     "POSTGRES_USER=${var.postgres_user}",
     "POSTGRES_PASSWORD=${var.postgres_password}",
@@ -128,12 +144,21 @@ resource "docker_container" "redpanda_console" {
 resource "docker_container" "metis_edge" {
   name          = "metis-edge"
   image         = var.metis_image
+  init          = true
   restart       = "unless-stopped"
   security_opts = ["no-new-privileges:true"]
   read_only     = true
   tmpfs         = { "/tmp" = "rw,noexec,nosuid,nodev,size=64m" }
 
   capabilities { drop = ["ALL"] }
+
+  healthcheck {
+    test         = ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+    interval     = "30s"
+    timeout      = "5s"
+    retries      = 3
+    start_period = "15s"
+  }
 
   depends_on = [
     docker_container.postgres,

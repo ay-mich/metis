@@ -2,8 +2,6 @@ import { useCallback, useMemo } from "react";
 import { DrilldownLink } from "../components/DrilldownLink";
 import {
   Area,
-  Bar,
-  BarChart,
   CartesianGrid,
   ComposedChart,
   Line,
@@ -24,6 +22,7 @@ import { DeveloperBulkEdit } from "../components/DeveloperBulkEdit";
 import { useBulkDeveloperSelection } from "../lib/useBulkDeveloperSelection";
 import { AnalyticsError } from "../components/AnalyticsError";
 import { InsightHeading } from "../components/InsightHeading";
+import { InsightBars } from "../components/InsightBars";
 import { useAnalyticsData } from "../lib/useAnalyticsData";
 import { DeveloperLink, type DeveloperNavigation } from "../components/DeveloperLink";
 import { InsightSection } from "../components/InsightSection";
@@ -155,7 +154,7 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
             <div className="inline-flex flex-col items-end gap-0.5 tabular-nums">
               <span className="text-slate-700">{share.toFixed(1)}%</span>
               {mult >= 2.0 && (
-                <span className="rounded bg-amber-100 px-1.5 py-0.25 text-[10px] font-semibold text-amber-800">
+                <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
                   {mult.toFixed(1)}× med
                 </span>
               )}
@@ -460,42 +459,16 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
           </div>
         </ChartCard>
 
-        <ChartCard
+        <InsightBars
           title="Known Spend by Model"
           tooltipKey="spend_by_model"
-          isEmpty={modelSpendChartData.length === 0}
+          categoryWidth={156}
           emptyMessage="No priced model requests in the selected period."
-        >
-          <div className="h-64">
-            <ResponsiveContainer width="100%" height="100%">
-              <BarChart data={modelSpendChartData} layout="vertical" margin={{ left: 12 }}>
-                <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
-                <XAxis
-                  type="number"
-                  tick={{ fontSize: 11, fill: chartTheme.tickFill }}
-                  stroke={chartTheme.axisStroke}
-                  tickFormatter={formatMoneyAxis}
-                />
-                <YAxis
-                  type="category"
-                  dataKey="model"
-                  width={120}
-                  tick={{ fontSize: 10, fill: chartTheme.tickFill }}
-                  stroke={chartTheme.axisStroke}
-                  tickFormatter={(v: string) => v.replace("claude-", "").slice(0, 18)}
-                />
-                <Tooltip
-                  contentStyle={chartTheme.tooltipContentStyle}
-                  labelStyle={chartTheme.tooltipLabelStyle}
-                  itemStyle={chartTheme.tooltipItemStyle}
-                  cursor={{ fill: chartTheme.cursorFill }}
-                  formatter={(val: number) => [formatMoney(val), "Spend"]}
-                />
-                <Bar dataKey="cost_usd" name="Known spend" fill={chartTheme.series.indigoSoft} radius={[0, 4, 4, 0]} />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        </ChartCard>
+          rows={modelSpendChartData.map((r) => ({ label: r.model, cost_usd: r.cost_usd }))}
+          series={[{ key: "cost_usd", label: "Known spend", color: "indigoSoft" }]}
+          formatAxis={formatMoneyAxis}
+          formatValue={formatMoney}
+        />
       </div>
 
       <DataTable

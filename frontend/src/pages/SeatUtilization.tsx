@@ -1,25 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from "recharts";
 import { Upload, UserCheck, UserMinus, Users, Wallet } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { ChartCard, DataTable, InfoTooltip, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { DataTable, InfoTooltip, InsightsPanel, KpiCard, type Column } from "../components/ui";
 import { api, formatKnownCost, formatMoney, knownCost, type SeatRow } from "../lib/api";
-import { useChartTheme } from "../lib/chartTheme";
 import { formatDate, useAppSettings } from "../lib/localization";
 
 import { DeveloperBulkEdit } from "../components/DeveloperBulkEdit";
 import { useBulkDeveloperSelection } from "../lib/useBulkDeveloperSelection";
 import { AnalyticsError } from "../components/AnalyticsError";
 import { InsightHeading } from "../components/InsightHeading";
+import { InsightBars } from "../components/InsightBars";
 import { useAnalyticsData } from "../lib/useAnalyticsData";
+import { getAgentLabel } from "../lib/agents";
 import { DeveloperLink, type DeveloperNavigation } from "../components/DeveloperLink";
 
 interface Props extends DeveloperNavigation {
@@ -46,7 +38,6 @@ export function SeatUtilization({
   getUserHref,
 }: Props) {
   const { t } = useTranslation();
-  const chartTheme = useChartTheme();
   const appSettings = useAppSettings();
   const [revision, setRevision] = useState(0);
   const [dormantDays, setDormantDays] = useState(() => appSettings.default_dormant_days || 14);
@@ -198,7 +189,24 @@ export function SeatUtilization({
         align: "right",
         sortValue: (s) => s.is_licensed ? s.monthly_seat_cost : null,
         cellClassName: "tabular-nums text-slate-700",
-        render: (s) => s.is_licensed ? formatMoney(s.monthly_seat_cost) : "—",
+        render: (s) => {
+          if (!s.is_licensed) return "—";
+          const subs = s.provider_subscriptions ?? [];
+          return (
+            <div className="flex flex-col items-end gap-0.5">
+              <span className="font-medium text-slate-900">{formatMoney(s.monthly_seat_cost)}</span>
+              {s.custom_seat_cost_override ? (
+                <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700">
+                  Custom override
+                </span>
+              ) : subs.length > 0 ? (
+                <span className="text-[10px] text-slate-500">
+                  {subs.map((p) => getAgentLabel(p.agent_type)).join(" + ")}
+                </span>
+              ) : null}
+            </div>
+          );
+        },
       },
     ],
     [getUserHref, onSelectUser, medianActiveReqs]
@@ -289,7 +297,11 @@ export function SeatUtilization({
           label="Reclaimable Spend"
           tooltipKey="reclaimable_spend"
           value={`${formatMoney(summary.reclaimable_monthly_usd)}/mo`}
-          subtext="Based on imported seat costs"
+          subtext={
+            summary.total_monthly_seat_spend_usd !== undefined
+              ? `of ${formatMoney(summary.total_monthly_seat_spend_usd)}/mo licensed spend`
+              : "Based on provider & seat fees"
+          }
           accent="indigo"
           icon={<Wallet className="h-4 w-4" />}
         />
@@ -306,65 +318,23 @@ export function SeatUtilization({
 
       {data.insights && data.insights.metrics.by_team_utilization.length > 0 && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-          <ChartCard
+          <InsightBars
             title={t("seats.teamUtilizationChart")}
             tooltipKey="seat_team_utilization_chart"
             className="lg:col-span-2"
-            headerRight={
-              <div className="flex items-center gap-3 text-[11px] text-slate-500">
-                <span className="inline-flex items-center gap-1">
-                  <span className="h-2 w-2 rounded-full bg-emerald-500" /> Active
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="h-2 w-2 rounded-full bg-amber-400" /> Dormant
-                </span>
-              </div>
-            }
-          >
-            <div className="h-52">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart
-                  data={data.insights.metrics.by_team_utilization}
-                  layout="vertical"
-                  margin={{ left: 8 }}
-                >
-                  <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.gridStroke} />
-                  <XAxis
-                    type="number"
-                    tick={{ fontSize: 11, fill: chartTheme.tickFill }}
-                    stroke={chartTheme.axisStroke}
-                    allowDecimals={false}
-                  />
-                  <YAxis
-                    type="category"
-                    dataKey="team_name"
-                    width={110}
-                    tick={{ fontSize: 11, fill: chartTheme.tickFill }}
-                    stroke={chartTheme.axisStroke}
-                  />
-                  <Tooltip
-                    contentStyle={chartTheme.tooltipContentStyle}
-                    labelStyle={chartTheme.tooltipLabelStyle}
-                    itemStyle={chartTheme.tooltipItemStyle}
-                    cursor={{ fill: chartTheme.cursorFill }}
-                  />
-                  <Bar
-                    dataKey="active"
-                    stackId="seats"
-                    name="Active Seats"
-                    fill={chartTheme.series.emerald}
-                  />
-                  <Bar
-                    dataKey="dormant"
-                    stackId="seats"
-                    name="Dormant Seats"
-                    fill={chartTheme.series.amber}
-                    radius={[0, 4, 4, 0]}
-                  />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </ChartCard>
+            categoryWidth={128}
+            minHeight={208}
+            allowDecimals={false}
+            rows={data.insights.metrics.by_team_utilization.map((r) => ({
+              label: r.team_name,
+              active: r.active,
+              dormant: r.dormant,
+            }))}
+            series={[
+              { key: "active", label: "Active Seats", color: "emerald", stack: "seats" },
+              { key: "dormant", label: "Dormant Seats", color: "amber", stack: "seats" },
+            ]}
+          />
 
           <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
             <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">

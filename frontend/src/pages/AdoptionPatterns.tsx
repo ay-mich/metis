@@ -32,45 +32,78 @@ function heatCellClass(requests: number, peak: number): string {
   return "metis-heat-1";
 }
 
-export function AdoptionMaturityCohorts({ cohorts }: Pick<DeepInsightSections["adoption"], "cohorts">) {
+function AdoptionMaturityCohorts({ cohorts }: Pick<DeepInsightSections["adoption"], "cohorts">) {
   return (
-    <ChartCard title="Adoption Maturity Cohorts" tooltipKey="adoption_cohorts"
-      headerRight={(
-        <span className="text-xs tabular-nums text-slate-500">
-          {cohorts.total_seats.toLocaleString()} total seats in scope
-        </span>
-      )}>
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        {cohorts.summary.map((c) => {
-          const style = COHORT_COLORS[c.tier] ?? COHORT_COLORS.dormant;
-          return (
-            <div
-              key={c.tier}
-              className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 text-xs"
-            >
-              <div className="flex items-center justify-between">
-                <span
-                  className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold ${style.badge}`}
-                >
-                  {c.label}
-                </span>
-                <span className="font-semibold tabular-nums text-slate-900">{c.pct}%</span>
+    <section id="adoption-cohorts" className="scroll-mt-6 space-y-6" tabIndex={-1} aria-label="Adoption maturity cohorts">
+      <ChartCard title="Adoption Maturity Cohorts" tooltipKey="adoption_cohorts"
+        headerRight={(
+          <span className="text-xs tabular-nums text-slate-500">
+            {cohorts.total_seats.toLocaleString()} total seats in scope
+          </span>
+        )}>
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+          {cohorts.summary.map((c) => {
+            const style = COHORT_COLORS[c.tier] ?? COHORT_COLORS.dormant;
+            return (
+              <div
+                key={c.tier}
+                className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 text-xs"
+              >
+                <div className="flex items-center justify-between">
+                  <span
+                    className={`inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold ${style.badge}`}
+                  >
+                    {c.label}
+                  </span>
+                  <span className="font-semibold tabular-nums text-slate-900">{c.pct}%</span>
+                </div>
+                <div className="mt-2 text-lg font-semibold tabular-nums text-slate-900">
+                  {c.users.toLocaleString()} seats
+                </div>
+                <div className="mt-0.5 text-[11px] tabular-nums text-slate-500">
+                  {formatNumber(c.total_requests)} requests
+                </div>
               </div>
-              <div className="mt-2 text-lg font-semibold tabular-nums text-slate-900">
-                {c.users.toLocaleString()} seats
-              </div>
-              <div className="mt-0.5 text-[11px] tabular-nums text-slate-500">
-                {formatNumber(c.total_requests)} requests
-              </div>
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
 
-      {cohorts.total_seats === 0 && (
-        <p className="mt-4 text-xs text-slate-500">No seats match the current team filters.</p>
+        {cohorts.total_seats === 0 && (
+          <p className="mt-4 text-xs text-slate-500">No seats match the current team filters.</p>
+        )}
+      </ChartCard>
+
+      {cohorts.by_team.length > 0 && (
+        <ChartCard title="Team Cohort Distribution" tooltipKey="team_cohort_distribution"
+          footer={<ChartLegend items={COHORT_TIERS.map(({ key, label }) => ({
+            label, marker: "bar", swatchClassName: COHORT_COLORS[key].bar,
+          }))} />}>
+          <div className="space-y-2">
+            {cohorts.by_team.map((t) => {
+              const total = Math.max(1, t.total);
+              return (
+                <div key={t.team_name} className="grid grid-cols-12 items-center gap-3 text-xs">
+                  <div className="col-span-3 truncate font-medium text-slate-700">
+                    {t.team_name}
+                  </div>
+                  <div
+                    className="col-span-7 flex h-3 overflow-hidden rounded-full bg-slate-100"
+                    role="img"
+                    aria-label={`${t.team_name}: ${t.power} power, ${t.regular} regular, ${t.casual} casual, ${t.dormant} dormant`}
+                  >
+                    {COHORT_TIERS.map(({ key, label }) => <div key={key} className={COHORT_COLORS[key].bar}
+                      style={{ width: `${(t[key] / total) * 100}%` }} title={`${label}: ${t[key]}`} />)}
+                  </div>
+                  <div className="col-span-2 whitespace-nowrap text-right text-[11px] tabular-nums text-slate-500">
+                    {t.total.toLocaleString()} seats
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </ChartCard>
       )}
-    </ChartCard>
+    </section>
   );
 }
 
@@ -105,76 +138,80 @@ export function AdoptionPatterns({ heatmap, cohorts, adoption_retention: retenti
 
   return (
     <div className="space-y-6">
-      {mix && <div className="grid gap-4 sm:grid-cols-2">
-        <KpiCard label="Multi-Provider Developers" tooltipKey="adoption_provider_overlap"
-          value={mix.active_developers ? (mix.multi_provider_developers ?? 0).toLocaleString() : "—"}
-          subtext={mix.active_developers ? `Of ${mix.active_developers.toLocaleString()} active developers` : "No developers in scope"} />
-        <KpiCard label="Reactivated Developers" tooltipKey="adoption_reactivation"
-          value={mix.active_developers ? (mix.returning_developers ?? 0).toLocaleString() : "—"}
-          subtext="Returned after at least 28 days" />
-      </div>}
-      <ChartCard
-        title={`Activity Cadence Heatmap (${heatmap.timezone || appSettings.timezone || "UTC"})`}
-        tooltipKey="cadence_heatmap"
-        isEmpty={heatmap.cells.length === 0}
-        emptyMessage="No request activity in this date range."
-        footer={heatmap.cells.length > 0 && <div className="space-y-1">
-          <p className="text-[11px] font-semibold text-slate-700">Request volume compared with the busiest cell</p>
-          <ChartLegend label="Request volume scale" items={HEAT_LEVELS.map((label, level) => ({
-            label, marker: "bar", swatchClassName: `metis-heat-${level}`,
-          }))} />
-        </div>}
-        headerRight={
-          heatmap.peak_dow !== null && heatmap.peak_hour !== null ? (
-            <span className="text-[11px] tabular-nums text-slate-500">
-              Peak: {DOW_LABELS[heatmap.peak_dow]} {formatLocalHour(heatmap.peak_hour, appSettings.time_format)}{" "}
-              ({heatmap.peak_requests.toLocaleString()} reqs)
-            </span>
-          ) : undefined
-        }
-      >
-        <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Hourly activity by day">
-          <div className="min-w-[460px] space-y-1">
-            <div className="grid grid-cols-[36px_repeat(24,minmax(0,1fr))] gap-1 text-[9px] text-slate-400">
-              <div />
-              {HOURS.map((h) => (
-                <div key={h} className="whitespace-nowrap text-center tabular-nums">
-                  {h % 3 === 0 ? formatLocalHour(h, appSettings.time_format) : ""}
-                </div>
-              ))}
+      <section id="adoption-patterns" className="scroll-mt-6" tabIndex={-1} aria-label="Activity patterns">
+        <ChartCard
+          title={`Activity Cadence Heatmap (${heatmap.timezone || appSettings.timezone || "UTC"})`}
+          tooltipKey="cadence_heatmap"
+          isEmpty={heatmap.cells.length === 0}
+          emptyMessage="No request activity in this date range."
+          footer={heatmap.cells.length > 0 && <div className="space-y-1">
+            <p className="text-[11px] font-semibold text-slate-700">Request volume compared with the busiest cell</p>
+            <ChartLegend label="Request volume scale" items={HEAT_LEVELS.map((label, level) => ({
+              label, marker: "bar", swatchClassName: `metis-heat-${level}`,
+            }))} />
+          </div>}
+          headerRight={
+            heatmap.peak_dow !== null && heatmap.peak_hour !== null ? (
+              <span className="text-[11px] tabular-nums text-slate-500">
+                Peak: {DOW_LABELS[heatmap.peak_dow]} {formatLocalHour(heatmap.peak_hour, appSettings.time_format)}{" "}
+                ({heatmap.peak_requests.toLocaleString()} reqs)
+              </span>
+            ) : undefined
+          }
+        >
+          <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Hourly activity by day">
+            <div className="min-w-[460px] space-y-1">
+              <div className="grid grid-cols-[36px_repeat(24,minmax(0,1fr))] gap-1 text-[9px] text-slate-400">
+                <div />
+                {HOURS.map((h) => (
+                  <div key={h} className="whitespace-nowrap text-center tabular-nums">
+                    {h % 3 === 0 ? formatLocalHour(h, appSettings.time_format) : ""}
+                  </div>
+                ))}
+              </div>
+              {(appSettings.week_starts_on === "monday"
+                ? [1, 2, 3, 4, 5, 6, 0]
+                : [0, 1, 2, 3, 4, 5, 6]
+              ).map((dow) => {
+                const dayLabel = DOW_LABELS[dow];
+                const tzLabel = heatmap.timezone || appSettings.timezone || "UTC";
+                return (
+                  <div
+                    key={dayLabel}
+                    className="grid grid-cols-[36px_repeat(24,minmax(0,1fr))] items-center gap-1"
+                  >
+                    <div className="text-[10px] font-medium text-slate-500">{dayLabel}</div>
+                    {HOURS.map((h) => {
+                      const cell = heatmapMap.get(`${dow}-${h}`);
+                      const reqs = cell?.requests ?? 0;
+                      const users = cell?.active_users ?? 0;
+                      return (
+                        <div
+                          key={h}
+                          title={`${dayLabel} ${formatLocalHour(h, appSettings.time_format)} ${tzLabel} — ${reqs} requests, ${users} active users`}
+                          className={`h-5 rounded-[3px] transition ${heatCellClass(reqs, heatmap.peak_requests)}`}
+                        />
+                      );
+                    })}
+                  </div>
+                );
+              })}
             </div>
-            {(appSettings.week_starts_on === "monday"
-              ? [1, 2, 3, 4, 5, 6, 0]
-              : [0, 1, 2, 3, 4, 5, 6]
-            ).map((dow) => {
-              const dayLabel = DOW_LABELS[dow];
-              const tzLabel = heatmap.timezone || appSettings.timezone || "UTC";
-              return (
-                <div
-                  key={dayLabel}
-                  className="grid grid-cols-[36px_repeat(24,minmax(0,1fr))] items-center gap-1"
-                >
-                  <div className="text-[10px] font-medium text-slate-500">{dayLabel}</div>
-                  {HOURS.map((h) => {
-                    const cell = heatmapMap.get(`${dow}-${h}`);
-                    const reqs = cell?.requests ?? 0;
-                    const users = cell?.active_users ?? 0;
-                    return (
-                      <div
-                        key={h}
-                        title={`${dayLabel} ${formatLocalHour(h, appSettings.time_format)} ${tzLabel} — ${reqs} requests, ${users} active users`}
-                        className={`h-5 rounded-[3px] transition ${heatCellClass(reqs, heatmap.peak_requests)}`}
-                      />
-                    );
-                  })}
-                </div>
-              );
-            })}
           </div>
-        </div>
-      </ChartCard>
+        </ChartCard>
+      </section>
 
-      <div id="adoption-retention" className="scroll-mt-6 space-y-4">
+      <AdoptionMaturityCohorts cohorts={cohorts} />
+
+      <section id="adoption-retention" className="scroll-mt-6 space-y-6" tabIndex={-1} aria-label="First-use retention">
+        {mix && <div className="grid gap-4 sm:grid-cols-2">
+          <KpiCard label="Multi-Provider Developers" tooltipKey="adoption_provider_overlap"
+            value={mix.active_developers ? (mix.multi_provider_developers ?? 0).toLocaleString() : "—"}
+            subtext={mix.active_developers ? `Of ${mix.active_developers.toLocaleString()} active developers` : "No developers in scope"} />
+          <KpiCard label="Reactivated Developers" tooltipKey="adoption_reactivation"
+            value={mix.active_developers ? (mix.returning_developers ?? 0).toLocaleString() : "—"}
+            subtext="Returned after at least 28 days" />
+        </div>}
         <InsightBars title="Retention by First-Use Week" tooltipKey="retention_chart" unit="%"
           emptyMessage={retention.length ? "The observed cohorts are still in their follow-up windows." : "No first-use cohorts in this date range."}
           rows={retention.filter((row) => row.eligible_week_two || row.eligible_week_four)
@@ -187,39 +224,9 @@ export function AdoptionPatterns({ heatmap, cohorts, adoption_retention: retenti
         <DataTable title="First-Use Retention" titleTooltipKey="retention_table" rows={retention}
           columns={retentionColumns} rowKey={(r) => r.cohort_week} defaultSortKey="week" defaultSortDir="desc"
           emptyMessage="No first-observed developers in this date range." />
-      </div>
-      <ImportedProviderReport rows={imported} kind="adoption" />
+      </section>
 
-      {cohorts.by_team.length > 0 && (
-        <ChartCard title="Team Cohort Distribution" tooltipKey="team_cohort_distribution"
-          footer={<ChartLegend items={COHORT_TIERS.map(({ key, label }) => ({
-            label, marker: "bar", swatchClassName: COHORT_COLORS[key].bar,
-          }))} />}>
-          <div className="space-y-2">
-            {cohorts.by_team.map((t) => {
-              const total = Math.max(1, t.total);
-              return (
-                <div key={t.team_name} className="grid grid-cols-12 items-center gap-3 text-xs">
-                  <div className="col-span-3 truncate font-medium text-slate-700">
-                    {t.team_name}
-                  </div>
-                  <div
-                    className="col-span-7 flex h-3 overflow-hidden rounded-full bg-slate-100"
-                    role="img"
-                    aria-label={`${t.team_name}: ${t.power} power, ${t.regular} regular, ${t.casual} casual, ${t.dormant} dormant`}
-                  >
-                    {COHORT_TIERS.map(({ key, label }) => <div key={key} className={COHORT_COLORS[key].bar}
-                      style={{ width: `${(t[key] / total) * 100}%` }} title={`${label}: ${t[key]}`} />)}
-                  </div>
-                  <div className="col-span-2 whitespace-nowrap text-right text-[11px] tabular-nums text-slate-500">
-                    {t.total.toLocaleString()} seats
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </ChartCard>
-      )}
+      <ImportedProviderReport rows={imported} kind="adoption" />
     </div>
   );
 }

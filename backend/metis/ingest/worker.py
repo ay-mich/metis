@@ -966,6 +966,15 @@ class IngestWorker:
             for org_id, user_id in seat_updates:
                 org_users[org_id].append(user_id)
 
+            if settings.billing_enabled:
+                from metis.cloud.billing import resolve_effective_seat_limit
+
+                for org_id in sorted(org_users):
+                    await conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtext('metis.seats:' || $1::text))",
+                        str(org_id),
+                    )
+
             existing_pairs: set[tuple[UUID, str]] = set()
             for org_id, user_ids in org_users.items():
                 existing_rows = await conn.fetch(
@@ -980,17 +989,67 @@ class IngestWorker:
                 for r in existing_rows:
                     existing_pairs.add((org_id, r["user_identifier"]))
 
-            seat_records = [
-                (org_id, user_id, vals[0], vals[1], vals[2], vals[3])
-                for (org_id, user_id), vals in sorted(seat_updates.items(), key=lambda kv: kv[0])
-            ]
+            seat_limits: dict[UUID, int | None] = {}
+            licensed_counts: dict[UUID, int] = {}
+            if settings.billing_enabled:
+                new_seat_orgs = sorted(
+                    {
+                        org_id
+                        for (org_id, user_id) in seat_updates
+                        if (org_id, user_id) not in existing_pairs
+                    }
+                )
+                if new_seat_orgs:
+                    sub_rows = await conn.fetch(
+                        """
+                        SELECT org_id, plan, seat_limit, status
+                        FROM org_subscriptions
+                        WHERE org_id = ANY($1::uuid[])
+                        """,
+                        new_seat_orgs,
+                    )
+                    for r in sub_rows:
+                        row_map = dict(r)
+                        seat_limits[row_map["org_id"]] = resolve_effective_seat_limit(
+                            row_map.get("plan", "free"),
+                            row_map["seat_limit"],
+                            row_map.get("status", "active"),
+                        )
+                    count_rows = await conn.fetch(
+                        """
+                        SELECT org_id, COUNT(*)::int AS licensed_count
+                        FROM seats
+                        WHERE org_id = ANY($1::uuid[]) AND is_licensed = TRUE
+                        GROUP BY org_id
+                        """,
+                        new_seat_orgs,
+                    )
+                    for r in count_rows:
+                        licensed_counts[r["org_id"]] = int(r["licensed_count"])
+
+            seat_records = []
+            for (org_id, user_id), vals in sorted(seat_updates.items(), key=lambda kv: kv[0]):
+                if (org_id, user_id) in existing_pairs or not settings.billing_enabled:
+                    is_licensed = True
+                else:
+                    limit = seat_limits.get(org_id, 5) if org_id in seat_limits else 5
+                    current = licensed_counts.get(org_id, 0)
+                    if limit is None or current < limit:
+                        is_licensed = True
+                        licensed_counts[org_id] = current + 1
+                    else:
+                        is_licensed = False
+                seat_records.append(
+                    (org_id, user_id, vals[0], vals[1], is_licensed, vals[2], vals[3])
+                )
+
             await conn.executemany(
                 """
                 INSERT INTO seats (
                     org_id, user_identifier, account_uuid, team_name,
                     is_licensed, first_seen_at, last_seen_at
                 )
-                VALUES ($1, $2, $3, $4, TRUE, $5, $6)
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
                 ON CONFLICT (org_id, user_identifier) DO UPDATE SET
                     account_uuid = COALESCE(seats.account_uuid, EXCLUDED.account_uuid),
                     team_name = CASE

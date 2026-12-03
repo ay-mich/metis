@@ -1504,7 +1504,7 @@
           "name": "Audit Changes",
           "request": {
             "method": "GET",
-            "description": "List recorded workspace changes.\n\n- days: Range 1 through 365.\n- start_date: Use YYYY-MM-DD.\n- end_date: Use YYYY-MM-DD.\n- limit: Range 1 through 500.",
+            "description": "List recorded workspace changes.\n\n- days: Range 1 through 365.\n- start_date: Use YYYY-MM-DD.\n- end_date: Use YYYY-MM-DD.\n- sort_by: Allowed values are occurred_at, actor, category, action.\n- sort_dir: Allowed values are asc, desc.\n- limit: Range 1 through 500.\n- offset: Range 0 through 100000.",
             "header": [
               {
                 "key": "Accept",
@@ -1516,7 +1516,7 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/v1/changes?days=30&limit=200",
+              "raw": "{{base_url}}/api/v1/changes?days=30&sort_by=occurred_at&sort_dir=desc&limit=200&offset=0",
               "host": [
                 "{{base_url}}"
               ],
@@ -1563,10 +1563,28 @@
                   "description": ""
                 },
                 {
+                  "key": "sort_by",
+                  "value": "occurred_at",
+                  "disabled": false,
+                  "description": "Allowed values are occurred_at, actor, category, action."
+                },
+                {
+                  "key": "sort_dir",
+                  "value": "desc",
+                  "disabled": false,
+                  "description": "Allowed values are asc, desc."
+                },
+                {
                   "key": "limit",
                   "value": "200",
                   "disabled": false,
                   "description": "Range 1 through 500."
+                },
+                {
+                  "key": "offset",
+                  "value": "0",
+                  "disabled": false,
+                  "description": "Range 0 through 100000."
                 }
               ]
             }
@@ -1740,6 +1758,113 @@
                 {
                   "key": "client_version",
                   "value": "example"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get Content Captures",
+          "request": {
+            "method": "GET",
+            "description": "GET /api/v1/content-captures\n\n- days: Range 1 through 365.\n- start_date: Use YYYY-MM-DD.\n- end_date: Use YYYY-MM-DD.\n- capture_type: Allowed values are prompt, response, tool_call, exchange.\n- limit: Range 1 through 200.\n- offset: Range 0 through 100000.",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/content-captures?days=14&limit=100&offset=0",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "content-captures"
+              ],
+              "query": [
+                {
+                  "key": "days",
+                  "value": "14",
+                  "disabled": false,
+                  "description": "Range 1 through 365."
+                },
+                {
+                  "key": "start_date",
+                  "value": "2026-01-01",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                },
+                {
+                  "key": "end_date",
+                  "value": "2026-01-31",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                },
+                {
+                  "key": "provider",
+                  "value": "example",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "team",
+                  "value": "API Collection",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "capture_type",
+                  "value": "prompt",
+                  "disabled": true,
+                  "description": "Allowed values are prompt, response, tool_call, exchange."
+                },
+                {
+                  "key": "search",
+                  "value": "collection",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "user_identifier",
+                  "value": "example",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "session_id",
+                  "value": "example",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "limit",
+                  "value": "100",
+                  "disabled": false,
+                  "description": "Range 1 through 200."
+                },
+                {
+                  "key": "offset",
+                  "value": "0",
+                  "disabled": false,
+                  "description": "Range 0 through 100000."
                 }
               ]
             }
@@ -2532,6 +2657,100 @@
           ]
         },
         {
+          "name": "Purge Content Captures",
+          "request": {
+            "method": "DELETE",
+            "description": "DELETE /api/v1/content-captures",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/content-captures",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "content-captures"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Delete Provider Subscription",
+          "request": {
+            "method": "DELETE",
+            "description": "DELETE /api/v1/pricing/subscriptions/{agent_type}",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/pricing/subscriptions/:agent_type",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "pricing",
+                "subscriptions",
+                ":agent_type"
+              ],
+              "variable": [
+                {
+                  "key": "agent_type",
+                  "value": "example"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "Delete Model Pricing",
           "request": {
             "method": "DELETE",
@@ -2573,6 +2792,57 @@
                 {
                   "key": "model_pattern",
                   "value": "example"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Revoke Workspace Invitation",
+          "request": {
+            "method": "DELETE",
+            "description": "DELETE /api/v1/workspaces/invitations/{invitation_id}",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/workspaces/invitations/:invitation_id",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "workspaces",
+                "invitations",
+                ":invitation_id"
+              ],
+              "variable": [
+                {
+                  "key": "invitation_id",
+                  "value": "00000000-0000-0000-0000-000000000000"
                 }
               ]
             }
@@ -3232,6 +3502,63 @@
               }
             }
           ]
+        },
+        {
+          "name": "Upsert Provider Subscription",
+          "request": {
+            "method": "PUT",
+            "description": "PUT /api/v1/pricing/subscriptions",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/pricing/subscriptions",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "pricing",
+                "subscriptions"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"agent_type\": \"example\",\n  \"plan_name\": \"\",\n  \"seat_cost_usd\": 0.0,\n  \"billing_cycle\": \"monthly\",\n  \"included_all_models\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
         }
       ]
     },
@@ -3377,6 +3704,44 @@
                   "language": "json"
                 }
               }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get Agent Config",
+          "request": {
+            "method": "GET",
+            "description": "Return workspace agent selections and privacy mode for installer sync.",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{ingest_key}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/v1/agent-config",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "v1",
+                "agent-config"
+              ]
             }
           },
           "event": [

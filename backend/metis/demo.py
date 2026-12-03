@@ -730,7 +730,7 @@ async def seed_demo_data(
             }
         )
 
-    await repo.import_roster(org_id, roster_rows)
+    await repo.import_roster(org_id, roster_rows, enforce_seat_limit=False)
 
     now = datetime.now(UTC)
     total_items = 0

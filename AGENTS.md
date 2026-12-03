@@ -6,7 +6,7 @@ Standing instructions for AI agents working on the Metis codebase. Follow these 
 
 Before considering any feature or change complete, verify:
 - [ ] **Data efficiency**: Reused existing endpoints, queries, and state where possible; no N+1 queries or redundant fetches.
-- [ ] **Privacy & security**: No prompts, responses, code snippets, tool args, or raw secrets stored, logged, or returned; queries scoped by `org_id`.
+- [ ] **Privacy & security**: In `privacy_first` mode (default), no prompts, responses, code snippets, tool args, or raw secrets stored, logged, or returned; opt-in `full_capture` payloads stay isolated in `metis.content.captures` / `content_captures` and never store/log raw API keys or secrets anywhere; all queries scoped by `org_id`.
 - [ ] **UI & tooltips**: New metrics, charts, columns, filters, and controls have tooltips in `frontend/src/lib/tooltips.ts` and reuse shared components.
 - [ ] **Audit log**: Any workspace state mutation records an entry via `repo.record_audit_log(...)`.
 - [ ] **Tests**: New backend features and bug fixes include unit/regression tests in `backend/tests/`.
@@ -31,8 +31,10 @@ Before considering any feature or change complete, verify:
 
 ## 2. Privacy & Security
 
-Metis is privacy-first by design:
-- **Never capture, persist, log, or expose** prompts, assistant responses, code snippets, file contents, tool arguments, or raw API keys/secrets. Display only `key_prefix` for API keys.
+Metis is **privacy-first by default**, with an explicit workspace-level onboarding/settings option for **Full Content Capture** (`privacy_mode = "full_capture"`):
+- **Default Privacy-First enforcement**: When `privacy_mode == "privacy_first"`, never capture, persist, log, or expose prompts, assistant responses, code snippets, file contents, or tool arguments—drop them in memory at the HTTP edge before Redpanda or PostgreSQL.
+- **Strict Content Isolation (`full_capture`)**: Opt-in content payloads are routed solely through `metis.content.captures` into the RLS-protected `content_captures` table (`content_retention_days` 1–90). Never copy prompt/response bodies into `api_events`, `tool_events`, `audit_logs`, `ingest_dlq_events`, or application logs.
+- **Secrets & keys**: Never persist, log, or expose raw ingest keys or matched secret values anywhere (including `audit_logs`, `insights`, or regex checks — report booleans/counts only and display only `key_prefix` for API keys).
 - **Parameterized queries only**: Never interpolate user-controlled values into SQL strings.
 - **Tenant & auth boundaries**: Enforce `org_id` isolation on every query and mutation; validate all request payloads with Pydantic models.
 - **Ingest privacy regression**: Any change to OTLP parsing or telemetry ingestion must be verified against `backend/tests/test_otlp_privacy.py`.

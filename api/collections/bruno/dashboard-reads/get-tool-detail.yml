@@ -2,7 +2,7 @@
 info:
   name: Get Tool Detail
   type: http
-  seq: 22
+  seq: 23
 http:
   method: GET
   url: '{{base_url}}/api/v1/tools/:tool_name?days=30'

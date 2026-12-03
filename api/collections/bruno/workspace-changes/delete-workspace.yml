@@ -2,7 +2,7 @@
 info:
   name: Delete Workspace
   type: http
-  seq: 11
+  seq: 14
 http:
   method: DELETE
   url: '{{base_url}}/api/v1/workspaces/:workspace_id'

@@ -61,7 +61,7 @@ from metis.db import hash_api_key
 from metis.ingest.otlp import SCHEMA_OBSERVED_NAMES, registered_otlp_metrics
 from metis.ingest.providers import PROVIDER_SPECS, run_provider_test_scenario
 from metis.ingest.router import SlidingWindowRateLimiter, _client_ip
-from metis.platform_telemetry import collect_live_runtime
+from metis.platform_telemetry import collect_live_runtime, collect_workspace_runtime
 from metis.tenant import tenant_connection
 
 router = APIRouter(
@@ -178,6 +178,7 @@ class UpdateUserRequest(BaseModel):
     monthly_seat_cost: float | None = Field(
         default=None, allow_inf_nan=False, ge=0.0, le=99999999.99
     )
+    use_provider_pricing: bool | None = None
     is_licensed: bool | None = None
 
 
@@ -189,6 +190,7 @@ class BulkDeveloperUpdateRequest(BaseModel):
     monthly_seat_cost: Decimal | None = Field(
         default=None, ge=0, le=Decimal("99999999.99"), decimal_places=2,
     )
+    use_provider_pricing: bool | None = None
 
 
 class UpdateAppSettingsRequest(BaseModel):
@@ -729,7 +731,12 @@ async def get_deep_insights(
 @router.patch("/seats/bulk")
 async def update_developer_seats(request: Request, payload: BulkDeveloperUpdateRequest) -> dict:
     """Update selected developer seats within the active workspace."""
-    if payload.team_name is None and payload.monthly_seat_cost is None:
+    if payload.use_provider_pricing and payload.monthly_seat_cost is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="Cannot set a manual seat fee and automatic provider pricing together",
+        )
+    if payload.team_name is None and payload.monthly_seat_cost is None and not payload.use_provider_pricing:
         raise HTTPException(status_code=422, detail="Choose at least one field to update")
     cleaned_ids = [identifier.strip() for identifier in payload.identifiers]
     if any(not identifier or identifier == "unknown" for identifier in cleaned_ids):
@@ -741,6 +748,7 @@ async def update_developer_seats(request: Request, payload: BulkDeveloperUpdateR
         ids,
         team_name=team,
         monthly_seat_cost=payload.monthly_seat_cost,
+        use_provider_pricing=bool(payload.use_provider_pricing),
         actor=get_current_actor(request),
     )
     if changed is None:
@@ -886,6 +894,11 @@ async def update_user_profile(
     payload: UpdateUserRequest,
 ) -> dict:
     fields = payload.model_fields_set
+    if payload.use_provider_pricing and "monthly_seat_cost" in fields and payload.monthly_seat_cost is not None:
+        raise HTTPException(
+            status_code=422,
+            detail="Cannot set a manual seat fee and automatic provider pricing together",
+        )
     repo = _get_repo(request)
     profile = await repo.update_user_profile(
         _get_org_id(request),
@@ -896,6 +909,7 @@ async def update_user_profile(
         team_name_set="team_name" in fields,
         monthly_seat_cost=payload.monthly_seat_cost,
         monthly_seat_cost_set="monthly_seat_cost" in fields,
+        use_provider_pricing=bool(payload.use_provider_pricing),
         is_licensed=payload.is_licensed,
         is_licensed_set="is_licensed" in fields,
         actor=get_current_actor(request),
@@ -1774,6 +1788,27 @@ class UpdateDlqStatusRequest(BaseModel):
     status: Literal["quarantined", "acknowledged", "resolved"]
 
 
+def _is_operator_health_context(request: Request, org_id: UUID) -> bool:
+    """Return True when the caller is authorized to view instance-wide runtime metrics."""
+    if settings.deployment_mode == "local":
+        return True
+    principal = get_current_principal(request)
+    if settings.auth_mode == "none" or principal is None or principal.auth_method == "password":
+        return True
+    operator_emails = {
+        email.strip().lower()
+        for email in settings.operator_emails.split(",")
+        if email.strip()
+    }
+    if (principal.email or "").lower() in operator_emails:
+        return True
+    return (
+        not settings.public_signup_enabled
+        and not settings.billing_enabled
+        and org_id == getattr(request.app.state, "default_org_id", None)
+    )
+
+
 @router.get("/system/health")
 async def get_system_health(
     request: Request,
@@ -1784,14 +1819,18 @@ async def get_system_health(
     repo, org_id, preferences = await _report_scope(request, start_date, end_date)
 
     is_demo = org_id == getattr(request.app.state, "demo_org_id", None)
+    operator_context = (not is_demo) and _is_operator_health_context(request, org_id)
     if is_demo:
         from metis.demo import demo_runtime_snapshot
 
         runtime = demo_runtime_snapshot()
-    else:
+    elif operator_context:
         worker = getattr(request.app.state, "ingest_worker", None)
         runtime = await collect_live_runtime(request.app.state.pool, worker)
+    else:
+        runtime = await collect_workspace_runtime(request.app.state.pool)
 
+    is_operator = is_demo or operator_context
     return await repo.get_platform_health(
         org_id,
         days=days,
@@ -1799,6 +1838,8 @@ async def get_system_health(
         end_date=end_date,
         timezone=preferences["timezone"],
         runtime=runtime,
+        include_snapshots=is_operator,
+        include_dlq_internals=is_operator,
     )
 
 
@@ -1848,6 +1889,8 @@ async def get_changes(
     category: str | None = Query(None, max_length=48),
     actor: str | None = Query(None, max_length=120),
     search: str | None = Query(None, max_length=512),
+    sort_by: Literal["occurred_at", "actor", "category", "action"] = Query("occurred_at"),
+    sort_dir: Literal["asc", "desc"] = Query("desc"),
     limit: int = Query(200, ge=1, le=500),
     offset: int = Query(0, ge=0, le=100000),
 ) -> dict:
@@ -1861,6 +1904,8 @@ async def get_changes(
         category=category or None,
         actor=actor or None,
         search=search or None,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
         limit=limit,
         offset=offset,
     )
@@ -1882,6 +1927,26 @@ class ModelPricingRequest(BaseModel):
         if value not in VALID_AGENTS:
             raise ValueError("Unknown coding agent")
         return value
+
+
+class ProviderSubscriptionRequest(BaseModel):
+    agent_type: str = Field(min_length=1, max_length=40)
+    plan_name: str = Field(default="", max_length=120)
+    seat_cost_usd: Decimal = Field(ge=0, le=Decimal("99999999.99"), decimal_places=2)
+    billing_cycle: Literal["monthly", "annual"] = "monthly"
+    included_all_models: bool = True
+
+    @field_validator("agent_type")
+    @classmethod
+    def _known_agent(cls, value: str) -> str:
+        if value not in VALID_AGENTS:
+            raise ValueError("Unknown coding agent")
+        return value
+
+    @field_validator("plan_name")
+    @classmethod
+    def _clean_plan_name(cls, value: str) -> str:
+        return value.strip()
 
 
 @router.get("/pricing")
@@ -1976,6 +2041,85 @@ async def upsert_model_pricing(request: Request, payload: ModelPricingRequest) -
             )
 
     return saved
+
+
+@router.put("/pricing/subscriptions")
+async def upsert_provider_subscription(
+    request: Request, payload: ProviderSubscriptionRequest
+) -> dict:
+    org_id = _pricing_write_org(request)
+    repo = _get_repo(request)
+    async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
+        saved, prev = await repo.upsert_provider_subscription(
+            org_id,
+            payload.agent_type,
+            plan_name=payload.plan_name,
+            seat_cost_usd=payload.seat_cost_usd,
+            billing_cycle=payload.billing_cycle,
+            included_all_models=payload.included_all_models,
+            connection=conn,
+        )
+        changes: dict[str, Any] = {}
+        for field in (
+            "plan_name",
+            "seat_cost_usd",
+            "billing_cycle",
+            "monthly_seat_cost_usd",
+            "included_all_models",
+        ):
+            old_v = prev[field] if prev else None
+            new_v = saved[field]
+            if old_v != new_v:
+                changes[field] = {"from": old_v, "to": new_v}
+        if changes:
+            action = "subscription.updated" if prev else "subscription.created"
+            cycle_suffix = "/yr" if saved["billing_cycle"] == "annual" else "/mo"
+            plan_label = f" ({saved['plan_name']})" if saved["plan_name"] else ""
+            summary = (
+                f'{"Updated" if prev else "Configured"} subscription for "{payload.agent_type}"'
+                f"{plan_label}: ${saved['seat_cost_usd']:.2f}{cycle_suffix}"
+            )
+            await repo.record_audit_log(
+                org_id=org_id,
+                actor=get_current_actor(request),
+                category="budget",
+                action=action,
+                entity_type="provider_subscription",
+                entity_id=payload.agent_type,
+                summary=summary,
+                changes=changes,
+                connection=conn,
+            )
+    return saved
+
+
+@router.delete("/pricing/subscriptions/{agent_type}")
+async def delete_provider_subscription(
+    request: Request,
+    agent_type: Annotated[str, Path(min_length=1, max_length=40)],
+) -> dict:
+    org_id = _pricing_write_org(request)
+    if agent_type not in VALID_AGENTS:
+        raise HTTPException(status_code=404, detail="Provider subscription rule not found")
+    repo = _get_repo(request)
+    async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
+        deleted = await repo.delete_provider_subscription(
+            org_id, agent_type, connection=conn
+        )
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Provider subscription rule not found")
+        await repo.record_audit_log(
+            org_id=org_id,
+            actor=get_current_actor(request),
+            category="budget",
+            action="subscription.deleted",
+            entity_type="provider_subscription",
+            entity_id=agent_type,
+            summary=f'Removed subscription pricing for "{agent_type}"',
+            changes={"agent_type": {"from": agent_type, "to": None}},
+            connection=conn,
+        )
+    return {"deleted": True, "agent_type": agent_type}
 
 
 @router.delete("/pricing/{model_pattern:path}")

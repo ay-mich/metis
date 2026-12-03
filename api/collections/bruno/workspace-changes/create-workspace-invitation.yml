@@ -2,7 +2,7 @@
 info:
   name: Create Workspace Invitation
   type: http
-  seq: 19
+  seq: 22
 http:
   method: POST
   url: '{{base_url}}/api/v1/workspaces/invitations'

@@ -1,15 +1,17 @@
-# Metis — System Architecture & MVP Plan
+# Metis — System Architecture & Platform Design
 
-**Metis** is an open-source (Apache-2.0), privacy-first, self-hostable analytics dashboard for AI coding agents, starting with **Claude Code** (Terminal CLI & Desktop) on Team/Enterprise plans.
+**Metis** is an open-source (AGPL-3.0), privacy-first by default, self-hostable analytics platform for AI coding agents across Claude Code, OpenAI Codex, Gemini CLI & Antigravity, GitHub Copilot, OpenCode, Cursor, Cline, and OpenRouter.
 
 ---
 
 ## 1. Core Design Principles
 
-1. **Zero Proxy, Zero Friction**: Native OpenTelemetry (OTLP/HTTP) ingestion. Developers keep their exact Anthropic Team login, credentials, and workflow—no API proxy, no MITM certs, no latency added to LLM calls.
-2. **Privacy-First by Construction**: Raw prompts, assistant responses, file contents, and tool arguments are never stored. Even if a developer misconfigures Claude Code to emit prompt text, Metis enforces a **strict server-side attribute allowlist** at the ingest boundary and discards all unapproved fields before persistence.
+1. **Zero Proxy, Zero Friction**: Native OpenTelemetry (OTLP/HTTP) ingestion. Developers keep their existing provider accounts, credentials, and workflows—no API proxy, no MITM certs, no latency added to LLM calls.
+2. **Privacy-First by Default, Opt-In Full Content Capture**: Workspaces choose between two telemetry modes during onboarding (or later in Workspace Settings):
+   - **Privacy-First (Default)**: Enforces a strict server-side attribute allowlist at the HTTP ingest edge and discards raw prompts, assistant responses, code snippets, and tool arguments in memory **before** anything touches Redpanda or PostgreSQL.
+   - **Full Content Capture (Opt-In)**: Extracts bounded prompt, response, and tool-argument payloads for that workspace only and isolates them on a dedicated Redpanda topic (`metis.content.captures`) and RLS-protected PostgreSQL table (`content_captures`, 1–90d retention) to unlock Prompt Intelligence (`/captures`).
 3. **Opinionated Over Generic**: Built specifically for engineering leaders managing AI coding seats (seat utilization, dormant license reclamation, spend & token burn, prompt cache efficiency, and weekly adoption)—no PromQL, LogQL, or Grafana dashboard wrangling.
-4. **Single-Command Self-Hosting, Cloud-Ready Core**: Runs locally or on a \$6–\$12/mo VPS with `docker compose up`, while scoping every table by `org_id` so multi-tenant auth and billing can be layered on later without a rewrite.
+4. **Single-Command Self-Hosting, Cloud-Ready Core**: Runs locally or on a \$6–\$12/mo VPS with `docker compose up`, while scoping every table by `org_id` so multi-tenant auth and billing layer on cleanly without a rewrite.
 
 ---
 
@@ -19,16 +21,16 @@ Optimized for **a solo developer**, **long-term Python maintainability**, **low 
 
 | Layer | Choice | Why |
 |---|---|---|
-| **OTLP Edge & Dashboard API** | **Python 3.12+** (`uv`), **FastAPI + Uvicorn** (`METIS_RUN_MODE=edge`) | Stateless async HTTP edge handling OTLP ingestion (`POST /v1/logs`, `/v1/metrics`, `/v1/traces`), API key auth, privacy sanitization, and the Dashboard REST API (`/api/v1/*`). |
+| **OTLP Edge & Dashboard API** | **Python 3.12+** (`uv`), **FastAPI + Uvicorn** (`METIS_RUN_MODE=edge`) | Stateless async HTTP edge handling OTLP ingestion (`POST /v1/logs`, `/v1/metrics`, `/v1/traces`), installer sync (`GET /v1/agent-config`), API key auth, workspace privacy enforcement, and the Dashboard REST API (`/api/v1/*`). |
 | **OTLP Decoding** | **`opentelemetry-proto`** + **`protobuf`** | Official OpenTelemetry protobuf definitions supporting both `http/protobuf` (`ParseFromString`) and `http/json` (`google.protobuf.json_format.Parse`), plus `gzip` decompression. |
-| **Event Stream & DLQ** | **Redpanda (Kafka protocol)** + **`aiokafka`** + **Redpanda Console** | Single-binary C++ Kafka-compatible broker (no JVM/ZooKeeper). Provides durable buffering (`acks="all"`, idempotent producer, partitioned by `org_id`), burst smoothing during DB maintenance, and Dead-Letter Queue (`metis.otlp.dlq`) isolation. Same codebase runs locally on Redpanda or in SaaS on Redpanda Cloud / Confluent Cloud / AWS MSK. |
-| **Ingest Consumer Workers** | **Dedicated Python Worker** (`python -m metis.worker_main`, `METIS_RUN_MODE=worker`) | Horizontally-scalable Kafka consumer group (`metis-ingest-workers`) draining `metis.otlp.events` in batches into PostgreSQL via `COPY`, committing offsets only after DB commit, with exponential-backoff retries and DLQ routing. |
+| **Event Stream & DLQ** | **Redpanda (Kafka protocol)** + **`aiokafka`** + **Redpanda Console** | Single-binary C++ Kafka-compatible broker using 4 domain-split topics (`metis.usage.events`, `metis.metrics.points`, `metis.content.captures`, `metis.ingest.dlq`), UTF-8 JSON v2 batch envelopes (`compression_type="gzip"`, `acks="all"`, keyed by `org_id`), and unified Edge + Stream DLQ metadata isolation. Same codebase runs locally on Redpanda or in SaaS on Redpanda Cloud / Confluent Cloud / AWS MSK. |
+| **Ingest Consumer Workers** | **Dedicated Python Worker** (`python -m metis.worker_main`, `METIS_RUN_MODE=worker`) | Horizontally-scalable Kafka consumer group (`metis-ingest-workers`) subscribing to `metis.usage.events`, `metis.metrics.points`, and `metis.content.captures`, writing batches into PostgreSQL via `COPY`, committing offsets only after DB commit, with exponential-backoff retries and `metis.ingest.dlq` routing. |
 | **Database & Driver** | **PostgreSQL 16** + **`asyncpg`** | `asyncpg`'s `copy_records_to_table` gives high-throughput batched async writes. Holds both relational data (orgs, seats, ingest keys, pricing, audit logs) and monthly range-partitioned event tables. |
 | **Migrations** | **Alembic** | Standard, versioned SQL schema migrations run automatically on container startup. |
 | **Frontend** | **React 19 + TypeScript + Vite** | Fast HMR in dev; compiled static bundle served directly by FastAPI (`StaticFiles`) in the same Docker container. |
 | **UI & Charts** | **Tailwind CSS + Recharts + Lucide Icons** | Clean, opinionated executive dashboard components with full light/dark theme support. |
 | **Packaging & IaC** | **Docker Compose (5 services)** & **Terraform (`infra/terraform/`)** | `postgres`, `redpanda`, `redpanda-console` (`:8080`), `metis` Edge (`:8000`), and `metis-worker`. Includes runnable local Docker Terraform and production AWS ECS Fargate + RDS + Redpanda Cloud Terraform environments. |
-| **License** | **Apache-2.0** | Permissive enterprise-friendly open-source license with patent grant. |
+| **License** | **AGPL-3.0** | Strong copyleft open-source license covering network and hosted SaaS use. |
 
 ### Why Not ClickHouse / Grafana?
 - **vs. ClickHouse**: ClickHouse shines at 50,000+ seats, but doubles operational and RAM overhead for 120–2,000 seats. All analytics queries sit behind a clean repository interface (`AnalyticsRepository`) so the event-table backend can be swapped to ClickHouse/TimescaleDB later if hosted SaaS scale demands it.
@@ -47,16 +49,18 @@ flowchart LR
     subgraph Edge["Metis Edge (FastAPI + Built React SPA)"]
         direction TB
         OTLP["OTLP/HTTP Receiver<br/>POST /v1/logs, /v1/metrics, /v1/traces<br/>(protobuf & JSON, gzip)"]
-        Auth["API Key Auth &<br/>Org/Team Resolution"]
-        Sanitizer["Privacy Allowlist Filter<br/>(Strips prompts, code, args in memory)"]
-        Producer["RedpandaProducer (aiokafka)<br/>acks=all · gzip · key=org_id"]
-        API["Dashboard REST API<br/>/api/v1/*"]
+        Auth["API Key Auth &<br/>Org / Privacy Mode Resolution"]
+        Sanitizer["Privacy Policy Filter<br/>(privacy_first drops content in memory;<br/>full_capture emits isolated ContentCapture)"]
+        Producer["RedpandaProducer (aiokafka)<br/>json-v2 batch · gzip · key=org_id"]
+        API["Dashboard & Sync REST API<br/>/api/v1/* · /v1/agent-config"]
         SPA["Static React SPA<br/>(FastAPI StaticFiles)"]
     end
 
     subgraph Stream["Redpanda (Kafka Protocol) + Console (:8080)"]
-        EventsTopic["Topic: metis.otlp.events<br/>(6 partitions, partitioned by org_id)"]
-        DlqTopic["Topic: metis.otlp.dlq<br/>(2 partitions, Dead-Letter Queue)"]
+        UsageTopic["Topic: metis.usage.events<br/>(API, Tool & Seat events)"]
+        MetricsTopic["Topic: metis.metrics.points<br/>(High-volume metrics)"]
+        ContentTopic["Topic: metis.content.captures<br/>(Opt-in full_capture only)"]
+        DlqTopic["Topic: metis.ingest.dlq<br/>(Edge + Stream DLQ metadata)"]
         Console["Redpanda Console (:8080)<br/>Topics, Lag & DLQ Inspector"]
     end
 
@@ -67,33 +71,43 @@ flowchart LR
 
     subgraph Storage["PostgreSQL 16"]
         Events["Partitioned Event Tables<br/>(api_events, tool_events, activity_metrics)"]
+        Captures["Isolated Content Captures<br/>(content_captures, 1-90d RLS)"]
         Rollups["Pre-aggregated Rollups<br/>(daily_user_stats)"]
         Meta["Relational Tables<br/>(organizations, seats, ingest_keys, audit_logs)"]
     end
 
     Agents -- "Async OTLP/HTTP<br/>(Bearer token)" --> OTLP
     OTLP --> Auth --> Sanitizer --> Producer
-    Producer -- "Kafka Binary Protocol" --> EventsTopic
-    EventsTopic --> Consumer
+    OTLP -- "On HTTP parse / size rejection" --> DlqTopic
+    Producer -- "JSON v2 batch envelopes" --> UsageTopic
+    Producer -- "JSON v2 batch envelopes" --> MetricsTopic
+    Producer -- "Opt-in full_capture only" --> ContentTopic
+    UsageTopic --> Consumer
+    MetricsTopic --> Consumer
+    ContentTopic --> Consumer
     Consumer -- "On malformed /<br/>exhausted retries" --> DlqTopic
     Consumer --> Writer
     Writer -- "asyncpg COPY<br/>(commit offset after DB commit)" --> Events
+    Writer -- "Isolated insert" --> Captures
     Writer --> Rollups
-    Console -. "Admin API" .- EventsTopic
+    Console -. "Admin API" .- UsageTopic
     Console -. "Admin API" .- DlqTopic
     SPA --> API
     API --> Rollups
     API --> Events
+    API --> Captures
     API --> Meta
 ```
 
 ### Asynchronous Streaming Ingestion Pipeline
-1. **Non-Blocking Receive**: `POST /v1/logs`, `POST /v1/metrics`, and `POST /v1/traces` decompress `gzip` if present and decode either `application/x-protobuf` or `application/json` using `opentelemetry-proto`.
-2. **Auth & Tenant Scoping**: Validates `Authorization: Bearer mt_...` (or `X-Metis-Key`) against an in-memory TTL cache of SHA-256 hashed `ingest_keys`, resolving `org_id` (and optional `default_team`).
-3. **Privacy-First Allowlist (Before Queuing)**: Only explicitly allowlisted attribute keys are extracted into typed Python dataclasses. Log `body` text, `prompt`, `assistant_response`, `tool_parameters`, and raw payloads are **dropped in memory before anything is serialized or published to Redpanda**—so raw prompts never enter the broker, DLQ, database, or logs.
-4. **Durable stream publish**. The edge publishes sanitized events to Kafka keyed by workspace and waits for broker acknowledgement. Shared deployments use authenticated TLS and sign envelopes so workers can verify the record and its workspace key. Local development can also use a bounded in-memory queue.
-5. **Consumer workers and retries**. Workers verify and decode broker records, bulk-write events, and update seats and rollups in one PostgreSQL transaction. They commit offsets after database writes succeed. Dead-letter records preserve failure metadata and source coordinates.
-6. **Partition management**. Monthly partitions are normally created two months ahead. Local mode runs maintenance at startup and daily. Shared mode schedules a separate database administration job for partition maintenance and retention.
+1. **Non-Blocking Receive**: `POST /v1/logs`, `POST /v1/metrics`, and `POST /v1/traces` decompress `gzip` if present and decode either `application/x-protobuf` or `application/json` using `opentelemetry-proto`. Malformed encodings, corrupt gzip, or out-of-window timestamps publish metadata-only diagnostics directly to `metis.ingest.dlq` (`source="edge"`).
+2. **Auth, Tenant & Privacy Resolution**: Validates `Authorization: Bearer mt_...` (or `X-Metis-Key`) against an in-memory TTL cache of SHA-256 hashed `ingest_keys`, resolving `org_id`, optional `default_team`, and the workspace's `privacy_mode` (`privacy_first` or `full_capture`).
+3. **Workspace Privacy Enforcement (Before Queuing)**:
+   - In **`privacy_first` mode (default)**, only explicitly allowlisted metadata attributes are extracted. Log `body` text, `prompt`, `assistant_response`, `tool_parameters`, and raw payloads are **dropped in memory before anything is serialized or published to Redpanda**—so raw prompts never enter the broker, DLQ, database, or logs.
+   - In **`full_capture` mode (opt-in)**, prompts, responses, and tool arguments are additionally extracted into `ContentCapture` records and routed exclusively to `metis.content.captures` -> `content_captures`, remaining absent from usage metrics, audit logs, and DLQ records.
+4. **Durable Domain-Split Stream Publish**. The edge groups items by `(topic, org_id)` into UTF-8 JSON v2 batch envelopes (`gzip` compressed at the Kafka batch layer) across `metis.usage.events`, `metis.metrics.points`, and (only when `full_capture` is enabled) `metis.content.captures`. Shared deployments use authenticated TLS and sign envelopes so workers can verify the record and its workspace key. Local development can also use a bounded in-memory queue.
+5. **Consumer workers and retries**. Workers verify and decode broker batches, bulk-write usage events, metrics, and isolated content captures, and update seats and rollups in one PostgreSQL transaction. They commit offsets after database writes succeed. Dead-letter records preserve failure metadata and source coordinates (`metis.ingest.dlq`).
+6. **Partition & Content Retention Management**. Monthly partitions are normally created two months ahead. Local mode runs maintenance at startup and daily. Shared mode schedules a separate database administration job for partition maintenance, retention expiry, and per-workspace `content_captures` pruning (`content_retention_days`, 1–90 days).
 
 ### Replay Guarantees, Metric Temporality & DLQ Operator Runbook
 
@@ -112,12 +126,12 @@ flowchart LR
   - `GET /readyz/dashboard`: Dashboard readiness (`200 OK` when PostgreSQL is reachable).
   - `GET /healthz`: Combined ALB/Docker readiness (stays `200 OK` with `status: "degraded"` during a PostgreSQL-only outage in streaming mode so warm-key OTLP ingest continues flowing).
   - Worker `GET :8001/healthz` listens on loopback and supplies consumer status for container supervision.
-- **DLQ Verification & Safe Replay Runbook (`metis.otlp.dlq`)**:
+- **DLQ Verification & Safe Replay Runbook (`metis.ingest.dlq`)**:
   1. **Inspect** quarantined records in Redpanda Console (`:8080`) or via CLI:
      ```bash
-     rpk topic consume metis.otlp.dlq -n 20 -f '%h %v\n'
+     rpk topic consume metis.ingest.dlq -n 20 -f '%h %v\n'
      ```
-     Each record carries `x-metis-error-type`, `x-metis-stream-id`, `x-metis-source-topic`, `x-metis-source-partition`, `x-metis-source-offset`, and `x-metis-payload-omitted`.
+     Each record carries `x-metis-error-type`, `x-metis-dlq-source` (`edge` or `stream`), `x-metis-stream-id`, `x-metis-source-topic`, `x-metis-source-partition`, `x-metis-source-offset`, and `x-metis-payload-omitted`.
   2. Use the error type and source coordinates to investigate. Dead-letter records omit the telemetry payload.
   3. After correcting the cause, use the authorized exporter or a controlled replay from the retained source topic to preserve the workspace, signature, and deduplication rules.
 
@@ -132,11 +146,13 @@ Every table carries `org_id` from Day 1. In single-tenant self-hosted mode, a de
 ```sql
 -- Tenants (single default row in self-hosted mode; multi-tenant in cloud SaaS)
 CREATE TABLE organizations (
-    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    name            TEXT NOT NULL,
-    slug            TEXT NOT NULL UNIQUE,
-    plan_tier       TEXT NOT NULL DEFAULT 'self_hosted', -- self_hosted | team | enterprise
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    name                    TEXT NOT NULL,
+    slug                    TEXT NOT NULL UNIQUE,
+    plan_tier               TEXT NOT NULL DEFAULT 'self_hosted', -- self_hosted | team | enterprise
+    privacy_mode            TEXT NOT NULL DEFAULT 'privacy_first', -- privacy_first | full_capture
+    content_retention_days  INT NOT NULL DEFAULT 14,               -- 1..90 days for content_captures
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 -- API keys used in OTEL_EXPORTER_OTLP_HEADERS
@@ -308,11 +324,9 @@ export OTEL_RESOURCE_ATTRIBUTES="team.name=platform,deployment.environment=prod"
 export OTEL_METRICS_INCLUDE_SESSION_ID=true
 export OTEL_METRICS_INCLUDE_ACCOUNT_UUID=true
 
-# 8. Privacy: DO NOT set these (kept off by default in Claude Code, and stripped by Metis anyway)
-# OTEL_LOG_USER_PROMPTS=0
-# OTEL_LOG_ASSISTANT_RESPONSES=0
-# OTEL_LOG_TOOL_DETAILS=0
-# OTEL_LOG_RAW_API_BODIES=0
+# 8. Privacy: managed automatically via install-metis.sh (/v1/agent-config sync)
+# - Privacy-First workspaces omit OTEL_LOG_USER_PROMPTS
+# - Full Content Capture workspaces set OTEL_LOG_USER_PROMPTS=1
 ```
 
 *For local testing/debugging, you can optionally set `OTEL_METRIC_EXPORT_INTERVAL=10000` (10s instead of default 60s) and `OTEL_LOGS_EXPORT_INTERVAL=5000` (5s).*
@@ -350,7 +364,7 @@ To avoid double-counting between metrics and log events, Metis uses **structured
 | `claude_code.api_request` | OTLP Logs | `api_events` + `daily_user_stats` | `model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `cost_usd`, `duration_ms`, `session.id`, `user.email` / `user.account_uuid`, `terminal.type` |
 | `claude_code.api_error` | OTLP Logs | `api_events` + `daily_user_stats` | `model`, `status_code`, `error` (mapped to safe enum), `duration_ms`, `session.id`, user ID |
 | `claude_code.tool_result` / `claude_code.tool_decision` | OTLP Logs | `tool_events` + `daily_user_stats` | `tool_name`, `decision` (`accept`/`reject`), `success`, `duration_ms`, `session.id`, user ID |
-| `claude_code.user_prompt` | OTLP Logs | Seat `last_seen_at` update only | `session.id`, user ID, timestamp (**prompt text & body always dropped**) |
+| `claude_code.user_prompt` | OTLP Logs | Seat `last_seen_at` (plus `content_captures` in `full_capture` mode) | `session.id`, user ID, timestamp (`prompt` captured only when workspace `privacy_mode = 'full_capture'`; dropped in memory in `privacy_first`) |
 | `claude_code.session.count` | OTLP Metrics | `activity_metrics` + `daily_user_stats.session_count` | count, `session.id`, user ID |
 | `claude_code.active_time.total` | OTLP Metrics | `activity_metrics` + `daily_user_stats.active_time_seconds` | active seconds, `session.id`, user ID |
 | `claude_code.lines_of_code.count` | OTLP Metrics | `activity_metrics` | delta LOC (`type=added/removed`), user ID |
@@ -421,5 +435,5 @@ Because every query and table is already `org_id`-scoped:
 2. **Privacy & Security Polish**: Optional user-ID pseudonymization mode (HMAC-SHA256 with org salt), privacy audit doc proving zero prompt/code storage, and configurable model pricing UI.
 3. **Community & Extensibility**:
    - Pluggable agent-adapter interface (`agent_type`) ready for Cursor, OpenAI Codex CLI, and Gemini CLI telemetry.
-   - GitHub Actions CI (pytest, frontend build, Docker image publish), `LICENSE` (Apache-2.0), `CONTRIBUTING.md`, and screenshot-rich `README.md` with a live demo mode (`METIS_DEMO_MODE=true`).
+   - GitHub Actions CI (pytest, frontend build, Docker image publish), `LICENSE` (AGPL-3.0), `CONTRIBUTING.md`, and screenshot-rich `README.md` with a live demo mode (`METIS_DEMO_MODE=true`).
 4. **Alerts & Exports**: Scheduled weekly Slack/email digest (active seats, weekly spend, dormant seats) and CSV exports across all tables.

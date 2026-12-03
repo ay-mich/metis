@@ -142,6 +142,54 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check version sync
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, re, tomllib
+          versions = {
+              "backend/metis/__init__.py": re.search(
+                  r'^__version__\s*=\s*"([^"]+)"',
+                  pathlib.Path("backend/metis/__init__.py").read_text(),
+                  re.M,
+              ).group(1),
+              "backend/pyproject.toml": tomllib.loads(
+                  pathlib.Path("backend/pyproject.toml").read_text()
+              )["project"]["version"],
+              "frontend/package.json": json.loads(
+                  pathlib.Path("frontend/package.json").read_text()
+              )["version"],
+              "frontend/src/App.tsx": re.search(
+                  r'\[appVersion,\s*setAppVersion\]\s*=\s*useState\("([^"]+)"\)',
+                  pathlib.Path("frontend/src/App.tsx").read_text(),
+              ).group(1),
+          }
+          assert len(set(versions.values())) == 1, f"Version mismatch: {versions}"
+          print(f"Verified synced version: {next(iter(versions.values()))}")
+          PY
+      - name: Validate Docker Compose configurations
+        run: |
+          docker compose config --quiet
+          POSTGRES_PASSWORD=placeholder \
+          METIS_EDGE_DATABASE_URL=postgresql://edge:placeholder@postgres:5432/metis \
+          METIS_WORKER_DATABASE_URL=postgresql://worker:placeholder@postgres:5432/metis \
+          METIS_DOMAIN=metis.example \
+          METIS_DASHBOARD_CIDRS=10.0.0.0/8 \
+          SESSION_SECRET=placeholder \
+          KAFKA_BOOTSTRAP_SERVERS=broker.example:9092 \
+          KAFKA_EDGE_SASL_USERNAME=edge \
+          KAFKA_EDGE_SASL_PASSWORD=placeholder \
+          KAFKA_WORKER_SASL_USERNAME=worker \
+          KAFKA_WORKER_SASL_PASSWORD=placeholder \
+          METIS_STREAM_SIGNING_SECRET=placeholder \
+            docker compose -f docker-compose.yml -f docker-compose.caddy.yml config --quiet
+      - name: Validate Caddyfile
+        run: |
+          docker run --rm --network none \
+            -e METIS_DOMAIN=metis.example \
+            -e METIS_DASHBOARD_CIDRS=10.0.0.0/8 \
+            -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 \
+            caddy validate --config /etc/caddy/Caddyfile
       - name: Scan source and local Git history for secrets
         run: python3 .github/security/scan-secrets.py
       - name: Lint Actions definitions
@@ -180,7 +228,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/repo:ro" -w /repo \
             ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb \
-            config --exit-code 1 --severity CRITICAL /repo
+            config --exit-code 1 --severity HIGH,CRITICAL /repo
 
   docker:
     name: Docker Build, Image Scan, and Passive Baseline

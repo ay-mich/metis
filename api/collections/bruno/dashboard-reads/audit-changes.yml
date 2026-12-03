@@ -5,7 +5,7 @@ info:
   seq: 15
 http:
   method: GET
-  url: '{{base_url}}/api/v1/changes?days=30&limit=200'
+  url: '{{base_url}}/api/v1/changes?days=30&sort_by=occurred_at&sort_dir=desc&limit=200&offset=0'
   headers:
     - name: Accept
       value: application/json
@@ -36,8 +36,20 @@ http:
       value: collection
       type: query
       disabled: true
+    - name: sort_by
+      value: occurred_at
+      type: query
+      disabled: false
+    - name: sort_dir
+      value: desc
+      type: query
+      disabled: false
     - name: limit
       value: '200'
+      type: query
+      disabled: false
+    - name: offset
+      value: '0'
       type: query
       disabled: false
 runtime:
@@ -53,4 +65,7 @@ docs: |-
   - days: Range 1 through 365.
   - start_date: Use YYYY-MM-DD.
   - end_date: Use YYYY-MM-DD.
+  - sort_by: Allowed values are occurred_at, actor, category, action.
+  - sort_dir: Allowed values are asc, desc.
   - limit: Range 1 through 500.
+  - offset: Range 0 through 100000.

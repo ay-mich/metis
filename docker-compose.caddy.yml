@@ -77,7 +77,12 @@ services:
       - "443:443/udp"
     environment:
       METIS_DOMAIN: ${METIS_DOMAIN:?Set the shared HTTPS hostname}
+      # Internal deployments: restrict METIS_DASHBOARD_CIDRS to trusted VPN/office CIDRs.
+      # Public SaaS / OIDC deployments: set METIS_DASHBOARD_CIDRS="0.0.0.0/0 ::/0" with AUTH_MODE=oidc.
       METIS_DASHBOARD_CIDRS: ${METIS_DASHBOARD_CIDRS:?Set trusted dashboard source CIDRs, separated by spaces}
+      # Stripe webhook IP allowlist (defaults to loopback-only when billing is disabled).
+      # When BILLING_ENABLED=true, set to Stripe's published webhook delivery CIDRs (space-separated).
+      METIS_STRIPE_WEBHOOK_CIDRS: ${METIS_STRIPE_WEBHOOK_CIDRS:-127.0.0.1/32}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data

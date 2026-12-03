@@ -19,7 +19,7 @@ from fastapi.responses import RedirectResponse
 from metis.auth import DASHBOARD_SESSION_COOKIE, create_user_dashboard_session
 from metis.config import settings
 from metis.db import hash_api_key
-from metis.ingest.router import _client_ip
+from metis.ingest.router import SlidingWindowRateLimiter, _client_ip
 from metis.tenant import control_connection
 
 router = APIRouter(prefix="/api/v1/auth/oidc", tags=["auth"])
@@ -179,6 +179,28 @@ async def oidc_start(
 ) -> RedirectResponse:
     if settings.auth_mode not in ("oidc", "hybrid"):
         raise HTTPException(status_code=404, detail="OIDC sign-in is not enabled")
+
+    client_ip = _client_ip(request)
+    state_obj = request.app.state
+    limits = getattr(state_obj, "oidc_start_limits", None)
+    if (
+        limits is None
+        or limits[0].max_requests != settings.oidc_start_rate_limit_per_min
+        or limits[1].max_requests != settings.oidc_start_global_rate_limit_per_min
+    ):
+        limits = state_obj.oidc_start_limits = (
+            SlidingWindowRateLimiter(settings.oidc_start_rate_limit_per_min),
+            SlidingWindowRateLimiter(settings.oidc_start_global_rate_limit_per_min, max_buckets=1),
+        )
+    per_ip, global_limit = limits
+    if not per_ip.can_allow(client_ip) or not global_limit.can_allow("instance"):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many sign-in attempts",
+            headers={"Retry-After": "60"},
+        )
+    per_ip.allow(client_ip)
+    global_limit.allow("instance")
 
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(24)

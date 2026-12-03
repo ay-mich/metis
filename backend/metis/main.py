@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -10,13 +11,14 @@ import asyncpg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from metis import __version__
 from metis.analytics.repository import AnalyticsRepository
 from metis.analytics.router import router as analytics_router
-from metis.auth import IngestKeyCache
+from metis.auth import IngestKeyCache, resolve_dashboard_principal
+from metis.cloud.billing import SeatLimitExceededError
 from metis.cloud.billing import router as billing_router
 from metis.cloud.billing import webhook_router as billing_webhook_router
 from metis.config import settings
@@ -32,17 +34,20 @@ from metis.db import (
     run_alembic_migrations,
 )
 from metis.ingest.installer import router as installer_router
-from metis.ingest.router import SlidingWindowRateLimiter
+from metis.ingest.router import SlidingWindowRateLimiter, _client_ip
 from metis.ingest.router import router as otlp_router
 from metis.ingest.worker import IngestWorker
+from metis.logging_config import configure_logging
 from metis.oidc import router as oidc_router
-from metis.platform_telemetry import PlatformTelemetryCollector, classify_route_group
+from metis.platform_telemetry import (
+    PlatformTelemetryCollector,
+    classify_route_group,
+    collect_live_runtime,
+    render_prometheus_metrics,
+)
 from metis.workspaces import router as workspaces_router
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
-)
+configure_logging(settings.log_format)
 logger = logging.getLogger("metis.main")
 
 
@@ -98,7 +103,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Metis",
-    description="Open-source, privacy-first analytics dashboard for AI coding agents",
+    description="Open-source, privacy-first by default analytics dashboard for AI coding agents",
     version=__version__,
     lifespan=lifespan,
     docs_url="/docs" if settings.deployment_mode == "local" else None,
@@ -121,6 +126,11 @@ app.add_middleware(DashboardSecurityMiddleware)
 @app.exception_handler(RequestValidationError)
 async def invalid_request(_request: Request, _exc: RequestValidationError) -> JSONResponse:
     return JSONResponse({"detail": "Request validation failed"}, status_code=422)
+
+
+@app.exception_handler(SeatLimitExceededError)
+async def seat_limit_exceeded(_request: Request, exc: SeatLimitExceededError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=402)
 
 
 @app.middleware("http")
@@ -281,6 +291,49 @@ def _minimal_readiness(ready: bool) -> JSONResponse:
     return JSONResponse(
         status_code=200 if ready else 503,
         content={"status": "ok" if ready else "unavailable"},
+    )
+
+
+def _is_loopback_ip(raw_ip: str) -> bool:
+    try:
+        return ipaddress.ip_address(raw_ip).is_loopback
+    except ValueError:
+        return False
+
+
+async def _is_metrics_authorized(request: Request) -> bool:
+    if _is_loopback_ip(_client_ip(request)):
+        return True
+    if getattr(request.app.state, "pool", None) is None:
+        return False
+    try:
+        principal = await resolve_dashboard_principal(request)
+    except (asyncpg.PostgresError, OSError, TimeoutError):
+        return False
+    if principal is None or principal.role != "admin" or principal.auth_method == "none":
+        return False
+    if principal.auth_method == "password":
+        return True
+    operator_emails = {
+        email.strip().lower()
+        for email in settings.operator_emails.split(",")
+        if email.strip()
+    }
+    return (principal.email or "").lower() in operator_emails
+
+
+@app.get("/metrics", include_in_schema=False)
+async def prometheus_metrics(request: Request) -> PlainTextResponse:
+    if not settings.metrics_enabled or not await _is_metrics_authorized(request):
+        raise HTTPException(status_code=404, detail="Not found")
+    pool = getattr(request.app.state, "pool", None)
+    if pool is None:
+        raise HTTPException(status_code=503, detail="Metrics unavailable")
+    worker = getattr(request.app.state, "ingest_worker", None)
+    runtime = await collect_live_runtime(pool, worker)
+    return PlainTextResponse(
+        render_prometheus_metrics(runtime),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
     )
 
 

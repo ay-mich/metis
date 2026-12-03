@@ -202,7 +202,11 @@ export function HomePage({
     <div className="space-y-6">
       <PageHeading
         title={setup?.org_name ? `${setup.org_name} Overview` : "Metis Overview"}
-        description="Unified, privacy-first analytics across all connected AI coding agents."
+        description={
+          fullCaptureActive
+            ? "Unified telemetry and opt-in prompt analytics across all connected AI coding agents."
+            : "Unified, privacy-first analytics across all connected AI coding agents."
+        }
         actions={<ReportExportLink />}
       />
 

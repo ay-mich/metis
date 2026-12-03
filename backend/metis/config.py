@@ -36,10 +36,17 @@ class Settings(BaseSettings):
     oidc_client_secret: str = Field(default="", repr=False)
     oidc_allowed_domains: str = ""
     oidc_bootstrap_owner_email: str = ""
+    oidc_start_rate_limit_per_min: int = Field(default=30, ge=0, le=10_000)
+    oidc_start_global_rate_limit_per_min: int = Field(default=300, ge=0, le=100_000)
 
     # Independent hosted/cloud toggles (both off by default for self-hosters)
     public_signup_enabled: bool = False
     billing_enabled: bool = False
+    operator_emails: str = ""
+    max_workspaces_per_user: int = Field(default=5, ge=0, le=100)
+    max_pending_invitations_per_workspace: int = Field(default=50, ge=1, le=1000)
+    billing_webhook_rate_limit_per_min: int = Field(default=120, ge=0, le=10_000)
+    billing_webhook_global_rate_limit_per_min: int = Field(default=600, ge=0, le=100_000)
     stripe_secret_key: str = Field(default="", repr=False)
     stripe_webhook_secret: str = Field(default="", repr=False)
     stripe_price_id_pro: str = ""
@@ -101,10 +108,12 @@ class Settings(BaseSettings):
     retention_days: int = 90
     partition_months_ahead: int = 2
 
-    # UI / Onboarding / Demo
+    # UI / Onboarding / Demo / Observability
     public_url: str = "http://localhost:8000"
     static_dir: str = ""
     metis_demo_mode: bool = False
+    log_format: Literal["text", "json"] = "text"
+    metrics_enabled: bool = False
 
     @field_validator("ingest_backend", "metis_run_mode", mode="before")
     @classmethod

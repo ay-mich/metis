@@ -102,10 +102,8 @@ dialog::backdrop {
   color: var(--metis-accent);
 }
 
-@supports selector(:interest-source) {
-  .metis-tooltip-trigger:interest-source {
-    color: var(--metis-accent);
-  }
+.metis-tooltip-trigger:has(+ .metis-tooltip:is(:popover-open, .\:popover-open)) {
+  color: var(--metis-accent);
 }
 
 @supports not selector(:popover-open) {

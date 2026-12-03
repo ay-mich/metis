@@ -1,4 +1,5 @@
 export { AlertBanner } from "./AlertBanner";
+export { CaptureFeedCard } from "../CaptureFeedCard";
 export { ChartCard } from "./ChartCard";
 export { ChartLegend } from "./ChartLegend";
 export { SelectableCard } from "./SelectableCard";
@@ -6,6 +7,7 @@ export { DataTable, type Column } from "../DataTable";
 export { InfoTooltip } from "../InfoTooltip";
 export { InsightsPanel } from "../InsightsPanel";
 export { KpiCard } from "../KpiCard";
+export { DEFAULT_PAGE_SIZE, PAGE_SIZE_OPTIONS, TablePagination } from "../TablePagination";
 export { Button } from "./Button";
 export { PageHeading } from "./PageHeading";
 export { SettingsRow, SettingsSection, settingsControlClass } from "./SettingsSection";

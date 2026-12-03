@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 from urllib.parse import urlsplit
 
 import asyncpg
@@ -12,6 +13,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from metis.auth import extract_bearer_token, resolve_dashboard_role
 from metis.config import settings
+from metis.ingest.router import _client_ip
 
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _PUBLIC_API = frozenset({
@@ -71,6 +73,13 @@ def dashboard_local_origins() -> tuple[str, ...]:
             f"{public_url.scheme}://{host}{port}" for host in ("localhost", "127.0.0.1", "[::1]")
         )
     return local_origins
+
+
+def _is_loopback_client(request: Request) -> bool:
+    try:
+        return ipaddress.ip_address(_client_ip(request)).is_loopback
+    except ValueError:
+        return False
 
 
 def _trusted_host(request: Request) -> bool:
@@ -201,7 +210,11 @@ class DashboardSecurityMiddleware:
                     headers["Cache-Control"] = "no-store"
             await send(message)
 
-        if path not in _PUBLIC_PROBES and not _trusted_host(request):
+        if (
+            path not in _PUBLIC_PROBES
+            and not (path == "/metrics" and _is_loopback_client(request))
+            and not _trusted_host(request)
+        ):
             response = JSONResponse({"detail": "Request host is not allowed"}, status_code=400)
             await response(scope, receive, secure_send)
             return
@@ -219,6 +232,17 @@ class DashboardSecurityMiddleware:
                 await response(scope, receive, secure_send)
                 return
             if request.method not in _SAFE_METHODS:
+                if (request.method, path) in _WEBHOOK_API:
+                    from metis.cloud.billing import check_billing_webhook_rate_limit
+
+                    try:
+                        check_billing_webhook_rate_limit(request)
+                    except HTTPException as exc:
+                        response = JSONResponse(
+                            {"detail": exc.detail}, exc.status_code, headers=exc.headers
+                        )
+                        await response(scope, receive, secure_send)
+                        return
                 if path in _SENSITIVE_DOWNLOADS:
                     if self._heavy_requests.locked():
                         response = JSONResponse(

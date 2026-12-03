@@ -2,8 +2,6 @@ import { ReportExportLink } from "../components/ReportExportLink";
 import { useEffect, useMemo, useState } from "react";
 import {
   Bot,
-  ChevronLeft,
-  ChevronRight,
   Cpu,
   DollarSign,
   History,
@@ -13,7 +11,7 @@ import {
   User,
   Users,
 } from "lucide-react";
-import { DataTable, type Column } from "../components/DataTable";
+import { DataTable, type Column } from "../components/ui";
 import { KpiCard } from "../components/KpiCard";
 import {
   api,
@@ -22,6 +20,9 @@ import {
   type ChangesResponse,
 } from "../lib/api";
 import { formatDateTime, useAppSettings } from "../lib/localization";
+import { useServerPagination } from "../lib/useServerPagination";
+
+type ChangesSortBy = "occurred_at" | "actor" | "category" | "action";
 
 interface ChangesPageProps {
   days: number;
@@ -78,7 +79,9 @@ const FIELD_LABELS: Record<string, string> = {
   monthly_seat_cost: "Monthly seat cost",
   is_licensed: "Licensed",
   provider: "Provider",
-  name: "Key name",
+  name: "Name",
+  slug: "Workspace slug",
+  key_prefix: "Key prefix",
   expires_at: "Key expiry",
   onboarding_completed: "Onboarding completed",
   privacy_mode: "Privacy mode",
@@ -95,7 +98,14 @@ const FIELD_LABELS: Record<string, string> = {
   default_date_range_days: "Default date range",
   default_dormant_days: "Dormancy threshold",
   cache_hit_target_pct: "Cache hit target",
-  default_seat_cost_usd: "Default seat cost",
+  default_seat_cost_usd: "Fallback seat cost",
+  plan_name: "Subscription plan",
+  seat_cost_usd: "Subscription seat cost",
+  billing_cycle: "Billing cycle",
+  monthly_seat_cost_usd: "Monthly seat equivalent",
+  included_all_models: "Include all provider models",
+  custom_seat_cost_override: "Custom seat cost override",
+  agent_type: "Provider",
   model_pattern: "Model ID",
   billing_mode: "Billing mode",
   replacement_model: "Alternative model",
@@ -105,10 +115,20 @@ const FIELD_LABELS: Record<string, string> = {
   cache_write_per_1m: "Cache write rate",
   events_updated: "Requests repriced",
   daily_rows_updated: "Daily totals rebuilt",
+  plan: "Plan",
+  seat_limit: "Seat limit",
+  role: "Role",
+};
+
+const NULL_VALUE_LABELS: Record<string, string> = {
+  seat_limit: "Unlimited",
+  default_team: "None",
 };
 
 function formatDiffValue(field: string, value: unknown): string {
-  if (value === null || value === undefined || value === "") return "None";
+  if (value === null || value === undefined || value === "") {
+    return NULL_VALUE_LABELS[field] ?? "None";
+  }
   if (Array.isArray(value)) {
     if (field === "affected_developers") {
       return `${value.length} ${value.length === 1 ? "developer" : "developers"}`;
@@ -118,8 +138,16 @@ function formatDiffValue(field: string, value: unknown): string {
   }
   if (typeof value === "boolean") return value ? "Yes" : "No";
   if (field === "expires_at" && typeof value === "string") return formatDateTime(value);
-  if ((field === "monthly_seat_cost" || field === "default_seat_cost_usd") && typeof value === "number") {
+  if (
+    (field === "monthly_seat_cost" ||
+      field === "default_seat_cost_usd" ||
+      field === "monthly_seat_cost_usd") &&
+    typeof value === "number"
+  ) {
     return `USD ${value.toFixed(2)}/mo`;
+  }
+  if (field === "seat_cost_usd" && typeof value === "number") {
+    return `USD ${value.toFixed(2)}`;
   }
   return String(value);
 }
@@ -143,21 +171,27 @@ function renderDiffBadges(changes: Record<string, unknown>) {
     <div className="mt-1 flex flex-wrap gap-1.5">
       {diffItems.map((item) => {
         const label = FIELD_LABELS[item.field] ?? item.field;
+        const nullLabel = NULL_VALUE_LABELS[item.field];
+        const fromNull = item.from === null || item.from === undefined;
+        const toNull = item.to === null || item.to === undefined;
         const fromStr = formatDiffValue(item.field, item.from);
         const toStr = formatDiffValue(item.field, item.to);
+        const showSingleNullLabel = Boolean(nullLabel) && fromNull && toNull;
+        const showFrom = !showSingleNullLabel && (!fromNull || Boolean(nullLabel));
+        const showTo = !toNull || Boolean(nullLabel);
         return (
           <span
             key={item.field}
             className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] text-slate-600"
           >
             <span className="font-medium text-slate-700">{label}:</span>
-            {item.from !== null && item.from !== undefined && (
+            {showFrom && (
               <span className="line-through opacity-70">{fromStr}</span>
             )}
-            {item.from !== null && item.from !== undefined && item.to !== null && item.to !== undefined && (
+            {showFrom && showTo && (
               <span aria-hidden="true">→</span>
             )}
-            {item.to !== null && item.to !== undefined ? (
+            {showTo ? (
               <span className="font-medium text-slate-900">{toStr}</span>
             ) : (
               <span className="font-medium text-rose-700">Removed</span>
@@ -169,8 +203,6 @@ function renderDiffBadges(changes: Record<string, unknown>) {
   );
 }
 
-const CHANGES_PAGE_SIZE = 100;
-
 export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesPageProps) {
   useAppSettings();
   const [data, setData] = useState<ChangesResponse | null>(null);
@@ -178,31 +210,39 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
   const [error, setError] = useState<string | null>(null);
   const [category, setCategory] = useState("");
   const [actor, setActor] = useState("");
-  const [offset, setOffset] = useState(0);
+  const [sortBy, setSortBy] = useState<ChangesSortBy>("occurred_at");
+  const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [refreshTick, setRefreshTick] = useState(0);
 
-  const filterKey = `${days}|${startDate ?? ""}|${endDate ?? ""}|${category}|${actor}`;
-  const [prevFilterKey, setPrevFilterKey] = useState(filterKey);
-  if (filterKey !== prevFilterKey) {
-    setPrevFilterKey(filterKey);
-    setOffset(0);
-  }
+  const {
+    pageSize,
+    offset,
+    searchInput,
+    debouncedSearch,
+    setOffset,
+    setSearchInput,
+    onPageSizeChange,
+  } = useServerPagination({
+    scopeKey: `${days}|${startDate ?? ""}|${endDate ?? ""}|${category}|${actor}|${sortBy}|${sortDir}`,
+    total: data?.total,
+  });
 
   useEffect(() => {
     let active = true;
     setLoading(true);
     setError(null);
-    setData(null);
     api
       .changes(
         days,
         category || undefined,
         actor || undefined,
-        undefined,
+        debouncedSearch || undefined,
         startDate || undefined,
         endDate || undefined,
-        CHANGES_PAGE_SIZE,
-        offset
+        pageSize,
+        offset,
+        sortBy,
+        sortDir
       )
       .then((res) => {
         if (active) setData(res);
@@ -219,7 +259,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
     return () => {
       active = false;
     };
-  }, [days, startDate, endDate, category, actor, offset, refreshTick]);
+  }, [days, startDate, endDate, category, actor, debouncedSearch, pageSize, offset, sortBy, sortDir, refreshTick]);
 
   const columns = useMemo<Column<AuditChangeEntry>[]>(
     () => [
@@ -287,7 +327,6 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
       {
         key: "summary",
         label: "What Changed",
-        sortValue: (row) => row.summary,
         searchValue: (row) => `${row.summary} ${row.action} ${JSON.stringify(row.changes)}`,
         render: (row) => (
           <div className="min-w-[260px]">
@@ -299,7 +338,6 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
       {
         key: "entity_id",
         label: "Target",
-        sortValue: (row) => row.entity_id,
         render: (row) => {
           if (row.entity_type === "seat") {
             return (
@@ -384,15 +422,6 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
         />
       </div>
 
-      {error && (
-        <div
-          role="alert"
-          className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700"
-        >
-          {error}
-        </div>
-      )}
-
       {/* Filter bar */}
       <search className="flex flex-wrap items-center justify-between gap-3">
         <div
@@ -419,7 +448,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
                 <span>{tab.label}</span>
                 {summary && (
                   <span
-                    className={`rounded-full px-1.5 py-0.2 text-[10px] tabular-nums ${
+                    className={`rounded-full px-1.5 py-0.5 text-[10px] tabular-nums ${
                       active ? "bg-indigo-500 text-white" : "bg-slate-100 text-slate-500"
                     }`}
                   >
@@ -458,55 +487,36 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
         rows={data?.changes ?? []}
         columns={columns}
         rowKey={(row) => row.id}
-        defaultSortKey="occurred_at"
-        defaultSortDir="desc"
-        searchPlaceholder="Search loaded changes, users, targets…"
-        emptyMessage={
-          error
-            ? "Could not load change history."
-            : loading
-              ? "Loading change history…"
-              : "No changes recorded in this date window yet."
-        }
+        sortState={{ key: sortBy, dir: sortDir }}
+        onSortChange={(key, dir) => {
+          if (
+            key === "occurred_at" ||
+            key === "actor" ||
+            key === "category" ||
+            key === "action"
+          ) {
+            setSortBy(key);
+            setSortDir(dir);
+          }
+        }}
+        searchValue={searchInput}
+        onSearchChange={setSearchInput}
+        searchPlaceholder="Search changes, users, targets…"
+        itemLabel="changes"
+        loading={loading}
+        loadingMessage="Loading change history…"
+        error={error}
+        onRetry={() => setRefreshTick((t) => t + 1)}
+        serverPagination={{
+          total: data?.total ?? data?.changes.length ?? 0,
+          offset: data?.offset ?? offset,
+          pageSize,
+          onOffsetChange: setOffset,
+          onPageSizeChange,
+          loading,
+        }}
+        emptyMessage="No changes recorded in this date window yet."
       />
-
-      {data && (() => {
-        const matchedTotal = data.total ?? data.changes.length;
-        const displayedOffset = data.offset ?? offset;
-        const startRow = matchedTotal === 0 || data.changes.length === 0 ? 0 : displayedOffset + 1;
-        const endRow = Math.min(displayedOffset + data.changes.length, matchedTotal);
-        const canPrev = !loading && displayedOffset > 0;
-        const canNext = !loading && displayedOffset + CHANGES_PAGE_SIZE < matchedTotal;
-        if (matchedTotal <= CHANGES_PAGE_SIZE && displayedOffset === 0) return null;
-        return (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600 shadow-xs">
-            <span className="tabular-nums">
-              Showing {startRow.toLocaleString()}–{endRow.toLocaleString()} of{" "}
-              {matchedTotal.toLocaleString()} matching changes
-            </span>
-            <div className="inline-flex items-center gap-2">
-              <button
-                type="button"
-                disabled={!canPrev}
-                onClick={() => setOffset((prev) => Math.max(0, prev - CHANGES_PAGE_SIZE))}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
-                Previous
-              </button>
-              <button
-                type="button"
-                disabled={!canNext}
-                onClick={() => setOffset((prev) => prev + CHANGES_PAGE_SIZE)}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                Next
-                <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          </div>
-        );
-      })()}
     </div>
   );
 }

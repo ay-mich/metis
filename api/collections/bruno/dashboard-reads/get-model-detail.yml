@@ -2,7 +2,7 @@
 info:
   name: Get Model Detail
   type: http
-  seq: 19
+  seq: 20
 http:
   method: GET
   url: '{{base_url}}/api/v1/models/:model_name?days=30'

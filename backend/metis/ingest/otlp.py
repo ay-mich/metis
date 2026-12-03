@@ -457,7 +457,8 @@ def parse_otlp_logs(
             for record in scope_logs.log_records:
                 attrs = extract_allowed_attrs(list(record.attributes), ALLOWED_EVENT_ATTRS)
 
-                # Determine event name safely; never store record.body text.
+                # Determine event name safely; record.body is only read for prompt capture
+                # when capture_content=True and the body is not a literal event name.
                 event_name = str(attrs.get("event.name") or "").strip()
                 if not event_name and record.body.WhichOneof("value") == "string_value":
                     candidate = record.body.string_value.strip()
@@ -574,7 +575,7 @@ def parse_otlp_logs(
                     )
 
                 elif event_name == "claude_code.user_prompt":
-                    # Privacy-first: prompt content is NEVER read or stored.
+                    # Privacy-first by default: only capture prompt text below if capture_content=True.
                     items.append(
                         SeatPing(
                             org_id=org_id,

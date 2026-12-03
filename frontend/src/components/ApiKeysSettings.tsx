@@ -870,7 +870,7 @@ export function ApiKeysSettings({
                 {k.name}
               </button>
               <span
-                className={`inline-flex items-center rounded-full border px-1.5 py-0.25 text-[10px] font-medium ${badge.className}`}
+                className={`inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium ${badge.className}`}
               >
                 {badge.label}
               </span>

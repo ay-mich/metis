@@ -127,6 +127,16 @@ interface SeatSummary {
   dormant_threshold_days: number;
   utilization_pct: number;
   reclaimable_monthly_usd: number;
+  total_monthly_seat_spend_usd?: number;
+}
+
+export type SeatCostSource = "provider_subscription" | "custom_override" | "workspace_default";
+
+export interface SeatProviderBreakdown {
+  agent_type: string;
+  plan_name: string;
+  monthly_seat_cost_usd: number;
+  billing_cycle: "monthly" | "annual";
 }
 
 export interface CostCoverage {
@@ -145,6 +155,9 @@ export interface SeatRow {
   team_name: string;
   is_licensed: boolean;
   monthly_seat_cost: number;
+  seat_cost_source?: SeatCostSource;
+  custom_seat_cost_override?: boolean;
+  provider_subscriptions?: SeatProviderBreakdown[];
   first_seen_at: string | null;
   last_seen_at: string | null;
   requests: number;
@@ -288,6 +301,9 @@ export interface UserDetailResponse {
     team_name: string;
     is_licensed: boolean;
     monthly_seat_cost: number;
+    seat_cost_source?: SeatCostSource;
+    custom_seat_cost_override?: boolean;
+    provider_subscriptions?: SeatProviderBreakdown[];
     first_seen_at: string | null;
     last_seen_at: string | null;
     status: "active" | "dormant";
@@ -885,8 +901,29 @@ export interface ModelPricingRule {
   replacement_model: string | null;
 }
 
+export interface ProviderSubscriptionRule {
+  agent_type: string;
+  plan_name: string;
+  seat_cost_usd: number;
+  billing_cycle: "monthly" | "annual";
+  monthly_seat_cost_usd: number;
+  included_all_models: boolean;
+  updated_at?: string;
+  licensed_developers: number;
+  observed_developers: number;
+}
+
+export interface ProviderSubscriptionInput {
+  agent_type: string;
+  plan_name: string;
+  seat_cost_usd: number;
+  billing_cycle: "monthly" | "annual";
+  included_all_models: boolean;
+}
+
 export interface ModelPricingOverview {
   rules: ModelPricingRule[];
+  provider_subscriptions: ProviderSubscriptionRule[];
   unpriced_models: { agent_type: string; model: string; requests: number; requests_with_usage: number }[];
   schema_observations: {
     agent_type: string; item_name: string; temporality: string; status: string; seen_count: number;
@@ -1262,6 +1299,11 @@ export const api = {
         body: JSON.stringify({ token }),
       }
     ),
+  revokeWorkspaceInvitation: (invitationId: string) =>
+    fetchJson<{ revoked: boolean; id: string }>(
+      `/api/v1/workspaces/invitations/${encodeURIComponent(invitationId)}`,
+      { method: "DELETE" }
+    ),
   updateWorkspaceMember: (userId: string, role: "owner" | "admin" | "viewer") =>
     fetchJson<{ user_id: string; role: string }>(
       `/api/v1/workspaces/members/${encodeURIComponent(userId)}`,
@@ -1326,6 +1368,7 @@ export const api = {
     identifiers: string[];
     team_name?: string;
     monthly_seat_cost?: number;
+    use_provider_pricing?: boolean;
   }) =>
     fetchJson<{ updated: number; selected: number }>("/api/v1/seats/bulk", {
       method: "PATCH",
@@ -1455,6 +1498,7 @@ export const api = {
       display_name?: string | null;
       team_name?: string;
       monthly_seat_cost?: number;
+      use_provider_pricing?: boolean;
       is_licensed?: boolean;
     }
   ) =>
@@ -1478,6 +1522,17 @@ export const api = {
   deleteModelPricing: (agent: string, model: string) => fetchJson<{ deleted: boolean }>(
     `/api/v1/pricing/${encodeURIComponent(model)}${buildQuery({ agent_type: agent })}`, { method: "DELETE" },
   ),
+  saveProviderSubscription: (rule: ProviderSubscriptionInput) =>
+    fetchJson<ProviderSubscriptionRule>("/api/v1/pricing/subscriptions", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(rule),
+    }),
+  deleteProviderSubscription: (agentType: string) =>
+    fetchJson<{ deleted: boolean; agent_type: string }>(
+      `/api/v1/pricing/subscriptions/${encodeURIComponent(agentType)}`,
+      { method: "DELETE" },
+    ),
   recalculatePricing: () => fetchJson<{ events_updated: number; daily_rows_updated: number }>(
     "/api/v1/pricing/recalculate", { method: "POST" },
   ),
@@ -1559,7 +1614,9 @@ export const api = {
     startDate?: string,
     endDate?: string,
     limit?: number,
-    offset?: number
+    offset?: number,
+    sortBy?: "occurred_at" | "actor" | "category" | "action",
+    sortDir?: "asc" | "desc"
   ) =>
     fetchJson<ChangesResponse>(
       `/api/v1/changes${buildQuery({
@@ -1571,6 +1628,8 @@ export const api = {
         end_date: endDate,
         limit,
         offset,
+        sort_by: sortBy,
+        sort_dir: sortDir,
       })}`
     ),
   providerOverview: () => fetchJson<ProviderOverviewResponse>("/api/v1/providers/overview"),
@@ -1674,30 +1733,31 @@ export interface PlatformTableStorage {
 }
 
 interface PlatformRuntime {
+  scope?: "instance" | "workspace";
   status: "healthy" | "degraded" | string;
   version: string;
-  python_version: string;
-  started_at: string;
-  process_uptime_sec: number;
-  memory_rss_mb: number;
-  cpu_user_sec: number;
-  cpu_sys_sec: number;
-  ingest_backend: string;
-  run_mode: string;
+  python_version: string | null;
+  started_at: string | null;
+  process_uptime_sec: number | null;
+  memory_rss_mb: number | null;
+  cpu_user_sec: number | null;
+  cpu_sys_sec: number | null;
+  ingest_backend: string | null;
+  run_mode: string | null;
   auth_mode: string;
   retention_days: number;
   db_ok: boolean;
-  db_ping_ms: number;
-  db_size_bytes: number;
-  db_pool_size: number;
-  db_pool_in_use: number;
-  db_pool_free: number;
-  db_pool_max: number;
-  queue_depth: number;
-  queue_capacity: number;
-  uses_stream: boolean;
-  stream_connected: boolean;
-  worker_state: string;
+  db_ping_ms: number | null;
+  db_size_bytes: number | null;
+  db_pool_size: number | null;
+  db_pool_in_use: number | null;
+  db_pool_free: number | null;
+  db_pool_max: number | null;
+  queue_depth: number | null;
+  queue_capacity: number | null;
+  uses_stream: boolean | null;
+  stream_connected: boolean | null;
+  worker_state: string | null;
   oldest_unprocessed_event_age_sec: number | null;
   events_topic?: string | null;
   usage_topic?: string | null;
@@ -1928,6 +1988,7 @@ export interface BillingStatusResponse {
   plan: string;
   status: string;
   seat_limit: number | null;
+  licensed_seats?: number;
   current_period_end: string | null;
   has_customer?: boolean;
 }
