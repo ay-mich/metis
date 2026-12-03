@@ -17,6 +17,7 @@ frontend/tsconfig.tsbuildinfo
 !.env.example
 *.log
 .DS_Store
+.playwright-cli/
 
 # Terraform
 **/.terraform/

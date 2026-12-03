@@ -304,14 +304,26 @@ variable "kafka_sasl_mechanism" {
   }
 }
 
-variable "kafka_events_topic" {
-  description = "Primary Kafka/Redpanda topic for sanitized OTLP events"
+variable "kafka_usage_topic" {
+  description = "Primary Kafka/Redpanda topic for sanitized OTLP usage events"
   type        = string
-  default     = "metis.otlp.events"
+  default     = "metis.usage.events"
+}
+
+variable "kafka_metrics_topic" {
+  description = "Kafka/Redpanda topic for high-volume OTLP metric points"
+  type        = string
+  default     = "metis.metrics.points"
+}
+
+variable "kafka_content_topic" {
+  description = "Isolated Kafka/Redpanda topic for opt-in prompt/response content captures"
+  type        = string
+  default     = "metis.content.captures"
 }
 
 variable "kafka_dlq_topic" {
   description = "Dead-letter queue topic for failed/poison telemetry records"
   type        = string
-  default     = "metis.otlp.dlq"
+  default     = "metis.ingest.dlq"
 }

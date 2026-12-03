@@ -33,7 +33,15 @@ Open the [Metis API collections](./api/collections/README.md) for ready-to-run r
 ### Deploy with Terraform
 See [infra/terraform/README.md](./infra/terraform/README.md) for both the local Docker Terraform environment (`infra/terraform/environments/local`) and the production AWS SaaS environment (`infra/terraform/environments/aws-saas`).
 
-### Simulate a 120-Person Team Locally
+### Demo workspace
+
+Set `METIS_DEMO_MODE=true` and start Metis. Choose **Acme Corp (Demo)** under **Workspace** in the sidebar to explore the synthetic 120-seat sample. The workspace has its own PostgreSQL organization ID and is read-only in the dashboard. Metis rejects ingest keys belonging to the demo organization. Seeding code lives in `backend/metis/demo.py` and is loaded on startup only when demo mode is enabled.
+
+Set `METIS_DEMO_MODE=false` and recreate the web container to hide the workspace and stop seeding it. This leaves its existing rows available for a later re-enable. To permanently remove the sample after disabling the feature, delete the organization with both `slug = 'demo'` and `plan_tier = 'demo'` in PostgreSQL. Its telemetry and related records follow PostgreSQL’s foreign-key cascades.
+
+### Load-test a disposable workspace
+
+The `metis-sim` command sends synthetic telemetry through the receiver to the workspace owning the supplied ingest key. Use it against a disposable development instance.
 
 ```bash
 cd backend
@@ -62,15 +70,31 @@ npm run dev
 
 ## Reporting conventions
 
-Daily and weekly reports use UTC calendar dates. Relative ranges include the current UTC day. Custom ranges include both dates. The workspace time zone controls displayed event timestamps and the hourly activity heatmap. Adoption can be grouped by UTC day, week, or calendar month. Week starts are configurable.
+The workspace time zone applies to displayed timestamps, report date filters, calendar buckets, and CSV exports. Relative ranges include the current workspace day, and custom ranges include both dates. Adoption can be grouped by day, week, or month. Week starts are configurable. Metis stores event timestamps in UTC. Historical aggregates without retained event timestamps keep their original stored date.
 
 Costs are stored and exported in USD. Automatic display uses AUD for Australian timezones, with an optional USD override. AUD amounts are indicative conversions using the quoted date’s [ECB reference rates](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html) throughout the selected report. USD totals include provider-reported amounts, model-catalog estimates, and known historical amounts. Requests with unavailable pricing are counted separately. Older telemetry may have a known amount without a recorded pricing source. Retries are deduplicated for spans with valid trace and span IDs and for logs with a stable `log.record.uid`.
 
 Use **Export data** on a report to open **Application Settings → Data Exports** with the current workspace and filters selected. Pick more reports to download their CSV files in the same ZIP.
 
+**Agent Setup → All-provider telemetry** compares adapter coverage, registered metric names, and observed signals across the workspace. Provider details show the same core coverage, with request counts broken down by client surface and token usage. Spend, Reliability, MCP, and Productivity chart exporter measurements alongside request and tool event reports. Overlapping exporters and event counters keep their own values and sources.
+
+Codex setup enables a trace timing exporter alongside logs and metrics. OpenCode setup collects log events and flushes aggregate metrics every 15 seconds. For VS Code's separate [Copilot Agent Host exporter](https://code.visualstudio.com/docs/agents/guides/monitoring-agents#configure-dynamic-headers), configure the Metis endpoint and an ingest authorization header through the managed headers provider, with content capture disabled. The ordinary Copilot Chat extension uses its own Metis setup settings.
+
 Select rows in **Developer Spend** or the **Developer Roster** and choose **Edit selected** to update their team or USD monthly seat fee. Bulk edits apply to seats in the active workspace and are recorded in **Changes**.
 
 Run `npm test` from `frontend` for browser-client and reporting regression tests. Set `METIS_TEST_DATABASE_URL` to a disposable PostgreSQL instance and run `python -m pytest` in `backend` to include migration, database-role, and ingestion tests.
+
+### Import provider and delivery reports
+
+Workspace administrators can upload a JSON array in **Application Settings → Import Provider & Delivery Reports**. The endpoint is `POST /api/v1/report-import/{dataset}` with `billing`, `adoption`, or `delivery` as the dataset. Files are limited to 2,000 rows and 1 MiB. Each import reports how many rows changed, and repeating the same file has no effect.
+
+| Dataset | Record fields and reporting grain |
+| --- | --- |
+| Billing | One daily value per `day`, `source`, `measure`, `unit`, and optional `team_name`. Supply `amount` in the original currency, credits, or `aiu`. Use `billed` or `estimated` for currency and `consumed` for usage units. |
+| Adoption | One daily value per `day`, `source`, `measure`, and optional `team_name`. Supply the integer `amount` reported by the provider. |
+| Delivery | One snapshot per `kind` and stable `reference`. Supply `occurred_at` with an explicit offset, plus PR milestones and first CI outcome or production deployment milestones. Supply `agent_type` only when explicitly attributed. Metis hashes the reference before persistence. |
+
+The UI includes a sample for each dataset. Aggregate provider exports to the documented grain before uploading. Reimport a complete row to update it. Leave `team_name` empty for a workspace-wide record. Billing sources and units remain individually visible alongside telemetry in Spend. Daily provider adoption appears in Adoption, and imported PR and deployment outcomes appear in Productivity. Use PR metadata, timestamps, counts, and outcomes for delivery imports.
 
 ## Upgrading & Backups
 

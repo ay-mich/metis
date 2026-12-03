@@ -72,16 +72,28 @@ variable "worker_replicas" {
   }
 }
 
-variable "events_topic" {
-  description = "Primary Redpanda topic for sanitized OTLP telemetry events"
+variable "usage_topic" {
+  description = "Primary Redpanda topic for sanitized OTLP usage events"
   type        = string
-  default     = "metis.otlp.events"
+  default     = "metis.usage.events"
+}
+
+variable "metrics_topic" {
+  description = "Redpanda topic for high-volume OTLP metric points"
+  type        = string
+  default     = "metis.metrics.points"
+}
+
+variable "content_topic" {
+  description = "Isolated Redpanda topic for opt-in prompt/response content captures"
+  type        = string
+  default     = "metis.content.captures"
 }
 
 variable "dlq_topic" {
   description = "Dead-letter queue topic for malformed or unflushable records"
   type        = string
-  default     = "metis.otlp.dlq"
+  default     = "metis.ingest.dlq"
 }
 
 variable "public_url" {

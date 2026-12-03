@@ -13,7 +13,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Audit Bug Fixes (Backend & Frontend)**:
+  - Fixed `/api/v1/setup` returning empty `keys: []` for OIDC/hybrid admins by checking `request.state.dashboard_role == "admin"` instead of `get_current_actor(request) == "admin"`.
+  - Guarded `AnalyticsRepository.update_user_profile`'s fallback `INSERT ... ON CONFLICT DO UPDATE` so partial updates cannot overwrite existing seat fields on concurrent inserts.
+  - Fixed invalid TOML syntax in the Codex `config.toml` managed-config download and setup snippet templates (`headers` closing quote/brace).
+  - Added offset pagination (`limit`/`offset`) and result range footers to the Workspace Changes (`/changes`) and Captured Payloads (`/captures`) views.
+  - Prevented unrelated setup reloads (such as creating or revoking an API key) from overwriting unsaved agent toggles on Agent Setup (`/setup`).
+  - Cleared stale activity rows and aligned pagination bounds during filter transitions in `UserActivityTable`.
+  - Guarded zero-token cache hit / thinking ratio KPIs on Home and Model Detail to display `—` instead of `0%` / `0.0%`.
+  - Prevented cleared numeric inputs in Application Settings from submitting `0` by treating empty numeric values as invalid until filled.
+  - Exposed `loading` / `refreshing` state from `useAnalyticsData` and wired visual refresh feedback into Instance Health (`/system`).
+  - Clarified Seat Utilization tooltips so current-standing metrics (`Active 7d/30d`, `Dormant`, `Reclaimable Spend`, `Status`, `Last Seen`) are distinguished from windowed usage columns.
+- **Antigravity (AGY) Hook Content Capture**: Wired workspace `capture_content` into `metis-agy-config.json` and `metis-agy-hook.py` (`UserPromptSubmit`, `PostInvocation`, and `PostToolUse` tool arguments) when `full_capture` is active while continuing to drop all prompt/response/tool payloads locally in `privacy_first` mode.
+- **OpenCode Prompt Capture (`capturePromptInLogs` & OTLP Body Fallback)**: Wired `--capture-content` in `install-metis.sh` into `@devtheops/opencode-plugin-otel`'s `"capturePromptInLogs"` plugin option, added `"input.value"` / `"output.value"` attribute support, and stopped `_extract_content_capture()` from falling back to literal event-name log bodies such as `"user_prompt"`.
+
+### Changed
+- **Workspace-Synced Unified Installer (`GET /v1/agent-config`) & Simplified Setup UI**: Running `bash ./install-metis.sh` now authenticates once via `/v1/agent-config`, automatically configures all enabled local agents (`claude_code`, `gemini_cli`/Antigravity, `codex`, `github_copilot`, `opencode`, `cline`) with the workspace's `privacy_mode`, prunes disabled agents, and supports a single API-key-free `bash ./install-metis.sh --uninstall`. Updated `/setup` Step 3 and onboarding to present a single unified `WorkspaceInstallCard` (keeping cloud dashboard cards and optional per-agent manual details tucked cleanly below).
+- **Developer Table Ellipsis**: Updated `DeveloperLink` across all analytics and detail tables to render developer names and email addresses slightly smaller (`11px`) on a single line with ellipsis truncation and hover tooltips instead of wrapping mid-address.
+- **Domain-Split Redpanda Topics & Batch Envelopes**: Split the single `metis.otlp.events` stream into domain-specific topics (`metis.usage.events` for API/tool/seat events, `metis.metrics.points` for high-volume metrics, `metis.content.captures` for isolated opt-in captures, and `metis.ingest.dlq` for unified DLQ metadata) and replaced per-item Kafka records with UTF-8 JSON v2 batch envelopes (`compression_type="gzip"` at the Kafka batch layer) grouped by `(topic, org_id)`.
+- **Unified Edge + Stream DLQ & Specific Rejection Reasons**: Published HTTP edge OTLP rejection metadata (`otlp.logs`, `otlp.metrics`, `otlp.traces`) to `metis.ingest.dlq` alongside consumer quarantine events, introduced privacy-safe specific rejection error classes (`UnsupportedContentEncodingError`, `InvalidGzipPayloadError`, `InvalidEventTimestampError`), and surfaced Edge vs. Stream badges and topic config on `/system`.
+- **Configurable Workspace Privacy Mode & Content Capture Pipeline (`0020_content_captures`)**: Added per-workspace `privacy_mode` (`privacy_first` default vs. `full_capture`) and `content_retention_days` (1–90 days) selectable during onboarding and in Workspace Settings, routing opt-in prompt/response/tool-argument payloads through `metis.content.captures` into `content_captures` with `GET/DELETE /api/v1/content-captures`, `--capture-content` installer support, a direct `Download install-metis.sh` button, and a unified **Prompt Captures** (`/captures`) view + sidebar status indicator.
+- **Adoption Group By in Header**: Moved the Daily / Weekly / Monthly **Group by** selector from the Adoption page heading into the top header filter bar alongside Providers, Teams, and Date Range when viewing `/adoption`.
+- **Currency Rate Notice**: Removed the persistent "Approximate AUD · ECB rate" banner from every page and moved the active ECB rate date into Application Settings under Display Currency (keeping only the fallback warning if the rate is unavailable).
+- **User-Level Appearance Setting**: Moved the Light / Dark / System theme control out of the top header and Application Settings into the **Profile** page (`/profile`), keeping appearance strictly per-user rather than workspace-wide.
+- **Unified Header Filters**: Replaced the full-width provider pill ribbon with a compact **Providers** multi-select dropdown in the header, grouped with the Teams and Date Range filters (`Providers → Teams → Date Range`), and removed the duplicate provider chip filter from the Home page. Supports choosing one or more providers or **All Providers**, a one-click Reset, and green/amber telemetry status dots.
+- Standardized chart legends with matching series markers, clear left and right axis labels, and keys for the activity heatmap and cohort distribution.
+- Split Application Settings into Preferences, Workspace, Analytics, Data Imports, and Data Exports tabs.
+- Separated workspace creation from member and invitation management in Application Settings.
+- Moved demo selection to the sidebar workspace menu and limited sample provisioning to installations with demo mode enabled.
+- Removed unused frontend exports and unused backend state identified by Knip, Vulture, and Ruff.
+- Moved the Adoption Maturity Cohorts tiles directly below the Adoption summary metrics.
+- **Spend Model Cost Tables & Adoption Granularity Label**: Stacked **Reasoning / Thinking Token Split** and **Model Right-Sizing Candidates** full-width in `ModelCosts.tsx` to eliminate horizontal table scrolling on `/spend`, and added an explicit **Group by** label to the Daily/Weekly/Monthly bucket toggle on `/adoption` to distinguish it from the global header date range picker.
+- **Sidebar Information Architecture**: Reordered **Insights** (`Adoption → Seat Utilisation → Spend → Cache Efficiency → Productivity → Reliability → MCP`) and **Admin** (`Agent Setup → API Keys → Application Settings → Instance Health`) into logical usage-to-tooling and setup-to-operations flows.
+- **Agent Setup Page Flow (`/setup`)**: Updated the heading to **Agent Setup** and organized the page into three uniformly framed, full-width step cards (**Step 1 of 3: Choose Coding Agents & Providers**, **Step 2 of 3: Create or Manage Ingest API Keys**, **Step 3 of 3: Install Telemetry (Local or MDM)**).
+
 ### Added
+- **Prompt Intelligence, Insights & Cross-Section Progressive UI**: Added opt-in prompt analytics (`backend/metis/analytics/content_analysis.py`, `compute_content_capture_insights`, and SQL-aggregated `AnalyticsRepository.get_content_captures`) unlocking workflow intent classification, code/trace context rates, repeat/retry prompt friction, privacy-safe credential-pattern hygiene alerts, and session-level API cost/token correlation. Upgraded `/captures` with charts, Top Correlated Sessions, Top Prompting Developers, and full-text payload search, while progressively surfacing Prompt Intelligence highlights on Home and per-developer Prompt & Capture Profiles on Developer Detail in `full_capture` workspaces without altering `privacy_first` views.
+- Workspace owners can permanently delete an additional workspace from Application Settings after confirming its slug.
+- Added an all-provider telemetry overview with signal coverage, registered metrics, receiver observations, and links to each adapter. Provider details now show request and token coverage by client surface.
+- Added charts and CSV exports for every supported exporter metric family, receiver diagnostics on the provider pages, and separate MCP exporter call totals.
+- Added Codex trace timing and client diagnostics, Copilot engagement and VS Code visible-progress timing, Gemini resource and tool-phase metrics, and OpenCode idle-session summaries.
+- Fixed standards-compliant OTLP JSON trace IDs so trace measurements and retry deduplication work for JSON exporters.
+- Added an indigo shield-and-arrow favicon for Metis browser tabs.
+- Added daily API activity and request latency charts, exporter timing and coverage comparisons, and charts for tool recovery, first-use retention, reported reasoning, and session cache reuse. Reliability exports include daily counts and latency percentiles.
+- Productivity shows daily tool activity and lines of code in separate charts.
+- Added provider telemetry coverage and freshness, same-tool recovery, client-version latency, multi-model session share, and net cache savings to Insights and report exports.
+- Added first-use retention, session cache comparisons, and richer Codex, Copilot, Gemini, Antigravity, OpenCode, and MCP telemetry.
+- Added workspace report imports for provider billing and credits, provider adoption, pull requests, and production deployment outcomes.
+- Expanded Insights with exported turn and streaming timings, agent-run activity, retry counts, MCP connections, productivity signals, and separate Codex turn-cost estimates. OpenCode setup now exports reasoning separately.
+- **Interactive Entity Drill-Downs (`/tools/:tool`, `/models/:model`, `/clients/:agent/:version`)**:
+  - Added tenant-scoped drill-down endpoints (`GET /api/v1/tools/{tool_name}`, `GET /api/v1/models/{model_name}`, `GET /api/v1/clients/{agent_type}/{client_version}`) with unit tests in `backend/tests/test_drilldowns.py`.
+  - Made rows clickable on **Top Tool Calls & Accept Rates** (`/adoption`), **Tool Latency & Error Hotspots** (`/mcp`), **Pricing Coverage by Model**, **Reasoning / Thinking Token Split**, and **Model Right-Sizing Candidates** (`/spend`), and **Model Latency and API Errors** & **Client Versions** (`/reliability`), drilling into dedicated KPI, time-series chart, and developer-breakdown pages with full URL routing and tooltips.
+- **User Profile Page (`/profile`, `GET/PATCH /api/v1/auth/me`, `POST /api/v1/auth/logout-all`)**:
+  - Added a clickable account/profile block in the sidebar footer grouping the signed-in user's name/avatar and **Sign out** button together, cleanly separated from the `Zero-proxy OTLP/HTTP` / `Privacy allowlist active` status footer below.
+  - Added `/profile` displaying real account details (editable display name for named accounts with audit logging, email & verification badge, sign-in provider, account creation date, last sign-in timestamp), workspace memberships & roles, active session count & expiry, and **Sign out** / **Sign out all sessions** actions, with unit tests in `backend/tests/test_profile.py`.
 - **Named Accounts, Google/OIDC SSO & Multi-Tenant Workspaces (`0014_accounts_workspaces_rls`)**:
   - Added `users`, `org_memberships` (`owner`/`admin`/`viewer`), `workspace_invitations`, `oidc_auth_states`, and `org_subscriptions` tables, plus PostgreSQL Row-Level Security (`metis.tenant_id`) on tenant-scoped tables.
   - Added standards-compliant OIDC / Google SSO login (`AUTH_MODE=oidc` or `hybrid`) with PKCE (`S256`), single-use `state`/`nonce`, optional `OIDC_ALLOWED_DOMAINS`, and revocable named sessions.
@@ -26,6 +80,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `CONTRIBUTING.md`, GitHub Issue templates, and Upgrading & Backups documentation in `README.md`.
 
 ### Fixed
+- Aligned paired Reliability and MCP chart cards and plots, and matched comparison chart styling to the dashboard.
+- Date filters, dashboard analytics, and CSV exports use the workspace time zone, including daylight-saving day boundaries.
+- Kept repricing consistent with partially retained history, estimated cache opportunities with model-specific rates across the filtered workspace, and preserved separate tool timing series.
+- Halted ingestion on a confirmed broker offset rewind before it can silently skip new telemetry.
+- Preserved Copilot request, tool, cache, reasoning, and error telemetry, and surfaced attributed exporter timings and token counters separately from individual requests.
+- Measured Antigravity model invocation time with paired lifecycle hooks using only timing and correlation metadata.
+- Scoped pricing rules to each workspace and provider. Historical recalculation now preserves reported costs, updates subscription and pricing coverage, and uses the same rates as live ingest.
+- Clarified measured and estimated active time, corrected tool averages with missing durations, and showed timing coverage, isolated spend points, implicit-cache coverage, and tool activity when code-output data is unavailable.
+- Based model rightsizing on single-model sessions and configured alternative rates.
+- Made drill-down links visible and keyboard-accessible in Adoption, Spend, Reliability, and MCP, and preserved report filters when opening a detail link directly.
 - Bound shared dashboard queries to the authorized workspace and rejected unscoped tenant queries under the dashboard database role.
 - Required browser-bound OIDC sign-in, verified issuer-specific identity, and explicit approval for the first default workspace owner.
 - Protected workspace ownership changes and reset in-flight reporting and settings state on workspace switches.
