@@ -8,7 +8,7 @@
 - **Insights**: Seat Utilization with developer profiles, Spend, Cache Efficiency, Adoption, Productivity & MCP, Reasoning Tokens, Model Right-Sizing, Latency Percentiles, and Client Version Drift.
 - **Local and shared deployment**: `docker compose up` for loopback development, a shared HTTPS overlay, and local Docker and AWS ECS Fargate configurations under [infra/terraform/](./infra/terraform/README.md).
 
-See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full system design and streaming data flow, [SECURITY.md](./SECURITY.md) for privacy & security guarantees, and [CHANGELOG.md](./CHANGELOG.md) for release history.
+See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the full system design and streaming data flow, [docs/SECURITY.md](./docs/SECURITY.md) for privacy & security guarantees, and [CHANGELOG.md](./CHANGELOG.md) for release history.
 
 ---
 
@@ -24,7 +24,7 @@ On first boot, Metis runs migrations, maintains partitions, creates the Redpanda
 - The dashboard and OTLP edge listen at **http://localhost:8000**.
 - Enable the optional local Redpanda Console with `docker compose --profile diagnostics up -d redpanda-console`.
 
-For an existing installation, review the database retention rules and supported Redpanda upgrade path before recreating services. Follow [Security and deployment](./SECURITY.md) for shared access, legacy key rotation, and maintenance.
+For an existing installation, review the database retention rules and supported Redpanda upgrade path before recreating services. Follow [Security and deployment](./docs/SECURITY.md) for shared access, legacy key rotation, and maintenance.
 
 ### Try the API in Bruno or Postman
 
@@ -90,7 +90,7 @@ docker compose up -d --build --wait
 
 To use a published image, set `METIS_IMAGE` in `.env` to the exact GHCR image reference from the GitHub Release. Run `docker compose pull metis metis-worker` and then `docker compose up -d --no-build --wait` from the matching checkout.
 
-In shared deployments (`DEPLOYMENT_MODE=shared`), run schema migrations first with `python -m metis.db_admin migrate` before rolling the edge and worker containers. See [SECURITY.md](./SECURITY.md) and [infra/terraform/README.md](./infra/terraform/README.md) for Redpanda upgrade steps and daily maintenance scheduling.
+In shared deployments (`DEPLOYMENT_MODE=shared`), run schema migrations first with `python -m metis.db_admin migrate` before rolling the edge and worker containers. See [docs/SECURITY.md](./docs/SECURITY.md) and [infra/terraform/README.md](./infra/terraform/README.md) for Redpanda upgrade steps and daily maintenance scheduling.
 
 Schedule a brief maintenance window for shared deployments upgrading through migration `0015`. Pause the edge before applying the migration and start the new edge once it completes so requests use the new database tenant scope. Keep the database backup for recovery.
 
@@ -98,7 +98,7 @@ Schedule a brief maintenance window for shared deployments upgrading through mig
 
 - See [CONTRIBUTING.md](./CONTRIBUTING.md) for local setup, testing, and pull-request guidelines.
 - Report bugs or request features via GitHub Issues (never include raw ingest keys, passwords, or private telemetry).
-- Report security vulnerabilities privately following [SECURITY.md](./SECURITY.md).
+- Report security vulnerabilities privately following [docs/SECURITY.md](./docs/SECURITY.md).
 
 ## License
 

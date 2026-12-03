@@ -61,4 +61,4 @@ METIS_TEST_DATABASE_URL="postgresql://metis:metis@127.0.0.1:5432/metis" \
 
 ## Reporting Security Issues
 
-Please do **not** open public GitHub issues for security vulnerabilities. Follow the private reporting guidance in [SECURITY.md](./SECURITY.md).
+Please do **not** open public GitHub issues for security vulnerabilities. Follow the private reporting guidance in [docs/SECURITY.md](./docs/SECURITY.md).
