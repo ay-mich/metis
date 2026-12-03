@@ -110,10 +110,12 @@ async def _run_worker() -> int:
     health_server = await _start_worker_health_server(worker, settings.worker_health_port)
 
     logger.info(
-        "Standalone Metis Redpanda worker running (bootstrap=%s, group=%s, topic=%s)",
+        "Standalone Metis Redpanda worker running (bootstrap=%s, group=%s, topics=%s,%s,%s)",
         settings.kafka_bootstrap_servers,
         settings.kafka_consumer_group,
-        settings.kafka_events_topic,
+        settings.kafka_usage_topic,
+        settings.kafka_metrics_topic,
+        settings.kafka_content_topic,
     )
 
     stop_event = asyncio.Event()

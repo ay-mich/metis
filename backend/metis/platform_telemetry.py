@@ -667,6 +667,9 @@ async def collect_live_runtime(pool: asyncpg.Pool, worker: Any | None) -> dict[s
         "worker_state": str(stream.get("worker_state", "running" if worker else "idle")),
         "oldest_unprocessed_event_age_sec": stream.get("oldest_unprocessed_event_age_sec"),
         "events_topic": stream.get("events_topic"),
+        "usage_topic": stream.get("usage_topic"),
+        "metrics_topic": stream.get("metrics_topic"),
+        "content_topic": stream.get("content_topic"),
         "dlq_topic": stream.get("dlq_topic"),
         "table_storage": table_storage,
     }

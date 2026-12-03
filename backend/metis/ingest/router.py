@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import json
 import logging
 import time
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
-from functools import lru_cache
+from functools import lru_cache, partial
+from typing import Annotated
 
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -27,16 +29,18 @@ from metis.auth import (
 from metis.config import settings
 from metis.ingest.allowlist import safe_metadata_text
 from metis.ingest.otlp import (
+    InvalidEventTimestampError,
     MetricsParseResult,
     PayloadTooLargeError,
     decompress_body,
     event_time_window,
-    parse_otlp_logs,
+    parse_otlp_logs_with_observations,
     parse_otlp_metrics_with_status,
-    parse_otlp_traces,
+    parse_otlp_traces_with_observations,
 )
 from metis.ingest.worker import IngestWorker
 from metis.models import IngestItem, KeyUsageEvent
+from metis.tenant import control_connection
 
 logger = logging.getLogger("metis.ingest.router")
 
@@ -272,7 +276,7 @@ def _parse_payload[ParsedPayload: (list[IngestItem], MetricsParseResult)](
     min_time, max_time = event_time_window(datetime.now(UTC))
     for item in items:
         if not min_time <= item.occurred_at <= max_time:
-            raise ValueError("Invalid OTLP event timestamp")
+            raise InvalidEventTimestampError("Invalid OTLP event timestamp")
         if settings.ingest_lock_key_team:
             item.team_name = team or "Unassigned"
     return parsed
@@ -323,7 +327,7 @@ def _ingest_rejection(worker: IngestWorker) -> tuple[int, str, dict[str, str]]:
     )
 
 
-def _record_otlp_dlq(
+async def _record_otlp_dlq(
     request: Request,
     resolved: ResolvedKey,
     *,
@@ -331,6 +335,18 @@ def _record_otlp_dlq(
     error_type: str,
     payload_bytes: int,
 ) -> None:
+    worker = getattr(request.app.state, "ingest_worker", None)
+    if (
+        worker is not None
+        and hasattr(worker, "publish_edge_dlq")
+        and await worker.publish_edge_dlq(
+            org_id=resolved.org_id,
+            signal=signal,
+            error_type=error_type,
+            payload_bytes=payload_bytes,
+        )
+    ):
+        return
     collector = getattr(request.app.state, "platform_telemetry", None)
     if collector is None:
         return
@@ -396,12 +412,21 @@ async def ingest_logs(request: Request) -> Response:
         raise
 
     try:
-        items = await run_in_threadpool(
-            _parse_payload, parse_otlp_logs, raw, content_type,
+        parser = partial(
+            parse_otlp_logs_with_observations,
+            capture_content=(resolved.privacy_mode == "full_capture"),
+        )
+        parsed = await run_in_threadpool(
+            _parse_payload, parser, raw, content_type,
             request.headers.get("content-encoding"), max_bytes, resolved,
         )
+        items = parsed.items
+        if parsed.observations:
+            worker = getattr(request.app.state, "ingest_worker", None)
+            if worker is not None and hasattr(worker, "record_schema_observations"):
+                worker.record_schema_observations(parsed.observations)
     except PayloadTooLargeError as exc:
-        _record_otlp_dlq(
+        await _record_otlp_dlq(
             request, resolved, signal="logs", error_type="PayloadTooLargeError", payload_bytes=raw_len
         )
         _record_key_usage(
@@ -419,7 +444,7 @@ async def ingest_logs(request: Request) -> Response:
         ) from exc
     except Exception as exc:
         logger.warning("Failed to parse OTLP logs payload: %s", type(exc).__name__)
-        _record_otlp_dlq(
+        await _record_otlp_dlq(
             request, resolved, signal="logs", error_type=type(exc).__name__, payload_bytes=raw_len
         )
         _record_key_usage(
@@ -496,8 +521,12 @@ async def ingest_metrics(request: Request) -> Response:
             request.headers.get("content-encoding"), max_bytes, resolved,
         )
         items = parsed.items
+        if parsed.observations:
+            worker = getattr(request.app.state, "ingest_worker", None)
+            if worker is not None and hasattr(worker, "record_schema_observations"):
+                worker.record_schema_observations(parsed.observations)
     except PayloadTooLargeError as exc:
-        _record_otlp_dlq(
+        await _record_otlp_dlq(
             request, resolved, signal="metrics", error_type="PayloadTooLargeError", payload_bytes=raw_len
         )
         _record_key_usage(
@@ -515,7 +544,7 @@ async def ingest_metrics(request: Request) -> Response:
         ) from exc
     except Exception as exc:
         logger.warning("Failed to parse OTLP metrics payload: %s", type(exc).__name__)
-        _record_otlp_dlq(
+        await _record_otlp_dlq(
             request, resolved, signal="metrics", error_type=type(exc).__name__, payload_bytes=raw_len
         )
         _record_key_usage(
@@ -594,12 +623,21 @@ async def ingest_traces(request: Request) -> Response:
     events_count = 0
     if raw:
         try:
-            items = await run_in_threadpool(
-                _parse_payload, parse_otlp_traces, raw, content_type,
+            parser = partial(
+                parse_otlp_traces_with_observations,
+                codex_timing_only=request.headers.get("x-metis-codex-timing") == "1",
+                capture_content=(resolved.privacy_mode == "full_capture"),
+            )
+            parsed = await run_in_threadpool(
+                _parse_payload, parser, raw, content_type,
                 request.headers.get("content-encoding"), max_bytes, resolved,
             )
+            items = parsed.items
+            worker = getattr(request.app.state, "ingest_worker", None)
+            if parsed.observations and worker is not None and hasattr(worker, "record_schema_observations"):
+                worker.record_schema_observations(parsed.observations)
         except PayloadTooLargeError as exc:
-            _record_otlp_dlq(
+            await _record_otlp_dlq(
                 request, resolved, signal="traces", error_type="PayloadTooLargeError", payload_bytes=raw_len
             )
             _record_key_usage(
@@ -617,7 +655,7 @@ async def ingest_traces(request: Request) -> Response:
             ) from exc
         except Exception as exc:
             logger.warning("Failed to parse OTLP traces payload: %s", type(exc).__name__)
-            _record_otlp_dlq(
+            await _record_otlp_dlq(
                 request, resolved, signal="traces", error_type=type(exc).__name__, payload_bytes=raw_len
             )
             _record_key_usage(
@@ -665,3 +703,37 @@ async def ingest_traces(request: Request) -> Response:
         events_count=events_count,
     )
     return _otlp_ok_response(content_type)
+
+
+@router.get("/v1/agent-config")
+async def get_agent_config(
+    request: Request,
+    resolved: Annotated[ResolvedKey, Depends(_authenticate_otlp)],
+) -> dict:
+    """Return workspace agent selections and privacy mode for installer sync."""
+    _enforce_rate_limit(request)
+    async with control_connection(request.app.state.pool) as conn:
+        row = await conn.fetchrow(
+            "SELECT enabled_agents, privacy_mode FROM organizations WHERE id = $1",
+            resolved.org_id,
+        )
+
+    raw_agents = row["enabled_agents"] if row and "enabled_agents" in row else None
+    if isinstance(raw_agents, str):
+        try:
+            raw_agents = json.loads(raw_agents)
+        except ValueError:
+            raw_agents = []
+    enabled_agents = (
+        [str(a) for a in raw_agents if isinstance(a, str) and a.strip()]
+        if isinstance(raw_agents, list)
+        else []
+    )
+    raw_privacy = row["privacy_mode"] if row and "privacy_mode" in row else resolved.privacy_mode
+    privacy_mode = "full_capture" if raw_privacy == "full_capture" else "privacy_first"
+    return {
+        "enabled_agents": enabled_agents,
+        "privacy_mode": privacy_mode,
+        "capture_content": privacy_mode == "full_capture",
+        "default_team": resolved.default_team,
+    }

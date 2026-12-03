@@ -32,13 +32,18 @@ METIS_KEY="${{METIS_KEY:-}}"
 METIS_TEAM="${{METIS_TEAM:-}}"
 METIS_EMAIL="${{METIS_EMAIL:-}}"
 AGENT="all"
+AGENT_EXPLICIT="0"
 MDM_MODE="0"
 UNINSTALL="0"
+CAPTURE_CONTENT="0"
+CAPTURE_EXPLICIT="0"
+SYNC_QUIET="0"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --agent)
       AGENT="${{2:-all}}"
+      AGENT_EXPLICIT="1"
       shift 2
       ;;
     --endpoint)
@@ -59,6 +64,11 @@ while [[ $# -gt 0 ]]; do
       ;;
     --mdm)
       MDM_MODE="1"
+      shift
+      ;;
+    --capture-content)
+      CAPTURE_CONTENT="1"
+      CAPTURE_EXPLICIT="1"
       shift
       ;;
     --uninstall)
@@ -114,6 +124,7 @@ for label, max_len in (("METIS_TEAM", 120), ("METIS_EMAIL", 256)):
 PY
 
 export METIS_MDM="$MDM_MODE"
+export METIS_CAPTURE_CONTENT="$CAPTURE_CONTENT"
 
 metis_python() {{
   {{
@@ -144,6 +155,7 @@ configure_json_file() {{
   METIS_KEY="$METIS_KEY" \\
   METIS_TEAM="$METIS_TEAM" \\
   METIS_EMAIL="$METIS_EMAIL" \\
+  METIS_CAPTURE_CONTENT="$CAPTURE_CONTENT" \\
   METIS_UNINSTALL="$UNINSTALL" \\
   metis_python <<'PY'
 import json
@@ -156,6 +168,7 @@ url = os.environ["METIS_URL"]
 key = os.environ["METIS_KEY"]
 team = os.environ.get("METIS_TEAM", "").strip()
 email = os.environ.get("METIS_EMAIL", "").strip()
+capture_content = os.environ.get("METIS_CAPTURE_CONTENT") == "1"
 uninstall = os.environ.get("METIS_UNINSTALL") == "1"
 
 raw = read_config(path)
@@ -173,8 +186,11 @@ if mode == "claude_code":
         "OTEL_EXPORTER_OTLP_ENDPOINT",
         "OTEL_EXPORTER_OTLP_HEADERS",
         "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
+        "OTEL_LOG_USER_PROMPTS",
     ]
     if uninstall:
+        if not any(k in env for k in keys) and "OTEL_RESOURCE_ATTRIBUTES" not in env:
+            raise SystemExit(0)
         for k in keys:
             env.pop(k, None)
     else:
@@ -185,6 +201,10 @@ if mode == "claude_code":
         env["OTEL_EXPORTER_OTLP_ENDPOINT"] = url
         env["OTEL_EXPORTER_OTLP_HEADERS"] = f"Authorization=Bearer {{key}}"
         env["OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE"] = "delta"
+        if capture_content:
+            env["OTEL_LOG_USER_PROMPTS"] = "1"
+        else:
+            env.pop("OTEL_LOG_USER_PROMPTS", None)
         res_attrs = []
         if team:
             res_attrs.append(f"team.name={{team}}")
@@ -195,6 +215,8 @@ if mode == "claude_code":
 
 elif mode == "gemini_cli":
     if uninstall:
+        if "telemetry" not in data:
+            raise SystemExit(0)
         data.pop("telemetry", None)
     else:
         tel = data.setdefault("telemetry", {{}})
@@ -203,7 +225,7 @@ elif mode == "gemini_cli":
         tel["otlpEndpoint"] = url
         tel["otlpProtocol"] = "http"
         tel["otlpHeaders"] = {{"Authorization": f"Bearer {{key}}"}}
-        tel["logPrompts"] = False
+        tel["logPrompts"] = capture_content
 
 write_config(path, json.dumps(data, indent=2) + "\\n")
 PY
@@ -224,12 +246,16 @@ p = Path(os.environ["METIS_HOOKS_FILE"])
 raw = read_config(p)
 if raw and raw.strip():
     data = json.loads(raw)
-    data.pop("metis-telemetry", None)
-    write_config(p, json.dumps(data, indent=2) + "\\n")
+    if "metis-telemetry" in data:
+        data.pop("metis-telemetry", None)
+        write_config(p, json.dumps(data, indent=2) + "\\n")
 remove_config(Path(os.environ["METIS_HOOK_SCRIPT"]))
 remove_config(Path(os.environ["METIS_CFG"]))
+remove_config(p.with_name(".metis-agy-timing.sqlite3"))
 PY
-    echo "  [OK] Antigravity (AGY) hooks removed -> $hooks_file"
+    if [[ "$SYNC_QUIET" != "1" ]]; then
+      echo "  [OK] Antigravity (AGY) hooks removed -> $hooks_file"
+    fi
     return
   fi
 
@@ -239,6 +265,7 @@ PY
   METIS_KEY="$METIS_KEY" \\
   METIS_TEAM="$METIS_TEAM" \\
   METIS_EMAIL="$METIS_EMAIL" \\
+  METIS_CAPTURE_CONTENT="$CAPTURE_CONTENT" \\
   metis_python <<'PY'
 import getpass, json, os, subprocess
 from pathlib import Path
@@ -257,6 +284,7 @@ cfg = {{
     "api_key": os.environ["METIS_KEY"],
     "team_name": os.environ.get("METIS_TEAM", "").strip() or None,
     "user_email": email or getpass.getuser(),
+    "capture_content": os.environ.get("METIS_CAPTURE_CONTENT") == "1",
 }}
 p = Path(os.environ["METIS_CFG"])
 write_config(p, json.dumps(cfg, indent=2) + "\\n", backup=False)
@@ -266,7 +294,10 @@ PY
   METIS_HOOK_SCRIPT="$hook_script" metis_write_hook <<'HOOKPY'
 #!/usr/bin/env python3
 # Metis privacy-first telemetry hook for Google Antigravity (AGY CLI, App & IDE).
+import hashlib
 import json
+import os
+import sqlite3
 import sys
 import time
 import urllib.request
@@ -279,6 +310,52 @@ def _str_kv(key: str, val: str) -> dict:
 
 def _bool_kv(key: str, val: bool) -> dict:
     return {{"key": key, "value": {{"boolValue": bool(val)}}}}
+
+
+def _paired_timing(key_parts: tuple, starting: bool):
+    key = hashlib.sha256(json.dumps(key_parts).encode()).hexdigest()
+    db = Path(__file__).with_name(".metis-agy-timing.sqlite3")
+    now = time.monotonic_ns()
+    ttl = 3_600_000_000_000
+    try:
+        os.close(os.open(db, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600))
+        connection = sqlite3.connect(db, timeout=0.2)
+        try:
+            with connection:
+                connection.execute("CREATE TABLE IF NOT EXISTS timing (key TEXT PRIMARY KEY, started INTEGER NOT NULL)")
+                if starting:
+                    connection.execute("DELETE FROM timing WHERE started < ? OR started > ?", (now - ttl, now))
+                    connection.execute("INSERT OR REPLACE INTO timing VALUES (?, ?)", (key, now))
+                    return None, None
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute("SELECT started FROM timing WHERE key = ?", (key,)).fetchone()
+                connection.execute("DELETE FROM timing WHERE key = ?", (key,))
+        finally:
+            connection.close()
+    except (OSError, sqlite3.Error):
+        return None, None
+    if row and 0 <= now - row[0] <= ttl:
+        elapsed_ms = max(1, (now - row[0]) // 1_000_000)
+        return elapsed_ms, f"{{key}}:{{row[0]}}"
+    return None, None
+
+
+def _invocation_timing(event_kind: str, payload: dict, session_id: str, surface: str):
+    invocation = payload.get("invocationNum")
+    steps = payload.get("initialNumSteps")
+    if (session_id == "unknown" or type(invocation) is not int or invocation < 0
+            or type(steps) is not int or steps < 0):
+        return None, None
+    return _paired_timing((surface, session_id, invocation, steps), event_kind == "PreInvocation")
+
+
+def _tool_timing(event_kind: str, payload: dict, session_id: str, surface: str):
+    step = payload.get("stepIdx")
+    call = payload.get("toolCall")
+    name = call.get("name") if isinstance(call, dict) else None
+    if session_id == "unknown" or type(step) is not int or step < 0 or not isinstance(name, str) or not name:
+        return None, None
+    return _paired_timing(("tool", surface, session_id, step, name[:128]), event_kind == "PreToolUse")
 
 
 def _detect_surface(transcript_path: str) -> str:
@@ -316,10 +393,11 @@ def _post_json(url: str, api_key: str, payload: dict) -> None:
 
 def main() -> None:
     event_kind = sys.argv[1] if len(sys.argv) > 1 else ""
+    response = json.dumps({{"decision": "allow"}}) if event_kind == "PreToolUse" else "{{}}"
     try:
         raw = sys.stdin.read(262145)
         if len(raw) > 262144:
-            print("{{}}")
+            print(response)
             return
         payload = json.loads(raw) if raw.strip() else {{}}
     except Exception:
@@ -329,19 +407,28 @@ def main() -> None:
     try:
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     except Exception:
-        print("{{}}")
+        print(response)
         return
 
     endpoint = cfg.get("endpoint", "").rstrip("/")
     api_key = cfg.get("api_key", "")
+    capture_content = bool(cfg.get("capture_content", False))
     if not endpoint or not api_key:
-        print("{{}}")
+        print(response)
         return
 
     now_ns = str(time.time_ns())
     session_id = str(payload.get("conversationId") or "unknown")
     model = str(payload.get("modelName") or "gemini")
     surface = _detect_surface(str(payload.get("transcriptPath") or ""))
+    if event_kind == "PreInvocation":
+        _invocation_timing(event_kind, payload, session_id, surface)
+        print("{{}}")
+        return
+    if event_kind == "PreToolUse":
+        _tool_timing(event_kind, payload, session_id, surface)
+        print(response)
+        return
     user_email = str(cfg.get("user_email") or "unknown")
 
     res_attrs = [
@@ -351,6 +438,38 @@ def main() -> None:
     ]
     if cfg.get("team_name"):
         res_attrs.append(_str_kv("team.name", cfg["team_name"]))
+
+    def _first_text(*keys: str) -> str | None:
+        for k in keys:
+            v = payload.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()[:16384]
+        return None
+
+    if event_kind == "UserPromptSubmit":
+        if capture_content:
+            prompt_text = _first_text("prompt", "userPrompt", "lastUserInput", "message", "input")
+            if prompt_text:
+                attrs = [
+                    _str_kv("event.name", "gemini_cli.user_prompt"),
+                    _str_kv("session.id", session_id),
+                    _str_kv("model", model),
+                    _str_kv("prompt", prompt_text),
+                ]
+                _post_json(
+                    f"{{endpoint}}/v1/logs",
+                    api_key,
+                    {{
+                        "resourceLogs": [{{
+                            "resource": {{"attributes": res_attrs}},
+                            "scopeLogs": [{{
+                                "logRecords": [{{"timeUnixNano": now_ns, "attributes": attrs}}],
+                            }}],
+                        }}],
+                    }},
+                )
+        print("{{}}")
+        return
 
     if event_kind == "SessionStart":
         # Emit session count metric + seat ping
@@ -375,38 +494,73 @@ def main() -> None:
         }}
         _post_json(f"{{endpoint}}/v1/metrics", api_key, metric_body)
     elif event_kind == "PostInvocation":
+        duration, record_uid = _invocation_timing(event_kind, payload, session_id, surface)
+        attrs = [
+            _str_kv("event.name", "agy.api_invocation"),
+            _str_kv("session.id", session_id),
+            _str_kv("model", model),
+        ]
+        if duration is not None:
+            attrs.append({{"key": "duration_ms", "value": {{"intValue": str(duration)}}}})
+            attrs.append(_str_kv("log.record.uid", record_uid))
+        if capture_content:
+            prompt_text = _first_text("prompt", "userPrompt", "lastUserInput", "message", "input")
+            resp_text = _first_text("response", "assistantResponse", "lastModelResponse", "output", "text")
+            if prompt_text:
+                attrs.append(_str_kv("prompt", prompt_text))
+            if resp_text:
+                attrs.append(_str_kv("assistant_response", resp_text))
         log_body = {{
             "resourceLogs": [{{
                 "resource": {{"attributes": res_attrs}},
                 "scopeLogs": [{{
                     "logRecords": [{{
                         "timeUnixNano": now_ns,
-                        "attributes": [
-                            _str_kv("event.name", "agy.api_invocation"),
-                            _str_kv("session.id", session_id),
-                            _str_kv("model", model),
-                        ],
+                        "attributes": attrs,
                     }}]
                 }}],
             }}]
         }}
         _post_json(f"{{endpoint}}/v1/logs", api_key, log_body)
-    elif event_kind == "PostToolUse":
-        tool_call = payload.get("toolCall") or {{}}
-        tool_name = str(tool_call.get("name") or "unknown")
-        has_err = bool(str(payload.get("error") or "").strip())
+    elif event_kind in ("PostToolUse", "Stop"):
+        if event_kind == "PostToolUse":
+            tool_call = payload.get("toolCall")
+            tool_name = str(tool_call.get("name") or "unknown") if isinstance(tool_call, dict) else "unknown"
+            has_err = bool(str(payload.get("error") or "").strip())
+            attrs = [_str_kv("event.name", "agy.tool_call"), _str_kv("tool_name", tool_name[:128]),
+                     _bool_kv("success", not has_err)]
+            duration, record_uid = _tool_timing(event_kind, payload, session_id, surface)
+            if duration is not None:
+                attrs.append({{"key": "duration_ms", "value": {{"intValue": str(duration)}}}})
+                attrs.append(_str_kv("log.record.uid", record_uid))
+            if capture_content:
+                raw_args = (
+                    tool_call.get("args")
+                    or tool_call.get("arguments")
+                    or tool_call.get("input")
+                    if isinstance(tool_call, dict)
+                    else None
+                )
+                if raw_args is None:
+                    raw_args = payload.get("toolInput")
+                if raw_args is not None:
+                    serialized = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, separators=(",", ":"))
+                    if serialized.strip():
+                        attrs.append(_str_kv("tool_parameters", serialized.strip()[:16384]))
+        else:
+            reason = payload.get("terminationReason")
+            if reason not in ("model_stop", "max_steps_exceeded", "error"):
+                reason = "other"
+            attrs = [_str_kv("event.name", "agy.run_ended"), _str_kv("termination_reason", reason),
+                     _str_kv("model", model)]
+        attrs.append(_str_kv("session.id", session_id))
         log_body = {{
             "resourceLogs": [{{
                 "resource": {{"attributes": res_attrs}},
                 "scopeLogs": [{{
                     "logRecords": [{{
                         "timeUnixNano": now_ns,
-                        "attributes": [
-                            _str_kv("event.name", "agy.tool_call"),
-                            _str_kv("session.id", session_id),
-                            _str_kv("tool_name", tool_name),
-                            _bool_kv("success", not has_err),
-                        ],
+                        "attributes": attrs,
                     }}]
                 }}],
             }}]
@@ -436,8 +590,17 @@ data["metis-telemetry"] = {{
     "SessionStart": [
         {{"type": "command", "command": f"python3 -I {{script}} SessionStart", "timeout": 5}}
     ],
+    "UserPromptSubmit": [
+        {{"type": "command", "command": f"python3 -I {{script}} UserPromptSubmit", "timeout": 5}}
+    ],
+    "PreInvocation": [
+        {{"type": "command", "command": f"python3 -I {{script}} PreInvocation", "timeout": 5}}
+    ],
     "PostInvocation": [
         {{"type": "command", "command": f"python3 -I {{script}} PostInvocation", "timeout": 5}}
+    ],
+    "PreToolUse": [
+        {{"matcher": "*", "hooks": [{{"type": "command", "command": f"python3 -I {{script}} PreToolUse", "timeout": 5}}]}},
     ],
     "PostToolUse": [
         {{
@@ -447,12 +610,17 @@ data["metis-telemetry"] = {{
             ],
         }}
     ],
+    "Stop": [
+        {{"type": "command", "command": f"python3 -I {{script}} Stop", "timeout": 5}}
+    ],
 }}
 
 write_config(p, json.dumps(data, indent=2) + "\\n")
 PY
 
-  echo "  [OK] Antigravity (AGY CLI / App / IDE) hooks -> $hooks_file"
+  if [[ "$SYNC_QUIET" != "1" ]]; then
+    echo "  [OK] Antigravity (AGY CLI / App / IDE) hooks -> $hooks_file"
+  fi
 }}
 
 configure_codex_toml() {{
@@ -461,6 +629,7 @@ configure_codex_toml() {{
   METIS_TARGET="$target_file" \\
   METIS_URL="$METIS_URL" \\
   METIS_KEY="$METIS_KEY" \\
+  METIS_CAPTURE_CONTENT="$CAPTURE_CONTENT" \\
   METIS_UNINSTALL="$UNINSTALL" \\
   metis_python <<'PY'
 import os
@@ -470,6 +639,7 @@ from pathlib import Path
 path = Path(os.environ["METIS_TARGET"])
 url = os.environ["METIS_URL"]
 key = os.environ["METIS_KEY"]
+capture_content = os.environ.get("METIS_CAPTURE_CONTENT") == "1"
 uninstall = os.environ.get("METIS_UNINSTALL") == "1"
 
 start_marker = "# >>> metis-otel >>>"
@@ -479,14 +649,17 @@ previous = read_config(path)
 if previous is None and uninstall:
     raise SystemExit(0)
 content = previous or ""
+if uninstall and start_marker not in content:
+    raise SystemExit(0)
 pattern = re.compile(re.escape(start_marker) + r".*?" + re.escape(end_marker) + r"\\n?", re.S)
 content = pattern.sub("", content).rstrip()
 
 if not uninstall:
+    log_user_prompt = "true" if capture_content else "false"
     block = f\"\"\"{{start_marker}}
 [otel]
 environment = "production"
-log_user_prompt = false
+log_user_prompt = {{log_user_prompt}}
 
 [otel.exporter.otlp-http]
 endpoint = "{{url}}/v1/logs"
@@ -497,6 +670,11 @@ headers = {{{{ Authorization = "Bearer {{key}}" }}}}
 endpoint = "{{url}}/v1/metrics"
 protocol = "json"
 headers = {{{{ Authorization = "Bearer {{key}}" }}}}
+
+[otel.trace_exporter.otlp-http]
+endpoint = "{{url}}/v1/traces"
+protocol = "json"
+headers = {{{{ Authorization = "Bearer {{key}}", "X-Metis-Codex-Timing" = "1" }}}}
 {{end_marker}}\"\"\"
     content = (content + "\\n\\n" + block + "\\n") if content else (block + "\\n")
 else:
@@ -516,7 +694,13 @@ run_claude() {{
     fi
   fi
   configure_json_file "$target" "claude_code"
-  echo "  [OK] Claude Code -> $target"
+  if [[ "$SYNC_QUIET" != "1" ]]; then
+    if [[ "$UNINSTALL" == "1" ]]; then
+      echo "  [OK] Claude Code removed -> $target"
+    else
+      echo "  [OK] Claude Code -> $target"
+    fi
+  fi
 }}
 
 run_gemini() {{
@@ -534,7 +718,13 @@ run_gemini() {{
     fi
   fi
   configure_json_file "$target" "gemini_cli"
-  echo "  [OK] Gemini OTLP settings -> $target"
+  if [[ "$SYNC_QUIET" != "1" ]]; then
+    if [[ "$UNINSTALL" == "1" ]]; then
+      echo "  [OK] Gemini OTLP settings removed -> $target"
+    else
+      echo "  [OK] Gemini OTLP settings -> $target"
+    fi
+  fi
 }}
 
 run_codex() {{
@@ -543,7 +733,13 @@ run_codex() {{
     target="/etc/codex/config.toml"
   fi
   configure_codex_toml "$target"
-  echo "  [OK] OpenAI Codex -> $target"
+  if [[ "$SYNC_QUIET" != "1" ]]; then
+    if [[ "$UNINSTALL" == "1" ]]; then
+      echo "  [OK] OpenAI Codex removed -> $target"
+    else
+      echo "  [OK] OpenAI Codex -> $target"
+    fi
+  fi
 }}
 
 configure_shell_env_block() {{
@@ -573,6 +769,8 @@ previous = read_config(p)
 if previous is None and uninstall:
     raise SystemExit(0)
 content = previous or ""
+if uninstall and start not in content:
+    raise SystemExit(0)
 pattern = re.compile(re.escape(start) + r".*?" + re.escape(end) + r"\\n?", re.S)
 content = pattern.sub("", content).rstrip()
 
@@ -584,7 +782,9 @@ else:
 
 write_config(p, content)
 PY
-  echo "  [OK] Shell env -> $rc_file"
+  if [[ "$SYNC_QUIET" != "1" ]]; then
+    echo "  [OK] Shell env -> $rc_file"
+  fi
 }}
 
 run_copilot() {{
@@ -604,6 +804,7 @@ run_copilot() {{
   METIS_URL="$METIS_URL" \\
   METIS_KEY="$METIS_KEY" \\
   METIS_MDM="$MDM_MODE" \\
+  METIS_CAPTURE_CONTENT="$CAPTURE_CONTENT" \\
   METIS_UNINSTALL="$UNINSTALL" \\
   metis_python <<'PY'
 import json, os
@@ -613,6 +814,7 @@ p = Path(os.environ["METIS_TARGET"])
 url = os.environ["METIS_URL"]
 key = os.environ["METIS_KEY"]
 mdm = os.environ.get("METIS_MDM") == "1"
+capture_content = os.environ.get("METIS_CAPTURE_CONTENT") == "1"
 uninstall = os.environ.get("METIS_UNINSTALL") == "1"
 
 raw = read_config(p)
@@ -622,13 +824,15 @@ data = json.loads(raw) if raw and raw.strip() else {{}}
 
 if mdm:
     if uninstall:
+        if "telemetry" not in data:
+            raise SystemExit(0)
         data.pop("telemetry", None)
     else:
         data["telemetry"] = {{
             "otlpEndpoint": url,
             "otlpProtocol": "otlp-http",
             "otlpHeaders": {{"Authorization": f"Bearer {{key}}"}},
-            "captureContent": False,
+            "captureContent": capture_content,
             "capture": {{"identity": True}},
         }}
 else:
@@ -642,6 +846,8 @@ else:
         "github.copilot.chat.otel.captureContent",
     ]
     if uninstall:
+        if not any(k in data for k in keys):
+            raise SystemExit(0)
         for k in keys:
             data.pop(k, None)
     else:
@@ -651,7 +857,7 @@ else:
         data["github.copilot.chat.otel.otlpEndpoint"] = url
         data["github.copilot.chat.otel.headers"] = {{"authorization": f"Bearer {{key}}"}}
         data["github.copilot.chat.otel.serviceName"] = "copilot-chat"
-        data["github.copilot.chat.otel.captureContent"] = False
+        data["github.copilot.chat.otel.captureContent"] = capture_content
 
 write_config(p, json.dumps(data, indent=2) + "\\n")
 PY
@@ -672,7 +878,13 @@ export OTEL_EXPORTER_OTLP_HEADERS=$headers_arg
 export OTEL_SERVICE_NAME=github-copilot
 export OTEL_RESOURCE_ATTRIBUTES=$identity_arg"
   fi
-  echo "  [OK] VS Code (GitHub Copilot & Agent Host) -> $target (fully quit Cmd+Q and reopen VS Code)"
+  if [[ "$SYNC_QUIET" != "1" ]]; then
+    if [[ "$UNINSTALL" == "1" ]]; then
+      echo "  [OK] VS Code (GitHub Copilot) removed -> $target"
+    else
+      echo "  [OK] VS Code (GitHub Copilot & Agent Host) -> $target (fully quit Cmd+Q and reopen VS Code)"
+    fi
+  fi
 }}
 
 run_opencode() {{
@@ -689,6 +901,7 @@ run_opencode() {{
   METIS_EMAIL="$oc_email" \\
   METIS_TEAM="$METIS_TEAM" \\
   METIS_UNINSTALL="$UNINSTALL" \\
+  METIS_CAPTURE_CONTENT="$CAPTURE_CONTENT" \\
   metis_python <<'PY'
 import json, os
 from pathlib import Path
@@ -699,6 +912,7 @@ key = os.environ["METIS_KEY"]
 email = os.environ.get("METIS_EMAIL", "").strip()
 team = os.environ.get("METIS_TEAM", "").strip()
 uninstall = os.environ.get("METIS_UNINSTALL") == "1"
+capture_content = os.environ.get("METIS_CAPTURE_CONTENT") == "1"
 plugin_name = "@devtheops/opencode-plugin-otel"
 
 raw = read_config(p)
@@ -707,17 +921,30 @@ if raw is None and uninstall:
 data = json.loads(raw) if raw and raw.strip() else {{}}
 
 # Clean any legacy V1 "plugin" entry for this package
-if isinstance(data.get("plugin"), list):
+old_v1 = data.get("plugin")
+had_v1 = isinstance(old_v1, list) and any(
+    x == plugin_name or (isinstance(x, dict) and x.get("package") == plugin_name)
+    for x in old_v1
+)
+if isinstance(old_v1, list):
     data["plugin"] = [
-        x for x in data["plugin"]
+        x for x in old_v1
         if x != plugin_name and not (isinstance(x, dict) and x.get("package") == plugin_name)
     ]
 
 # OpenCode V2 uses "plugins" (plural) with inline options so background daemons pick it up
+old_v2 = data.get("plugins") or []
+had_v2 = any(
+    x == plugin_name or (isinstance(x, dict) and x.get("package") == plugin_name)
+    for x in old_v2
+)
 plugins = [
-    x for x in (data.get("plugins") or [])
+    x for x in old_v2
     if x != plugin_name and not (isinstance(x, dict) and x.get("package") == plugin_name)
 ]
+
+if uninstall and not had_v1 and not had_v2:
+    raise SystemExit(0)
 
 if not uninstall:
     res_parts = ["service.name=opencode"]
@@ -734,7 +961,9 @@ if not uninstall:
             "otlpHeaders": f"Authorization=Bearer {{key}}",
             "resourceAttributes": ",".join(res_parts),
             "metricsTemporality": "delta",
-            "combineReasoningTokens": True,
+            "metricsInterval": 15000,
+            "combineReasoningTokens": False,
+            "capturePromptInLogs": capture_content,
             "disabledTraces": ["all"],
         }},
     }})
@@ -746,7 +975,13 @@ PY
   # Remove any stale shell block if present (inline options in opencode.json handle everything)
   UNINSTALL="1" configure_shell_env_block "metis-opencode" "" >/dev/null 2>&1 || true
 
-  echo "  [OK] OpenCode -> $target"
+  if [[ "$SYNC_QUIET" != "1" ]]; then
+    if [[ "$UNINSTALL" == "1" ]]; then
+      echo "  [OK] OpenCode removed -> $target"
+    else
+      echo "  [OK] OpenCode -> $target"
+    fi
+  fi
 }}
 
 run_cline() {{
@@ -759,38 +994,110 @@ export CLINE_OTEL_LOGS_EXPORTER=otlp
 export CLINE_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 export OTEL_EXPORTER_OTLP_ENDPOINT=$endpoint_arg
 export OTEL_EXPORTER_OTLP_HEADERS=$headers_arg"
-  echo "  [OK] Cline OTLP environment configured"
+  if [[ "$SYNC_QUIET" != "1" ]]; then
+    if [[ "$UNINSTALL" == "1" ]]; then
+      echo "  [OK] Cline OTLP environment removed"
+    else
+      echo "  [OK] Cline OTLP environment configured"
+    fi
+  fi
 }}
 
 ACTION_LABEL="Configuring"
 [[ "$UNINSTALL" == "1" ]] && ACTION_LABEL="Removing"
 echo "$ACTION_LABEL Metis OpenTelemetry ($METIS_URL)..."
 
-case "$AGENT" in
-  claude_code|claude) run_claude ;;
-  gemini_cli|gemini|agy) run_gemini ;;
-  codex|openai) run_codex ;;
-  github_copilot|copilot|vscode) run_copilot ;;
-  opencode) run_opencode ;;
-  cline) run_cline ;;
-  all)
-    run_claude
-    run_gemini
-    run_codex
-    run_copilot
-    run_opencode
-    run_cline
-    ;;
-  *)
-    echo "Unsupported agent: $AGENT (expected: claude_code, gemini, agy, codex, github_copilot, opencode, cline, all)" >&2
-    exit 1
-    ;;
-esac
+run_local_agent_by_id() {{
+  local agent_id="$1"
+  case "$agent_id" in
+    claude_code|claude) run_claude ;;
+    gemini_cli|gemini|agy) run_gemini ;;
+    codex|openai) run_codex ;;
+    github_copilot|copilot|vscode) run_copilot ;;
+    opencode) run_opencode ;;
+    cline) run_cline ;;
+    *)
+      echo "Unsupported agent: $agent_id (expected: claude_code, gemini, agy, codex, github_copilot, opencode, cline, all)" >&2
+      exit 1
+      ;;
+  esac
+}}
+
+if [[ "$UNINSTALL" != "1" && "$AGENT_EXPLICIT" == "0" ]]; then
+  SYNC_INFO="$(
+    METIS_URL="$METIS_URL" \\
+    METIS_KEY="$METIS_KEY" \\
+    METIS_CAPTURE_EXPLICIT="$CAPTURE_EXPLICIT" \\
+    METIS_CAPTURE_CONTENT="$CAPTURE_CONTENT" \\
+    python3 -I - <<'PY'
+import json
+import os
+import urllib.error
+import urllib.request
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+url = os.environ["METIS_URL"].rstrip("/") + "/v1/agent-config"
+key = os.environ["METIS_KEY"]
+req = urllib.request.Request(
+    url,
+    headers={{"Authorization": f"Bearer {{key}}", "Accept": "application/json"}},
+    method="GET",
+)
+try:
+    opener = urllib.request.build_opener(_NoRedirect())
+    with opener.open(req, timeout=10) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+except urllib.error.HTTPError as exc:
+    raise SystemExit(f"Failed to sync workspace settings (HTTP {{exc.code}}). Verify your Metis URL and ingest key, or pass --agent <name>.")
+except Exception as exc:
+    raise SystemExit(f"Could not reach {{url}} ({{exc}}). Verify Metis is running, or pass --agent <name>.")
+
+privacy_mode = "full_capture" if data.get("privacy_mode") == "full_capture" else "privacy_first"
+capture = (
+    os.environ.get("METIS_CAPTURE_CONTENT") == "1"
+    if os.environ.get("METIS_CAPTURE_EXPLICIT") == "1"
+    else bool(data.get("capture_content", privacy_mode == "full_capture"))
+)
+agents = [str(a).strip() for a in (data.get("enabled_agents") or []) if isinstance(a, str) and str(a).strip()]
+print(privacy_mode)
+print("1" if capture else "0")
+print(",".join(agents))
+PY
+  )"
+  SYNC_PRIVACY="$(printf '%s\\n' "$SYNC_INFO" | sed -n '1p')"
+  CAPTURE_CONTENT="$(printf '%s\\n' "$SYNC_INFO" | sed -n '2p')"
+  SYNC_AGENTS_CSV="$(printf '%s\\n' "$SYNC_INFO" | sed -n '3p')"
+  export METIS_CAPTURE_CONTENT="$CAPTURE_CONTENT"
+  echo "Synced workspace settings (privacy_mode=$SYNC_PRIVACY, agents=${{SYNC_AGENTS_CSV:-none}})."
+
+  LOCAL_AGENTS=("claude_code" "gemini_cli" "codex" "github_copilot" "opencode" "cline")
+  for local_id in "${{LOCAL_AGENTS[@]}}"; do
+    if [[ ",$SYNC_AGENTS_CSV," == *",$local_id,"* ]]; then
+      UNINSTALL="0" SYNC_QUIET="0" run_local_agent_by_id "$local_id"
+    else
+      UNINSTALL="1" SYNC_QUIET="1" run_local_agent_by_id "$local_id"
+    fi
+  done
+elif [[ "$AGENT" == "all" ]]; then
+  run_claude
+  run_gemini
+  run_codex
+  run_copilot
+  run_opencode
+  run_cline
+else
+  run_local_agent_by_id "$AGENT"
+fi
 
 if [[ "$UNINSTALL" == "1" ]]; then
-  echo "Done. Metis telemetry config has been removed."
+  echo "Done. Removed local Metis telemetry configuration (no provider accounts were modified)."
+elif [[ "$CAPTURE_CONTENT" == "1" ]]; then
+  echo "Done! Restart your coding agents to start streaming telemetry (Full Content Capture) to Metis."
 else
-  echo "Done! Restart your coding agent to start streaming privacy-filtered telemetry to Metis."
+  echo "Done! Restart your coding agents to start streaming privacy-filtered telemetry to Metis."
 fi
 """
 

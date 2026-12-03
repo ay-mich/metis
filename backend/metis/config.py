@@ -49,9 +49,13 @@ class Settings(BaseSettings):
     ingest_backend: Literal["memory", "redpanda", "kafka"] = "memory"
     metis_run_mode: Literal["all", "edge", "worker"] = "all"
     kafka_bootstrap_servers: str = "redpanda:9092"
-    kafka_events_topic: str = "metis.otlp.events"
-    kafka_dlq_topic: str = "metis.otlp.dlq"
-    kafka_events_partitions: int = 6
+    kafka_usage_topic: str = "metis.usage.events"
+    kafka_metrics_topic: str = "metis.metrics.points"
+    kafka_content_topic: str = "metis.content.captures"
+    kafka_dlq_topic: str = "metis.ingest.dlq"
+    kafka_usage_partitions: int = 6
+    kafka_metrics_partitions: int = 6
+    kafka_content_partitions: int = 4
     kafka_dlq_partitions: int = 2
     kafka_replication_factor: int = 1
     kafka_auto_create_topics: bool = True
@@ -63,8 +67,11 @@ class Settings(BaseSettings):
     kafka_sasl_password: str = Field(default="", repr=False)
     metis_stream_signing_secret: str = Field(default="", repr=False)
     metis_stream_previous_signing_secret: str = Field(default="", repr=False)
-    kafka_event_retention_days: int = Field(default=7, ge=1, le=90)
+    kafka_usage_retention_days: int = Field(default=7, ge=1, le=90)
+    kafka_metrics_retention_days: int = Field(default=3, ge=1, le=90)
+    kafka_content_retention_days: int = Field(default=2, ge=1, le=90)
     kafka_dlq_retention_days: int = Field(default=14, ge=1, le=90)
+    stream_batch_max_items: int = Field(default=250, ge=1, le=5000)
     stream_max_retries: int = 3
     stream_publish_timeout_sec: float = 5.0
     stream_max_inflight_publishes: int = 100

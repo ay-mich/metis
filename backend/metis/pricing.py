@@ -1,0 +1,42 @@
+from __future__ import annotations
+
+from collections.abc import Collection
+from uuid import UUID
+
+import asyncpg
+
+
+def matching_rate(org: str, agent: str, model: str) -> str:
+    """Return a lateral query over trusted SQL expressions."""
+    return f"""
+        SELECT input_per_1m, output_per_1m, cache_write_per_1m, cache_read_per_1m, billing_mode
+        FROM (
+            SELECT model_pattern, input_per_1m, output_per_1m, cache_write_per_1m,
+                   cache_read_per_1m, billing_mode, 0 AS priority
+            FROM workspace_model_pricing
+            WHERE org_id = {org} AND agent_type = {agent} AND model_pattern = lower({model})
+            UNION ALL
+            SELECT model_pattern, input_per_1m, output_per_1m, cache_write_per_1m,
+                   cache_read_per_1m, billing_mode, 1
+            FROM model_pricing
+            WHERE enabled AND (agent_type IS NULL OR agent_type = {agent})
+              AND lower({model}) LIKE replace(lower(model_pattern), '_', '\\_')
+        ) rates
+        ORDER BY priority, length(replace(model_pattern, '%', '')) DESC, model_pattern
+        LIMIT 1
+    """
+
+
+async def lock_pricing_workspaces(conn: asyncpg.Connection, org_ids: Collection[UUID]) -> None:
+    # Serialize backfill and live writes for each workspace, in a consistent order.
+    await conn.execute(
+        """
+        SELECT pg_advisory_xact_lock(lock_key)
+        FROM (
+            SELECT DISTINCT hashtextextended('metis.model_pricing:' || org_id::text, 0) AS lock_key
+            FROM unnest($1::uuid[]) AS items(org_id)
+            ORDER BY lock_key
+        ) ordered
+        """,
+        list(org_ids),
+    )

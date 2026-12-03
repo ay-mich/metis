@@ -7,6 +7,8 @@ import logging
 import math
 import ssl
 import time
+import zlib
+from collections import defaultdict
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -36,11 +38,18 @@ from aiokafka.structs import TopicPartition
 
 from metis.config import settings
 from metis.ingest.allowlist import SAFE_ERROR_TYPES, safe_metadata_text
+from metis.ingest.genai_metrics import (
+    EXPORTER_SOURCE_NAMES,
+    METRIC_TYPES,
+    valid_buckets,
+)
 from metis.ingest.otlp import METRIC_NAME_MAP, event_time_window
 from metis.ingest.providers import PROVIDER_SPECS
 from metis.models import (
     ActivityMetric,
     ApiEvent,
+    ContentCapture,
+    GenAiMetricPoint,
     IngestItem,
     SeatPing,
     StreamSource,
@@ -53,24 +62,12 @@ _MAX_INT32 = 2_147_483_647
 _MAX_COST_USD_EXCLUSIVE = Decimal("999999.9999995")
 _MAX_METRIC_VALUE = 1_000_000_000.0
 _MAX_STREAM_RECORD_BYTES = 16_384
+_BATCH_MAGIC = b"MTB2"
+_MAX_STREAM_BATCH_BYTES = 512_000
+_MAX_STREAM_BATCH_DECOMPRESSED_BYTES = 2 * 1024 * 1024
 _SIGNATURE_HEADER = "x-metis-event-signature"
 _SURFACES = ("cli", "desktop", "ide", "api")
 _METRIC_NAMES = frozenset(METRIC_NAME_MAP.values()) | {"loc_added", "loc_removed"}
-
-_TRANSIENT_DB_ERRORS = (
-    asyncpg.PostgresConnectionError,
-    asyncpg.TooManyConnectionsError,
-    asyncpg.CannotConnectNowError,
-    asyncpg.DeadlockDetectedError,
-    asyncpg.SerializationError,
-    asyncpg.AdminShutdownError,
-    asyncpg.CrashShutdownError,
-    asyncpg.InterfaceError,
-    asyncpg.QueryCanceledError,
-    ConnectionError,
-    OSError,
-    TimeoutError,
-)
 
 _RECORD_SPECIFIC_DB_ERRORS = (
     asyncpg.ForeignKeyViolationError,
@@ -80,10 +77,6 @@ _RECORD_SPECIFIC_DB_ERRORS = (
     asyncpg.InvalidTextRepresentationError,
     asyncpg.NumericValueOutOfRangeError,
 )
-
-
-def _is_transient_db_error(exc: Exception) -> bool:
-    return isinstance(exc, _TRANSIENT_DB_ERRORS)
 
 
 def _is_record_specific_db_error(exc: Exception) -> bool:
@@ -128,8 +121,21 @@ class _RebalanceTracker(ConsumerRebalanceListener):
 @dataclass(slots=True)
 class _DecodedRecord:
     record: Any
-    item: IngestItem
+    items: list[IngestItem]
     source: StreamSource
+
+
+def topic_for_item(item: IngestItem) -> str:
+    """Route normalized telemetry items to their domain-specific Redpanda topic."""
+    if isinstance(item, ContentCapture):
+        return settings.kafka_content_topic
+    if isinstance(item, (ActivityMetric, GenAiMetricPoint)):
+        return settings.kafka_metrics_topic
+    return settings.kafka_usage_topic
+
+
+class StreamCheckpointAheadError(RuntimeError):
+    """The broker's current topic may have reused offsets from a previous stream."""
 
 
 def _cap_str(val: Any, max_len: int, *, identifier: bool = False) -> str:
@@ -143,6 +149,14 @@ def _cap_str(val: Any, max_len: int, *, identifier: bool = False) -> str:
 
 def _opt_cap_str(val: Any, max_len: int, *, identifier: bool = False) -> str | None:
     return _cap_str(val, max_len, identifier=identifier) if val is not None else None
+
+
+def _opt_content_str(val: Any, max_len: int = 16_384) -> str | None:
+    if val is None:
+        return None
+    if not isinstance(val, str):
+        raise TypeError("Invalid stream content capture text")
+    return val[:max_len]
 
 
 def _enum(val: Any, allowed: Collection[str]) -> str:
@@ -247,19 +261,6 @@ def _safe_seek(
         return False
 
 
-def _seek_batch_start(
-    consumer: Any,
-    records_by_tp: dict[Any, list[Any]],
-    tracker: _RebalanceTracker | None = None,
-) -> None:
-    if not hasattr(consumer, "seek"):
-        return
-    tr = tracker or _RebalanceTracker()
-    for tp, recs in records_by_tp.items():
-        if recs:
-            _safe_seek(consumer, tp, recs[0].offset, tr)
-
-
 def _record_age_seconds(rec: Any, now_epoch: float) -> float | None:
     ts_ms = getattr(rec, "timestamp", None)
     if isinstance(ts_ms, (int, float)) and ts_ms > 0:
@@ -282,11 +283,11 @@ def _kafka_security_kwargs() -> dict[str, Any]:
     return kwargs
 
 
-def serialize_item(item: IngestItem) -> bytes:
-    """Serialize an already privacy-filtered IngestItem to compact JSON bytes."""
+def _item_to_dict(item: IngestItem) -> dict[str, Any]:
+    """Convert an already privacy-filtered IngestItem to a JSON-serializable dict."""
     event_id_hex = item.event_id.hex() if item.event_id else None
     if isinstance(item, ApiEvent):
-        payload: dict[str, Any] = {
+        return {
             "kind": "api_event",
             "org_id": str(item.org_id),
             "occurred_at": item.occurred_at.astimezone(UTC).isoformat(),
@@ -310,8 +311,8 @@ def serialize_item(item: IngestItem) -> bytes:
             "reasoning_tokens": item.reasoning_tokens,
             "event_id": event_id_hex,
         }
-    elif isinstance(item, ToolEvent):
-        payload = {
+    if isinstance(item, ToolEvent):
+        return {
             "kind": "tool_event",
             "org_id": str(item.org_id),
             "occurred_at": item.occurred_at.astimezone(UTC).isoformat(),
@@ -327,8 +328,8 @@ def serialize_item(item: IngestItem) -> bytes:
             "agent_type": item.agent_type,
             "event_id": event_id_hex,
         }
-    elif isinstance(item, ActivityMetric):
-        payload = {
+    if isinstance(item, ActivityMetric):
+        return {
             "kind": "activity_metric",
             "org_id": str(item.org_id),
             "occurred_at": item.occurred_at.astimezone(UTC).isoformat(),
@@ -342,8 +343,26 @@ def serialize_item(item: IngestItem) -> bytes:
             "agent_type": item.agent_type,
             "event_id": event_id_hex,
         }
-    elif isinstance(item, SeatPing):
-        payload = {
+    if isinstance(item, GenAiMetricPoint):
+        return {
+            "kind": "genai_metric",
+            "org_id": str(item.org_id),
+            "occurred_at": item.occurred_at.astimezone(UTC).isoformat(),
+            "started_at": item.started_at.astimezone(UTC).isoformat(),
+            "series_id": item.series_id.hex(),
+            "agent_type": item.agent_type,
+            "team_name": item.team_name,
+            "model": item.model,
+            "metric_name": item.metric_name,
+            "source_metric": item.source_metric,
+            "cumulative": item.cumulative,
+            "total": item.total,
+            "bounds": item.bounds,
+            "bucket_counts": item.bucket_counts,
+            "event_id": event_id_hex,
+        }
+    if isinstance(item, SeatPing):
+        return {
             "kind": "seat_ping",
             "org_id": str(item.org_id),
             "occurred_at": item.occurred_at.astimezone(UTC).isoformat(),
@@ -352,19 +371,33 @@ def serialize_item(item: IngestItem) -> bytes:
             "team_name": item.team_name,
             "event_id": event_id_hex,
         }
-    else:
-        raise TypeError(f"Unsupported IngestItem type: {type(item).__name__}")
+    if isinstance(item, ContentCapture):
+        return {
+            "kind": "content_capture",
+            "org_id": str(item.org_id),
+            "occurred_at": item.occurred_at.astimezone(UTC).isoformat(),
+            "session_id": item.session_id,
+            "user_identifier": item.user_identifier,
+            "team_name": item.team_name,
+            "agent_type": item.agent_type,
+            "model": item.model,
+            "capture_type": item.capture_type,
+            "tool_name": item.tool_name,
+            "prompt_text": item.prompt_text,
+            "response_text": item.response_text,
+            "tool_arguments": item.tool_arguments,
+            "content_bytes": item.content_bytes,
+            "event_id": event_id_hex,
+        }
+    raise TypeError(f"Unsupported IngestItem type: {type(item).__name__}")
 
-    return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+def serialize_item(item: IngestItem) -> bytes:
+    """Serialize an already privacy-filtered IngestItem to compact JSON bytes."""
+    return json.dumps(_item_to_dict(item), separators=(",", ":")).encode("utf-8")
 
 
-def deserialize_item(raw: bytes) -> IngestItem:
-    """Deserialize a JSON envelope from Redpanda back into a typed IngestItem."""
-    if not isinstance(raw, bytes) or len(raw) > _MAX_STREAM_RECORD_BYTES:
-        raise ValueError("Invalid stream record size")
-    data = json.loads(raw.decode("utf-8"))
-    if not isinstance(data, dict):
-        raise TypeError("Stream payload must be a JSON object")
+def _item_from_dict(data: dict[str, Any]) -> IngestItem:
     kind = data.get("kind")
     org_id = UUID(data["org_id"])
     occurred_at = datetime.fromisoformat(data["occurred_at"])
@@ -440,6 +473,26 @@ def deserialize_item(raw: bytes) -> IngestItem:
             agent_type=_enum(data.get("agent_type", "claude_code"), PROVIDER_SPECS),
             event_id=event_id,
         )
+    if kind == "genai_metric":
+        bounds = tuple(data["bounds"])
+        buckets = tuple(data["bucket_counts"])
+        series_id = bytes.fromhex(data["series_id"])
+        started_at = datetime.fromisoformat(data["started_at"])
+        total = float(data["total"])
+        cumulative = data["cumulative"]
+        if (
+            len(series_id) != 32 or not valid_buckets(bounds, buckets) or not 0 <= total <= 1e15
+            or started_at.tzinfo is None or started_at > occurred_at or type(cumulative) is not bool
+        ):
+            raise ValueError("Invalid GenAI metric point")
+        return GenAiMetricPoint(
+            org_id, occurred_at, started_at, series_id,
+            _enum(data["agent_type"], PROVIDER_SPECS), _cap_str(data["team_name"], 120),
+            _cap_str(data["model"], 128, identifier=True),
+            _enum(data["metric_name"], METRIC_TYPES),
+            _enum(data["source_metric"], EXPORTER_SOURCE_NAMES),
+            cumulative, total, bounds, buckets, event_id,
+        )
     if kind == "seat_ping":
         return SeatPing(
             org_id=org_id,
@@ -449,16 +502,108 @@ def deserialize_item(raw: bytes) -> IngestItem:
             team_name=_cap_str(data["team_name"], 120),
             event_id=event_id,
         )
+    if kind == "content_capture":
+        return ContentCapture(
+            org_id=org_id,
+            occurred_at=occurred_at,
+            session_id=_cap_str(data["session_id"], 256, identifier=True),
+            user_identifier=_cap_str(data["user_identifier"], 256, identifier=True),
+            team_name=_cap_str(data["team_name"], 120),
+            agent_type=_enum(data.get("agent_type", "unknown"), (*PROVIDER_SPECS, "unknown")),
+            model=_cap_str(data.get("model", "unknown"), 128, identifier=True),
+            capture_type=_enum(data["capture_type"], ("prompt", "response", "tool_call", "exchange")),
+            tool_name=_opt_cap_str(data.get("tool_name"), 128, identifier=True),
+            prompt_text=_opt_content_str(data.get("prompt_text"), 16_384),
+            response_text=_opt_content_str(data.get("response_text"), 16_384),
+            tool_arguments=_opt_content_str(data.get("tool_arguments"), 16_384),
+            content_bytes=_bounded_int(data.get("content_bytes", 0), field="content_bytes"),
+            event_id=event_id,
+        )
     raise ValueError("Unknown stream event kind")
+
+
+def deserialize_item(raw: bytes) -> IngestItem:
+    """Deserialize a v1 JSON envelope from Redpanda back into a typed IngestItem."""
+    if not isinstance(raw, bytes) or len(raw) > _MAX_STREAM_RECORD_BYTES:
+        raise ValueError("Invalid stream record size")
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise TypeError("Stream payload must be a JSON object")
+    return _item_from_dict(data)
+
+
+def serialize_batch(items: list[IngestItem], *, org_id: UUID) -> bytes:
+    """Serialize a homogeneous-org list of IngestItems into a UTF-8 JSON v2 batch envelope."""
+    if not items:
+        raise ValueError("Cannot serialize empty stream batch")
+    return json.dumps(
+        {
+            "v": 2,
+            "kind": "batch",
+            "org_id": str(org_id),
+            "items": [_item_to_dict(item) for item in items],
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def _decode_v2_batch_dict(data: dict[str, Any]) -> list[IngestItem]:
+    if data.get("v") != 2 or data.get("kind") != "batch":
+        raise ValueError("Invalid stream batch envelope")
+    org_id = UUID(data["org_id"])
+    raw_items = data.get("items")
+    if not isinstance(raw_items, list) or not (0 < len(raw_items) <= settings.ingest_max_events_per_request):
+        raise ValueError("Invalid stream batch item list")
+
+    items: list[IngestItem] = []
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            raise TypeError("Stream batch item must be a JSON object")
+        item = _item_from_dict(entry)
+        if item.org_id != org_id:
+            raise ValueError("Batch item org_id mismatch")
+        items.append(item)
+    return items
+
+
+def deserialize_batch(raw: bytes) -> list[IngestItem]:
+    """Deserialize a v2 JSON batch envelope, legacy MTB2 zlib batch, or v1 single-item record."""
+    if not isinstance(raw, bytes):
+        raise TypeError("Stream payload must be bytes")
+    if len(raw) > _MAX_STREAM_BATCH_BYTES:
+        raise ValueError("Invalid stream batch size")
+
+    if raw.startswith(_BATCH_MAGIC):
+        decompressor = zlib.decompressobj()
+        decompressed = decompressor.decompress(
+            raw[len(_BATCH_MAGIC):], _MAX_STREAM_BATCH_DECOMPRESSED_BYTES + 1
+        )
+        if len(decompressed) > _MAX_STREAM_BATCH_DECOMPRESSED_BYTES or decompressor.unconsumed_tail:
+            raise ValueError("Stream batch exceeds maximum decompressed size")
+        if not decompressor.eof or decompressor.unused_data:
+            raise ValueError("Incomplete or trailing data in stream batch")
+        data = json.loads(decompressed.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise TypeError("Stream payload must be a JSON object")
+        return _decode_v2_batch_dict(data)
+
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise TypeError("Stream payload must be a JSON object")
+    if data.get("v") == 2 and data.get("kind") == "batch":
+        return _decode_v2_batch_dict(data)
+    if len(raw) > _MAX_STREAM_RECORD_BYTES:
+        raise ValueError("Invalid stream record size")
+    return [_item_from_dict(data)]
 
 
 def _event_signature(secret: str, payload: bytes) -> bytes:
     return hmac.digest(secret.encode("utf-8"), payload, "sha256")
 
 
-def _verify_record(record: Any) -> IngestItem:
+def _verify_record(record: Any) -> list[IngestItem]:
     payload = record.value
-    if not isinstance(payload, bytes) or len(payload) > _MAX_STREAM_RECORD_BYTES:
+    if not isinstance(payload, bytes) or len(payload) > _MAX_STREAM_BATCH_BYTES:
         raise ValueError("Invalid stream record size")
     if settings.metis_stream_signing_secret:
         signatures = [
@@ -473,19 +618,22 @@ def _verify_record(record: Any) -> IngestItem:
             for secret in secrets if secret
         ):
             raise ValueError("Invalid stream record authentication")
-    item = deserialize_item(payload)
+    items = deserialize_batch(payload)
     min_time, max_time = event_time_window(datetime.now(UTC))
-    if not min_time <= item.occurred_at <= max_time:
-        raise ValueError("Invalid stream event timestamp")
-    if settings.metis_stream_signing_secret and (
-        getattr(record, "key", None) != str(item.org_id).encode("ascii")
-    ):
-        raise ValueError("Invalid stream tenant routing")
-    return item
+    expected_key = None
+    for item in items:
+        if not min_time <= item.occurred_at <= max_time:
+            raise ValueError("Invalid stream event timestamp")
+        if settings.metis_stream_signing_secret:
+            if expected_key is None:
+                expected_key = str(item.org_id).encode("ascii")
+            if getattr(record, "key", None) != expected_key:
+                raise ValueError("Invalid stream tenant routing")
+    return items
 
 
 async def ensure_redpanda_topics() -> None:
-    """Idempotently create the primary telemetry and DLQ topics on Redpanda/Kafka."""
+    """Idempotently create the domain telemetry and DLQ topics on Redpanda/Kafka."""
     if not settings.kafka_auto_create_topics:
         return
     admin = AIOKafkaAdminClient(
@@ -495,29 +643,31 @@ async def ensure_redpanda_topics() -> None:
     )
     try:
         await admin.start()
-        topics = [
-            NewTopic(
-                name=settings.kafka_events_topic,
-                num_partitions=settings.kafka_events_partitions,
-                replication_factor=settings.kafka_replication_factor,
-                topic_configs={"retention.ms": str(settings.kafka_event_retention_days * 86_400_000)},
-            ),
-            NewTopic(
-                name=settings.kafka_dlq_topic,
-                num_partitions=settings.kafka_dlq_partitions,
-                replication_factor=settings.kafka_replication_factor,
-                topic_configs={"retention.ms": str(settings.kafka_dlq_retention_days * 86_400_000)},
-            ),
+        specs = [
+            (settings.kafka_usage_topic, settings.kafka_usage_partitions, settings.kafka_usage_retention_days),
+            (settings.kafka_metrics_topic, settings.kafka_metrics_partitions, settings.kafka_metrics_retention_days),
+            (settings.kafka_content_topic, settings.kafka_content_partitions, settings.kafka_content_retention_days),
+            (settings.kafka_dlq_topic, settings.kafka_dlq_partitions, settings.kafka_dlq_retention_days),
         ]
-        try:
-            await admin.create_topics(new_topics=topics, validate_only=False)
-            logger.info(
-                "Created Redpanda topics: %s, %s",
-                settings.kafka_events_topic,
-                settings.kafka_dlq_topic,
+        seen_names: set[str] = set()
+        created_names: list[str] = []
+        for name, partitions, retention_days in specs:
+            if name in seen_names:
+                continue
+            seen_names.add(name)
+            topic = NewTopic(
+                name=name,
+                num_partitions=partitions,
+                replication_factor=settings.kafka_replication_factor,
+                topic_configs={"retention.ms": str(retention_days * 86_400_000)},
             )
-        except TopicAlreadyExistsError:
-            pass
+            try:
+                await admin.create_topics(new_topics=[topic], validate_only=False)
+                created_names.append(name)
+            except TopicAlreadyExistsError:
+                pass
+        if created_names:
+            logger.info("Created Redpanda topics: %s", ", ".join(created_names))
     except Exception as exc:  # noqa: BLE001
         # Topics may already be pre-provisioned by Terraform or restricted by ACLs
         logger.debug("Skipping automatic topic creation (%s)", type(exc).__name__)
@@ -537,6 +687,7 @@ class RedpandaProducer:
         self._on_dlq = on_dlq
         self.connected: bool = False
         self.messages_published: int = 0
+        self.batches_published: int = 0
         self.dlq_published: int = 0
         self.publish_timeouts: int = 0
 
@@ -556,9 +707,10 @@ class RedpandaProducer:
         await self._producer.start()
         self.connected = True
         logger.info(
-            "Redpanda producer connected to %s (topic=%s, timeout_ms=%d)",
+            "Redpanda producer connected to %s (topics=%s,%s, timeout_ms=%d)",
             settings.kafka_bootstrap_servers,
-            settings.kafka_events_topic,
+            settings.kafka_usage_topic,
+            settings.kafka_metrics_topic,
             req_timeout_ms,
         )
 
@@ -599,8 +751,20 @@ class RedpandaProducer:
             self.connected = False
             return False
 
+    @classmethod
+    def _encode_batch_chunks(
+        cls, items: list[IngestItem], *, org_id: UUID
+    ) -> list[tuple[bytes, int]]:
+        encoded = serialize_batch(items, org_id=org_id)
+        if len(encoded) <= _MAX_STREAM_BATCH_BYTES or len(items) <= 1:
+            return [(encoded, len(items))]
+        mid = len(items) // 2
+        return cls._encode_batch_chunks(items[:mid], org_id=org_id) + cls._encode_batch_chunks(
+            items[mid:], org_id=org_id
+        )
+
     async def publish_many(self, items: list[IngestItem]) -> bool:
-        """Publish sanitized items partitioned by org_id within a single shared deadline."""
+        """Publish sanitized items as compressed batch envelopes grouped by domain topic and org_id."""
         if not items:
             return True
         if self._producer is None:
@@ -612,18 +776,30 @@ class RedpandaProducer:
             async with asyncio.timeout(timeout_sec):
                 await self._inflight.acquire()
                 acquired = True
-                topic = settings.kafka_events_topic
                 secret = settings.metis_stream_signing_secret
-                futures = []
+                max_batch_items = max(1, settings.stream_batch_max_items)
+                grouped: dict[tuple[str, UUID], list[IngestItem]] = defaultdict(list)
                 for item in items:
-                    key = str(item.org_id).encode("utf-8")
-                    value = serialize_item(item)
-                    headers = [(_SIGNATURE_HEADER, _event_signature(secret, value))] if secret else []
-                    fut = await self._producer.send(topic, value=value, key=key, headers=headers)
-                    futures.append(fut)
+                    grouped[(topic_for_item(item), item.org_id)].append(item)
+
+                futures = []
+                for (topic, org_id), group_items in grouped.items():
+                    key = str(org_id).encode("utf-8")
+                    for offset in range(0, len(group_items), max_batch_items):
+                        chunk = group_items[offset : offset + max_batch_items]
+                        for value, count in self._encode_batch_chunks(chunk, org_id=org_id):
+                            headers = [
+                                ("x-metis-encoding", b"json-v2"),
+                                ("x-metis-batch-size", str(count).encode("ascii")),
+                            ]
+                            if secret:
+                                headers.append((_SIGNATURE_HEADER, _event_signature(secret, value)))
+                            fut = await self._producer.send(topic, value=value, key=key, headers=headers)
+                            futures.append(fut)
                 await asyncio.gather(*futures)
             self.connected = True
             self.messages_published += len(items)
+            self.batches_published += len(futures)
             return True
         except TimeoutError:
             self.connected = False
@@ -655,21 +831,27 @@ class RedpandaProducer:
         source_partition: int,
         source_offset: int,
         org_id: UUID | None = None,
+        signal: str = "stream",
+        stage: str = "consumer",
+        payload_bytes: int | None = None,
     ) -> bool:
         """Route a quarantined record's metadata to the Dead-Letter Queue topic."""
         if self._producer is None:
             return False
 
+        size = payload_bytes if payload_bytes is not None else len(raw_value)
         stream_id = settings.kafka_stream_id
         body = json.dumps(
             {
                 "quarantined": True,
                 "reason": error_type,
+                "signal": signal,
+                "stage": stage,
                 "stream_id": stream_id,
                 "source_topic": source_topic,
                 "source_partition": source_partition,
                 "source_offset": source_offset,
-                "payload_bytes": len(raw_value),
+                "payload_bytes": size,
                 "payload_omitted": True,
             },
             separators=(",", ":"),
@@ -677,6 +859,8 @@ class RedpandaProducer:
 
         headers = [
             ("x-metis-error-type", error_type.encode("utf-8")),
+            ("x-metis-signal", signal.encode("utf-8")),
+            ("x-metis-dlq-stage", stage.encode("utf-8")),
             ("x-metis-stream-id", stream_id.encode("utf-8")),
             ("x-metis-source-topic", source_topic.encode("utf-8")),
             ("x-metis-source-partition", str(source_partition).encode("utf-8")),
@@ -701,8 +885,9 @@ class RedpandaProducer:
                         source_topic=source_topic,
                         source_partition=source_partition,
                         source_offset=source_offset,
-                        payload_bytes=len(raw_value),
+                        payload_bytes=size,
                         org_id=org_id,
+                        signal=signal,
                     )
                 except Exception as cb_exc:  # noqa: BLE001
                     logger.debug("DLQ telemetry callback failed (%s)", type(cb_exc).__name__)
@@ -771,10 +956,13 @@ class RedpandaConsumerWorker:
         producer: RedpandaProducer,
         *,
         on_fatal: Callable[[Exception], None] | None = None,
+        checkpoint_lookup: Callable[[str, str, int], Awaitable[int | None]] | None = None,
     ) -> None:
         self._flush_fn = flush_fn
         self._producer = producer
         self._on_fatal = on_fatal
+        self._checkpoint_lookup = checkpoint_lookup
+        self._verified_partitions: dict[TopicPartition, int | None] = {}
         self._consumer: _GenerationFencedConsumer | None = None
         self._rebalance_tracker = _RebalanceTracker()
         self._task: asyncio.Task[None] | None = None
@@ -784,8 +972,6 @@ class RedpandaConsumerWorker:
         self.dlq_routed: int = 0
         self.offset_commit_failures: int = 0
         self.fatal_error: str | None = None
-        self._last_poll_at: float | None = None
-        self._last_flush_at: float | None = None
         self._partition_unprocessed_since: dict[Any, float] = {}
 
     @property
@@ -845,8 +1031,15 @@ class RedpandaConsumerWorker:
             client_id="metis-ingest-worker",
             **_kafka_security_kwargs(),
         )
+        topics = list(
+            dict.fromkeys([
+                settings.kafka_usage_topic,
+                settings.kafka_metrics_topic,
+                settings.kafka_content_topic,
+            ])
+        )
         self._consumer.subscribe(
-            [settings.kafka_events_topic],
+            topics,
             listener=self._rebalance_tracker,
         )
         await self._consumer.start()
@@ -855,9 +1048,9 @@ class RedpandaConsumerWorker:
         self._stop_event.clear()
         self._task = asyncio.create_task(self._supervised_run(), name="metis-redpanda-consumer")
         logger.info(
-            "Redpanda consumer started (group=%s, topic=%s, stream_id=%s)",
+            "Redpanda consumer started (group=%s, topics=%s, stream_id=%s)",
             settings.kafka_consumer_group,
-            settings.kafka_events_topic,
+            ",".join(topics),
             settings.kafka_stream_id,
         )
 
@@ -901,8 +1094,8 @@ class RedpandaConsumerWorker:
             raise
 
     async def _call_flush(self, entries: list[_DecodedRecord]) -> None:
-        items = [e.item for e in entries]
-        sources = [e.source for e in entries]
+        items = [item for entry in entries for item in entry.items]
+        sources = [entry.source for entry in entries for _ in entry.items]
         try:
             await self._flush_fn(items, stream_sources=sources)
         except TypeError as exc:
@@ -931,8 +1124,7 @@ class RedpandaConsumerWorker:
         for attempt in range(1, max_retries + 1):
             try:
                 await self._call_flush(entries)
-                self.messages_consumed += len(entries)
-                self._last_flush_at = time.monotonic()
+                self.messages_consumed += sum(len(entry.items) for entry in entries)
                 return {e.record.offset for e in entries}, {}, False
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
@@ -1036,22 +1228,37 @@ class RedpandaConsumerWorker:
             return False
 
         stream_id = settings.kafka_stream_id
+        if self._checkpoint_lookup is not None and (
+            tp not in self._verified_partitions or self._verified_partitions[tp] != expected_gen
+        ):
+            try:
+                await self._verify_stream_checkpoint(tp, stream_id)
+            except (asyncpg.PostgresError, KafkaError, OSError, TimeoutError) as exc:
+                logger.warning("Could not verify stream checkpoint for %s (%s)", tp, type(exc).__name__)
+                now = time.time()
+                self._partition_unprocessed_since.setdefault(tp, now - (_record_age_seconds(recs[0], now) or 0))
+                _safe_seek(self._consumer, tp, recs[0].offset, self._rebalance_tracker, expected_gen=expected_gen)
+                return True
+            if not _is_partition_owned(self._consumer, tp, self._rebalance_tracker, expected_gen=expected_gen):
+                return False
+            self._verified_partitions[tp] = expected_gen
+
         decoded_entries: list[_DecodedRecord] = []
         malformed_by_offset: dict[int, str] = {}
         verified_orgs: dict[int, UUID] = {}
 
         for rec in recs:
             try:
-                item = _verify_record(rec)
-                if settings.metis_stream_signing_secret:
-                    verified_orgs[rec.offset] = item.org_id
+                items = _verify_record(rec)
+                if settings.metis_stream_signing_secret and items:
+                    verified_orgs[rec.offset] = items[0].org_id
                 src = StreamSource(
                     stream_id=stream_id,
                     topic=rec.topic,
                     partition=rec.partition,
                     offset=rec.offset,
                 )
-                decoded_entries.append(_DecodedRecord(record=rec, item=item, source=src))
+                decoded_entries.append(_DecodedRecord(record=rec, items=items, source=src))
             except Exception as exc:  # noqa: BLE001
                 malformed_by_offset[rec.offset] = f"deserialize:{type(exc).__name__}"
 
@@ -1172,6 +1379,25 @@ class RedpandaConsumerWorker:
         self._partition_unprocessed_since.pop(tp, None)
         return False
 
+    async def _verify_stream_checkpoint(self, tp: TopicPartition, stream_id: str) -> None:
+        assert self._consumer is not None and self._checkpoint_lookup is not None
+        broker_end = self._consumer.highwater(tp)
+        highest = await self._checkpoint_lookup(stream_id, tp.topic, tp.partition)
+        if highest is None or (broker_end is not None and broker_end > highest):
+            return
+        # The fetch response can lag a commit from the previous group assignment.
+        async with asyncio.timeout(5):
+            fresh_end = (await self._consumer.end_offsets([tp]))[tp]
+        if fresh_end <= highest:
+            logger.error(
+                "Broker end offset %d is behind PostgreSQL checkpoint %d for %s. "
+                "Verify the topic generation and KAFKA_STREAM_ID before replaying.",
+                fresh_end,
+                highest,
+                tp,
+            )
+            raise StreamCheckpointAheadError("The broker's end offset is behind the persisted stream checkpoint")
+
     async def _run(self) -> None:
         assert self._consumer is not None
         timeout_ms = max(200, int(settings.ingest_flush_interval_sec * 1000))
@@ -1183,7 +1409,6 @@ class RedpandaConsumerWorker:
                     timeout_ms=timeout_ms,
                     max_records=settings.ingest_batch_size,
                 )
-                self._last_poll_at = time.monotonic()
                 self.connected = True
             except asyncio.CancelledError:
                 raise

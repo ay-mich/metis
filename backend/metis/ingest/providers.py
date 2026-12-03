@@ -158,8 +158,8 @@ PROVIDER_SPECS: dict[str, dict[str, Any]] = {
         "name": "OpenAI Codex",
         "vendor": "OpenAI",
         "surfaces": "Codex CLI & ChatGPT Desktop (Local Codex)",
-        "transport": "OTLP/HTTP (Logs + Metrics)",
-        "endpoints": ["/v1/logs", "/v1/metrics"],
+        "transport": "OTLP/HTTP (Logs + Metrics + Trace Timing)",
+        "endpoints": ["/v1/logs", "/v1/metrics", "/v1/traces"],
         "summary": (
             "Native OTLP export configured via ~/.codex/config.toml. Emits streaming token "
             "usage (including reasoning & cached tokens) and tool approvals. USD cost is "
@@ -256,15 +256,15 @@ PROVIDER_SPECS: dict[str, dict[str, Any]] = {
         "transport": "AGY Global Hooks + OTLP/HTTP",
         "endpoints": ["/v1/logs", "/v1/metrics"],
         "summary": (
-            "Antigravity (AGY) streams sessions, model invocations, and tool calls via global "
+            "Antigravity (AGY) streams sessions, model invocations with elapsed time, and tool calls via global "
             "hooks (~/.gemini/config/hooks.json). Token counts and USD cost are captured when "
             "using native Gemini CLI OTLP (gemini_cli.api_response), while AGY hooks currently "
             "report invocation/session/tool activity without per-call token counts."
         ),
         "capabilities": {
-            "tokens": "via_hooks",
+            "tokens": "native",
             "cost": "estimated",
-            "prompt_cache": "via_hooks",
+            "prompt_cache": "native",
             "tools": "native",
             "errors": "native",
             "sessions": "native",
@@ -279,7 +279,7 @@ PROVIDER_SPECS: dict[str, dict[str, Any]] = {
                 "category": "Requests & Tokens",
                 "support": "via_hooks",
                 "capture_key": "api_requests",
-                "description": "AGY PostInvocation hook logs model, session, and surface; Gemini CLI OTLP also includes input/output/thoughts tokens.",
+                "description": "Paired AGY invocation hooks record model, session, surface, and elapsed time. Native Gemini CLI OTLP also includes input, output, and reasoning tokens.",
                 "metis_views": [VIEW_SPEND, VIEW_SEATS],
             },
             {
@@ -287,9 +287,9 @@ PROVIDER_SPECS: dict[str, dict[str, Any]] = {
                 "endpoint": "/v1/logs",
                 "signal_type": "log_event",
                 "category": "Prompt Cache",
-                "support": "via_hooks",
+                "support": "native",
                 "capture_key": "cache_read",
-                "description": "Captured from Gemini CLI OTLP; not yet included in Antigravity hook stdin payloads.",
+                "description": "Gemini CLI reports cache token counts on API responses. Capture is observed when a request reports reused tokens. Antigravity invocation hooks do not supply these counts.",
                 "metis_views": [VIEW_CACHE],
             },
             {
@@ -299,7 +299,7 @@ PROVIDER_SPECS: dict[str, dict[str, Any]] = {
                 "category": "Tool Calls",
                 "support": "native",
                 "capture_key": "tool_calls",
-                "description": "Tool/function name, success status, and duration (arguments stripped locally and server-side).",
+                "description": "Tool/function name and success status, with duration when the exporter provides it. Tool arguments are discarded.",
                 "metis_views": [VIEW_ADOPTION],
             },
             {
@@ -313,24 +313,25 @@ PROVIDER_SPECS: dict[str, dict[str, Any]] = {
                 "metis_views": [VIEW_ADOPTION],
             },
             {
-                "signal_name": "gemini_cli.session.count",
+                "signal_name": "agy.session_start / gemini_cli.session.count",
                 "endpoint": "/v1/metrics",
+                "additional_endpoints": ["/v1/logs"],
                 "signal_type": "metric",
                 "category": "Sessions & Activity",
                 "support": "native",
                 "capture_key": "sessions",
-                "description": "Emitted on AGY SessionStart hook and Gemini CLI session start.",
+                "description": "Antigravity SessionStart hooks and Gemini CLI session counters are recorded. Request session IDs provide coverage when a separate session counter has not arrived.",
                 "metis_views": [VIEW_SEATS, VIEW_ADOPTION],
             },
             {
-                "signal_name": "gemini_cli.active_time / lines.changed",
+                "signal_name": "gemini_cli.active_time / gemini_cli.lines.changed",
                 "endpoint": "/v1/metrics",
                 "signal_type": "metric",
                 "category": "Productivity",
                 "support": "native",
-                "capture_key": "active_time",
-                "description": "Active coding duration and LOC metrics when using Gemini CLI native OTLP.",
-                "metis_views": [VIEW_ADOPTION],
+                "capture_key": "active_time_or_loc",
+                "description": "Tracks stored active-time or lines-changed measurements from compatible exporters. Antigravity invocation elapsed time is a separate request measure.",
+                "metis_views": [{"tab": "productivity", "label": "Productivity"}],
             },
         ],
     },

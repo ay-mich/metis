@@ -1,14 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-import fnmatch
 import json
 import logging
 import math
 import time
 from collections import Counter, defaultdict
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from uuid import UUID
 
@@ -19,12 +18,17 @@ from metis.ingest.stream import RedpandaConsumerWorker, RedpandaProducer
 from metis.models import (
     ActivityMetric,
     ApiEvent,
+    ContentCapture,
+    GenAiMetricPoint,
     IngestItem,
     KeyUsageEvent,
+    SchemaObservation,
     SeatPing,
     StreamSource,
     ToolEvent,
 )
+from metis.pricing import lock_pricing_workspaces, matching_rate
+from metis.tenant import tenant_connection
 
 logger = logging.getLogger("metis.ingest.worker")
 
@@ -44,8 +48,7 @@ class IngestWorker:
         self._key_usage_buffer: list[KeyUsageEvent] = []
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
-        self._pricing_cache: list[tuple[str, Decimal, Decimal, Decimal, Decimal]] = []
-        self._pricing_loaded = False
+        self._schema_obs_buffer: list[SchemaObservation] = []
         self._backend = (settings.ingest_backend or "memory").strip().lower()
         self._run_mode = (settings.metis_run_mode or "all").strip().lower()
         self._producer: RedpandaProducer | None = None
@@ -73,6 +76,7 @@ class IngestWorker:
                 or (self._consumer and self._consumer.connected)
             ),
             "messages_published": self._producer.messages_published if self._producer else 0,
+            "batches_published": self._producer.batches_published if self._producer else 0,
             "publish_timeouts": self._producer.publish_timeouts if self._producer else 0,
             "messages_consumed": self._consumer.messages_consumed if self._consumer else 0,
             "dlq_count": self._producer.dlq_published if self._producer else 0,
@@ -82,7 +86,10 @@ class IngestWorker:
             "oldest_unprocessed_event_age_sec": (
                 self._consumer.oldest_unprocessed_event_age_sec if self._consumer else None
             ),
-            "events_topic": settings.kafka_events_topic,
+            "events_topic": settings.kafka_usage_topic,
+            "usage_topic": settings.kafka_usage_topic,
+            "metrics_topic": settings.kafka_metrics_topic,
+            "content_topic": settings.kafka_content_topic,
             "dlq_topic": settings.kafka_dlq_topic,
         }
         if self._consumer is not None:
@@ -101,6 +108,54 @@ class IngestWorker:
         drained = self._key_usage_buffer
         self._key_usage_buffer = []
         return drained
+
+    def record_schema_observations(self, observations: list[SchemaObservation]) -> None:
+        """Non-blocking buffer for privacy-safe OTLP schema discovery (names/keys only)."""
+        if not observations:
+            return
+        space = 10_000 - len(self._schema_obs_buffer)
+        if space > 0:
+            self._schema_obs_buffer.extend(observations[:space])
+
+    def _drain_schema_observations(self) -> list[SchemaObservation]:
+        if not self._schema_obs_buffer:
+            return []
+        drained = self._schema_obs_buffer
+        self._schema_obs_buffer = []
+        return drained
+
+    async def flush_schema_observations(self, observations: list[SchemaObservation]) -> None:
+        if not observations:
+            return
+        agg: dict[UUID, Counter[tuple[str, str, str, str, str, str]]] = defaultdict(Counter)
+        metadata: dict[tuple, tuple[str, str]] = {}
+        for obs in observations:
+            key = (
+                obs.agent_type,
+                obs.signal[:16],
+                obs.item_name[:128],
+                obs.attr_key[:128],
+                obs.temporality[:32],
+                obs.status[:32],
+            )
+            agg[obs.org_id][key] += max(1, obs.count)
+            metadata[(obs.org_id, *key)] = (obs.unit, obs.point_kind)
+
+        for org_id, counter in agg.items():
+            async with tenant_connection(self.pool, org_id, transaction=True) as conn:
+                await conn.executemany(
+                    """
+                    INSERT INTO otlp_schema_observations (
+                        org_id, agent_type, signal, item_name, attr_key, temporality, status, seen_count, unit, point_kind
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                    ON CONFLICT (org_id, agent_type, signal, item_name, attr_key, temporality, status)
+                    DO UPDATE SET
+                        seen_count = otlp_schema_observations.seen_count + EXCLUDED.seen_count,
+                        unit = EXCLUDED.unit, point_kind = EXCLUDED.point_kind,
+                        last_seen_at = now()
+                    """,
+                    [(org_id, *key, count, *metadata[(org_id, *key)]) for key, count in sorted(counter.items())],
+                )
 
     def enqueue_many(self, items: list[IngestItem]) -> bool:
         """Non-blocking in-memory enqueue. Returns False if queue is full."""
@@ -143,6 +198,29 @@ class IngestWorker:
             )
         return ok
 
+    async def publish_edge_dlq(
+        self,
+        *,
+        org_id: UUID,
+        signal: str,
+        error_type: str,
+        payload_bytes: int,
+    ) -> bool:
+        """Publish edge OTLP rejection metadata to the unified Redpanda DLQ topic."""
+        if not self.uses_stream or self._producer is None:
+            return False
+        return await self._producer.publish_dlq(
+            b"",
+            error_type=error_type,
+            source_topic=f"otlp.{signal}",
+            source_partition=0,
+            source_offset=0,
+            org_id=org_id,
+            signal=signal,
+            stage="edge",
+            payload_bytes=payload_bytes,
+        )
+
     def _on_stream_dlq(
         self,
         *,
@@ -152,6 +230,7 @@ class IngestWorker:
         source_offset: int,
         payload_bytes: int,
         org_id: UUID | None,
+        signal: str = "stream",
     ) -> None:
         if self._telemetry is None:
             return
@@ -165,7 +244,7 @@ class IngestWorker:
         self._telemetry.record_dlq_event(
             org_id=org_id,
             error_type=error_type,
-            signal="stream",
+            signal=signal,
             source_topic=source_topic,
             source_partition=source_partition,
             source_offset=source_offset,
@@ -174,7 +253,6 @@ class IngestWorker:
         )
 
     async def start(self) -> None:
-        await self.refresh_pricing_cache()
         self._stop_event.clear()
         if self.uses_stream:
             self._producer = RedpandaProducer(on_dlq=self._on_stream_dlq)
@@ -183,9 +261,20 @@ class IngestWorker:
                 self._consumer = RedpandaConsumerWorker(
                     flush_fn=self.flush_batch,
                     producer=self._producer,
+                    checkpoint_lookup=self._last_stream_offset,
                 )
                 await self._consumer.start()
         self._task = asyncio.create_task(self._run(), name="metis-ingest-worker")
+
+    async def _last_stream_offset(self, stream_id: str, topic: str, partition: int) -> int | None:
+        async with self.pool.acquire() as conn:
+            return await conn.fetchval(
+                """
+                SELECT MAX(record_offset) FROM ingest_stream_offsets
+                WHERE stream_id = $1 AND topic = $2 AND partition_id = $3
+                """,
+                stream_id, topic, partition,
+            )
 
     async def stop(self) -> None:
         self._stop_event.set()
@@ -199,47 +288,24 @@ class IngestWorker:
             await self._producer.stop()
             self._producer = None
 
-    async def refresh_pricing_cache(self) -> None:
-        async with self.pool.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT model_pattern, input_per_1m, output_per_1m,
-                       cache_write_per_1m, cache_read_per_1m
-                FROM model_pricing
-                ORDER BY length(replace(model_pattern, '%', '')) DESC, model_pattern
-                """
-            )
-        self._pricing_cache = [
-            (
-                r["model_pattern"].replace("%", "*"),
-                Decimal(r["input_per_1m"]),
-                Decimal(r["output_per_1m"]),
-                Decimal(r["cache_write_per_1m"]),
-                Decimal(r["cache_read_per_1m"]),
-            )
-            for r in rows
-        ]
-        self._pricing_loaded = True
-
-    async def _refresh_pricing_cache(self) -> None:
-        await self.refresh_pricing_cache()
-
-    def _resolve_cost(self, ev: ApiEvent) -> tuple[Decimal, str | None]:
+    @staticmethod
+    def _resolve_cost(ev: ApiEvent, rate: asyncpg.Record | None) -> tuple[Decimal, str | None]:
         if ev.event_type != "api_request":
             return Decimal(0), None
         if ev.cost_usd is not None:
             return ev.cost_usd.quantize(Decimal("0.000001")), "reported"
 
         usage = (ev.input_tokens, ev.output_tokens, ev.cache_creation_tokens, ev.cache_read_tokens)
-        if any(usage):
-            model = ev.model.lower()
-            for pattern, *rates in self._pricing_cache:
-                if fnmatch.fnmatchcase(model, pattern.lower()):
-                    cost = sum(tokens * rate for tokens, rate in zip(usage, rates, strict=True))
-                    estimate = (cost / 1_000_000).quantize(Decimal("0.000001"))
-                    if estimate < 1_000_000:
-                        return estimate, "estimated"
-                    break
+        if rate is not None:
+            if rate["billing_mode"] == "subscription":
+                return Decimal(0), "subscription"
+            if any(usage):
+                rates = (rate["input_per_1m"], rate["output_per_1m"],
+                         rate["cache_write_per_1m"], rate["cache_read_per_1m"])
+                cost = sum(tokens * price for tokens, price in zip(usage, rates, strict=True))
+                estimate = (cost / 1_000_000).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+                if estimate < 1_000_000:
+                    return estimate, "estimated"
         return Decimal(0), "unavailable"
 
     async def _run(self) -> None:
@@ -247,7 +313,8 @@ class IngestWorker:
         batch_size = settings.ingest_batch_size
         flush_interval = settings.ingest_flush_interval_sec
 
-        while not self._stop_event.is_set() or not self.queue.empty() or self._key_usage_buffer:
+        while (not self._stop_event.is_set() or not self.queue.empty()
+               or self._key_usage_buffer or self._schema_obs_buffer):
             try:
                 item = await asyncio.wait_for(self.queue.get(), timeout=flush_interval)
                 batch.append(item)
@@ -285,6 +352,17 @@ class IngestWorker:
                     logger.error(
                         "Failed to flush %d key usage telemetry events (%s)",
                         len(key_events),
+                        type(exc).__name__,
+                    )
+
+            schema_obs = self._drain_schema_observations()
+            if schema_obs:
+                try:
+                    await self.flush_schema_observations(schema_obs)
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(
+                        "Failed to flush %d schema observation records (%s)",
+                        len(schema_obs),
                         type(exc).__name__,
                     )
 
@@ -463,8 +541,6 @@ class IngestWorker:
             return
         if stream_sources is not None and len(stream_sources) != len(batch):
             raise ValueError("stream_sources length must match batch length")
-        if not self._pricing_cache and not self._pricing_loaded:
-            await self.refresh_pricing_cache()
         t0 = time.perf_counter()
         initial_counts = Counter(item.org_id for item in batch) if self._telemetry is not None else None
         accepted_counts: Counter[UUID] = Counter()
@@ -507,11 +583,8 @@ class IngestWorker:
 
                 unseen_batch: list[IngestItem] = []
                 for item, src in zip(batch, stream_sources, strict=True):
-                    if src is None:
+                    if src is None or src in claimed_sources:
                         unseen_batch.append(item)
-                    elif src in claimed_sources:
-                        unseen_batch.append(item)
-                        claimed_sources.remove(src)
                 batch = unseen_batch
                 if not batch:
                     return
@@ -570,18 +643,45 @@ class IngestWorker:
                 )
 
     async def _write_batch(self, conn: asyncpg.Connection, batch: list[IngestItem]) -> None:
+        api_requests = [
+            item for item in batch if isinstance(item, ApiEvent) and item.event_type == "api_request"
+        ]
+        if api_requests:
+            await lock_pricing_workspaces(conn, {item.org_id for item in api_requests})
+        lookups = sorted({
+            (item.org_id, item.agent_type, item.model) for item in api_requests if item.cost_usd is None
+        })
+        rates = {}
+        if lookups:
+            orgs, agents, models = zip(*lookups, strict=True)
+            rates = {
+                (row["org_id"], row["agent_type"], row["model"]): row
+                for row in await conn.fetch(
+                    f"""
+                    SELECT input.org_id, input.agent_type, input.model, rate.*
+                    FROM unnest($1::uuid[], $2::text[], $3::text[]) input(org_id, agent_type, model)
+                    JOIN LATERAL ({matching_rate("input.org_id", "input.agent_type", "input.model")})
+                        rate ON TRUE
+                    """,
+                    orgs,
+                    agents,
+                    models,
+                )
+            }
         api_rows: list[tuple] = []
         tool_rows: list[tuple] = []
         metric_rows: list[tuple] = []
+        genai_rows: list[tuple] = []
+        capture_rows: list[tuple] = []
 
         # Track seat last_seen updates: (org_id, user_identifier) -> (account_uuid, team, min_ts, max_ts)
         seat_updates: dict[tuple[UUID, str], list] = {}
 
         # Track daily_user_stats deltas:
         # key = (org_id, day, user_identifier, agent_type, model, client_surface)
-        # value = [team, req, err, sess, inp, out, cr, cc, cost, active_sec, tools, reported_cost, estimated_cost]
+        # value = [team, req, err, sess, inp, out, cr, cc, cost, active_sec, tools, reported, estimated, subscription]
         daily_deltas: dict[tuple[UUID, date, str, str, str, str], list] = defaultdict(
-            lambda: ["Unassigned", 0, 0, 0, 0, 0, 0, 0, Decimal(0), 0.0, 0, 0, 0]
+            lambda: ["Unassigned", 0, 0, 0, 0, 0, 0, 0, Decimal(0), 0.0, 0, 0, 0, 0]
         )
 
         def _touch_seat(
@@ -607,7 +707,9 @@ class IngestWorker:
 
         for item in batch:
             if isinstance(item, ApiEvent):
-                cost, cost_source = self._resolve_cost(item)
+                cost, cost_source = self._resolve_cost(
+                    item, rates.get((item.org_id, item.agent_type, item.model))
+                )
                 api_rows.append(
                     (
                         item.org_id,
@@ -659,6 +761,7 @@ class IngestWorker:
                     agg[8] = min(agg[8] + cost, _MAX_COST_USD)
                     agg[11] += cost_source == "reported"
                     agg[12] += cost_source == "estimated"
+                    agg[13] += cost_source == "subscription"
                 else:
                     agg[2] += 1
 
@@ -742,6 +845,12 @@ class IngestWorker:
                         if math.isfinite(next_active):
                             agg[9] = next_active
 
+            elif isinstance(item, GenAiMetricPoint):
+                genai_rows.append((
+                    item.org_id, item.occurred_at, item.started_at, item.series_id, item.agent_type,
+                    item.team_name, item.model, item.metric_name, item.source_metric,
+                    item.cumulative, item.total, item.bounds, item.bucket_counts,
+                ))
             elif isinstance(item, SeatPing):
                 _touch_seat(
                     item.org_id,
@@ -750,6 +859,46 @@ class IngestWorker:
                     item.team_name,
                     item.occurred_at,
                 )
+            elif isinstance(item, ContentCapture):
+                capture_rows.append((
+                    item.org_id,
+                    item.occurred_at,
+                    item.session_id,
+                    item.user_identifier,
+                    item.team_name,
+                    item.agent_type,
+                    item.model,
+                    item.tool_name,
+                    item.capture_type,
+                    item.prompt_text,
+                    item.response_text,
+                    item.tool_arguments,
+                    item.content_bytes,
+                    item.event_id,
+                ))
+
+        if capture_rows:
+            await conn.executemany(
+                """
+                INSERT INTO content_captures (
+                    org_id, occurred_at, session_id, user_identifier, team_name,
+                    agent_type, model, tool_name, capture_type,
+                    prompt_text, response_text, tool_arguments, content_bytes, event_id
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                """,
+                capture_rows,
+            )
+
+        if genai_rows:
+            await conn.executemany(
+                """
+                INSERT INTO genai_metric_points (
+                    org_id, occurred_at, started_at, series_id, agent_type, team_name,
+                    model, metric_name, source_metric, cumulative, total, bounds, bucket_counts
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                """,
+                genai_rows,
+            )
 
         if api_rows:
             await conn.copy_records_to_table(
@@ -910,6 +1059,7 @@ class IngestWorker:
                     vals[10],
                     vals[11],
                     vals[12],
+                    vals[13],
                 )
                 for (org_id, day, user_id, agent_type, model, surface), vals in sorted(
                     daily_deltas.items(), key=lambda kv: kv[0]
@@ -921,13 +1071,14 @@ class IngestWorker:
                     org_id, day, user_identifier, team_name, agent_type, model, client_surface,
                     request_count, error_count, session_count,
                     input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens,
-                    cost_usd, active_time_seconds, tool_calls, reported_cost_count, estimated_cost_count
+                    cost_usd, active_time_seconds, tool_calls, reported_cost_count, estimated_cost_count,
+                    subscription_cost_count
                 )
                 VALUES (
                     $1, $2, $3, $4, $5, $6, $7,
                     $8, $9, $10,
                     $11, $12, $13, $14,
-                    $15, $16, $17, $18, $19
+                    $15, $16, $17, $18, $19, $20
                 )
                 ON CONFLICT (org_id, day, user_identifier, agent_type, model, client_surface)
                 DO UPDATE SET
@@ -947,7 +1098,8 @@ class IngestWorker:
                     active_time_seconds = daily_user_stats.active_time_seconds + EXCLUDED.active_time_seconds,
                     tool_calls = LEAST(2147483647, daily_user_stats.tool_calls::bigint + EXCLUDED.tool_calls)::int,
                     reported_cost_count = LEAST(2147483647, daily_user_stats.reported_cost_count::bigint + EXCLUDED.reported_cost_count)::int,
-                    estimated_cost_count = LEAST(2147483647, daily_user_stats.estimated_cost_count::bigint + EXCLUDED.estimated_cost_count)::int
+                    estimated_cost_count = LEAST(2147483647, daily_user_stats.estimated_cost_count::bigint + EXCLUDED.estimated_cost_count)::int,
+                    subscription_cost_count = LEAST(2147483647, daily_user_stats.subscription_cost_count::bigint + EXCLUDED.subscription_cost_count)::int
                 """,
                 daily_records,
             )
