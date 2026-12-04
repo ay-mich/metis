@@ -96,7 +96,7 @@ export function ContentCapturesPage({
   });
 
   const load = useCallback(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setFailed(false);
     api
@@ -111,18 +111,18 @@ export function ContentCapturesPage({
         session_id: selectedSessionId || undefined,
         limit: pageSize,
         offset,
-      })
+      }, controller.signal)
       .then((res) => {
-        if (!cancelled) setData(res);
+        if (!controller.signal.aborted) setData(res);
       })
       .catch(() => {
-        if (!cancelled) setFailed(true);
+        if (!controller.signal.aborted) setFailed(true);
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [days, startDate, endDate, provider, team, captureType, debouncedSearch, selectedSessionId, pageSize, offset]);
 

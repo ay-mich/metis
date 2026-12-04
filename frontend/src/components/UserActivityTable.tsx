@@ -81,7 +81,7 @@ export function UserActivityTable({ userIdentifier, days, startDate, endDate, ag
   });
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
     api
@@ -96,21 +96,21 @@ export function UserActivityTable({ userIdentifier, days, startDate, endDate, ag
         sort_dir: sortDir,
         limit: pageSize,
         offset,
-      })
+      }, controller.signal)
       .then((res) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setData(res);
           setLoading(false);
         }
       })
       .catch((err) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setError((err as Error).message || "Failed to load activity log.");
           setLoading(false);
         }
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [userIdentifier, days, startDate, endDate, agent, kind, debouncedSearch, sortBy, sortDir, pageSize, offset, retryTick]);
 

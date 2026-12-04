@@ -228,7 +228,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
   });
 
   useEffect(() => {
-    let active = true;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
     api
@@ -242,22 +242,23 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
         pageSize,
         offset,
         sortBy,
-        sortDir
+        sortDir,
+        controller.signal
       )
       .then((res) => {
-        if (active) setData(res);
+        if (!controller.signal.aborted) setData(res);
       })
       .catch((err: unknown) => {
-        if (active) {
+        if (!controller.signal.aborted) {
           setData(null);
           setError(err instanceof Error ? err.message : "Failed to load changes");
         }
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [days, startDate, endDate, category, actor, debouncedSearch, pageSize, offset, sortBy, sortDir, refreshTick]);
 

@@ -341,31 +341,31 @@ function PrivacyCaptureSettings({
   const [status, setStatus] = useState<{ kind: "saved" | "purged" | "error"; message: string } | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setStatus(null);
     setConfirmPurge(false);
     Promise.all([
-      api.setup(),
-      api.contentCaptures({ days: 90, limit: 1 }).catch(() => null),
+      api.setup(controller.signal),
+      api.contentCaptures({ days: 90, limit: 1 }, controller.signal).catch(() => null),
     ])
       .then(([setupRes, capturesRes]) => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         setSetup(setupRes);
         setPrivacyMode(setupRes.privacy_mode);
         setRetentionDays(setupRes.content_retention_days);
         setCaptureCount(capturesRes ? capturesRes.total_count : null);
       })
       .catch(() => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setStatus({ kind: "error", message: "Could not load workspace privacy settings." });
         }
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [workspaceKey]);
 
@@ -411,7 +411,7 @@ function PrivacyCaptureSettings({
       setConfirmPurge(false);
       setStatus({
         kind: "purged",
-        message: `Purged ${res.deleted.toLocaleString()} stored capture record${res.deleted === 1 ? "" : "s"}.`,
+        message: `Purged ${res.deleted.toLocaleString()} stored capture record${res.deleted === 1 ? "" : "s"} and invalidated older queued captures.`,
       });
     } catch {
       setStatus({ kind: "error", message: "Could not purge stored captures." });
@@ -490,7 +490,7 @@ function PrivacyCaptureSettings({
                   <Button
                     id="settings-purge-captures"
                     onClick={() => setConfirmPurge(true)}
-                    disabled={purging || captureCount === 0}
+                    disabled={purging || captureCount === null}
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                     Purge Captures

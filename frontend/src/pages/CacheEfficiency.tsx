@@ -48,7 +48,7 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
   const appSettings = useAppSettings();
   const { formatChartDate } = useLocalization();
   const load = useCallback(
-    () => api.cache(days, team, agent, startDate, endDate),
+    (signal: AbortSignal) => api.cache(days, team, agent, startDate, endDate, signal),
     [days, team, agent, startDate, endDate]
   );
   const { data, failed, retry } = useAnalyticsData(load);

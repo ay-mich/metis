@@ -1228,6 +1228,7 @@ async function fetchResponse(url: string, init?: RequestInit): Promise<Response>
     headers.set("X-Metis-CSRF", "1");
   }
   const res = await fetch(url, { ...init, credentials: "same-origin", cache: "no-store", headers });
+  init?.signal?.throwIfAborted();
   if (!res.ok) {
     if (res.status === 401 && requestSession === sessionGeneration && !url.startsWith("/api/v1/auth/")) {
       ++sessionGeneration;
@@ -1352,7 +1353,8 @@ export const api = {
     team: string,
     agent?: string,
     startDate?: string,
-    endDate?: string
+    endDate?: string,
+    signal?: AbortSignal
   ) =>
     fetchJson<SeatsResponse>(
       `/api/v1/seats${buildQuery({
@@ -1362,7 +1364,8 @@ export const api = {
         agent,
         start_date: startDate,
         end_date: endDate,
-      })}`
+      })}`,
+      { signal }
     ),
   bulkUpdateDevelopers: (payload: {
     identifiers: string[];
@@ -1388,24 +1391,29 @@ export const api = {
     team: string,
     agent?: string,
     startDate?: string,
-    endDate?: string
+    endDate?: string,
+    signal?: AbortSignal
   ) =>
     fetchJson<SpendResponse>(
-      `/api/v1/spend${buildQuery({ days, team, agent, start_date: startDate, end_date: endDate })}`
+      `/api/v1/spend${buildQuery({ days, team, agent, start_date: startDate, end_date: endDate })}`,
+      { signal }
     ),
   cache: (
     days: number,
     team: string,
     agent?: string,
     startDate?: string,
-    endDate?: string
+    endDate?: string,
+    signal?: AbortSignal
   ) =>
     fetchJson<CacheResponse>(
-      `/api/v1/cache${buildQuery({ days, team, agent, start_date: startDate, end_date: endDate })}`
+      `/api/v1/cache${buildQuery({ days, team, agent, start_date: startDate, end_date: endDate })}`,
+      { signal }
     ),
-  adoption: (days: number, team: string, agent: string, startDate?: string, endDate?: string, interval: AdoptionInterval = "week") =>
+  adoption: (days: number, team: string, agent: string, startDate?: string, endDate?: string, interval: AdoptionInterval = "week", signal?: AbortSignal) =>
     fetchJson<AdoptionResponse>(
-      `/api/v1/adoption${buildQuery({ days, team, agent, start_date: startDate, end_date: endDate, interval })}`
+      `/api/v1/adoption${buildQuery({ days, team, agent, start_date: startDate, end_date: endDate, interval })}`,
+      { signal }
     ),
   userDetail: (
     userIdentifier: string,
@@ -1413,7 +1421,8 @@ export const api = {
     agent?: string,
     startDate?: string,
     endDate?: string,
-    dormantDays?: number
+    dormantDays?: number,
+    signal?: AbortSignal
   ) =>
     fetchJson<UserDetailResponse>(
       `/api/v1/users/${encodeURIComponent(userIdentifier)}${buildQuery({
@@ -1422,7 +1431,8 @@ export const api = {
         start_date: startDate,
         end_date: endDate,
         dormant_days: dormantDays,
-      })}`
+      })}`,
+      { signal }
     ),
   toolDetail: (
     toolName: string,
@@ -1430,7 +1440,8 @@ export const api = {
     team?: string,
     agent?: string,
     startDate?: string,
-    endDate?: string
+    endDate?: string,
+    signal?: AbortSignal
   ) =>
     fetchJson<ToolDetailResponse>(
       `/api/v1/tools/${encodeURIComponent(toolName)}${buildQuery({
@@ -1439,7 +1450,8 @@ export const api = {
         agent,
         start_date: startDate,
         end_date: endDate,
-      })}`
+      })}`,
+      { signal }
     ),
   modelDetail: (
     modelName: string,
@@ -1447,7 +1459,8 @@ export const api = {
     team?: string,
     agent?: string,
     startDate?: string,
-    endDate?: string
+    endDate?: string,
+    signal?: AbortSignal
   ) =>
     fetchJson<ModelDetailResponse>(
       `/api/v1/models/${encodeURIComponent(modelName)}${buildQuery({
@@ -1456,7 +1469,8 @@ export const api = {
         agent,
         start_date: startDate,
         end_date: endDate,
-      })}`
+      })}`,
+      { signal }
     ),
   clientVersionDetail: (
     agentType: string,
@@ -1464,7 +1478,8 @@ export const api = {
     days: number,
     team?: string,
     startDate?: string,
-    endDate?: string
+    endDate?: string,
+    signal?: AbortSignal
   ) =>
     fetchJson<ClientVersionDetailResponse>(
       `/api/v1/clients/${encodeURIComponent(agentType)}/${encodeURIComponent(clientVersion)}${buildQuery({
@@ -1472,7 +1487,8 @@ export const api = {
         team,
         start_date: startDate,
         end_date: endDate,
-      })}`
+      })}`,
+      { signal }
     ),
   userEvents: (
     userIdentifier: string,
@@ -1487,10 +1503,12 @@ export const api = {
       sort_dir?: "asc" | "desc";
       limit?: number;
       offset?: number;
-    }
+    },
+    signal?: AbortSignal
   ) =>
     fetchJson<UserEventsResponse>(
-      `/api/v1/users/${encodeURIComponent(userIdentifier)}/events${buildQuery(params)}`
+      `/api/v1/users/${encodeURIComponent(userIdentifier)}/events${buildQuery(params)}`,
+      { signal }
     ),
   updateUserProfile: (
     userIdentifier: string,
@@ -1510,8 +1528,8 @@ export const api = {
         body: JSON.stringify(payload),
       }
     ),
-  setup: () => fetchJson<SetupResponse>("/api/v1/setup"),
-  modelPricing: () => fetchJson<ModelPricingOverview>("/api/v1/pricing"),
+  setup: (signal?: AbortSignal) => fetchJson<SetupResponse>("/api/v1/setup", { signal }),
+  modelPricing: (signal?: AbortSignal) => fetchJson<ModelPricingOverview>("/api/v1/pricing", { signal }),
   importProviderReport: (dataset: ReportImportDataset, file: File) =>
     fetchJson<{ processed: number; changed: number }>(`/api/v1/report-import/${dataset}`, {
       method: "POST", body: file, headers: { "Content-Type": "application/json" },
@@ -1577,10 +1595,12 @@ export const api = {
       session_id?: string;
       limit?: number;
       offset?: number;
-    } = {}
+    } = {},
+    signal?: AbortSignal
   ) =>
     fetchJson<ContentCapturesResponse>(
-      `/api/v1/content-captures${buildQuery(params)}`
+      `/api/v1/content-captures${buildQuery(params)}`,
+      { signal }
     ),
   purgeContentCaptures: () =>
     fetchJson<{ deleted: number }>("/api/v1/content-captures", {
@@ -1616,7 +1636,8 @@ export const api = {
     limit?: number,
     offset?: number,
     sortBy?: "occurred_at" | "actor" | "category" | "action",
-    sortDir?: "asc" | "desc"
+    sortDir?: "asc" | "desc",
+    signal?: AbortSignal
   ) =>
     fetchJson<ChangesResponse>(
       `/api/v1/changes${buildQuery({
@@ -1630,18 +1651,20 @@ export const api = {
         offset,
         sort_by: sortBy,
         sort_dir: sortDir,
-      })}`
+      })}`,
+      { signal }
     ),
-  providerOverview: () => fetchJson<ProviderOverviewResponse>("/api/v1/providers/overview"),
-  providerDetail: (agentId: string) =>
-    fetchJson<ProviderDetailResponse>(`/api/v1/providers/${encodeURIComponent(agentId)}`),
+  providerOverview: (signal?: AbortSignal) => fetchJson<ProviderOverviewResponse>("/api/v1/providers/overview", { signal }),
+  providerDetail: (agentId: string, signal?: AbortSignal) =>
+    fetchJson<ProviderDetailResponse>(`/api/v1/providers/${encodeURIComponent(agentId)}`, { signal }),
   testProvider: (agentId: string) =>
     fetchJson<ProviderTestResult>(`/api/v1/providers/${encodeURIComponent(agentId)}/test`, {
       method: "POST",
     }),
   deepInsights: <S extends keyof DeepInsightSections>(
     section: S,
-    { days, team, agent, startDate, endDate }: AnalyticsFilters
+    { days, team, agent, startDate, endDate }: AnalyticsFilters,
+    signal?: AbortSignal
   ) =>
     fetchJson<DeepInsightSections[S]>(
       `/api/v1/deep-insights${buildQuery({
@@ -1651,7 +1674,8 @@ export const api = {
         agent,
         start_date: startDate,
         end_date: endDate,
-      })}`
+      })}`,
+      { signal }
     ),
   exportReports: async (payload: ReportExportRequest) =>
     (await fetchResponse("/api/v1/exports", {
@@ -1666,9 +1690,10 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
-  systemHealth: (days: number, startDate?: string, endDate?: string) =>
+  systemHealth: (days: number, startDate?: string, endDate?: string, signal?: AbortSignal) =>
     fetchJson<PlatformHealthResponse>(
-      `/api/v1/system/health${buildQuery({ days, start_date: startDate, end_date: endDate })}`
+      `/api/v1/system/health${buildQuery({ days, start_date: startDate, end_date: endDate })}`,
+      { signal }
     ),
   updateDlqStatus: (eventId: number, status: DlqEventStatus) =>
     fetchJson<{ id: number; status: DlqEventStatus }>(`/api/v1/system/dlq/${eventId}`, {

@@ -59,7 +59,7 @@ export function SeatUtilization({
   );
 
   const load = useCallback(
-    () => api.seats(days, dormantDays, team, agent, startDate, endDate),
+    (signal: AbortSignal) => api.seats(days, dormantDays, team, agent, startDate, endDate, signal),
     [days, dormantDays, team, agent, startDate, endDate]
   );
   const { data, failed, retry } = useAnalyticsData(load, revision);

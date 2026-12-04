@@ -39,7 +39,7 @@ const INTERVAL_LABELS: Record<AdoptionInterval, string> = { day: "Daily", week: 
 export function Adoption({ interval: activeInterval = "week", ...filters }: Props) {
   const { days, team, agent, startDate, endDate } = filters;
   const loadPatterns = useCallback(
-    () => api.deepInsights("adoption", { days, team, agent, startDate, endDate }),
+    (signal: AbortSignal) => api.deepInsights("adoption", { days, team, agent, startDate, endDate }, signal),
     [days, team, agent, startDate, endDate]
   );
   const { data: patterns, failed, retry } = useAnalyticsData(loadPatterns);
@@ -77,7 +77,7 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval, onSel
   const chartTheme = useChartTheme();
   const { formatChartDate } = useLocalization();
   const load = useCallback(
-    () => api.adoption(days, team, agent, startDate, endDate, interval),
+    (signal: AbortSignal) => api.adoption(days, team, agent, startDate, endDate, interval, signal),
     [days, team, agent, startDate, endDate, interval]
   );
   const { data, failed, retry } = useAnalyticsData(load);

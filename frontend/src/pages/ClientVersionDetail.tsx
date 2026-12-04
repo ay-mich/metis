@@ -52,7 +52,7 @@ export function ClientVersionDetail({
   const appSettings = useAppSettings();
   const { formatChartDate } = useLocalization();
   const load = useCallback(
-    () => api.clientVersionDetail(agentType, clientVersion, days, team, startDate, endDate),
+    (signal: AbortSignal) => api.clientVersionDetail(agentType, clientVersion, days, team, startDate, endDate, signal),
     [agentType, clientVersion, days, team, startDate, endDate]
   );
   const { data, failed, retry } = useAnalyticsData(load);

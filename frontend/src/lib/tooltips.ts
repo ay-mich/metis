@@ -1227,7 +1227,7 @@ const TOOLTIPS = {
   },
   purge_content_captures: {
     title: "Purge Stored Captures",
-    text: "Immediately delete all captured prompt, response, and tool-argument rows for this workspace without affecting aggregated usage or cost metrics.",
+    text: "Delete stored captures and stop captures already queued from appearing later. Usage and cost metrics are preserved.",
   },
   content_captures_table: {
     title: "Captured Content Payloads",

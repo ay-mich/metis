@@ -96,7 +96,7 @@ export function UserDetail({
   const appSettings = useAppSettings();
   const { formatChartDate } = useLocalization();
   const load = useCallback(
-    () => api.userDetail(userIdentifier, days, agent, startDate, endDate, appSettings.default_dormant_days),
+    (signal: AbortSignal) => api.userDetail(userIdentifier, days, agent, startDate, endDate, appSettings.default_dormant_days, signal),
     [userIdentifier, days, agent, startDate, endDate, appSettings.default_dormant_days]
   );
   const { data, failed, retry } = useAnalyticsData(load);
@@ -146,7 +146,7 @@ export function UserDetail({
       setCapturesLoading(false);
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
     setCapturesLoading(true);
     api
       .contentCaptures({
@@ -159,21 +159,21 @@ export function UserDetail({
         search: debouncedCaptureSearch || undefined,
         limit: capturePageSize,
         offset: captureOffset,
-      })
+      }, controller.signal)
       .then((res) => {
-        if (!cancelled) {
+        if (!controller.signal.aborted) {
           setUserCaptures(res);
           if (res.total_count > 0) setHasAnyCaptures(true);
         }
       })
       .catch(() => {
-        if (!cancelled) setUserCaptures(null);
+        if (!controller.signal.aborted) setUserCaptures(null);
       })
       .finally(() => {
-        if (!cancelled) setCapturesLoading(false);
+        if (!controller.signal.aborted) setCapturesLoading(false);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [
     canViewCaptures,

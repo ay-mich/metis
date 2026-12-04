@@ -49,7 +49,7 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
   const chartTheme = useChartTheme();
   const { formatChartDate } = useLocalization();
   const load = useCallback(
-    () => api.spend(days, team, agent, startDate, endDate),
+    (signal: AbortSignal) => api.spend(days, team, agent, startDate, endDate, signal),
     [days, team, agent, startDate, endDate]
   );
   const { data, failed, retry } = useAnalyticsData(load);

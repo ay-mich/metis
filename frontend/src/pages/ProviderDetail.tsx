@@ -67,7 +67,7 @@ const surfaceColumns: Column<ProviderRequestSurface>[] = [
 ];
 
 export function ProviderDetail({ providerId, setup, onBack, onOpenView, overviewHref, onOverview, canManage }: Props) {
-  const load = useCallback(() => api.providerDetail(providerId), [providerId]);
+  const load = useCallback((signal: AbortSignal) => api.providerDetail(providerId, signal), [providerId]);
   const { data, failed, retry } = useAnalyticsData(load);
   const [testFailed, setTestFailed] = useState(false);
   const [testing, setTesting] = useState(false);

@@ -38,3 +38,19 @@ test("an old unauthorized response cannot clear a newly established session", as
   await assert.rejects(api.teams(), { status: 401 });
   assert.equal(expired.mock.callCount(), 1);
 });
+
+test("cancelling a report forwards its signal and ignores a concurrent unauthorized response", async (t) => {
+  let finish;
+  const response = new Promise((resolve) => { finish = resolve; });
+  const fetch = t.mock.method(globalThis, "fetch", () => response);
+  const expired = t.mock.fn();
+  t.after(onSessionExpired(expired));
+
+  const controller = new AbortController();
+  const request = api.spend(30, "", undefined, undefined, undefined, controller.signal);
+  assert.equal(fetch.mock.calls[0].arguments[1].signal, controller.signal);
+  controller.abort();
+  finish(new Response(null, { status: 401 }));
+  await assert.rejects(request, { name: "AbortError" });
+  assert.equal(expired.mock.callCount(), 0);
+});

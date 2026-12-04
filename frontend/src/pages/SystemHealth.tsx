@@ -99,7 +99,7 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
   const [dlqError, setDlqError] = useState<string | null>(null);
 
   const load = useCallback(
-    () => api.systemHealth(days, startDate, endDate),
+    (signal: AbortSignal) => api.systemHealth(days, startDate, endDate, signal),
     [days, startDate, endDate]
   );
   const { data, failed, refreshing, retry } = useAnalyticsData(load);

@@ -51,7 +51,7 @@ export function ToolDetail({
   const chartTheme = useChartTheme();
   const { formatChartDate } = useLocalization();
   const load = useCallback(
-    () => api.toolDetail(toolName, days, team, agent, startDate, endDate),
+    (signal: AbortSignal) => api.toolDetail(toolName, days, team, agent, startDate, endDate, signal),
     [toolName, days, team, agent, startDate, endDate]
   );
   const { data, failed, retry } = useAnalyticsData(load);

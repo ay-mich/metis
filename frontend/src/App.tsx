@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Activity,
@@ -19,7 +19,6 @@ import { AnalyticsError } from "./components/AnalyticsError";
 import { AlertBanner, Button } from "./components/ui";
 import { ReportExportContext } from "./components/ReportExportLink";
 import { SettingsLayout } from "./components/SettingsLayout";
-import { ApiKeysSettings } from "./components/ApiKeysSettings";
 import { DateRangePicker } from "./components/DateRangePicker";
 import { InfoTooltip } from "./components/InfoTooltip";
 import { InsightHeading } from "./components/InsightHeading";
@@ -27,8 +26,8 @@ import { InsightSection } from "./components/InsightSection";
 import { IntervalSelect } from "./components/IntervalSelect";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { ProviderMultiSelect, type ProviderOption } from "./components/ProviderMultiSelect";
+import { ReportErrorBoundary } from "./components/ReportErrorBoundary";
 import { TeamMultiSelect } from "./components/TeamMultiSelect";
-import { WorkspaceAccessSettings } from "./components/WorkspaceAccessSettings";
 import { AGENT_BY_ID, AGENT_CATALOG, isAgentId } from "./lib/agents";
 import { api, ApiError, getApiWorkspace, getApiWorkspaceSlug, onSessionExpired, setApiWorkspace, setApiWorkspaceSlug, type AdoptionInterval, type AppSettingsResponse, type AuthUser, type DashboardRole, type ReportSection, type SetupResponse, type WorkspaceMode, type WorkspaceSummary } from "./lib/api";
 import { DEFAULT_APP_SETTINGS, setAppSettings, useAppSettings } from "./lib/localization";
@@ -43,27 +42,30 @@ import {
   type SettingsTab,
   type Tab,
 } from "./lib/router";
-import { HomePage } from "./pages/HomePage";
-import { ChangesPage } from "./pages/ChangesPage";
-import { SeatUtilization } from "./pages/SeatUtilization";
-import { SpendTokenBurn } from "./pages/SpendTokenBurn";
-import { CacheEfficiency } from "./pages/CacheEfficiency";
-import { Adoption } from "./pages/Adoption";
-import { Productivity } from "./pages/Productivity";
-import { Mcp } from "./pages/Mcp";
-import { Reliability } from "./pages/Reliability";
-import { SystemHealth } from "./pages/SystemHealth";
-import { SetupPage } from "./pages/SetupPage";
-import { AppSettingsPage } from "./pages/AppSettingsPage";
-import { ReportExportPage } from "./pages/ReportExportPage";
-import { ProviderDetail } from "./pages/ProviderDetail";
-import { ProviderOverview } from "./pages/ProviderOverview";
-import { UserDetail } from "./pages/UserDetail";
-import { ToolDetail } from "./pages/ToolDetail";
-import { ModelDetail } from "./pages/ModelDetail";
-import { ClientVersionDetail } from "./pages/ClientVersionDetail";
-import { ProfilePage } from "./pages/ProfilePage";
-import { ContentCapturesPage } from "./pages/ContentCapturesPage";
+
+const ApiKeysSettings = lazy(() => import("./components/ApiKeysSettings").then((module) => ({ default: module.ApiKeysSettings })));
+const WorkspaceAccessSettings = lazy(() => import("./components/WorkspaceAccessSettings").then((module) => ({ default: module.WorkspaceAccessSettings })));
+const HomePage = lazy(() => import("./pages/HomePage").then((module) => ({ default: module.HomePage })));
+const ChangesPage = lazy(() => import("./pages/ChangesPage").then((module) => ({ default: module.ChangesPage })));
+const SeatUtilization = lazy(() => import("./pages/SeatUtilization").then((module) => ({ default: module.SeatUtilization })));
+const SpendTokenBurn = lazy(() => import("./pages/SpendTokenBurn").then((module) => ({ default: module.SpendTokenBurn })));
+const CacheEfficiency = lazy(() => import("./pages/CacheEfficiency").then((module) => ({ default: module.CacheEfficiency })));
+const Adoption = lazy(() => import("./pages/Adoption").then((module) => ({ default: module.Adoption })));
+const Productivity = lazy(() => import("./pages/Productivity").then((module) => ({ default: module.Productivity })));
+const Mcp = lazy(() => import("./pages/Mcp").then((module) => ({ default: module.Mcp })));
+const Reliability = lazy(() => import("./pages/Reliability").then((module) => ({ default: module.Reliability })));
+const SystemHealth = lazy(() => import("./pages/SystemHealth").then((module) => ({ default: module.SystemHealth })));
+const SetupPage = lazy(() => import("./pages/SetupPage").then((module) => ({ default: module.SetupPage })));
+const AppSettingsPage = lazy(() => import("./pages/AppSettingsPage").then((module) => ({ default: module.AppSettingsPage })));
+const ReportExportPage = lazy(() => import("./pages/ReportExportPage").then((module) => ({ default: module.ReportExportPage })));
+const ProviderDetail = lazy(() => import("./pages/ProviderDetail").then((module) => ({ default: module.ProviderDetail })));
+const ProviderOverview = lazy(() => import("./pages/ProviderOverview").then((module) => ({ default: module.ProviderOverview })));
+const UserDetail = lazy(() => import("./pages/UserDetail").then((module) => ({ default: module.UserDetail })));
+const ToolDetail = lazy(() => import("./pages/ToolDetail").then((module) => ({ default: module.ToolDetail })));
+const ModelDetail = lazy(() => import("./pages/ModelDetail").then((module) => ({ default: module.ModelDetail })));
+const ClientVersionDetail = lazy(() => import("./pages/ClientVersionDetail").then((module) => ({ default: module.ClientVersionDetail })));
+const ProfilePage = lazy(() => import("./pages/ProfilePage").then((module) => ({ default: module.ProfilePage })));
+const ContentCapturesPage = lazy(() => import("./pages/ContentCapturesPage").then((module) => ({ default: module.ContentCapturesPage })));
 
 interface NavItem {
   id: Tab;
@@ -1286,6 +1288,8 @@ export default function App() {
               </AlertBanner>
             </div>
           )}
+          <ReportErrorBoundary key={tab}>
+          <Suspense fallback={<p role="status" className="text-sm text-slate-500">Loading page…</p>}>
           <ReportExportContext.Provider value={exportLink}>
           {authUser && workspace === "live" && workspaces.length === 0 ? (
             publicSignupEnabled ? (
@@ -1564,7 +1568,9 @@ export default function App() {
                   links={SETTINGS_TABS.map(({ id, label }) => ({ id, label, href: buildUrlFromRoute(settingsTabRoute(id)) }))}
                   onNavigate={(section) => navigate(settingsTabRoute(section))}
                 >
-                  {settingsData && (
+                  <ReportErrorBoundary key={settingsTab}>
+                  <Suspense fallback={<p role="status" className="text-sm text-slate-500">Loading settings…</p>}>
+                  {tab === "settings" && settingsData && (
                     <AppSettingsPage
                       section={settingsTab}
                       initial={settingsData}
@@ -1601,11 +1607,15 @@ export default function App() {
                   ) : (
                     <p role="status" className="text-sm text-slate-500">Loading application settings…</p>
                   ))}
+                  </Suspense>
+                  </ReportErrorBoundary>
                 </SettingsLayout>
               )}
             </>
           )}
           </ReportExportContext.Provider>
+          </Suspense>
+          </ReportErrorBoundary>
         </main>
       </div>
 

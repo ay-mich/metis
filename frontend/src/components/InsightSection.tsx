@@ -13,7 +13,7 @@ export function InsightSection<S extends keyof DeepInsightSections>({
   section, label, children, days, team, agent, startDate, endDate,
 }: Props<S>) {
   const load = useCallback(
-    () => api.deepInsights(section, { days, team, agent, startDate, endDate }),
+    (signal: AbortSignal) => api.deepInsights(section, { days, team, agent, startDate, endDate }, signal),
     [section, days, team, agent, startDate, endDate]
   );
   const { data, failed, retry } = useAnalyticsData(load);

@@ -63,15 +63,15 @@ export function HomePage({
   const { settings: { default_dormant_days: dormantDays }, formatChartDate } = useLocalization();
   const agentParam = selectedAgents.join(",");
   const seatsRequest = useAnalyticsData(useCallback(
-    () => api.seats(days, dormantDays, team, agentParam, startDate, endDate),
+    (signal: AbortSignal) => api.seats(days, dormantDays, team, agentParam, startDate, endDate, signal),
     [days, dormantDays, team, agentParam, startDate, endDate]
   ));
   const spendRequest = useAnalyticsData(useCallback(
-    () => api.spend(days, team, agentParam, startDate, endDate),
+    (signal: AbortSignal) => api.spend(days, team, agentParam, startDate, endDate, signal),
     [days, team, agentParam, startDate, endDate]
   ));
   const cacheRequest = useAnalyticsData(useCallback(
-    () => api.cache(days, team, agentParam, startDate, endDate),
+    (signal: AbortSignal) => api.cache(days, team, agentParam, startDate, endDate, signal),
     [days, team, agentParam, startDate, endDate]
   ));
   const { data: seats } = seatsRequest;
@@ -85,7 +85,7 @@ export function HomePage({
       setCapturesData(null);
       return;
     }
-    let cancelled = false;
+    const controller = new AbortController();
     api
       .contentCaptures({
         days,
@@ -94,15 +94,15 @@ export function HomePage({
         provider: agentParam || undefined,
         team: team || undefined,
         limit: 1,
-      })
+      }, controller.signal)
       .then((res) => {
-        if (!cancelled) setCapturesData(res);
+        if (!controller.signal.aborted) setCapturesData(res);
       })
       .catch(() => {
-        if (!cancelled) setCapturesData(null);
+        if (!controller.signal.aborted) setCapturesData(null);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [fullCaptureActive, days, startDate, endDate, agentParam, team]);
   const failedRequests = [
