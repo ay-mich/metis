@@ -425,8 +425,8 @@ moved {
 }
 
 resource "aws_lb_listener_rule" "ingest" {
-  # ALB supports up to three matches per source-IP condition.
-  for_each     = { for i, group in chunklist(local.ingest_sources, 3) : tostring(i) => group }
+  # Three paths and POST leave room for one CIDR within the five-value rule limit.
+  for_each     = { for i, group in chunklist(local.ingest_sources, 1) : tostring(i) => group }
   listener_arn = aws_lb_listener.https.arn
   priority     = 10 + tonumber(each.key)
 

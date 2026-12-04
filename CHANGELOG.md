@@ -42,6 +42,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1), `.github/PULL_REQUEST_TEMPLATE.md`, CI version-sync, Caddyfile validation, and Docker Compose validation checks, and linked Git worktree support in `.github/security/scan-secrets.py`.
 
 ### Fixed
+- Release failed or expired Stripe Checkout reservations after confirmation. Match expiration events to their own attempts so delayed deliveries preserve newer checkouts.
+- Allow password viewers to export Demo reports, and accept only valid HTTPS avatar URLs from OIDC.
+- Give new MDM configuration directories their configured group permissions, keep installer state private, and handle null telemetry settings during install and uninstall.
+- Preserve custom Stripe entitlements through payment recovery and reuse checkout reservations when a Stripe response fails.
+- Let signed-in users manage their profiles without a workspace membership, authorize workspace deletion against the target, and allow demo report exports.
+- Include the full Changes export within report limits, attribute capture correlations by developer and provider, and use provider-specific activity in seat reports.
+- Keep legacy capture credential scans and redaction off the request event loop. Correct OTLP provider, token, duration, and replay counts for mixed and retried batches.
+- Restore installer-managed settings during uninstall while preserving other telemetry configuration. Keep Copilot service identity out of the global shell environment.
+- Start shared Compose workers before the edge and wait for a healthy edge before proxy startup. Keep AWS OTLP listener conditions within the per-rule limit.
+- Improve keyboard navigation on mobile, reset failed reports on drill-down navigation, and validate retention and date inputs.
 - **Shared deployment startup and HTTP rollups**. Database initialization creates the default workspace before workers start. Deleting a workspace with buffered HTTP samples preserves the instance totals and other workspaces' metrics.
 - **Stream replay and rollout**. Bind replay ledgers to immutable broker topic IDs, support worker-first ECS deployment, release revoked partition state, and clear the retention-gap alarm after quiet periods. Cancelled reports no longer count as HTTP errors, and Settings navigation remains usable when a section fails.
 - **Pipeline and dashboard reliability**. Bound redaction work on long capture fields, alert when unread broker offsets become unavailable, verify database access in ingest readiness, preserve fractional cache TTL metrics, and let users recover from a failed dashboard page load.

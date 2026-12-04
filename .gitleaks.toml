@@ -35,3 +35,13 @@ id = "stripe-access-token"
   condition = "AND"
   paths = ['''(?:^|/)backend/tests/test_multi_tenant_auth_and_billing\.py$''']
   regexes = ['''^sk_test_0123456789$''']
+
+[[rules]]
+id = "private-key"
+  [[rules.allowlists]]
+  description = "Historical synthetic RSA fixture with deliberately invalid key material"
+  condition = "AND"
+  commits = ["1a13313fc8ab0e07d2a3a99ff76ebd5e4f071327"]
+  paths = ['''(?:^|/)backend/tests/test_otlp_privacy\.py$''']
+  regexTarget = "match"
+  regexes = ['''^-----BEGIN RSA PRIVATE KEY-----\\nMIIEowIBAAKCAQEAnFakeKeyMaterial\\n-----END RSA PRIVATE KEY-----''']

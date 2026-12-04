@@ -19,6 +19,8 @@ services:
     depends_on: !override
       postgres:
         condition: service_healthy
+      metis-worker:
+        condition: service_healthy
     networks: [default, caddy-ingress]
     environment:
       DEPLOYMENT_MODE: shared
@@ -44,8 +46,6 @@ services:
     depends_on: !override
       postgres:
         condition: service_healthy
-      metis:
-        condition: service_healthy
     environment:
       DEPLOYMENT_MODE: shared
       METIS_MANAGE_SCHEMA: "false"
@@ -70,7 +70,8 @@ services:
     pids_limit: 128
     mem_limit: 512m
     depends_on:
-      - metis
+      metis:
+        condition: service_healthy
     ports:
       - "80:80"
       - "443:443"
