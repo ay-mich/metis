@@ -72,6 +72,7 @@ export function ToolDetail({
       {
         key: "team_name",
         label: "Team",
+        tooltipKey: "detail_team",
         sortValue: (u) => u.team_name,
         cellClassName: "text-slate-600",
         render: (u) => u.team_name,
@@ -79,6 +80,7 @@ export function ToolDetail({
       {
         key: "calls",
         label: "Calls",
+        tooltipKey: "hotspot_calls",
         align: "right",
         sortValue: (u) => u.calls,
         cellClassName: "tabular-nums font-medium text-slate-900",
@@ -87,6 +89,7 @@ export function ToolDetail({
       {
         key: "accept_rate_pct",
         label: "Accept Rate",
+        tooltipKey: "tool_detail_accept_rate",
         align: "right",
         sortValue: (u) => u.accept_rate_pct ?? -1,
         cellClassName: "tabular-nums text-emerald-700",
@@ -95,6 +98,7 @@ export function ToolDetail({
       {
         key: "failed",
         label: "Failures",
+        tooltipKey: "tool_detail_failures",
         align: "right",
         sortValue: (u) => u.failed,
         cellClassName: "tabular-nums text-rose-600",
@@ -103,6 +107,7 @@ export function ToolDetail({
       {
         key: "avg_duration_ms",
         label: "Avg Latency",
+        tooltipKey: "hotspot_avg_duration",
         align: "right",
         sortValue: (u) => u.avg_duration_ms,
         cellClassName: "tabular-nums text-slate-600",
@@ -117,6 +122,7 @@ export function ToolDetail({
       {
         key: "agent_type",
         label: "Provider",
+        tooltipKey: "rel_agent",
         sortValue: (p) => p.agent_type,
         searchValue: (p) => `${p.agent_type} ${getAgentLabel(p.agent_type)}`,
         cellClassName: "font-medium text-slate-900",
@@ -125,6 +131,7 @@ export function ToolDetail({
       {
         key: "team_name",
         label: "Team",
+        tooltipKey: "detail_team",
         sortValue: (p) => p.team_name,
         cellClassName: "text-slate-600",
         render: (p) => p.team_name,
@@ -132,6 +139,7 @@ export function ToolDetail({
       {
         key: "unique_users",
         label: "Active Developers",
+        tooltipKey: "tool_detail_developers",
         align: "right",
         sortValue: (p) => p.unique_users,
         cellClassName: "tabular-nums text-slate-700",
@@ -140,6 +148,7 @@ export function ToolDetail({
       {
         key: "calls",
         label: "Calls",
+        tooltipKey: "hotspot_calls",
         align: "right",
         sortValue: (p) => p.calls,
         cellClassName: "tabular-nums font-medium text-slate-900",
@@ -148,6 +157,7 @@ export function ToolDetail({
       {
         key: "accept_rate_pct",
         label: "Accept Rate",
+        tooltipKey: "tool_detail_accept_rate",
         align: "right",
         sortValue: (p) => p.accept_rate_pct ?? -1,
         cellClassName: "tabular-nums text-emerald-700",
@@ -156,6 +166,7 @@ export function ToolDetail({
       {
         key: "failed",
         label: "Failures",
+        tooltipKey: "tool_detail_failures",
         align: "right",
         sortValue: (p) => p.failed,
         cellClassName: "tabular-nums text-rose-600",
@@ -164,6 +175,7 @@ export function ToolDetail({
       {
         key: "avg_duration_ms",
         label: "Avg Latency",
+        tooltipKey: "hotspot_avg_duration",
         align: "right",
         sortValue: (p) => p.avg_duration_ms,
         cellClassName: "tabular-nums text-slate-600",
@@ -204,6 +216,7 @@ export function ToolDetail({
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
           label="Total Calls"
+          tooltipKey="hotspot_calls"
           value={formatNumber(summary.calls)}
           subtext={`${summary.unique_users.toLocaleString()} active developers`}
           accent="indigo"
@@ -211,6 +224,7 @@ export function ToolDetail({
         />
         <KpiCard
           label="Accept Rate"
+          tooltipKey="tool_detail_accept_rate"
           value={summary.accept_rate_pct !== null ? `${summary.accept_rate_pct}%` : "—"}
           subtext={`${summary.accepted.toLocaleString()} accepted · ${summary.rejected.toLocaleString()} rejected`}
           accent={summary.accept_rate_pct !== null && summary.accept_rate_pct < 75 ? "amber" : "emerald"}
@@ -218,6 +232,7 @@ export function ToolDetail({
         />
         <KpiCard
           label="Success Rate"
+          tooltipKey="tool_detail_success_rate"
           value={summary.success_rate_pct !== null ? `${summary.success_rate_pct}%` : "—"}
           subtext={`${summary.failed.toLocaleString()} failures recorded`}
           accent={summary.failure_rate_pct !== null && summary.failure_rate_pct >= 10 ? "amber" : "default"}
@@ -225,6 +240,7 @@ export function ToolDetail({
         />
         <KpiCard
           label="Avg / P95 Latency"
+          tooltipKey="tool_detail_duration"
           value={summary.avg_duration_ms > 0 ? `${Math.round(summary.avg_duration_ms).toLocaleString()} ms` : "—"}
           subtext={summary.p95_duration_ms > 0 ? `P95: ${Math.round(summary.p95_duration_ms).toLocaleString()} ms` : "No duration samples"}
           icon={<Clock className="h-4 w-4" />}

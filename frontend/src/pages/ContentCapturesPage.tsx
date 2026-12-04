@@ -59,6 +59,10 @@ interface ContentCapturesPageProps {
   getUserHref: (userIdentifier: string) => string;
 }
 
+function sessionKey(session: ContentCaptureSessionRow): string {
+  return JSON.stringify([session.session_id, session.user_identifier, session.agent_type]);
+}
+
 function shortSessionId(sessionId: string): string {
   if (sessionId.length <= 14) return sessionId;
   return `${sessionId.slice(0, 8)}…${sessionId.slice(-4)}`;
@@ -77,7 +81,18 @@ export function ContentCapturesPage({
   const chartTheme = useChartTheme();
   const { formatChartDate } = useLocalization();
   const [captureType, setCaptureType] = useState<CaptureTypeFilter>("");
-  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const reportScope = JSON.stringify([days, startDate, endDate, provider, team]);
+  const [sessionSelection, setSessionSelection] = useState<{
+    scope: string;
+    row: ContentCaptureSessionRow;
+  } | null>(null);
+  const selectedSession = sessionSelection?.scope === reportScope ? sessionSelection.row : null;
+  const selectedSessionKey = selectedSession ? sessionKey(selectedSession) : "";
+  const toggleSession = useCallback((row: ContentCaptureSessionRow) => {
+    setSessionSelection((previous) => previous?.scope === reportScope && sessionKey(previous.row) === sessionKey(row)
+      ? null
+      : { scope: reportScope, row });
+  }, [reportScope]);
   const [data, setData] = useState<ContentCapturesResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
@@ -91,7 +106,7 @@ export function ContentCapturesPage({
     setSearchInput,
     onPageSizeChange,
   } = useServerPagination({
-    scopeKey: `${days}|${startDate ?? ""}|${endDate ?? ""}|${provider ?? ""}|${team ?? ""}|${captureType}|${selectedSessionId ?? ""}`,
+    scopeKey: `${days}|${startDate ?? ""}|${endDate ?? ""}|${provider ?? ""}|${team ?? ""}|${captureType}|${selectedSessionKey}`,
     total: data?.total_count,
   });
 
@@ -104,11 +119,12 @@ export function ContentCapturesPage({
         days,
         start_date: startDate || undefined,
         end_date: endDate || undefined,
-        provider: provider || undefined,
+        provider: selectedSession?.agent_type || provider || undefined,
         team: team || undefined,
         capture_type: captureType || undefined,
         search: debouncedSearch || undefined,
-        session_id: selectedSessionId || undefined,
+        user_identifier: selectedSession?.user_identifier,
+        session_id: selectedSession?.session_id,
         limit: pageSize,
         offset,
       }, controller.signal)
@@ -124,7 +140,7 @@ export function ContentCapturesPage({
     return () => {
       controller.abort();
     };
-  }, [days, startDate, endDate, provider, team, captureType, debouncedSearch, selectedSessionId, pageSize, offset]);
+  }, [days, startDate, endDate, provider, team, captureType, debouncedSearch, selectedSession, pageSize, offset]);
 
   useEffect(() => load(), [load]);
 
@@ -144,7 +160,7 @@ export function ContentCapturesPage({
         tooltipKey: "captures_session_id",
         sortValue: (r) => r.session_id,
         render: (r) => {
-          const isSelected = selectedSessionId === r.session_id;
+          const isSelected = selectedSessionKey === sessionKey(r);
           return (
             <div className="min-w-0">
               <button
@@ -153,7 +169,7 @@ export function ContentCapturesPage({
                 aria-label={`${isSelected ? "Clear filter for" : "Filter captures by"} session ${r.session_id}`}
                 onClick={(e) => {
                   e.stopPropagation();
-                  setSelectedSessionId((cur) => (cur === r.session_id ? null : r.session_id));
+                  toggleSession(r);
                 }}
                 className="rounded font-mono text-[11px] font-medium text-indigo-700 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
                 title={r.session_id}
@@ -215,7 +231,7 @@ export function ContentCapturesPage({
         ),
       },
     ],
-    [getUserHref, onSelectUser, selectedSessionId]
+    [getUserHref, onSelectUser, selectedSessionKey, toggleSession]
   );
 
   const userColumns = useMemo<Column<ContentCaptureUserRow>[]>(
@@ -294,7 +310,7 @@ export function ContentCapturesPage({
 
   if (!data) return null;
 
-  const hasActiveNarrowing = Boolean(captureType || debouncedSearch || selectedSessionId);
+  const hasActiveNarrowing = Boolean(captureType || debouncedSearch || selectedSession);
   if (data.privacy_mode === "privacy_first" && data.total_count === 0 && !hasActiveNarrowing) {
     return (
       <div className="space-y-6">
@@ -590,14 +606,12 @@ export function ContentCapturesPage({
           titleTooltipKey="captures_top_sessions"
           rows={data.top_sessions}
           columns={sessionColumns}
-          rowKey={(r) => r.session_id}
+          rowKey={sessionKey}
           defaultSortKey="cost"
           defaultSortDir="desc"
           searchPlaceholder="Filter sessions…"
           emptyMessage="No session-linked captures in this window."
-          onRowClick={(r) =>
-            setSelectedSessionId((cur) => (cur === r.session_id ? null : r.session_id))
-          }
+          onRowClick={toggleSession}
         />
         <DataTable
           title="Top Prompting Developers"
@@ -628,8 +642,8 @@ export function ContentCapturesPage({
         captureType={captureType}
         onCaptureTypeChange={setCaptureType}
         typeCounts={typeCounts}
-        selectedSessionId={selectedSessionId}
-        onClearSession={() => setSelectedSessionId(null)}
+        selectedSessionId={selectedSession?.session_id}
+        onClearSession={() => setSessionSelection(null)}
         showUserLink={true}
         onSelectUser={onSelectUser}
         getUserHref={getUserHref}

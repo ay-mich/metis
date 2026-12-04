@@ -76,6 +76,7 @@ export function ModelDetail({
       {
         key: "team_name",
         label: "Team",
+        tooltipKey: "detail_team",
         sortValue: (u) => u.team_name,
         cellClassName: "text-slate-600",
         render: (u) => u.team_name,
@@ -83,6 +84,7 @@ export function ModelDetail({
       {
         key: "requests",
         label: "Requests",
+        tooltipKey: "rel_requests",
         align: "right",
         sortValue: (u) => u.requests,
         cellClassName: "tabular-nums font-medium text-slate-900",
@@ -91,6 +93,7 @@ export function ModelDetail({
       {
         key: "errors",
         label: "Errors",
+        tooltipKey: "detail_api_errors",
         align: "right",
         sortValue: (u) => u.errors,
         cellClassName: "tabular-nums text-rose-600",
@@ -99,6 +102,7 @@ export function ModelDetail({
       {
         key: "total_tokens",
         label: "Total Tokens",
+        tooltipKey: "total_tokens",
         align: "right",
         sortValue: (u) => u.total_tokens,
         cellClassName: "tabular-nums text-slate-700",
@@ -107,6 +111,7 @@ export function ModelDetail({
       {
         key: "reasoning_tokens",
         label: "Reasoning Tokens",
+        tooltipKey: "reasoning_tokens",
         align: "right",
         sortValue: (u) => u.reasoning_tokens,
         cellClassName: "tabular-nums text-indigo-700",
@@ -115,6 +120,7 @@ export function ModelDetail({
       {
         key: "cost_usd",
         label: "Known Spend",
+        tooltipKey: "estimated_spend",
         align: "right",
         sortValue: (u) => (u.priced_requests > 0 ? u.cost_usd : -1),
         cellClassName: "tabular-nums font-medium text-slate-900",
@@ -129,6 +135,7 @@ export function ModelDetail({
       {
         key: "error_type",
         label: "Error Category",
+        tooltipKey: "model_detail_errors",
         sortValue: (e) => e.error_type,
         cellClassName: "font-mono text-xs font-medium text-slate-900",
         render: (e) => e.error_type,
@@ -136,6 +143,7 @@ export function ModelDetail({
       {
         key: "agent_type",
         label: "Provider",
+        tooltipKey: "rel_agent",
         sortValue: (e) => e.agent_type,
         searchValue: (e) => `${e.agent_type} ${getAgentLabel(e.agent_type)}`,
         cellClassName: "text-slate-600",
@@ -144,6 +152,7 @@ export function ModelDetail({
       {
         key: "count",
         label: "Count",
+        tooltipKey: "detail_api_errors",
         align: "right",
         sortValue: (e) => e.count,
         cellClassName: "tabular-nums font-medium text-rose-600",
@@ -184,6 +193,7 @@ export function ModelDetail({
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
           label="Known Spend"
+          tooltipKey="estimated_spend"
           value={formatKnownCost(summary.cost_usd, summary.cost_coverage)}
           subtext={formatCostCoverage(summary.cost_coverage)}
           accent="indigo"
@@ -191,6 +201,7 @@ export function ModelDetail({
         />
         <KpiCard
           label="Requests & Errors"
+          tooltipKey="model_detail_request_errors"
           value={formatNumber(summary.requests)}
           subtext={`${summary.errors.toLocaleString()} errors (${summary.error_rate_pct}%) · ${summary.rate_limit_errors.toLocaleString()} rate limits`}
           accent={summary.error_rate_pct >= 5 ? "amber" : "default"}
@@ -198,6 +209,7 @@ export function ModelDetail({
         />
         <KpiCard
           label="P95 Latency"
+          tooltipKey="rel_p95_ms"
           value={summary.p95_ms > 0 ? `${Math.round(summary.p95_ms).toLocaleString()} ms` : "—"}
           subtext={
             summary.p50_ms > 0
@@ -208,6 +220,7 @@ export function ModelDetail({
         />
         <KpiCard
           label="Cache Hit / Thinking"
+          tooltipKey="model_detail_cache_reasoning"
           value={summary.total_tokens > 0 ? `${summary.cache_hit_ratio_pct}%` : "—"}
           subtext={
             summary.total_tokens > 0

@@ -332,7 +332,7 @@ function PrivacyCaptureSettings({
 }) {
   const [setup, setSetup] = useState<SetupResponse | null>(null);
   const [privacyMode, setPrivacyMode] = useState<PrivacyMode>("privacy_first");
-  const [retentionDays, setRetentionDays] = useState<number>(14);
+  const [retentionDays, setRetentionDays] = useState<number | "">(14);
   const [captureCount, setCaptureCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -369,13 +369,14 @@ function PrivacyCaptureSettings({
     };
   }, [workspaceKey]);
 
+  const validRetention = retentionDays !== "" && Number.isInteger(retentionDays) && retentionDays >= 1 && retentionDays <= 90;
   const hasChanges =
-    setup !== null &&
+    setup !== null && validRetention &&
     (privacyMode !== setup.privacy_mode || retentionDays !== setup.content_retention_days);
 
   async function handleSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!setup || !hasChanges || saving) return;
+    if (!setup || !hasChanges || !validRetention || saving) return;
     setSaving(true);
     setStatus(null);
     try {
@@ -455,7 +456,7 @@ function PrivacyCaptureSettings({
                 className={settingsControlClass}
                 value={retentionDays}
                 onChange={(event) => {
-                  setRetentionDays(Number(event.target.value));
+                  setRetentionDays(event.target.value === "" ? "" : event.target.valueAsNumber);
                   setStatus(null);
                 }}
               />

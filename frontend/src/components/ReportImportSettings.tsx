@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { api, type ReportImportDataset } from "../lib/api";
 import { Button, InfoTooltip, SettingsSection, settingsControlClass } from "./ui";
 
@@ -14,6 +14,8 @@ const samples = {
 } as const;
 
 export function ReportImportSettings() {
+  const datasetId = useId();
+  const fileId = useId();
   const [dataset, setDataset] = useState<ReportImportDataset>("billing");
   const [file, setFile] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
@@ -41,9 +43,9 @@ export function ReportImportSettings() {
   return <SettingsSection title="Import Provider & Delivery Reports" description="Upload normalized JSON records for Spend, Adoption, or Productivity.">
     <form onSubmit={importReport} className="space-y-3">
       <div className="flex flex-wrap items-end gap-3">
-        <label className="space-y-1 text-sm">
-          <span className="flex items-center gap-1">Report type <InfoTooltip tooltipKey="provider_import_dataset" /></span>
-          <select className={settingsControlClass} value={dataset} disabled={busy} onChange={(event) => {
+        <div className="space-y-1 text-sm">
+          <span className="flex items-center gap-1"><label htmlFor={datasetId}>Report type</label> <InfoTooltip tooltipKey="provider_import_dataset" /></span>
+          <select id={datasetId} className={settingsControlClass} value={dataset} disabled={busy} onChange={(event) => {
             setDataset(event.target.value as ReportImportDataset);
             setFeedback(null);
           }}>
@@ -51,12 +53,12 @@ export function ReportImportSettings() {
             <option value="adoption">Provider adoption</option>
             <option value="delivery">PRs & deployments</option>
           </select>
-        </label>
-        <label className="space-y-1 text-sm">
-          <span className="flex items-center gap-1">JSON file <InfoTooltip tooltipKey="provider_import_file" /></span>
-          <input type="file" accept=".json,application/json" className="block max-w-full text-sm" disabled={busy}
+        </div>
+        <div className="space-y-1 text-sm">
+          <span className="flex items-center gap-1"><label htmlFor={fileId}>JSON file</label> <InfoTooltip tooltipKey="provider_import_file" /></span>
+          <input id={fileId} type="file" accept=".json,application/json" className="block max-w-full text-sm" disabled={busy}
             onChange={(event) => { setFile(event.target.files?.[0] ?? null); setFeedback(null); }} />
-        </label>
+        </div>
         <Button type="submit" variant="primary" disabled={!file || busy}>{busy ? "Importing…" : "Import Report"}</Button>
       </div>
       <details className="text-xs text-slate-600">

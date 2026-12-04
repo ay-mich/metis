@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { api, onSessionExpired, setApiWorkspace } from "../src/lib/api.ts";
+import { api, formatRelativeTime, onSessionExpired, setApiWorkspace } from "../src/lib/api.ts";
 
 test("dashboard writes send a CSRF marker and keep credentials same-origin", async (t) => {
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ authenticated: true, role: "admin" }));
@@ -53,4 +53,10 @@ test("cancelling a report forwards its signal and ignores a concurrent unauthori
   finish(new Response(null, { status: 401 }));
   await assert.rejects(request, { name: "AbortError" });
   assert.equal(expired.mock.callCount(), 0);
+});
+
+
+test("relative time handles an invalid timestamp", () => {
+  assert.equal(formatRelativeTime("invalid"), "Unknown");
+  assert.equal(formatRelativeTime(null), "Never");
 });

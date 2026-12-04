@@ -142,6 +142,7 @@ export function ApiKeysSettings({
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
   const editDialogRef = useRef<HTMLDialogElement | null>(null);
+  const editDialogVersion = useRef(0);
   const editTitleId = useId();
 
   const overviewRequest = useRef(0);
@@ -260,6 +261,7 @@ export function ApiKeysSettings({
   };
 
   const openEditDialog = (key: { id: string; name: string; default_team: string | null }) => {
+    editDialogVersion.current += 1;
     setEditName(key.name);
     setEditTeam(key.default_team ?? "");
     setEditError(null);
@@ -268,14 +270,17 @@ export function ApiKeysSettings({
 
   const handleEditDialogClose = () => {
     const dialog = editDialogRef.current;
+    if (dialog?.open) return;
     if (dialog) dialog.returnValue = "";
+    editDialogVersion.current += 1;
     setEditError(null);
     setEditTarget(null);
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editTarget || !editName.trim()) return;
+    if (!editTarget || !editName.trim() || savingEdit) return;
+    const version = editDialogVersion.current;
     setSavingEdit(true);
     setEditError(null);
     setError(null);
@@ -284,17 +289,18 @@ export function ApiKeysSettings({
         name: editName.trim(),
         default_team: editTeam.trim() || null,
       });
-      editDialogRef.current?.close("save");
-      setEditTarget(null);
+      if (editDialogVersion.current === version) {
+        editDialogRef.current?.close("save");
+      }
       loadOverview();
       if (selectedKeyId === editTarget.id) {
         loadDetail(editTarget.id);
       }
       onKeysChanged?.();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to update API key.";
-      setEditError(msg);
-      setError(msg);
+      if (editDialogVersion.current === version && editDialogRef.current?.open) {
+        setEditError(err instanceof Error ? err.message : "Failed to update API key.");
+      }
     } finally {
       setSavingEdit(false);
     }
@@ -637,6 +643,7 @@ export function ApiKeysSettings({
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <ChartCard
             title="Daily Requests & Errors"
+            tooltipKey="key_requests"
             subtitle="OTLP HTTP requests authenticated with this key"
             isEmpty={detail.daily.length === 0}
             emptyMessage={`No requests recorded in the last ${days} days.`}
@@ -706,6 +713,7 @@ export function ApiKeysSettings({
 
           <ChartCard
             title="Ingest Latency (ms)"
+            tooltipKey="key_ingest_performance"
             subtitle="Daily average and peak server-side processing latency"
             isEmpty={detail.daily.length === 0}
             emptyMessage={`No latency samples in the last ${days} days.`}
@@ -855,6 +863,7 @@ export function ApiKeysSettings({
     {
       key: "name",
       label: "API Key",
+      tooltipKey: "key_table",
       sortValue: (k) => k.name,
       searchValue: (k) => `${k.name} ${k.key_prefix} ${k.default_team ?? ""} ${k.status}`,
       render: (k) => {
@@ -891,6 +900,7 @@ export function ApiKeysSettings({
     {
       key: "first_used_at",
       label: "First Used",
+      tooltipKey: "key_first_used",
       sortValue: (k) => k.first_used_at ?? "",
       render: (k) => (
         <span
@@ -904,6 +914,7 @@ export function ApiKeysSettings({
     {
       key: "last_used_at",
       label: "Last Used",
+      tooltipKey: "key_last_used",
       sortValue: (k) => k.last_used_at ?? "",
       render: (k) => (
         <div
@@ -961,6 +972,7 @@ export function ApiKeysSettings({
     {
       key: "window_avg_latency_ms",
       label: "Performance",
+      tooltipKey: "key_ingest_performance",
       align: "right",
       sortValue: (k) => k.window_avg_latency_ms,
       render: (k) => (
@@ -981,6 +993,7 @@ export function ApiKeysSettings({
     {
       key: "actions",
       label: "Actions",
+      tooltipKey: "key_actions",
       align: "right",
       render: (k) => (
         <div
@@ -1159,6 +1172,7 @@ export function ApiKeysSettings({
       ) : (
         <DataTable
           title="Ingest API Keys"
+          titleTooltipKey="key_table"
           rows={overview?.keys ?? []}
           columns={columns}
           rowKey={(k) => k.id}

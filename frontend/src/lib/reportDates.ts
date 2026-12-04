@@ -23,6 +23,9 @@ export function reportToday(timeZone: string, now = new Date()): string {
 }
 
 export function reportRange(days: number, end: string) {
-  const start = new Date(parseUtcDay(end) - (days - 1) * DAY_MS).toISOString().slice(0, 10);
+  const endTime = parseUtcDay(end);
+  if (!Number.isFinite(endTime)) return { start: "", end: "" };
+  const validDays = Number.isInteger(days) && days >= 1 && days <= 365 ? days : 1;
+  const start = new Date(endTime - (validDays - 1) * DAY_MS).toISOString().slice(0, 10);
   return { start, end };
 }

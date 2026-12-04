@@ -267,6 +267,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
       {
         key: "occurred_at",
         label: "Timestamp",
+        tooltipKey: "changes_when",
         sortValue: (row) => new Date(row.occurred_at).getTime(),
         searchValue: (row) => formatDateTime(row.occurred_at),
         render: (row) => (
@@ -283,6 +284,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
       {
         key: "actor",
         label: "Changed By",
+        tooltipKey: "changes_actor",
         sortValue: (row) => row.actor,
         render: (row) => {
           const isSystem = row.actor.toLowerCase().startsWith("system");
@@ -307,6 +309,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
       {
         key: "category",
         label: "Category",
+        tooltipKey: "changes_category",
         sortValue: (row) => CATEGORY_META[row.category]?.label ?? row.category,
         render: (row) => {
           const meta = CATEGORY_META[row.category] ?? {
@@ -328,6 +331,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
       {
         key: "summary",
         label: "What Changed",
+        tooltipKey: "changes_summary",
         searchValue: (row) => `${row.summary} ${row.action} ${JSON.stringify(row.changes)}`,
         render: (row) => (
           <div className="min-w-[260px]">
@@ -339,6 +343,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
       {
         key: "entity_id",
         label: "Target",
+        tooltipKey: "changes_target",
         render: (row) => {
           if (row.entity_type === "seat") {
             return (

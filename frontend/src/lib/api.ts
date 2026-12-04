@@ -576,6 +576,7 @@ export interface ContentCaptureSummary {
   unique_users: number;
   total_bytes: number;
   prompt_count: number;
+  analyzed_prompt_count: number;
   avg_prompt_chars: number;
   median_prompt_chars: number;
   p95_prompt_chars: number;
@@ -1951,7 +1952,7 @@ export interface UserProfileResponse {
   auth_mode: string;
   auth_method: string;
   auth_provider_name: string;
-  role: "admin" | "viewer";
+  role: "admin" | "viewer" | null;
   user: {
     id: string;
     email: string;
@@ -2217,6 +2218,7 @@ const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
 export function formatRelativeTime(iso: string | null): string {
   if (!iso) return "Never";
   const diffSec = Math.round((new Date(iso).getTime() - Date.now()) / 1000);
+  if (!Number.isFinite(diffSec)) return "Unknown";
   const abs = Math.abs(diffSec);
   if (abs < 60) return "Just now";
   if (abs < 3600) return rtf.format(Math.round(diffSec / 60), "minute");

@@ -170,6 +170,8 @@ export default function App() {
   const [setupData, setSetupData] = useState<SetupResponse | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const mobileNavRef = useRef<HTMLDialogElement>(null);
+  const mobileNavTriggerRef = useRef<HTMLButtonElement>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [authError, setAuthError] = useState(false);
   const [authMode, setAuthMode] = useState("none");
@@ -303,14 +305,20 @@ export default function App() {
     return () => window.removeEventListener("popstate", onPopState);
   }, [authenticated, role, loadSettings, loadSetup, loadTeams]);
 
-  // Close mobile sidebar on Escape
   useEffect(() => {
-    if (!mobileNavOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMobileNavOpen(false);
+    const dialog = mobileNavRef.current;
+    if (!mobileNavOpen || !dialog) return;
+    dialog.showModal();
+    const desktop = window.matchMedia("(min-width: 768px)");
+    const closeOnDesktop = () => {
+      if (desktop.matches) setMobileNavOpen(false);
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    desktop.addEventListener("change", closeOnDesktop);
+    return () => {
+      desktop.removeEventListener("change", closeOnDesktop);
+      dialog.close();
+      mobileNavTriggerRef.current?.focus();
+    };
   }, [mobileNavOpen]);
 
   const navigate = useCallback(
@@ -869,14 +877,18 @@ export default function App() {
     exportReport,
     exportDeveloper: selectedUser ?? undefined,
   };
-  const exportLink = isAdmin && (exportReport || tab === "home") ? {
+  const canExportReports = isAdmin || workspace === "demo";
+  const exportLink = canExportReports && (exportReport || tab === "home") ? {
     href: buildUrlFromRoute(exportRoute),
     buildHref: (adoptionInterval?: AdoptionInterval) =>
       buildUrlFromRoute(adoptionInterval ? { ...exportRoute, adoptionInterval } : exportRoute),
     open: (adoptionInterval?: AdoptionInterval) =>
       navigate(adoptionInterval ? { ...exportRoute, adoptionInterval } : exportRoute),
   } : null;
-  const adminRoute = !selectedProvider && (tab === "exports" || tab === "changes" || tab === "captures" || ADMIN_NAV_ITEMS.some((item) => item.id === tab));
+  const adminRoute = !selectedProvider && (
+    (tab === "exports" && !canExportReports) || tab === "changes" || tab === "captures"
+    || ADMIN_NAV_ITEMS.some((item) => item.id === tab)
+  );
   const usesReportCalendar = !["setup", "telemetry", "keys", "settings", "profile", "exports"].includes(tab)
     || Boolean(selectedUser || selectedTool || selectedModel || selectedClient);
   const reportCalendarKey = usesReportCalendar ? `${appSettings.timezone}:${startDate ? "" : today}` : "";
@@ -1161,21 +1173,25 @@ export default function App() {
         {renderSidebar("desktop")}
       </aside>
 
-      {/* Mobile Slide-Over Sidebar */}
-      {mobileNavOpen && (
-        <div className="fixed inset-0 z-40 flex md:hidden" role="dialog" aria-modal="true" aria-label="Navigation menu">
-          <div
-            className="fixed inset-0 bg-slate-950/50 backdrop-blur-[1px]"
-            onClick={() => setMobileNavOpen(false)}
-          />
-          <aside
-            id="primary-sidebar"
-            className="metis-sidebar relative z-10 flex h-dvh w-64 max-w-[80vw] flex-col overflow-y-auto bg-slate-900 text-slate-200 shadow-2xl"
-          >
+      <dialog
+        ref={mobileNavRef}
+        id="primary-sidebar"
+        aria-label="Navigation menu"
+        onCancel={(event) => {
+          event.preventDefault();
+          setMobileNavOpen(false);
+        }}
+        onClick={(event) => {
+          if (event.target === event.currentTarget) setMobileNavOpen(false);
+        }}
+        className="fixed inset-0 m-0 h-dvh max-h-none w-full max-w-none bg-transparent p-0 backdrop:bg-slate-950/50 backdrop:backdrop-blur-[1px] md:hidden"
+      >
+        {mobileNavOpen && (
+          <aside className="metis-sidebar flex h-dvh w-64 max-w-[80vw] flex-col overflow-y-auto bg-slate-900 text-slate-200 shadow-2xl">
             {renderSidebar("mobile")}
           </aside>
-        </div>
-      )}
+        )}
+      </dialog>
 
       {/* Main Content */}
       <div className="metis-main-shell flex min-w-0 flex-1 flex-col overflow-x-hidden">
@@ -1183,6 +1199,7 @@ export default function App() {
           <div className="flex items-center gap-3">
             <button
               type="button"
+              ref={mobileNavTriggerRef}
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open navigation menu"
               aria-expanded={mobileNavOpen}
@@ -1288,7 +1305,9 @@ export default function App() {
               </AlertBanner>
             </div>
           )}
-          <ReportErrorBoundary key={tab}>
+          <ReportErrorBoundary
+            key={JSON.stringify([tab, selectedUser, selectedTool, selectedModel, selectedClient, selectedProvider, selectedKeyId])}
+          >
           <Suspense fallback={<p role="status" className="text-sm text-slate-500">Loading page…</p>}>
           <ReportExportContext.Provider value={exportLink}>
           {authUser && workspace === "live" && workspaces.length === 0 ? (
@@ -1565,7 +1584,8 @@ export default function App() {
               {(tab === "settings" || tab === "exports") && (
                 <SettingsLayout
                   current={settingsTab}
-                  links={SETTINGS_TABS.map(({ id, label }) => ({ id, label, href: buildUrlFromRoute(settingsTabRoute(id)) }))}
+                  links={SETTINGS_TABS.filter(({ id }) => isAdmin || id === "exports")
+                    .map(({ id, label }) => ({ id, label, href: buildUrlFromRoute(settingsTabRoute(id)) }))}
                   onNavigate={(section) => navigate(settingsTabRoute(section))}
                 >
                   <ReportErrorBoundary key={settingsTab}>

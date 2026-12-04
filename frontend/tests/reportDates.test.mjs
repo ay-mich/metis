@@ -18,3 +18,9 @@ test("calendar ranges include both dates and ignore daylight-saving transitions"
   assert.equal(reportSpanDays("2026-03-01", "2026-02-28"), null);
   assert.equal(reportSpanDays("2025-01-01", "2026-01-01"), 366);
 });
+
+
+test("invalid report dates and day counts don't throw", () => {
+  assert.deepEqual(reportRange(7, "2026-02-30"), { start: "", end: "" });
+  assert.deepEqual(reportRange(Infinity, "2026-12-01"), { start: "2026-12-01", end: "2026-12-01" });
+});

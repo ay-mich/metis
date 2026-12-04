@@ -73,6 +73,7 @@ export function ClientVersionDetail({
       {
         key: "team_name",
         label: "Team",
+        tooltipKey: "detail_team",
         sortValue: (u) => u.team_name,
         cellClassName: "text-slate-600",
         render: (u) => u.team_name,
@@ -80,6 +81,7 @@ export function ClientVersionDetail({
       {
         key: "client_surface",
         label: "Surface",
+        tooltipKey: "client_surface",
         sortValue: (u) => u.client_surface,
         cellClassName: "uppercase text-slate-600",
         render: (u) => u.client_surface,
@@ -87,6 +89,7 @@ export function ClientVersionDetail({
       {
         key: "requests",
         label: "Requests",
+        tooltipKey: "client_requests",
         align: "right",
         sortValue: (u) => u.requests,
         cellClassName: "tabular-nums font-medium text-slate-900",
@@ -95,6 +98,7 @@ export function ClientVersionDetail({
       {
         key: "errors",
         label: "Errors",
+        tooltipKey: "detail_api_errors",
         align: "right",
         sortValue: (u) => u.errors,
         cellClassName: "tabular-nums text-rose-600",
@@ -103,6 +107,7 @@ export function ClientVersionDetail({
       {
         key: "last_seen_at",
         label: "Last Seen",
+        tooltipKey: "client_last_seen",
         align: "right",
         sortValue: (u) => (u.last_seen_at ? new Date(u.last_seen_at).getTime() : 0),
         cellClassName: "tabular-nums text-slate-500",
@@ -157,6 +162,7 @@ export function ClientVersionDetail({
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
           label="Active Developers"
+          tooltipKey="client_active_users"
           value={summary.active_users.toLocaleString()}
           subtext={summary.last_seen_at ? `Last seen ${formatRelativeTime(summary.last_seen_at)}` : "No recent activity"}
           accent="indigo"
@@ -164,12 +170,14 @@ export function ClientVersionDetail({
         />
         <KpiCard
           label="API Requests"
+          tooltipKey="client_requests"
           value={formatNumber(summary.requests)}
           subtext={`${summary.errors.toLocaleString()} API errors`}
           icon={<Activity className="h-4 w-4" />}
         />
         <KpiCard
           label="Error Rate"
+          tooltipKey="rel_error_rate"
           value={`${summary.error_rate_pct}%`}
           subtext={`${summary.rate_limit_errors.toLocaleString()} rate-limit (429/529) errors`}
           accent={summary.error_rate_pct >= 5 ? "amber" : "emerald"}
@@ -177,6 +185,7 @@ export function ClientVersionDetail({
         />
         <KpiCard
           label="Avg / P95 Latency"
+          tooltipKey="client_detail_duration"
           value={summary.avg_ms > 0 ? `${Math.round(summary.avg_ms).toLocaleString()} ms` : "—"}
           subtext={summary.p95_ms > 0 ? `P95: ${Math.round(summary.p95_ms).toLocaleString()} ms` : "No duration samples"}
           icon={<Clock className="h-4 w-4" />}
