@@ -202,8 +202,9 @@ async def test_update_seat_fallback_insert_preserves_unset_fields_on_conflict() 
     assert "CASE WHEN $10::boolean THEN EXCLUDED.display_name ELSE seats.display_name END" in insert_query
     assert "CASE WHEN $11::boolean THEN EXCLUDED.team_name ELSE seats.team_name END" in insert_query
     assert "CASE WHEN $12::boolean THEN EXCLUDED.is_licensed ELSE seats.is_licensed END" in insert_query
-    assert "CASE WHEN $13::boolean THEN EXCLUDED.monthly_seat_cost ELSE seats.monthly_seat_cost END" in insert_query
-    assert insert_args[-4:] == (False, False, True, False)
+    assert "WHEN $13::boolean THEN EXCLUDED.monthly_seat_cost" in insert_query
+    assert "ELSE seats.monthly_seat_cost" in insert_query
+    assert insert_args[-5:] == (False, False, True, False, False)
 
 
 @pytest.mark.asyncio

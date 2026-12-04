@@ -91,12 +91,12 @@ class _MultiTenantPool:
         }
         return token
 
-    def add_password_admin(self) -> str:
+    def add_password_session(self, role: str = "admin") -> str:
         token = f"pwd_{uuid4().hex}_123456"  # 43 chars
         assert len(token) == 43
         self.sessions[(self.default_org, hash_api_key(token))] = {
-            "role": "admin",
-            "credential_generation": _session_generation("admin"),
+            "role": role,
+            "credential_generation": _session_generation(role),
             "user_id": None,
             "auth_method": "password",
             "email": None,
@@ -157,6 +157,9 @@ class _MultiTenantPool:
                     return {
                         "org_id": org_id,
                         "fetch_started_at": self.now_override or datetime.now(UTC),
+                        **{key: row.get(key) for key in (
+                            "checkout_attempt", "checkout_correlated_attempt", "checkout_expires_at",
+                        )},
                     }
             return None
         if "FROM org_subscriptions" in sql:
@@ -191,18 +194,25 @@ class _MultiTenantPool:
                 "plan": "free", "status": "active", "stripe_customer_id": None,
                 "stripe_subscription_id": None, "seat_limit": seat_limit, "current_period_end": None,
                 "has_customer": False, "checkout_attempt": None, "checkout_plan": None,
-                "checkout_expires_at": None, "updated_at": datetime.now(UTC),
+                "checkout_expires_at": None, "checkout_correlated_attempt": None, "updated_at": datetime.now(UTC),
             })
         elif "SET stripe_customer_id" in sql:
             if self.subscriptions[args[0]].get("stripe_customer_id") is None:
                 self.subscriptions[args[0]].update(stripe_customer_id=args[1], has_customer=True)
         elif "SET checkout_attempt = NULL" in sql:
             sub = self.subscriptions.get(args[0])
-            if sub and sub.get("checkout_attempt") == args[1]:
-                sub.update(checkout_attempt=None, checkout_plan=None, checkout_expires_at=None)
+            if (
+                sub and sub.get("checkout_attempt") == args[1] and sub["stripe_customer_id"] == args[2]
+                and (sub["stripe_subscription_id"] is None or sub["status"] == "canceled")
+            ):
+                sub.update(
+                    checkout_attempt=None, checkout_plan=None, checkout_expires_at=None,
+                    checkout_correlated_attempt=None,
+                )
         elif "SET checkout_attempt" in sql:
             self.subscriptions[args[0]].update(
                 checkout_attempt=args[1], checkout_plan=args[2], checkout_expires_at=args[3],
+                checkout_correlated_attempt=args[1],
             )
         elif "SET plan = $2" in sql:
             org_id, plan, status, seat_limit, period_end, sub_id, clear_checkout = args
@@ -214,6 +224,7 @@ class _MultiTenantPool:
             if clear_checkout:
                 self.subscriptions[org_id].update(
                     checkout_attempt=None, checkout_plan=None, checkout_expires_at=None,
+                    checkout_correlated_attempt=None,
                 )
 
 
@@ -555,7 +566,7 @@ async def test_billing_checkout_and_portal_owner_only_for_oidc_and_password_admi
     owner_token = pool.add_user(uuid4(), "owner@acme.com", "Owner", default_org, "owner")
     admin_token = pool.add_user(uuid4(), "admin@acme.com", "Admin", default_org, "admin")
     viewer_token = pool.add_user(uuid4(), "viewer@acme.com", "Viewer", default_org, "viewer")
-    password_admin_token = pool.add_password_admin()
+    password_admin_token = pool.add_password_session()
     app = _make_app(pool, _RepoStub(), default_org)
 
     async def fake_stripe(method, path, data, *, idempotency_key=None):
@@ -1036,7 +1047,7 @@ async def test_seat_limit_enforcement_and_bypass(monkeypatch: pytest.MonkeyPatch
     assert pool.seats[(org_worker, "d8@acme.com")]["is_licensed"] is True
 
 
-async def test_create_checkout_clears_attempt_on_stripe_failure_or_missing_url(
+async def test_create_checkout_preserves_attempt_on_stripe_failure_or_missing_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(settings, "deployment_mode", "shared")
@@ -1057,6 +1068,8 @@ async def test_create_checkout_clears_attempt_on_stripe_failure_or_missing_url(
     app = _make_app(pool, _RepoStub(), default_org)
 
     mode = "raise_502"
+    checkout_keys = []
+    stripe_has_open_session = True
 
     async def fake_stripe(method, path, data, *, idempotency_key=None):
         if path == "/customers":
@@ -1064,18 +1077,24 @@ async def test_create_checkout_clears_attempt_on_stripe_failure_or_missing_url(
         if path == "/subscriptions":
             return {"data": []}
         assert path == "/checkout/sessions"
+        if method == "GET":
+            assert data["status"] == "open"
+            return {"data": [{"id": "cs_open"}] if stripe_has_open_session else []}
+        checkout_keys.append(idempotency_key)
+        assert data["metadata[metis_checkout_attempt]"] == str(pool.subscriptions[org_a]["checkout_attempt"])
+        if mode == "rejected":
+            raise billing._CheckoutRejected(status_code=502)
         if mode == "raise_502":
             from fastapi import HTTPException
 
             raise HTTPException(status_code=502, detail="Stripe billing request failed")
         if mode == "no_url":
             return {"id": "cs_no_url"}
-        return {"url": "https://checkout.example.test/team"}
+        return {"url": "https://checkout.example.test/pro"}
 
     monkeypatch.setattr(billing, "_stripe_request", fake_stripe)
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=DASHBOARD) as client:
-        # 1. Stripe outage clears checkout_attempt so switching to team is NOT blocked
         r_fail = await client.post(
             "/api/v1/billing/checkout",
             headers=CSRF_HEADER,
@@ -1083,11 +1102,10 @@ async def test_create_checkout_clears_attempt_on_stripe_failure_or_missing_url(
             json={"plan": "pro"},
         )
         assert r_fail.status_code == 502
-        assert pool.subscriptions[org_a]["checkout_attempt"] is None
-        assert pool.subscriptions[org_a]["checkout_plan"] is None
-        assert pool.subscriptions[org_a]["checkout_expires_at"] is None
+        attempt = pool.subscriptions[org_a]["checkout_attempt"]
+        assert attempt is not None
+        assert pool.subscriptions[org_a]["checkout_plan"] == "pro"
 
-        # 2. Missing checkout URL also clears checkout_attempt
         mode = "no_url"
         r_no_url = await client.post(
             "/api/v1/billing/checkout",
@@ -1096,11 +1114,8 @@ async def test_create_checkout_clears_attempt_on_stripe_failure_or_missing_url(
             json={"plan": "pro"},
         )
         assert r_no_url.status_code == 409
-        assert pool.subscriptions[org_a]["checkout_attempt"] is None
-        assert pool.subscriptions[org_a]["checkout_plan"] is None
-        assert pool.subscriptions[org_a]["checkout_expires_at"] is None
+        assert pool.subscriptions[org_a]["checkout_attempt"] == attempt
 
-        # 3. Switching to team succeeds immediately afterward
         mode = "ok"
         r_team = await client.post(
             "/api/v1/billing/checkout",
@@ -1108,8 +1123,38 @@ async def test_create_checkout_clears_attempt_on_stripe_failure_or_missing_url(
             cookies={"metis_session": alice_token},
             json={"plan": "team"},
         )
-        assert r_team.status_code == 200
-        assert r_team.json()["checkout_url"] == "https://checkout.example.test/team"
+        assert r_team.status_code == 409
+        retry = await client.post(
+            "/api/v1/billing/checkout", headers=CSRF_HEADER,
+            cookies={"metis_session": alice_token}, json={"plan": "pro"},
+        )
+        assert retry.status_code == 200
+        assert retry.json()["checkout_url"] == "https://checkout.example.test/pro"
+        assert checkout_keys == [f"metis-checkout-{attempt}"] * 3
+
+        mode = "rejected"
+        rejected = await client.post(
+            "/api/v1/billing/checkout", headers=CSRF_HEADER,
+            cookies={"metis_session": alice_token}, json={"plan": "pro"},
+        )
+        assert rejected.status_code == 502
+        assert pool.subscriptions[org_a]["checkout_attempt"] == attempt
+
+        stripe_has_open_session = False
+        rejected = await client.post(
+            "/api/v1/billing/checkout", headers=CSRF_HEADER,
+            cookies={"metis_session": alice_token}, json={"plan": "pro"},
+        )
+        assert rejected.status_code == 502
+        assert pool.subscriptions[org_a]["checkout_attempt"] is None
+        assert pool.subscriptions[org_a]["checkout_expires_at"] is None
+        mode = "ok"
+        switched = await client.post(
+            "/api/v1/billing/checkout", headers=CSRF_HEADER,
+            cookies={"metis_session": alice_token}, json={"plan": "team"},
+        )
+        assert switched.status_code == 200
+        assert pool.subscriptions[org_a]["checkout_attempt"] != attempt
 
 
 async def test_stripe_webhook_incomplete_and_unpaid_keep_free_plan_and_limit(
@@ -1294,6 +1339,8 @@ async def test_plan_from_price_id_and_webhook_preserves_custom_enterprise_plan(
     }
     app = _make_app(pool, _RepoStub(), default_org)
 
+    enterprise_status = "past_due"
+
     async def fake_stripe(method, path, data, *, idempotency_key=None):
         assert path == "/subscriptions"
         cust = data["customer"]
@@ -1301,7 +1348,7 @@ async def test_plan_from_price_id_and_webhook_preserves_custom_enterprise_plan(
             "data": [
                 {
                     "id": f"sub_{cust}",
-                    "status": "active" if cust == "cus_enterprise_1" else "trialing",
+                    "status": enterprise_status if cust == "cus_enterprise_1" else "trialing",
                     "items": {"data": [{"price": {"id": "price_enterprise_custom"}}]},
                 }
             ]
@@ -1322,6 +1369,14 @@ async def test_plan_from_price_id_and_webhook_preserves_custom_enterprise_plan(
 
     with caplog.at_level("WARNING", logger="metis.cloud.billing"):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=DASHBOARD) as client:
+            first, first_headers = _signed("cus_enterprise_1")
+            past_due = await client.post("/api/v1/billing/webhook", content=first, headers=first_headers)
+            assert past_due.status_code == 200
+            assert pool.subscriptions[org_a]["status"] == "past_due"
+            assert pool.subscriptions[org_a]["plan"] == "enterprise"
+            assert billing.resolve_effective_seat_limit("enterprise", None, "past_due") == 5
+
+            enterprise_status = "active"
             for cust in ("cus_enterprise_1", "cus_custom_cap"):
                 raw, headers = _signed(cust)
                 resp = await client.post("/api/v1/billing/webhook", content=raw, headers=headers)
@@ -1334,3 +1389,69 @@ async def test_plan_from_price_id_and_webhook_preserves_custom_enterprise_plan(
     assert pool.subscriptions[org_b]["seat_limit"] == 120
     assert any("Unrecognized Stripe price ID" in rec.message for rec in caplog.records)
     assert all("cus_" not in rec.message and "price_enterprise_custom" not in rec.message for rec in caplog.records)
+
+
+async def test_current_subscription_prefers_an_active_subscription_to_newer_incomplete(monkeypatch):
+    async def stripe(*_args, **_kwargs):
+        return {"data": [{"id": "pending", "status": "incomplete"}, {"id": "paid", "status": "active"}]}
+
+    monkeypatch.setattr(billing, "_stripe_request", stripe)
+    assert (await billing._current_subscription("customer"))["id"] == "paid"
+
+
+@pytest.mark.parametrize(("status", "error", "retry", "rejected"), [
+    (400, {"type": "invalid_request_error", "code": "resource_missing"}, None, True),
+    (400, {"type": "invalid_request_error", "code": "lock_timeout"}, "true", False),
+    (400, {"type": "idempotency_error"}, None, False),
+    (409, {"type": "invalid_request_error", "code": "idempotency_key_in_use"}, None, False),
+    (429, {"type": "invalid_request_error"}, None, False),
+    (500, {"type": "api_error"}, None, False),
+])
+async def test_checkout_error_classification(monkeypatch, status, error, retry, rejected):
+    original_client = httpx.AsyncClient
+
+    def stripe(_request):
+        return httpx.Response(status, json={"error": error}, headers={"Stripe-Should-Retry": retry} if retry else {})
+
+    monkeypatch.setattr(billing.httpx, "AsyncClient", lambda **_kw: original_client(transport=httpx.MockTransport(stripe)))
+    with pytest.raises(billing.HTTPException) as failure:
+        await billing._stripe_request("POST", "/checkout/sessions", {})
+    assert failure.value.status_code == 502
+    assert isinstance(failure.value, billing._CheckoutRejected) is rejected
+
+
+@pytest.mark.parametrize("auth_mode", ["password", "hybrid"])
+async def test_password_viewer_exports_only_a_valid_demo_workspace(monkeypatch, auth_mode):
+    monkeypatch.setattr(settings, "deployment_mode", "shared")
+    monkeypatch.setattr(settings, "auth_mode", auth_mode)
+    monkeypatch.setattr(settings, "public_url", DASHBOARD)
+    monkeypatch.setattr(settings, "session_secret", SESSION_SECRET)
+
+    class Repo(_RepoStub):
+        async def get_app_settings(self, org_id):
+            assert org_id == app.state.demo_org_id
+            return {"settings": {"timezone": "UTC"}}
+
+        async def get_audit_logs(self, org_id, **_filters):
+            assert org_id == app.state.demo_org_id
+            return {"changes": []}
+
+    default_org = uuid4()
+    pool = _MultiTenantPool(default_org, uuid4(), uuid4())
+    token = pool.add_password_session("viewer")
+    app = _make_app(pool, Repo(), default_org)
+    payload = {"sections": ["changes"]}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url=DASHBOARD, cookies={"metis_session": token},
+    ) as client:
+        exported = await client.post("/api/v1/exports?workspace=demo", headers=CSRF_HEADER, json=payload)
+        assert exported.status_code == 200
+        assert exported.headers["content-type"] == "application/zip"
+        assert (await client.post("/api/v1/exports", headers=CSRF_HEADER, json=payload)).status_code == 403
+        conflict = await client.post(
+            "/api/v1/exports?workspace=live", headers={**CSRF_HEADER, "X-Metis-Workspace": "demo"}, json=payload,
+        )
+        assert conflict.status_code == 422
+        app.state.demo_org_id = default_org
+        unavailable = await client.post("/api/v1/exports?workspace=demo", headers=CSRF_HEADER, json=payload)
+        assert unavailable.status_code == 404

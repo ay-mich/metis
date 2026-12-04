@@ -120,6 +120,24 @@ def _state_cookie_name() -> str:
     return "__Host-metis_oidc_state" if settings.public_url.startswith("https://") else "metis_oidc_state"
 
 
+def _avatar_url(value: object) -> str | None:
+    if (
+        not isinstance(value, str) or len(value) > 2048
+        or "\\" in value or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    ):
+        return None
+    try:
+        url = urlsplit(value)
+        if (
+            url.scheme == "https" and url.hostname and url.username is None and url.password is None
+            and (url.port is None or url.port > 0)
+        ):
+            return value
+    except ValueError:
+        pass
+    return None
+
+
 async def exchange_code_and_fetch_userinfo(
     code: str,
     code_verifier: str,
@@ -160,7 +178,6 @@ async def exchange_code_and_fetch_userinfo(
     email = str(info.get("email") or "").strip().lower()
     email_verified = info.get("email_verified") is True
     display_name = str(info.get("name") or email.split("@", 1)[0]).strip()[:120]
-    avatar_url = info.get("picture") if isinstance(info.get("picture"), str) else None
     if not subject or not email:
         raise ValueError("OIDC userinfo response missing sub or email")
     return OidcUserInfo(
@@ -168,7 +185,7 @@ async def exchange_code_and_fetch_userinfo(
         email=email,
         email_verified=email_verified,
         display_name=display_name,
-        avatar_url=avatar_url,
+        avatar_url=_avatar_url(info.get("picture")),
     )
 
 

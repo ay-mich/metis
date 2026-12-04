@@ -8,6 +8,7 @@ import logging
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
+from urllib.parse import quote
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -38,6 +39,14 @@ _PLAN_SEAT_LIMITS: dict[str, int | None] = {
     "team": 250,
     "enterprise": None,
 }
+
+
+class _CheckoutRejected(HTTPException):
+    """Stripe reported a definitive validation error when creating a session."""
+
+
+class _CheckoutIdempotencyMismatch(HTTPException):
+    """Stripe already received this checkout key with different parameters."""
 
 
 class SeatLimitExceededError(Exception):
@@ -201,6 +210,20 @@ async def _stripe_request(
         except httpx.RequestError as exc:
             raise HTTPException(status_code=502, detail="Stripe billing request failed") from exc
         if resp.status_code >= 400:
+            if (
+                method == "POST" and path == "/checkout/sessions"
+                and resp.status_code in {400, 404, 422} and resp.headers.get("Stripe-Should-Retry") != "true"
+            ):
+                try:
+                    body = resp.json()
+                except ValueError:
+                    body = None
+                error = body.get("error") if isinstance(body, dict) else None
+                if isinstance(error, dict) and error.get("code") not in {"idempotency_key_in_use", "lock_timeout"}:
+                    if error.get("type") == "idempotency_error":
+                        raise _CheckoutIdempotencyMismatch(status_code=502, detail="Stripe billing request failed")
+                    if error.get("type") == "invalid_request_error":
+                        raise _CheckoutRejected(status_code=502, detail="Stripe rejected the checkout request")
             raise HTTPException(status_code=502, detail="Stripe billing request failed")
         return resp.json()
 
@@ -219,10 +242,13 @@ async def _current_subscription(customer_id: str) -> dict[str, Any] | None:
     response = await _stripe_request(
         "GET", "/subscriptions", {"customer": customer_id, "status": "all", "limit": "100"}
     )
+    subscriptions = [
+        subscription for subscription in response["data"]
+        if subscription["status"] not in {"canceled", "incomplete_expired"}
+    ]
     return next(
-        (subscription for subscription in response["data"]
-         if subscription["status"] not in ("canceled", "incomplete_expired")),
-        None,
+        (item for item in subscriptions if item["status"] in {"active", "trialing"}),
+        subscriptions[0] if subscriptions else None,
     )
 
 
@@ -280,19 +306,40 @@ async def billing_status(request: Request) -> dict:
     }
 
 
-async def _clear_checkout_attempt(pool: asyncpg.Pool, org_id: UUID, attempt: UUID) -> None:
+async def _release_checkout_attempt(
+    pool: asyncpg.Pool, org_id: UUID, customer_id: str, attempt: UUID,
+) -> None:
     async with asyncio.timeout(5), tenant_connection(pool, org_id, transaction=True) as conn:
         await conn.execute(
             """
             UPDATE org_subscriptions
-            SET checkout_attempt = NULL,
-                checkout_plan = NULL,
-                checkout_expires_at = NULL
-            WHERE org_id = $1 AND checkout_attempt = $2
+            SET checkout_attempt = NULL, checkout_plan = NULL,
+                checkout_expires_at = NULL, checkout_correlated_attempt = NULL
+            WHERE org_id = $1 AND checkout_attempt = $2 AND stripe_customer_id = $3
+              AND (stripe_subscription_id IS NULL OR status = 'canceled')
             """,
-            org_id,
-            attempt,
+            org_id, attempt, customer_id,
         )
+
+
+def _matches_expired_checkout(obj: dict[str, Any], lookup: asyncpg.Record) -> bool:
+    if (
+        obj.get("status") != "expired" or obj.get("mode") != "subscription"
+        or obj.get("client_reference_id") != str(lookup["org_id"])
+        or lookup["checkout_attempt"] is None
+    ):
+        return False
+    attempt = lookup["checkout_attempt"]
+    metadata_attempt = (obj.get("metadata") or {}).get("metis_checkout_attempt")
+    if metadata_attempt is not None:
+        return metadata_attempt == str(attempt)
+    # Legacy attempts used their requested expiration in Stripe. A newly
+    # reserved attempt must match metadata, even if it has the same timestamp.
+    expires = lookup["checkout_expires_at"]
+    return (
+        lookup["checkout_correlated_attempt"] != attempt and expires is not None
+        and obj.get("expires_at") == int(expires.timestamp())
+    )
 
 
 @router.post("/checkout")
@@ -366,7 +413,7 @@ async def create_checkout_session(request: Request, payload: CreateCheckoutReque
         row = await conn.fetchrow(
             """
             SELECT stripe_customer_id, stripe_subscription_id, status,
-                   checkout_attempt, checkout_plan, checkout_expires_at
+                   checkout_attempt, checkout_plan, checkout_expires_at, checkout_correlated_attempt
             FROM org_subscriptions
             WHERE org_id = $1
             FOR UPDATE
@@ -385,13 +432,15 @@ async def create_checkout_session(request: Request, payload: CreateCheckoutReque
         now = datetime.now(UTC)
         attempt = row["checkout_attempt"]
         expires = row["checkout_expires_at"]
-        if attempt is None or expires is None or expires <= now:
+        reuse_attempt = attempt is not None and expires is not None and expires > now
+        if not reuse_attempt:
             attempt = uuid4()
-            expires = now + timedelta(hours=23)
+            expires = now.replace(microsecond=0) + timedelta(hours=23)
             await conn.execute(
                 """
                 UPDATE org_subscriptions
-                SET checkout_attempt = $2, checkout_plan = $3, checkout_expires_at = $4
+                SET checkout_attempt = $2, checkout_plan = $3, checkout_expires_at = $4,
+                    checkout_correlated_attempt = $2
                 WHERE org_id = $1
                 """,
                 org_id,
@@ -405,26 +454,56 @@ async def create_checkout_session(request: Request, payload: CreateCheckoutReque
             )
 
     base_url = settings.public_url.rstrip("/")
+    data = {
+        "mode": "subscription",
+        "customer": customer_id,
+        "expires_at": str(int(expires.timestamp())),
+        "line_items[0][price]": price_id,
+        "line_items[0][quantity]": "1",
+        "client_reference_id": str(org_id),
+        "success_url": f"{base_url}/settings?billing=success",
+        "cancel_url": f"{base_url}/settings?billing=canceled",
+    }
+    # Changing a legacy attempt's parameters would invalidate its Stripe retry.
+    if not reuse_attempt or row["checkout_correlated_attempt"] == attempt:
+        data["metadata[metis_checkout_attempt]"] = str(attempt)
+
+    idempotency_key = f"metis-checkout-{attempt}"
     try:
-        session = await _stripe_request(
-            "POST", "/checkout/sessions",
-            {
-                "mode": "subscription",
-                "customer": customer_id,
-                "expires_at": str(int(expires.timestamp())),
-                "line_items[0][price]": price_id,
-                "line_items[0][quantity]": "1",
-                "client_reference_id": str(org_id),
-                "success_url": f"{base_url}/settings?billing=success",
-                "cancel_url": f"{base_url}/settings?billing=canceled",
-            },
-            idempotency_key=f"metis-checkout-{attempt}",
+        session = await _stripe_request("POST", "/checkout/sessions", data, idempotency_key=idempotency_key)
+    except _CheckoutIdempotencyMismatch:
+        if data.pop("metadata[metis_checkout_attempt]", None) is None:
+            raise
+        # During a rolling update a previous edge can create this session
+        # first. Stripe must confirm the legacy request with the same key.
+        session = await _stripe_request("POST", "/checkout/sessions", data, idempotency_key=idempotency_key)
+        async with asyncio.timeout(5), tenant_connection(pool, org_id, transaction=True) as conn:
+            await conn.execute(
+                """
+                UPDATE org_subscriptions SET checkout_correlated_attempt = NULL
+                WHERE org_id = $1 AND checkout_attempt = $2 AND stripe_customer_id = $3
+                """,
+                org_id, attempt, customer_id,
+            )
+    except _CheckoutRejected:
+        # Stripe can reject parameters before its idempotency layer. Check
+        # for a session or subscription created by an earlier request first.
+        open_sessions = await _stripe_request(
+            "GET", "/checkout/sessions", {"customer": customer_id, "status": "open", "limit": "1"},
         )
-    except Exception:
-        await _clear_checkout_attempt(pool, org_id, attempt)
+        if not open_sessions["data"] and await _current_subscription(customer_id) is None:
+            await _release_checkout_attempt(pool, org_id, customer_id, attempt)
         raise
+
+    session_id = session.get("id")
+    if reuse_attempt and session.get("status") == "open" and isinstance(session_id, str):
+        # Stripe can replay a cached creation response after the session has expired.
+        session = await _stripe_request("GET", f"/checkout/sessions/{quote(session_id, safe='')}", {})
+    if session.get("status") == "expired":
+        if await _current_subscription(customer_id) is None:
+            await _release_checkout_attempt(pool, org_id, customer_id, attempt)
+        raise HTTPException(status_code=409, detail="Checkout expired. Start a new checkout.")
     if not session.get("url"):
-        await _clear_checkout_attempt(pool, org_id, attempt)
         raise HTTPException(status_code=409, detail="Checkout is complete or no longer available")
     return {"checkout_url": session["url"]}
 
@@ -469,7 +548,7 @@ async def stripe_webhook(request: Request) -> dict:
     obj = (event.get("data") or {}).get("object") or {}
 
     if event_type not in {
-        "checkout.session.completed", "customer.subscription.created",
+        "checkout.session.completed", "checkout.session.expired", "customer.subscription.created",
         "customer.subscription.updated", "customer.subscription.deleted",
     }:
         return {"received": True}
@@ -482,7 +561,8 @@ async def stripe_webhook(request: Request) -> dict:
     async with asyncio.timeout(3), control_connection(pool) as conn:
         lookup = await conn.fetchrow(
             """
-            SELECT org_id, NOW() AS fetch_started_at
+            SELECT org_id, NOW() AS fetch_started_at,
+                   checkout_attempt, checkout_correlated_attempt, checkout_expires_at
             FROM org_subscriptions
             WHERE stripe_customer_id = $1
             """,
@@ -492,6 +572,11 @@ async def stripe_webhook(request: Request) -> dict:
         return {"received": True}
     org_id = lookup["org_id"]
     fetch_started_at = lookup["fetch_started_at"]
+
+    if event_type == "checkout.session.expired":
+        if _matches_expired_checkout(obj, lookup) and await _current_subscription(customer_id) is None:
+            await _release_checkout_attempt(pool, org_id, customer_id, lookup["checkout_attempt"])
+        return {"received": True}
 
     # Fetch authoritative Stripe subscription state outside any DB transaction.
     subscription = await _current_subscription(customer_id)
@@ -520,6 +605,8 @@ async def stripe_webhook(request: Request) -> dict:
         period_end = None
         subscription_id = None
         if subscription is not None:
+            plan = previous["plan"]
+            seat_limit = previous["seat_limit"]
             subscription_id = subscription["id"]
             stripe_status = subscription["status"]
             status = (
@@ -535,8 +622,6 @@ async def stripe_webhook(request: Request) -> dict:
                         "Unrecognized Stripe price ID on active subscription for org %s; preserving existing plan and seat limit",
                         org_id,
                     )
-                    plan = previous["plan"]
-                    seat_limit = previous["seat_limit"]
                 else:
                     plan = resolved_plan
                     seat_limit = _PLAN_SEAT_LIMITS[plan]
@@ -559,7 +644,8 @@ async def stripe_webhook(request: Request) -> dict:
                     current_period_end = $5, stripe_subscription_id = $6, updated_at = NOW(),
                     checkout_attempt = CASE WHEN $7 THEN NULL ELSE checkout_attempt END,
                     checkout_plan = CASE WHEN $7 THEN NULL ELSE checkout_plan END,
-                    checkout_expires_at = CASE WHEN $7 THEN NULL ELSE checkout_expires_at END
+                    checkout_expires_at = CASE WHEN $7 THEN NULL ELSE checkout_expires_at END,
+                    checkout_correlated_attempt = CASE WHEN $7 THEN NULL ELSE checkout_correlated_attempt END
                 WHERE org_id = $1
                 """,
                 org_id, plan, status, updated["seat_limit"], period_end, subscription_id, clear_checkout,

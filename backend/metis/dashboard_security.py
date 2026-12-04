@@ -28,7 +28,6 @@ _WEBHOOK_API = frozenset({
     ("POST", "/api/v1/billing/webhook"),
 })
 _VIEWER_API = frozenset({
-    "/api/v1/auth/me",
     "/api/v1/teams", "/api/v1/seats", "/api/v1/spend", "/api/v1/cache", "/api/v1/adoption",
     "/api/v1/deep-insights", "/api/v1/setup", "/api/v1/settings", "/api/v1/workspaces",
     "/api/v1/billing/status",
@@ -40,11 +39,16 @@ _VIEWER_API_PREFIXES = (
     "/api/v1/models/",
     "/api/v1/clients/",
 )
-_USER_MUTATION_API = frozenset({
-    ("PATCH", "/api/v1/auth/me"),
+_ACCOUNT_API = frozenset({
+    ("GET", "/api/v1/workspaces"),
     ("POST", "/api/v1/auth/logout-all"),
     ("POST", "/api/v1/workspaces"),
     ("POST", "/api/v1/workspaces/invitations/accept"),
+})
+_PROFILE_API = frozenset({
+    ("GET", "/api/v1/auth/status"),
+    ("GET", "/api/v1/auth/me"),
+    ("PATCH", "/api/v1/auth/me"),
 })
 _PUBLIC_PROBES = frozenset({"/livez", "/healthz", "/readyz/ingest", "/readyz/dashboard"})
 _DEVELOPMENT_DOCS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"})
@@ -144,36 +148,51 @@ async def _check_dashboard_access(request: Request) -> None:
             headers={"Retry-After": "5"},
         ) from exc
     request.state.dashboard_role = role
-    if (method, path) in _PUBLIC_API:
-        return
+    route = (method, path)
     if role is None:
+        if route in _PUBLIC_API:
+            return
         raise HTTPException(status_code=401, detail="Authentication required")
 
-    # For named users (OIDC), resolve their membership & role in the requested workspace.
+    # The delete handler checks ownership of the workspace in the URL.
+    workspace_parent, _, workspace_target = path.rpartition("/")
+    account_route = route in _ACCOUNT_API or (
+        method == "DELETE" and workspace_parent == "/api/v1/workspaces" and workspace_target
+    )
+    profile_route = route in _PROFILE_API
     principal = getattr(request.state, "dashboard_principal", None)
-    if (
-        principal is not None
-        and principal.user_id is not None
-        and (method, path) not in _USER_MUTATION_API
-        and not (method == "GET" and path == "/api/v1/workspaces")
+    if principal is not None and principal.user_id is not None and not account_route and (
+        profile_route or route not in _PUBLIC_API
     ):
         from metis.workspaces import resolve_user_workspace
 
         try:
             ws_org_id, ws_role = await resolve_user_workspace(request, principal.user_id)
-        except HTTPException:
-            raise
+        except HTTPException as exc:
+            if not profile_route or exc.status_code not in (403, 404):
+                raise
+            role = None
         except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
             raise HTTPException(
                 status_code=503,
                 detail="Workspace access check is unavailable",
                 headers={"Retry-After": "5"},
             ) from exc
-        request.state.resolved_org_id = ws_org_id
-        role = "admin" if ws_role in ("owner", "admin") else "viewer"
+        else:
+            request.state.resolved_org_id = ws_org_id
+            role = "admin" if ws_role in ("owner", "admin") else "viewer"
         request.state.dashboard_role = role
 
-    viewer_allowed = (method, path) in _USER_MUTATION_API or (
+    demo_export = False
+    if route == ("POST", "/api/v1/exports"):
+        if getattr(request.state, "resolved_org_id", None) is None:
+            from metis.analytics.router import _get_org_id
+
+            # Password sessions have no membership lookup. Resolve the exact
+            # export target before making the viewer authorization decision.
+            request.state.resolved_org_id = _get_org_id(request)
+        demo_export = getattr(request.state, "resolved_workspace", None) == "demo"
+    viewer_allowed = account_route or profile_route or route in _PUBLIC_API or demo_export or (
         method in _SAFE_METHODS
         and (path in _VIEWER_API or path.startswith(_VIEWER_API_PREFIXES))
     )

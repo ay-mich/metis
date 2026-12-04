@@ -280,6 +280,7 @@ async def health(request: Request) -> dict:
 async def auth_status(request: Request) -> dict:
     role = getattr(request.state, "dashboard_role", None)
     principal = get_current_principal(request)
+    authenticated = principal is not None or role is not None
     oidc_enabled = settings.auth_mode in ("oidc", "hybrid")
     password_enabled = settings.auth_mode in ("password", "hybrid")
     user_payload = (
@@ -288,21 +289,21 @@ async def auth_status(request: Request) -> dict:
             "email": principal.email,
             "display_name": principal.display_name or principal.email,
         }
-        if role and principal is not None and principal.user_id is not None
+        if principal is not None and principal.user_id is not None
         else None
     )
     return {
         "auth_mode": settings.auth_mode,
-        "authenticated": role is not None,
+        "authenticated": authenticated,
         "role": role,
         "oidc_enabled": oidc_enabled,
         "oidc_provider_name": settings.oidc_provider_name if oidc_enabled else None,
         "password_enabled": password_enabled,
         "public_signup_enabled": settings.public_signup_enabled,
         "billing_enabled": settings.billing_enabled,
-        "demo_mode": settings.metis_demo_mode if role else False,
+        "demo_mode": settings.metis_demo_mode if authenticated else False,
         **({"user": user_payload} if user_payload is not None else {}),
-        **({"version": __version__} if role else {}),
+        **({"version": __version__} if authenticated else {}),
     }
 
 
@@ -401,9 +402,7 @@ async def logout(request: Request, response: Response) -> dict:
 @router.get("/auth/me")
 async def get_my_profile(request: Request) -> dict:
     principal = get_current_principal(request)
-    role = getattr(request.state, "dashboard_role", None) or (
-        principal.role if principal is not None else "admin"
-    )
+    role = getattr(request.state, "dashboard_role", None)
     auth_method = principal.auth_method if principal is not None else settings.auth_mode
     auth_provider_name = (
         settings.oidc_provider_name

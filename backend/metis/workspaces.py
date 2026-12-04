@@ -117,6 +117,8 @@ async def resolve_user_workspace(request: Request, user_id: UUID) -> tuple[UUID,
 
 
 def _active_org_id(request: Request) -> UUID:
+    if _extract_requested_workspace(request).lower() == "demo":
+        raise HTTPException(status_code=403, detail="The demo workspace is read-only")
     resolved = getattr(request.state, "resolved_org_id", None)
     if resolved is not None:
         return resolved
@@ -269,11 +271,14 @@ async def create_workspace(request: Request, payload: CreateWorkspaceRequest) ->
             """
             INSERT INTO organizations (name, slug)
             VALUES ($1, $2)
+            ON CONFLICT (slug) DO NOTHING
             RETURNING id, name, slug, created_at
             """,
             payload.name,
             slug,
         )
+        if org is None:
+            raise HTTPException(status_code=409, detail="Workspace slug is already in use")
         await conn.execute(
             """
             INSERT INTO org_memberships (org_id, user_id, role)

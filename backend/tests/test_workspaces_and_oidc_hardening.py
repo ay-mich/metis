@@ -815,3 +815,60 @@ async def test_oidc_callback_zero_workspace_quota_blocks_signup(monkeypatch) -> 
         assert resp.json()["detail"] == "Workspace creation is disabled"
         assert len(pool.orgs) == 1
         assert len(pool.memberships) == 0
+
+
+async def test_workspace_creation_returns_conflict_when_slug_is_concurrently_claimed(monkeypatch):
+    _configure_shared_oidc(monkeypatch)
+    monkeypatch.setattr(settings, "public_signup_enabled", True)
+    monkeypatch.setattr(settings, "max_workspaces_per_user", 5)
+    pool = _HardeningPool(uuid4())
+    _, token = pool.add_user("new@example.test", "New user")
+    fetchrow = pool.fetchrow
+
+    async def concurrent_insert(statement, *args):
+        if "INSERT INTO organizations" in statement:
+            assert "ON CONFLICT (slug) DO NOTHING" in statement
+            return None
+        return await fetchrow(statement, *args)
+
+    monkeypatch.setattr(pool, "fetchrow", concurrent_insert)
+    app = _make_app(pool, _RepoStub(), pool.default_org)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url=DASHBOARD, cookies={"metis_session": token},
+    ) as client:
+        response = await client.post(
+            "/api/v1/workspaces", headers=CSRF_HEADER, json={"name": "New workspace", "slug": "new-workspace"},
+        )
+    assert response.status_code == 409
+
+
+@pytest.mark.parametrize(("picture", "expected"), [
+    ("p" * 2049, None),
+    ("http://cdn.example.test/avatar.png", None),
+    ("javascript:preview()", None),
+    ("https:///avatar.png", None),
+    ("https://cdn.example.test:bad/avatar.png", None),
+    ("https://name@cdn.example.test/avatar.png", None),
+    ("https://cdn.example.test/avatar.png", "https://cdn.example.test/avatar.png"),
+])
+async def test_oidc_userinfo_validates_avatar_url(monkeypatch, picture, expected):
+    endpoint = "https://provider.example.test"
+
+    async def discover(_issuer):
+        return {"token_endpoint": endpoint + "/token", "jwks_uri": endpoint + "/keys", "userinfo_endpoint": endpoint + "/me"}
+
+    def provider(request):
+        if request.url.path == "/token":
+            return httpx.Response(200, json={"access_token": "fixture", "id_token": "fixture"})
+        return httpx.Response(200, json={
+            "sub": "user", "email": "user@example.test", "email_verified": True, "picture": picture,
+        })
+
+    def client(**_kwargs):
+        return httpx_client(transport=httpx.MockTransport(provider))
+
+    httpx_client = httpx.AsyncClient
+    monkeypatch.setattr(oidc, "discover_oidc_config", discover)
+    monkeypatch.setattr(oidc, "_verify_id_token", lambda *_args: {"sub": "user"})
+    monkeypatch.setattr(oidc.httpx, "AsyncClient", client)
+    assert (await oidc.exchange_code_and_fetch_userinfo("code", "verifier", "nonce")).avatar_url == expected
