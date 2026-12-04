@@ -33,11 +33,15 @@ def matching_rate(org: str, agent: str, model: str) -> str:
     """
 
 
-async def lock_pricing_workspaces(conn: asyncpg.Connection, org_ids: Collection[UUID]) -> None:
-    # Serialize backfill and live writes for each workspace, in a consistent order.
+async def lock_pricing_workspaces(
+    conn: asyncpg.Connection, org_ids: Collection[UUID], *, shared: bool = False,
+) -> None:
+    # Live writers share the same pricing snapshot boundary. Pricing updates and
+    # backfills take the exclusive form and wait for in-flight writers to finish.
+    lock = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
     await conn.execute(
-        """
-        SELECT pg_advisory_xact_lock(lock_key)
+        f"""
+        SELECT {lock}(lock_key)
         FROM (
             SELECT DISTINCT hashtextextended('metis.model_pricing:' || org_id::text, 0) AS lock_key
             FROM unnest($1::uuid[]) AS items(org_id)

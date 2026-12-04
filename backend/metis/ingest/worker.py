@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 import time
@@ -13,8 +12,16 @@ from uuid import UUID
 
 import asyncpg
 
+from metis.analytics.repository import AnalyticsRepository
 from metis.config import settings
-from metis.ingest.stream import RedpandaConsumerWorker, RedpandaProducer
+from metis.ingest.kafka_metadata import TopicIdentity
+from metis.ingest.otlp import clean_capture_field
+from metis.ingest.stream import (
+    RedpandaConsumerWorker,
+    RedpandaProducer,
+    StreamTopicIdentityError,
+    _is_record_specific_db_error,
+)
 from metis.models import (
     ActivityMetric,
     ApiEvent,
@@ -39,6 +46,9 @@ _MAX_COST_USD = Decimal("999999.999998")
 class IngestWorker:
     """Ingest transport coordinator supporting Redpanda/Kafka streaming or in-memory batching."""
 
+    _MEMORY_FLUSH_MAX_ATTEMPTS = 3
+    _MEMORY_FLUSH_BACKOFF_SECONDS = (0.25, 0.75)
+
     def __init__(self, pool: asyncpg.Pool, *, telemetry: Any | None = None) -> None:
         self.pool = pool
         self._telemetry = telemetry
@@ -53,6 +63,8 @@ class IngestWorker:
         self._run_mode = (settings.metis_run_mode or "all").strip().lower()
         self._producer: RedpandaProducer | None = None
         self._consumer: RedpandaConsumerWorker | None = None
+        self.memory_flush_failures: int = 0
+        self.memory_dropped_items: int = 0
 
     @property
     def uses_stream(self) -> bool:
@@ -67,6 +79,8 @@ class IngestWorker:
                 "messages_published": 0,
                 "messages_consumed": 0,
                 "dlq_count": 0,
+                "memory_flush_failures": self.memory_flush_failures,
+                "memory_dropped_items": self.memory_dropped_items,
             }
         base: dict[str, object] = {
             "ingest_backend": self._backend,
@@ -168,7 +182,7 @@ class IngestWorker:
                 return False
         return True
 
-    async def publish_many(self, items: list[IngestItem]) -> bool:
+    async def publish_many(self, items: list[IngestItem], *, encoded_items: list[bytes] | None = None) -> bool:
         """Publish sanitized items to Redpanda when streaming is enabled, else enqueue in memory."""
         if not items:
             return True
@@ -177,7 +191,7 @@ class IngestWorker:
             if self._producer is None:
                 return False
             before_timeouts = self._producer.publish_timeouts
-            ok = await self._producer.publish_many(items)
+            ok = await self._producer.publish_many(items, encoded_items=encoded_items)
             if self._telemetry is not None:
                 self._telemetry.record_pipeline(
                     org_id=org_id,
@@ -262,9 +276,51 @@ class IngestWorker:
                     flush_fn=self.flush_batch,
                     producer=self._producer,
                     checkpoint_lookup=self._last_stream_offset,
+                    bind_topic_identities=self._bind_stream_topics,
                 )
-                await self._consumer.start()
+                try:
+                    await self._consumer.start()
+                except BaseException:
+                    await self._producer.stop()
+                    raise
         self._task = asyncio.create_task(self._run(), name="metis-ingest-worker")
+
+    async def _bind_stream_topics(self, stream_id: str, identities: dict[str, TopicIdentity]) -> None:
+        topics, clusters, ids = zip(
+            *((topic, *identity) for topic, identity in sorted(identities.items())), strict=True,
+        )
+        async with self.pool.acquire() as conn, conn.transaction():
+            await conn.execute(
+                """
+                INSERT INTO ingest_stream_topics (stream_id, topic, cluster_id, topic_id)
+                SELECT $1, input.topic, input.cluster_id, input.topic_id
+                FROM unnest($2::text[], $3::text[], $4::uuid[]) AS input(topic, cluster_id, topic_id)
+                WHERE $5 OR NOT EXISTS (
+                    SELECT 1 FROM ingest_stream_offsets AS previous
+                    WHERE previous.stream_id = $1 AND previous.topic = input.topic
+                )
+                ORDER BY input.topic
+                ON CONFLICT DO NOTHING
+                """,
+                stream_id, topics, clusters, ids, settings.kafka_adopt_existing_stream_topics,
+            )
+            rows = await conn.fetch(
+                "SELECT topic, cluster_id, topic_id FROM ingest_stream_topics "
+                "WHERE stream_id = $1 AND topic = ANY($2::text[])",
+                stream_id, topics,
+            )
+            bound = {row["topic"]: (row["cluster_id"], row["topic_id"]) for row in rows}
+            for topic, identity in identities.items():
+                if topic not in bound:
+                    raise StreamTopicIdentityError(
+                        f"Existing checkpoints for {topic} have no broker identity. Verify the original "
+                        "broker and topic before enabling KAFKA_ADOPT_EXISTING_STREAM_TOPICS."
+                    )
+                if bound[topic] != identity:
+                    raise StreamTopicIdentityError(
+                        f"Broker identity changed for {topic}. Verify the broker and configure a new "
+                        "KAFKA_STREAM_ID and consumer group before replaying a replacement topic."
+                    )
 
     async def _last_stream_offset(self, stream_id: str, topic: str, partition: int) -> int | None:
         async with self.pool.acquire() as conn:
@@ -328,19 +384,7 @@ class IngestWorker:
 
             if batch:
                 try:
-                    await self.flush_batch(batch)
-                except Exception as exc:  # noqa: BLE001
-                    if self._telemetry is not None:
-                        for org_id in {item.org_id for item in batch}:
-                            self._telemetry.record_pipeline(
-                                org_id=org_id,
-                                ingest_backend=self._backend,
-                                flush_errors=1,
-                                queue_depth=self.queue.qsize(),
-                            )
-                    logger.error(
-                        "Failed to flush ingest batch of %d items (%s)", len(batch), type(exc).__name__
-                    )
+                    await self._flush_memory_batch_with_retry(batch)
                 finally:
                     batch.clear()
 
@@ -365,6 +409,44 @@ class IngestWorker:
                         len(schema_obs),
                         type(exc).__name__,
                     )
+
+    async def _flush_memory_batch_with_retry(self, batch: list[IngestItem]) -> None:
+        """Retry transient in-memory DB flush failures cleanly before dropping the batch."""
+        max_attempts = max(1, int(self._MEMORY_FLUSH_MAX_ATTEMPTS))
+        last_exc: Exception | None = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                await self.flush_batch(batch)
+                return
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                if _is_record_specific_db_error(exc) or attempt >= max_attempts or self._stop_event.is_set():
+                    break
+                delay_idx = min(attempt - 1, len(self._MEMORY_FLUSH_BACKOFF_SECONDS) - 1)
+                delay = self._MEMORY_FLUSH_BACKOFF_SECONDS[delay_idx] if self._MEMORY_FLUSH_BACKOFF_SECONDS else 0.0
+                if delay > 0:
+                    try:
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                        break
+                    except TimeoutError:
+                        pass
+
+        self.memory_flush_failures += 1
+        self.memory_dropped_items += len(batch)
+        if self._telemetry is not None:
+            for org_id in {item.org_id for item in batch}:
+                self._telemetry.record_pipeline(
+                    org_id=org_id,
+                    ingest_backend=self._backend,
+                    flush_errors=1,
+                    queue_depth=self.queue.qsize(),
+                )
+        logger.error(
+            "Dropping memory ingest batch of %d items after flush failure (%s); "
+            "use INGEST_BACKEND=redpanda for durable buffering",
+            len(batch),
+            type(last_exc).__name__ if last_exc is not None else "UnknownError",
+        )
 
     async def flush_key_usage(self, events: list[KeyUsageEvent]) -> None:
         """Aggregate and persist per-key usage statistics and daily rollups."""
@@ -544,6 +626,7 @@ class IngestWorker:
         t0 = time.perf_counter()
         initial_counts = Counter(item.org_id for item in batch) if self._telemetry is not None else None
         accepted_counts: Counter[UUID] = Counter()
+        consent_discarded: Counter[UUID] = Counter()
         async with self.pool.acquire() as conn, conn.transaction():
             # 1. Claim Kafka/Redpanda stream offsets atomically in the same DB transaction
             #    so replays after a pre-commit crash never double-apply logs, metrics, seats, or audits.
@@ -588,6 +671,23 @@ class IngestWorker:
                 batch = unseen_batch
                 if not batch:
                     return
+
+            # Check capture consent before claiming item identities. The policy lookup
+            # holds share locks until this transaction commits.
+            capture_orgs = {item.org_id for item in batch if isinstance(item, ContentCapture)}
+            if capture_orgs:
+                policies = await conn.fetch(
+                    "SELECT org_id, capture_generation FROM lock_capture_policies($1::uuid[])",
+                    sorted(capture_orgs),
+                )
+                generations = {row["org_id"]: row["capture_generation"] for row in policies}
+                allowed_batch: list[IngestItem] = []
+                for item in batch:
+                    if isinstance(item, ContentCapture) and generations.get(item.org_id) != (item.capture_generation or 0):
+                        consent_discarded[item.org_id] += 1
+                    else:
+                        allowed_batch.append(item)
+                batch = allowed_batch
 
             # 2. Preserve provider-level event_id deduplication (covers exporter retries at new offsets).
             identified = {(item.org_id, item.event_id) for item in batch if item.event_id is not None}
@@ -635,7 +735,7 @@ class IngestWorker:
                     org_id=org_id,
                     ingest_backend=self._backend,
                     messages_consumed=accepted_count,
-                    messages_deduplicated=count - accepted_count,
+                    messages_deduplicated=count - accepted_count - consent_discarded[org_id],
                     flush_batches=1,
                     flush_duration_ms=flush_ms,
                     queue_depth=self.queue.qsize(),
@@ -647,7 +747,7 @@ class IngestWorker:
             item for item in batch if isinstance(item, ApiEvent) and item.event_type == "api_request"
         ]
         if api_requests:
-            await lock_pricing_workspaces(conn, {item.org_id for item in api_requests})
+            await lock_pricing_workspaces(conn, {item.org_id for item in api_requests}, shared=True)
         lookups = sorted({
             (item.org_id, item.agent_type, item.model) for item in api_requests if item.cost_usd is None
         })
@@ -860,6 +960,12 @@ class IngestWorker:
                     item.occurred_at,
                 )
             elif isinstance(item, ContentCapture):
+                # Previously queued records can predate edge redaction and text validation.
+                (prompt, sensitive_prompt), (response, sensitive_response), (arguments, sensitive_arguments) = map(
+                    clean_capture_field, (item.prompt_text, item.response_text, item.tool_arguments)
+                )
+                if not (prompt or response or arguments):
+                    continue
                 capture_rows.append((
                     item.org_id,
                     item.occurred_at,
@@ -870,11 +976,12 @@ class IngestWorker:
                     item.model,
                     item.tool_name,
                     item.capture_type,
-                    item.prompt_text,
-                    item.response_text,
-                    item.tool_arguments,
-                    item.content_bytes,
+                    prompt,
+                    response,
+                    arguments,
+                    sum(len(text.encode("utf-8")) for text in (prompt, response, arguments) if text),
                     item.event_id,
+                    item.has_sensitive_pattern or sensitive_prompt or sensitive_response or sensitive_arguments,
                 ))
 
         if capture_rows:
@@ -883,8 +990,8 @@ class IngestWorker:
                 INSERT INTO content_captures (
                     org_id, occurred_at, session_id, user_identifier, team_name,
                     agent_type, model, tool_name, capture_type,
-                    prompt_text, response_text, tool_arguments, content_bytes, event_id
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                    prompt_text, response_text, tool_arguments, content_bytes, event_id, has_sensitive_pattern
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
                 """,
                 capture_rows,
             )
@@ -961,140 +1068,7 @@ class IngestWorker:
             )
 
         if seat_updates:
-            # Identify genuinely new accounts before upserting so we can record them in audit_logs
-            org_users: dict[UUID, list[str]] = defaultdict(list)
-            for org_id, user_id in seat_updates:
-                org_users[org_id].append(user_id)
-
-            if settings.billing_enabled:
-                from metis.cloud.billing import resolve_effective_seat_limit
-
-                for org_id in sorted(org_users):
-                    await conn.execute(
-                        "SELECT pg_advisory_xact_lock(hashtext('metis.seats:' || $1::text))",
-                        str(org_id),
-                    )
-
-            existing_pairs: set[tuple[UUID, str]] = set()
-            for org_id, user_ids in org_users.items():
-                existing_rows = await conn.fetch(
-                    """
-                    SELECT user_identifier
-                    FROM seats
-                    WHERE org_id = $1 AND user_identifier = ANY($2::text[])
-                    """,
-                    org_id,
-                    user_ids,
-                )
-                for r in existing_rows:
-                    existing_pairs.add((org_id, r["user_identifier"]))
-
-            seat_limits: dict[UUID, int | None] = {}
-            licensed_counts: dict[UUID, int] = {}
-            if settings.billing_enabled:
-                new_seat_orgs = sorted(
-                    {
-                        org_id
-                        for (org_id, user_id) in seat_updates
-                        if (org_id, user_id) not in existing_pairs
-                    }
-                )
-                if new_seat_orgs:
-                    sub_rows = await conn.fetch(
-                        """
-                        SELECT org_id, plan, seat_limit, status
-                        FROM org_subscriptions
-                        WHERE org_id = ANY($1::uuid[])
-                        """,
-                        new_seat_orgs,
-                    )
-                    for r in sub_rows:
-                        row_map = dict(r)
-                        seat_limits[row_map["org_id"]] = resolve_effective_seat_limit(
-                            row_map.get("plan", "free"),
-                            row_map["seat_limit"],
-                            row_map.get("status", "active"),
-                        )
-                    count_rows = await conn.fetch(
-                        """
-                        SELECT org_id, COUNT(*)::int AS licensed_count
-                        FROM seats
-                        WHERE org_id = ANY($1::uuid[]) AND is_licensed = TRUE
-                        GROUP BY org_id
-                        """,
-                        new_seat_orgs,
-                    )
-                    for r in count_rows:
-                        licensed_counts[r["org_id"]] = int(r["licensed_count"])
-
-            seat_records = []
-            for (org_id, user_id), vals in sorted(seat_updates.items(), key=lambda kv: kv[0]):
-                if (org_id, user_id) in existing_pairs or not settings.billing_enabled:
-                    is_licensed = True
-                else:
-                    limit = seat_limits.get(org_id, 5) if org_id in seat_limits else 5
-                    current = licensed_counts.get(org_id, 0)
-                    if limit is None or current < limit:
-                        is_licensed = True
-                        licensed_counts[org_id] = current + 1
-                    else:
-                        is_licensed = False
-                seat_records.append(
-                    (org_id, user_id, vals[0], vals[1], is_licensed, vals[2], vals[3])
-                )
-
-            await conn.executemany(
-                """
-                INSERT INTO seats (
-                    org_id, user_identifier, account_uuid, team_name,
-                    is_licensed, first_seen_at, last_seen_at
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, $7)
-                ON CONFLICT (org_id, user_identifier) DO UPDATE SET
-                    account_uuid = COALESCE(seats.account_uuid, EXCLUDED.account_uuid),
-                    team_name = CASE
-                        WHEN seats.team_name = 'Unassigned' AND EXCLUDED.team_name <> 'Unassigned'
-                        THEN EXCLUDED.team_name
-                        ELSE seats.team_name
-                    END,
-                    first_seen_at = LEAST(
-                        COALESCE(seats.first_seen_at, EXCLUDED.first_seen_at),
-                        EXCLUDED.first_seen_at
-                    ),
-                    last_seen_at = GREATEST(
-                        COALESCE(seats.last_seen_at, EXCLUDED.last_seen_at),
-                        EXCLUDED.last_seen_at
-                    )
-                """,
-                seat_records,
-            )
-
-            new_audit_records = [
-                (
-                    org_id,
-                    vals[2],
-                    "system (telemetry)",
-                    "account",
-                    "account.discovered",
-                    "seat",
-                    user_id,
-                    f"New account discovered from telemetry: {user_id} ({vals[1]})",
-                    json.dumps({"team_name": {"from": None, "to": vals[1]}}),
-                )
-                for (org_id, user_id), vals in seat_updates.items()
-                if (org_id, user_id) not in existing_pairs
-            ]
-            if new_audit_records:
-                await conn.executemany(
-                    """
-                    INSERT INTO audit_logs (
-                        org_id, occurred_at, actor, category, action,
-                        entity_type, entity_id, summary, changes
-                    )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
-                    """,
-                    new_audit_records,
-                )
+            await self._write_seats(conn, seat_updates)
 
         if daily_deltas:
             daily_records = [
@@ -1124,7 +1098,7 @@ class IngestWorker:
                     daily_deltas.items(), key=lambda kv: kv[0]
                 )
             ]
-            await conn.executemany(
+            await conn.execute(
                 """
                 INSERT INTO daily_user_stats (
                     org_id, day, user_identifier, team_name, agent_type, model, client_surface,
@@ -1133,12 +1107,12 @@ class IngestWorker:
                     cost_usd, active_time_seconds, tool_calls, reported_cost_count, estimated_cost_count,
                     subscription_cost_count
                 )
-                VALUES (
-                    $1, $2, $3, $4, $5, $6, $7,
-                    $8, $9, $10,
-                    $11, $12, $13, $14,
-                    $15, $16, $17, $18, $19, $20
-                )
+                SELECT * FROM unnest(
+                    $1::uuid[], $2::date[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
+                    $8::int[], $9::int[], $10::int[],
+                    $11::bigint[], $12::bigint[], $13::bigint[], $14::bigint[],
+                    $15::numeric[], $16::float8[], $17::int[], $18::int[], $19::int[], $20::int[]
+                ) ORDER BY 1, 2, 3, 5, 6, 7
                 ON CONFLICT (org_id, day, user_identifier, agent_type, model, client_surface)
                 DO UPDATE SET
                     team_name = CASE
@@ -1160,5 +1134,126 @@ class IngestWorker:
                     estimated_cost_count = LEAST(2147483647, daily_user_stats.estimated_cost_count::bigint + EXCLUDED.estimated_cost_count)::int,
                     subscription_cost_count = LEAST(2147483647, daily_user_stats.subscription_cost_count::bigint + EXCLUDED.subscription_cost_count)::int
                 """,
-                daily_records,
+                *zip(*daily_records, strict=True),
             )
+
+    @staticmethod
+    async def _missing_seats(
+        conn: asyncpg.Connection, keys: list[tuple[UUID, str]],
+    ) -> list[tuple[UUID, str]]:
+        rows = await conn.fetch(
+            """
+            SELECT input.org_id, input.user_identifier
+            FROM unnest($1::uuid[], $2::text[]) AS input(org_id, user_identifier)
+            WHERE NOT EXISTS (
+                SELECT 1 FROM seats s
+                WHERE s.org_id = input.org_id AND s.user_identifier = input.user_identifier
+            )
+            ORDER BY input.org_id, input.user_identifier
+            """,
+            *zip(*keys, strict=True),
+        )
+        return [(row["org_id"], row["user_identifier"]) for row in rows]
+
+    async def _write_seats(self, conn: asyncpg.Connection, seat_updates: dict[tuple[UUID, str], list]) -> None:
+        keys = sorted(seat_updates)
+        missing = await self._missing_seats(conn, keys)
+        limits: dict[UUID, int | None] = {}
+        licensed: Counter[UUID] = Counter()
+
+        if settings.billing_enabled and missing:
+            from metis.cloud.billing import resolve_effective_seat_limit
+
+            org_ids = sorted({org_id for org_id, _ in missing})
+            await conn.execute(
+                """
+                SELECT pg_advisory_xact_lock(lock_key)
+                FROM (
+                    SELECT DISTINCT hashtext('metis.seats:' || org_id::text) AS lock_key
+                    FROM unnest($1::uuid[]) AS input(org_id)
+                    ORDER BY lock_key
+                ) ordered
+                """,
+                org_ids,
+            )
+            # Another writer may have enrolled these seats while we waited.
+            missing = await self._missing_seats(conn, missing)
+            if missing:
+                remaining_orgs = sorted({org_id for org_id, _ in missing})
+                sub_rows = await conn.fetch(
+                    "SELECT org_id, plan, seat_limit, status FROM org_subscriptions WHERE org_id = ANY($1::uuid[])",
+                    remaining_orgs,
+                )
+                limits = {
+                    row["org_id"]: resolve_effective_seat_limit(
+                        row["plan"], row["seat_limit"], row["status"]
+                    )
+                    for row in sub_rows
+                }
+                count_rows = await conn.fetch(
+                    """
+                    SELECT org_id, COUNT(*)::int AS licensed_count
+                    FROM seats WHERE org_id = ANY($1::uuid[]) AND is_licensed = TRUE GROUP BY org_id
+                    """,
+                    remaining_orgs,
+                )
+                licensed.update({row["org_id"]: row["licensed_count"] for row in count_rows})
+
+        new_rows = []
+        for org_id, user_id in missing:
+            account, team, first_seen, last_seen = seat_updates[org_id, user_id]
+            limit = limits.get(org_id, 5) if settings.billing_enabled else None
+            is_licensed = limit is None or licensed[org_id] < limit
+            licensed[org_id] += int(is_licensed)
+            new_rows.append((org_id, user_id, account, team, is_licensed, first_seen, last_seen))
+
+        inserted: set[tuple[UUID, str]] = set()
+        if new_rows:
+            rows = await conn.fetch(
+                """
+                INSERT INTO seats (
+                    org_id, user_identifier, account_uuid, team_name, is_licensed, first_seen_at, last_seen_at
+                )
+                SELECT * FROM unnest(
+                    $1::uuid[], $2::text[], $3::text[], $4::text[], $5::boolean[], $6::timestamptz[], $7::timestamptz[]
+                ) ORDER BY 1, 2
+                ON CONFLICT (org_id, user_identifier) DO NOTHING
+                RETURNING org_id, user_identifier
+                """,
+                *zip(*new_rows, strict=True),
+            )
+            inserted = {(row["org_id"], row["user_identifier"]) for row in rows}
+
+        updates = [(*key, *seat_updates[key]) for key in keys if key not in inserted]
+        if updates:
+            await conn.execute(
+                """
+                WITH input AS MATERIALIZED (
+                    SELECT * FROM unnest(
+                        $1::uuid[], $2::text[], $3::text[], $4::text[], $5::timestamptz[], $6::timestamptz[]
+                    ) AS batch(org_id, user_identifier, account_uuid, team_name, first_seen_at, last_seen_at)
+                ), locked AS MATERIALIZED (
+                    SELECT s.org_id, s.user_identifier
+                    FROM seats s JOIN input i USING (org_id, user_identifier)
+                    ORDER BY s.org_id, s.user_identifier FOR UPDATE OF s
+                )
+                UPDATE seats s SET
+                    account_uuid = COALESCE(s.account_uuid, i.account_uuid),
+                    team_name = CASE
+                        WHEN s.team_name = 'Unassigned' AND i.team_name <> 'Unassigned' THEN i.team_name
+                        ELSE s.team_name
+                    END,
+                    first_seen_at = LEAST(s.first_seen_at, i.first_seen_at),
+                    last_seen_at = GREATEST(s.last_seen_at, i.last_seen_at)
+                FROM locked l JOIN input i USING (org_id, user_identifier)
+                WHERE s.org_id = l.org_id AND s.user_identifier = l.user_identifier
+                """,
+                *zip(*updates, strict=True),
+            )
+
+        if inserted:
+            new_audits = [
+                (org_id, seat_updates[org_id, user_id][2], user_id, seat_updates[org_id, user_id][1])
+                for org_id, user_id in sorted(inserted)
+            ]
+            await AnalyticsRepository.record_discovered_seats(conn, new_audits)

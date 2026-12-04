@@ -12,15 +12,21 @@ from uuid import uuid4
 import asyncpg
 import pytest
 from aiokafka.errors import KafkaError
+from aiokafka.structs import TopicPartition
 
 from metis.config import settings
 from metis.ingest.stream import (
     _BATCH_MAGIC,
+    _MAX_STREAM_BATCH_BYTES,
     RedpandaConsumerWorker,
     RedpandaProducer,
+    StreamRecordTooLargeError,
+    StreamTopicIdentityError,
     _kafka_security_kwargs,
+    _verify_record,
     deserialize_batch,
     deserialize_item,
+    prepare_stream_item,
     serialize_batch,
     serialize_item,
     topic_for_item,
@@ -666,6 +672,55 @@ async def test_redpanda_producer_routes_domain_topics_and_chunks_batches(
     assert deserialize_batch(usage_msgs[0][1]) + deserialize_batch(usage_msgs[1][1]) == usage_items
     assert deserialize_batch(metric_msgs[0][1]) == metric_items
 
+    items = usage_items + metric_items
+    encoded_items = [prepare_stream_item(item)[1] for item in items]
+    original_envelopes = [entry[1] for entry in sent]
+    sent.clear()
+
+    def fail_reencoding(_data):
+        pytest.fail("Prepared stream items must be reused by the publisher")
+
+    monkeypatch.setattr("metis.ingest.stream._encode_stream_item", fail_reencoding)
+    assert await producer.publish_many(items, encoded_items=encoded_items) is True
+    assert [entry[1] for entry in sent] == original_envelopes
+
+
+async def test_partition_progress_uses_committed_offsets_and_measures_catchup(monkeypatch):
+    partition = TopicPartition("metis.metrics.points", 1)
+    worker = RedpandaConsumerWorker(lambda *_args: asyncio.sleep(0), RedpandaProducer())
+    await worker._rebalance_tracker.on_partitions_assigned({partition})
+    now, committed, log_end = 0, 11, 31
+    monkeypatch.setattr("metis.ingest.stream.time", SimpleNamespace(monotonic=lambda: now))
+
+    class Consumer:
+        async def committed_offsets(self, partitions):
+            assert partitions == [partition]
+            return {partition: committed}
+
+        async def beginning_offsets(self, _partitions):
+            return {partition: 2}
+
+        async def end_offsets(self, _partitions):
+            return {partition: log_end}
+
+    worker._consumer = Consumer()  # type: ignore[assignment]
+    await worker.sample_partition_progress()
+    assert worker.partition_progress[partition].lag_records == 20
+    now = 30
+    await worker.sample_partition_progress()
+    assert worker.partition_progress[partition].stalled_seconds == 30
+    assert worker.partition_progress[partition].estimated_drain_seconds is None
+
+    now, committed, log_end = 60, 22, 32
+    await worker.sample_partition_progress()
+    assert worker.partition_progress[partition].lag_records == 10
+    assert worker.partition_progress[partition].stalled_seconds == 0
+    assert worker.partition_progress[partition].estimated_drain_seconds == 30
+
+    await worker._rebalance_tracker.on_partitions_revoked({partition})
+    await worker.sample_partition_progress()
+    assert worker.partition_progress == {}
+
 
 async def test_flush_batch_persists_and_dedups_multi_item_batch_sharing_offset(
     monkeypatch: pytest.MonkeyPatch,
@@ -813,3 +868,158 @@ async def test_content_capture_routes_to_content_topic_and_roundtrips() -> None:
     by_topic = {topic: deserialize_batch(val) for topic, val, _key in sent}
     assert by_topic[settings.kafka_usage_topic] == [ping]
     assert by_topic[settings.kafka_content_topic] == [capture]
+
+
+async def test_unicode_capture_envelope_fits_and_oversized_single_item_raises() -> None:
+    from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
+        ExportLogsServiceRequest,
+    )
+    from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
+    from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord, ResourceLogs, ScopeLogs
+    from opentelemetry.proto.resource.v1.resource_pb2 import Resource
+
+    from metis.ingest.otlp import parse_otlp_logs
+
+    org_id = uuid4()
+    ts = datetime.now(UTC)
+    four_byte_emojis = "😀" * 20_000
+    req = ExportLogsServiceRequest(
+        resource_logs=[
+            ResourceLogs(
+                resource=Resource(attributes=[KeyValue(key="service.name", value=AnyValue(string_value="claude-code"))]),
+                scope_logs=[
+                    ScopeLogs(
+                        log_records=[
+                            LogRecord(
+                                time_unix_nano=int(ts.timestamp() * 1_000_000_000),
+                                attributes=[
+                                    KeyValue(key="event.name", value=AnyValue(string_value="claude_code.user_prompt")),
+                                    KeyValue(key="user.email", value=AnyValue(string_value="dev@acme.dev")),
+                                    KeyValue(key="prompt", value=AnyValue(string_value=four_byte_emojis)),
+                                    KeyValue(key="assistant_response", value=AnyValue(string_value=four_byte_emojis)),
+                                    KeyValue(key="tool_parameters", value=AnyValue(string_value=four_byte_emojis)),
+                                ],
+                            )
+                        ]
+                    )
+                ],
+            )
+        ]
+    )
+    items = parse_otlp_logs(
+        req.SerializeToString(), "application/x-protobuf", org_id=org_id, capture_content=True
+    )
+    captures = [item for item in items if isinstance(item, ContentCapture)]
+    assert len(captures) == 1
+    cap = captures[0]
+    assert prepare_stream_item(cap)[0] == cap
+    encoded = serialize_batch([cap], org_id=org_id)
+    assert len(encoded) < _MAX_STREAM_BATCH_BYTES
+    verified = _verify_record(
+        SimpleNamespace(
+            value=encoded,
+            headers=(),
+            key=str(org_id).encode("ascii"),
+        )
+    )
+    assert verified == [cap]
+
+    # Single normalized record exceeding _MAX_STREAM_BATCH_BYTES fails closed before publish
+    oversized = ContentCapture(
+        org_id=org_id,
+        occurred_at=ts,
+        session_id="sess-big",
+        user_identifier="dev@acme.dev",
+        team_name="Core",
+        agent_type="claude_code",
+        model="claude-sonnet-4-6",
+        capture_type="prompt",
+        tool_name=None,
+        prompt_text="x" * (_MAX_STREAM_BATCH_BYTES + 1000),
+        response_text=None,
+        tool_arguments=None,
+        content_bytes=_MAX_STREAM_BATCH_BYTES + 1000,
+    )
+    with pytest.raises(StreamRecordTooLargeError):
+        prepare_stream_item(oversized)
+
+    class _FakeAioProducer:
+        async def send(self, topic: str, *, value: bytes, key: bytes | None = None, headers=None):
+            raise AssertionError("Oversized single item must never be sent to broker")
+
+    producer = RedpandaProducer()
+    producer._producer = _FakeAioProducer()  # type: ignore[assignment]
+    producer.connected = True
+    with pytest.raises(StreamRecordTooLargeError):
+        await producer.publish_many([cap, oversized])
+
+
+async def test_retention_gap_report_survives_catchup_and_ignores_uncommitted_groups(monkeypatch):
+    partition = TopicPartition("metis.usage.events", 0)
+    worker = RedpandaConsumerWorker(lambda *_args: asyncio.sleep(0), RedpandaProducer())
+    await worker._rebalance_tracker.on_partitions_assigned({partition})
+    committed = None
+    cloudwatch = []
+    monkeypatch.setattr(
+        "metis.ingest.stream.emit_cloudwatch_metrics",
+        lambda metrics, **dimensions: cloudwatch.append((metrics, dimensions)),
+    )
+
+    class Consumer:
+        async def committed_offsets(self, _partitions):
+            return {partition: committed} if committed is not None else {}
+
+        async def beginning_offsets(self, _partitions):
+            return {partition: 20}
+
+        async def end_offsets(self, _partitions):
+            return {partition: 20}
+
+    worker._consumer = Consumer()  # type: ignore[assignment]
+    await worker.sample_partition_progress()
+    assert not worker.progress_status()["retention_gap_detected"]
+
+    committed = 12
+    await worker.sample_partition_progress()
+    await worker.sample_partition_progress()
+    committed = 20
+    await worker.sample_partition_progress()
+    assert worker.partition_progress[partition].lag_records == 0
+    assert worker.progress_status()["retention_gap_detected"] is True
+    assert cloudwatch == [
+        ({"WorkerRetentionGapDetected": 1}, {}),
+        ({"WorkerUnavailableOffsets": 8}, {"Topic": partition.topic, "Partition": "0"}),
+    ]
+    worker._verified_partitions[partition] = worker._rebalance_tracker.partition_generation[partition]
+    worker._expected_offsets[partition] = 20
+    worker._partition_unprocessed_since[partition] = 1
+    await worker._rebalance_tracker.on_partitions_revoked({partition})
+    assert not worker.partition_progress
+    assert not worker._verified_partitions
+    assert not worker._expected_offsets
+    assert not worker._last_retention_gap_end
+    assert not worker._partition_unprocessed_since
+    assert worker.retention_gap_detected
+
+
+async def test_broker_topic_identity_is_checked_before_flushing_an_active_partition():
+    partition = TopicPartition("metis.usage.events", 0)
+
+    async def unexpected(*_args, **_kwargs):
+        pytest.fail("A replacement topic must be fenced before any database writes or commits")
+
+    worker = RedpandaConsumerWorker(unexpected, RedpandaProducer(), bind_topic_identities=unexpected)
+    worker._topic_identities[partition.topic] = ("cluster", uuid4())
+    await worker._rebalance_tracker.on_partitions_assigned({partition})
+
+    class Consumer:
+        async def getmany(self, **_kwargs):
+            return {partition: [SimpleNamespace(offset=10)]}
+
+        async def topic_identities(self, topics):
+            assert topics == {partition.topic}
+            return {partition.topic: ("cluster", uuid4())}
+
+    worker._consumer = Consumer()  # type: ignore[assignment]
+    with pytest.raises(StreamTopicIdentityError, match="identity changed"):
+        await worker._run()

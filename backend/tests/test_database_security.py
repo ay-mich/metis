@@ -23,10 +23,12 @@ from metis.db import (
     EDGE_RUNTIME_ROLE,
     WORKER_RUNTIME_ROLE,
     PartitionManager,
+    get_default_org_id,
     manage_schema_on_startup,
     run_alembic_migrations,
     validate_runtime_database,
 )
+from metis.db_admin import migrate_database
 from metis.ingest.worker import IngestWorker
 from metis.models import ApiEvent, KeyUsageEvent, SchemaObservation, SeatPing
 from metis.tenant import control_connection, tenant_connection
@@ -56,6 +58,36 @@ async def test_validate_runtime_database_rejects_disallowed_runtime_role() -> No
         await validate_runtime_database(conn, (WORKER_RUNTIME_ROLE,))
     assert "pg_read_all_data" in conn.calls[0][0]
     assert conn.calls[2][1] == ([EDGE_RUNTIME_ROLE],)
+
+
+@pytest.mark.skipif(not os.getenv("METIS_TEST_DATABASE_URL"), reason="Requires disposable PostgreSQL")
+async def test_database_migrate_initializes_default_workspace_before_worker_start(monkeypatch):
+    server_url = os.environ["METIS_TEST_DATABASE_URL"]
+    database = f"metis_initialize_{uuid4().hex}"
+    database_url = urlsplit(server_url)._replace(path=f"/{database}").geturl()
+    monkeypatch.setattr(settings, "deployment_mode", "shared")
+    monkeypatch.setattr(settings, "default_org_slug", "bootstrap-test")
+    monkeypatch.setattr(settings, "default_org_name", "Bootstrap test")
+    monkeypatch.setattr(settings, "initial_ingest_key", "the migration command must not register this")
+
+    with psycopg.connect(server_url, autocommit=True) as catalog:
+        catalog.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
+        try:
+            await migrate_database(database_url)
+            async with asyncpg.create_pool(
+                database_url, min_size=1, max_size=1, server_settings={"role": WORKER_RUNTIME_ROLE},
+            ) as worker_pool:
+                org_id = await get_default_org_id(worker_pool)
+
+            async with asyncpg.create_pool(database_url, min_size=1, max_size=1) as owner_pool:
+                assert await owner_pool.fetchval("SELECT name FROM organizations WHERE id = $1", org_id) == "Bootstrap test"
+                await owner_pool.execute("UPDATE organizations SET name = 'Renamed' WHERE id = $1", org_id)
+                await migrate_database(database_url)
+                assert await owner_pool.fetchval("SELECT name FROM organizations WHERE id = $1", org_id) == "Renamed"
+                assert await owner_pool.fetchval("SELECT count(*) FROM organizations") == 1
+                assert await owner_pool.fetchval("SELECT count(*) FROM ingest_keys") == 0
+        finally:
+            catalog.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(database)))
 
 
 @pytest.mark.skipif(not os.getenv("METIS_TEST_DATABASE_URL"), reason="Requires disposable PostgreSQL")
@@ -226,7 +258,7 @@ async def test_database_roles_separate_dashboard_and_worker_access(monkeypatch):
 
 
 @pytest.mark.skipif(not os.getenv("METIS_TEST_DATABASE_URL"), reason="Requires disposable PostgreSQL")
-async def test_pg_migrations_0020_to_0024_rls_maintenance_and_worker_seat_discovery(monkeypatch):
+async def test_pg_current_rls_maintenance_and_worker_seat_discovery(monkeypatch):
     server_url = os.environ["METIS_TEST_DATABASE_URL"]
     suffix = uuid4().hex
     database = f"metis_rls_{suffix}"
@@ -250,7 +282,7 @@ async def test_pg_migrations_0020_to_0024_rls_maintenance_and_worker_seat_discov
         owner_url = url._replace(netloc=f"{owner_login}:{owner_pw}@{host}").geturl()
 
         try:
-            # Run all migrations (0001..0024) as a non-superuser database owner
+            # Run the current migration chain as a non-superuser database owner.
             run_alembic_migrations(owner_url)
 
             runtime_urls = {}
@@ -265,10 +297,9 @@ async def test_pg_migrations_0020_to_0024_rls_maintenance_and_worker_seat_discov
                 catalog.execute(sql.SQL("GRANT {} TO {}").format(sql.Identifier(role), sql.Identifier(login)))
                 runtime_urls[role] = url._replace(netloc=f"{login}:{password}@{host}").geturl()
 
-            # Verify migration 0024 applied & FORCE ROW LEVEL SECURITY remains active on content_captures
+            # Verify FORCE ROW LEVEL SECURITY remains active on content_captures.
             async with asyncpg.create_pool(owner_url, min_size=1, max_size=2) as owner_pool:
                 async with owner_pool.acquire() as conn:
-                    assert await conn.fetchval("SELECT version_num FROM alembic_version") == "0025_edge_obs_rls_pruning"
                     rls_rows = await conn.fetch(
                         """
                         SELECT relname, relrowsecurity, relforcerowsecurity

@@ -29,10 +29,14 @@ class ResolvedKey:
     default_team: str | None
     expires_at: float
     privacy_mode: Literal["privacy_first", "full_capture"] = "privacy_first"
+    capture_generation: int = 0
 
 
 class IngestKeyCache:
     """In-memory TTL cache mapping SHA-256(token) -> org_id for fast OTLP auth."""
+
+    _MAX_PENDING_LOOKUPS = 16
+    _LOOKUP_WAIT_SECONDS = 0.25
 
     def __init__(self, pool: asyncpg.Pool, ttl_seconds: float | None = None) -> None:
         self.pool = pool
@@ -43,6 +47,7 @@ class IngestKeyCache:
         self._generation = 0
         # Leave most of the shared runtime pool available to dashboard and worker queries.
         self._lookup_slots = asyncio.Semaphore(4)
+        self._pending: dict[tuple[int, str], asyncio.Task[ResolvedKey | None]] = {}
 
     def invalidate(self) -> None:
         self._generation += 1
@@ -65,14 +70,48 @@ class IngestKeyCache:
                 return None
             self._negative_cache.pop(key_hash, None)
 
-        if self._lookup_slots.locked():
-            raise IngestKeyLookupBusy
+        for _ in range(2):
+            generation = self._generation
+            pending_key = (generation, key_hash)
+            lookup = self._pending.get(pending_key)
+            if lookup is not None and lookup.done():
+                self._pending.pop(pending_key)
+                lookup = None
+            if lookup is None:
+                if len(self._pending) >= self._MAX_PENDING_LOOKUPS:
+                    raise IngestKeyLookupBusy
+                lookup = asyncio.create_task(self._lookup(key_hash, generation))
+                self._pending[pending_key] = lookup
+                lookup.add_done_callback(lambda task, key=pending_key: self._finish_lookup(key, task))
+            # A disconnected caller must not cancel the lookup for its siblings.
+            resolved = await asyncio.shield(lookup)
+            if generation == self._generation:
+                return resolved
+        raise IngestKeyLookupBusy
 
-        generation = self._generation
-        async with self._lookup_slots, asyncio.timeout(3), control_connection(self.pool) as conn:
+    def _finish_lookup(self, key: tuple[int, str], task: asyncio.Task[ResolvedKey | None]) -> None:
+        if self._pending.get(key) is task:
+            self._pending.pop(key)
+        if not task.cancelled():
+            task.exception()
+
+    async def _lookup(self, key_hash: str, generation: int) -> ResolvedKey | None:
+        try:
+            async with asyncio.timeout(self._LOOKUP_WAIT_SECONDS):
+                await self._lookup_slots.acquire()
+        except TimeoutError as exc:
+            raise IngestKeyLookupBusy from exc
+        try:
+            return await self._lookup_in_db(key_hash, generation)
+        finally:
+            self._lookup_slots.release()
+
+    async def _lookup_in_db(self, key_hash: str, generation: int) -> ResolvedKey | None:
+        now = time.monotonic()
+        async with asyncio.timeout(3), control_connection(self.pool) as conn:
             row = await conn.fetchrow(
                 """
-                SELECT k.id, k.org_id, k.default_team, o.privacy_mode,
+                SELECT k.id, k.org_id, k.default_team, o.privacy_mode, o.capture_generation,
                        EXTRACT(EPOCH FROM k.expires_at - statement_timestamp()) AS remaining_seconds
                 FROM ingest_keys k JOIN organizations o ON o.id = k.org_id
                 WHERE k.key_hash = $1 AND k.revoked_at IS NULL AND o.slug <> 'demo'
@@ -81,16 +120,18 @@ class IngestKeyCache:
                 key_hash,
             )
             if row is None:
-                self._cache.pop(key_hash, None)
-                neg_ttl = min(self.ttl_seconds, 5.0)
-                if neg_ttl > 0 and generation == self._generation:
-                    self._negative_cache[key_hash] = now + neg_ttl
-                    self._negative_cache.move_to_end(key_hash)
-                    if len(self._negative_cache) > 4096:
-                        self._negative_cache.popitem(last=False)
+                if generation == self._generation:
+                    self._cache.pop(key_hash, None)
+                    neg_ttl = min(self.ttl_seconds, 5.0)
+                    if neg_ttl > 0:
+                        self._negative_cache[key_hash] = now + neg_ttl
+                        self._negative_cache.move_to_end(key_hash)
+                        if len(self._negative_cache) > 4096:
+                            self._negative_cache.popitem(last=False)
                 return None
 
-        self._negative_cache.pop(key_hash, None)
+        if generation == self._generation:
+            self._negative_cache.pop(key_hash, None)
 
         remaining = row["remaining_seconds"]
         if remaining is not None and now + float(remaining) <= time.monotonic():
@@ -106,8 +147,10 @@ class IngestKeyCache:
             default_team=row["default_team"],
             expires_at=now + ttl,
             privacy_mode=privacy_mode,
+            capture_generation=int(row.get("capture_generation", 0)),
         )
-        if ttl > 0 and generation == self._generation:
+        # An expired opt-in must never authorize new content on another edge.
+        if privacy_mode == "privacy_first" and ttl > 0 and generation == self._generation:
             self._cache[key_hash] = resolved
             self._cache.move_to_end(key_hash)
             if len(self._cache) > 4096:

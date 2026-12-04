@@ -25,6 +25,7 @@ from metis.db import (
 )
 from metis.ingest.worker import IngestWorker
 from metis.logging_config import configure_logging
+from metis.pipeline_monitor import emit_cloudwatch_metrics, monitor_pipeline
 from metis.platform_telemetry import (
     PlatformTelemetryCollector,
     collect_live_runtime,
@@ -55,6 +56,7 @@ def _render_worker_metrics(worker: IngestWorker, runtime: dict[str, object]) -> 
     messages_consumed = int(progress.get("messages_consumed") or 0)
     dlq_count = int(progress.get("dlq_count") or 0)
     offset_commit_failures = int(progress.get("offset_commit_failures") or 0)
+    retention_gap = int(bool(progress.get("retention_gap_detected")))
 
     extra = [
         "# HELP metis_worker_healthy 1 if the standalone ingest worker consumer is healthy, 0 otherwise.",
@@ -78,8 +80,47 @@ def _render_worker_metrics(worker: IngestWorker, runtime: dict[str, object]) -> 
         "# HELP metis_worker_offset_commit_failures_total Total stream offset commit failures in this worker.",
         "# TYPE metis_worker_offset_commit_failures_total counter",
         f"metis_worker_offset_commit_failures_total {offset_commit_failures}",
+        "# HELP metis_worker_retention_gap_detected Whether the worker detected unavailable broker offsets.",
+        "# TYPE metis_worker_retention_gap_detected gauge",
+        f"metis_worker_retention_gap_detected {retention_gap}",
+        "# HELP metis_worker_partition_lag_records Broker offsets remaining after the committed offset.",
+        "# TYPE metis_worker_partition_lag_records gauge",
+        "# HELP metis_worker_partition_stalled_seconds Time with backlog and no committed progress.",
+        "# TYPE metis_worker_partition_stalled_seconds gauge",
+        "# HELP metis_worker_partition_drain_seconds Estimated time to catch up at the latest net drain rate.",
+        "# TYPE metis_worker_partition_drain_seconds gauge",
     ]
+    if consumer is not None:
+        for tp, sample in sorted(consumer.partition_progress.items()):
+            labels = f'topic="{_prometheus_label_value(tp.topic)}",partition="{tp.partition}"'
+            extra.append(f"metis_worker_partition_lag_records{{{labels}}} {sample.lag_records}")
+            extra.append(f"metis_worker_partition_stalled_seconds{{{labels}}} {sample.stalled_seconds}")
+            if sample.estimated_drain_seconds is not None:
+                extra.append(f"metis_worker_partition_drain_seconds{{{labels}}} {sample.estimated_drain_seconds}")
     return base + "\n".join(extra) + "\n"
+
+
+async def _sample_worker_pipeline(worker: IngestWorker) -> None:
+    consumer = worker._consumer
+    if consumer is None:
+        return
+    try:
+        await consumer.sample_partition_progress()
+    except Exception:
+        consumer.partition_progress = {}
+        emit_cloudwatch_metrics({"WorkerOffsetSampleReady": 0})
+        raise
+    emit_cloudwatch_metrics({
+        "WorkerOffsetSampleReady": int(consumer.connected),
+        "WorkerStalledSeconds": max(
+            (sample.stalled_seconds for sample in consumer.partition_progress.values()), default=0
+        ),
+    })
+    for tp, sample in consumer.partition_progress.items():
+        metrics = {"WorkerLagRecords": sample.lag_records, "WorkerStalledSeconds": sample.stalled_seconds}
+        if sample.estimated_drain_seconds is not None:
+            metrics["WorkerDrainSeconds"] = sample.estimated_drain_seconds
+        emit_cloudwatch_metrics(metrics, Topic=tp.topic, Partition=str(tp.partition))
 
 
 async def _start_worker_health_server(worker: IngestWorker, port: int) -> asyncio.Server | None:
@@ -119,7 +160,8 @@ async def _start_worker_health_server(worker: IngestWorker, port: int) -> asynci
                         else {"worker_state": "unhealthy", "healthy": False}
                     )
                     status_code = 200 if progress.get("healthy") else 503
-                    payload = {"status": "ok" if status_code == 200 else "unhealthy", **progress}
+                    status = "degraded" if progress.get("retention_gap_detected") else "ok"
+                    payload = {"status": status if status_code == 200 else "unhealthy", **progress}
 
                 reason = "OK" if status_code == 200 else "Service Unavailable"
                 content_type = "application/json"
@@ -193,6 +235,9 @@ async def _run_worker() -> int:
     exit_code = 0
     stop_task = asyncio.create_task(stop_event.wait(), name="metis-worker-stop-wait")
     consumer_task = worker._consumer.task if worker._consumer is not None else None
+    monitor_task = asyncio.create_task(
+        monitor_pipeline(lambda: _sample_worker_pipeline(worker)), name="metis-worker-pipeline-monitor"
+    )
 
     try:
         wait_tasks = [stop_task]
@@ -209,6 +254,8 @@ async def _run_worker() -> int:
             exit_code = 1
     finally:
         stop_task.cancel()
+        monitor_task.cancel()
+        await asyncio.gather(monitor_task, return_exceptions=True)
         timeout = max(2.0, float(settings.worker_shutdown_timeout_sec))
         logger.info("Shutting down Metis Redpanda worker (timeout=%.1fs)...", timeout)
         if health_server is not None:

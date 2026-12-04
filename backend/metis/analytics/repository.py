@@ -9,15 +9,14 @@ from typing import Any, Literal
 from uuid import UUID
 
 import asyncpg
+from starlette.concurrency import run_in_threadpool
 
 from metis.analytics.content_analysis import (
     INTENT_LABELS,
     LENGTH_BUCKETS,
+    analyze_prompt_samples,
     classify_prompt_intent,
-    detect_sensitive_patterns,
     has_code_context,
-    normalize_prompt_fingerprint,
-    prompt_length_bucket,
 )
 from metis.analytics.insights import (
     compute_adoption_insights,
@@ -34,6 +33,7 @@ from metis.analytics.report_calendar import (
     report_rollup,
     report_zone,
 )
+from metis.ingest.allowlist import REDACTED_CREDENTIAL_MARKER, redact_credential_text
 from metis.ingest.genai_metrics import EXPORTER_METRIC_GROUPS
 from metis.ingest.otlp import SCHEMA_OBSERVED_NAMES
 from metis.platform_telemetry import sanitize_client_network, sanitize_user_agent
@@ -2887,6 +2887,26 @@ class AnalyticsRepository:
                     payload,
                 )
 
+    @staticmethod
+    async def record_discovered_seats(
+        connection: asyncpg.Connection,
+        rows: list[tuple[UUID, datetime, str, str]],
+    ) -> None:
+        """Record telemetry seat discoveries in the worker's transaction."""
+        await connection.execute(
+            """
+            INSERT INTO audit_logs (
+                org_id, occurred_at, actor, category, action, entity_type, entity_id, summary, changes
+            )
+            SELECT org_id, occurred_at, 'system (telemetry)', 'account', 'account.discovered',
+                   'seat', user_id, 'New account discovered from telemetry: ' || user_id || ' (' || team || ')',
+                   jsonb_build_object('team_name', jsonb_build_object('from', NULL::text, 'to', team))
+            FROM unnest($1::uuid[], $2::timestamptz[], $3::text[], $4::text[])
+                AS rows(org_id, occurred_at, user_id, team)
+            """,
+            *zip(*rows, strict=True),
+        )
+
     async def get_audit_logs(
         self,
         org_id: UUID,
@@ -4340,13 +4360,17 @@ class AnalyticsRepository:
         include_dlq_internals: bool = True,
     ) -> dict[str, Any]:
         """Aggregate HTTP bandwidth, pipeline messages, DLQ, admin logins, and snapshots for Metis."""
+        http_table = (
+            "platform_workspace_http_hourly" if (runtime or {}).get("scope") == "workspace"
+            else "platform_http_hourly"
+        )
         since_day, until_day, since_ts, until_ts, window_days = _resolve_date_window(
             days, start_date, end_date, timezone
         )
 
         async with report_connection(self.pool, org_id, timezone) as conn:
             http_summary_row = await conn.fetchrow(
-                """
+                f"""
                 SELECT
                     COALESCE(SUM(request_count), 0)::bigint AS total_requests,
                     COALESCE(SUM(status_2xx), 0)::bigint AS status_2xx,
@@ -4357,7 +4381,7 @@ class AnalyticsRepository:
                     COALESCE(SUM(total_duration_ms), 0)::bigint AS total_duration_ms,
                     COALESCE(MAX(max_duration_ms), 0)::int AS max_duration_ms,
                     COALESCE(SUM(rate_limited_count), 0)::bigint AS rate_limited_count
-                FROM platform_http_hourly
+                FROM {http_table}
                 WHERE org_id = $1 AND bucket_hour >= $2 AND bucket_hour < $3
                 """,
                 org_id,
@@ -4419,7 +4443,7 @@ class AnalyticsRepository:
                         SUM(bytes_out)::bigint AS bytes_out,
                         SUM(total_duration_ms)::bigint AS total_duration_ms,
                         SUM(rate_limited_count)::bigint AS rate_limited
-                    FROM platform_http_hourly
+                    FROM {http_table}
                     WHERE org_id = $1 AND bucket_hour >= $4 AND bucket_hour < $5
                     GROUP BY 1
                 ),
@@ -4474,7 +4498,7 @@ class AnalyticsRepository:
             )
 
             route_rows = await conn.fetch(
-                """
+                f"""
                 SELECT
                     route_group,
                     SUM(request_count)::bigint AS requests,
@@ -4486,7 +4510,7 @@ class AnalyticsRepository:
                     SUM(total_duration_ms)::bigint AS total_duration_ms,
                     MAX(max_duration_ms)::int AS max_duration_ms,
                     SUM(rate_limited_count)::bigint AS rate_limited_count
-                FROM platform_http_hourly
+                FROM {http_table}
                 WHERE org_id = $1 AND bucket_hour >= $2 AND bucket_hour < $3
                 GROUP BY route_group
                 ORDER BY requests DESC
@@ -5730,6 +5754,10 @@ class AnalyticsRepository:
             "FROM content_captures cc "
             "LEFT JOIN seats s ON s.org_id = cc.org_id AND s.user_identifier = cc.user_identifier"
         )
+        legacy_redaction = "(" + " OR ".join(
+            f"strpos(COALESCE(cc.{column}, ''), '{REDACTED_CREDENTIAL_MARKER}') > 0"
+            for column in ("prompt_text", "response_text", "tool_arguments")
+        ) + ")"
 
         async with report_connection(self.pool, org_id, timezone) as conn:
             org_row = await conn.fetchrow(
@@ -5756,6 +5784,9 @@ class AnalyticsRepository:
                     COUNT(DISTINCT NULLIF(NULLIF(cc.session_id, ''), 'unknown'))::int AS unique_sessions,
                     COUNT(DISTINCT cc.user_identifier)::int AS unique_users,
                     COALESCE(SUM(cc.content_bytes), 0)::bigint AS total_bytes,
+                    COUNT(*) FILTER (
+                        WHERE COALESCE(cc.has_sensitive_pattern, {legacy_redaction})
+                    )::int AS sensitive_pattern_count,
                     COUNT(*) FILTER (
                         WHERE cc.prompt_text IS NOT NULL AND LENGTH(BTRIM(cc.prompt_text)) > 0
                     )::int AS prompt_count,
@@ -5984,7 +6015,8 @@ class AnalyticsRepository:
                     cc.session_id,
                     cc.user_identifier,
                     LENGTH(cc.prompt_text)::int AS prompt_chars,
-                    LEFT(cc.prompt_text, 4000) AS prompt_sample
+                    LEFT(cc.prompt_text, 4000) AS prompt_sample,
+                    cc.has_sensitive_pattern IS NULL AND NOT {legacy_redaction} AS needs_legacy_scan
                 {base_from}
                 WHERE {where_sql}
                   AND cc.prompt_text IS NOT NULL
@@ -6064,51 +6096,14 @@ class AnalyticsRepository:
                     }
                 )
 
-        # Prompt text analysis over bounded sample (up to 2,000 recent prompt payloads)
-        intent_stats: dict[str, dict[str, Any]] = {
-            k: {"captures": 0, "char_sum": 0, "sessions": set()}
-            for k in INTENT_LABELS
-        }
-        bucket_stats: dict[str, dict[str, Any]] = {
-            b_id: {"captures": 0, "char_sum": 0, "sessions": set()}
-            for b_id, _, _, _ in LENGTH_BUCKETS
-        }
-        seen_fingerprints: set[str] = set()
-        duplicate_prompt_count = 0
-        prompts_with_code_count = 0
-        sensitive_pattern_count = 0
+        analysis = await run_in_threadpool(analyze_prompt_samples, sample_rows)
+        intent_stats = analysis.intents
+        bucket_stats = analysis.buckets
+        duplicate_prompt_count = analysis.duplicates
+        prompts_with_code_count = analysis.with_code
+        sensitive_pattern_count = int(summary_row.get("sensitive_pattern_count") or 0) if summary_row else 0
+        sensitive_pattern_count += analysis.legacy_sensitive
         analyzed_prompts = len(sample_rows)
-
-        for r in sample_rows:
-            sample_text = r["prompt_sample"]
-            p_chars = int(r["prompt_chars"] or 0)
-            sid = str(r["session_id"] or "")
-            valid_sid = sid if sid and sid != "unknown" else None
-
-            intent = classify_prompt_intent(sample_text)
-            ist = intent_stats[intent]
-            ist["captures"] += 1
-            ist["char_sum"] += p_chars
-            if valid_sid:
-                ist["sessions"].add(valid_sid)
-
-            b_id = prompt_length_bucket(p_chars)
-            bst = bucket_stats[b_id]
-            bst["captures"] += 1
-            bst["char_sum"] += p_chars
-            if valid_sid:
-                bst["sessions"].add(valid_sid)
-
-            if has_code_context(sample_text):
-                prompts_with_code_count += 1
-            if detect_sensitive_patterns(sample_text):
-                sensitive_pattern_count += 1
-            fp = normalize_prompt_fingerprint(sample_text)
-            if fp is not None:
-                if fp in seen_fingerprints:
-                    duplicate_prompt_count += 1
-                else:
-                    seen_fingerprints.add(fp)
 
         by_intent: list[dict[str, Any]] = []
         for intent_key, label in INTENT_LABELS.items():
@@ -6204,8 +6199,11 @@ class AnalyticsRepository:
 
         captures_out: list[dict[str, Any]] = []
         for r in capture_rows:
-            p_text = r["prompt_text"]
-            text_for_intent = p_text or r["response_text"] or r["tool_arguments"]
+            p_text, response, arguments = (
+                redact_credential_text(text) if text else text
+                for text in (r["prompt_text"], r["response_text"], r["tool_arguments"])
+            )
+            text_for_intent = p_text or response or arguments
             intent = classify_prompt_intent(text_for_intent)
             sid = str(r["session_id"] or "")
             s_stats = session_stats_map.get(sid)
@@ -6222,13 +6220,13 @@ class AnalyticsRepository:
                     "tool_name": r["tool_name"],
                     "capture_type": r["capture_type"],
                     "prompt_text": p_text,
-                    "response_text": r["response_text"],
-                    "tool_arguments": r["tool_arguments"],
+                    "response_text": response,
+                    "tool_arguments": arguments,
                     "content_bytes": int(r["content_bytes"] or 0),
                     "intent": intent,
                     "intent_label": INTENT_LABELS.get(intent, "General / Other"),
                     "prompt_chars": len(p_text) if p_text else 0,
-                    "has_code_context": has_code_context(p_text or r["response_text"]),
+                    "has_code_context": has_code_context(p_text or response),
                     "session_requests": int(s_stats["api_requests"]) if s_stats else 0,
                     "session_tokens": int(s_stats["total_tokens"]) if s_stats else 0,
                     "session_cost_usd": round(float(s_stats["cost_usd"]), 4) if s_stats else 0.0,

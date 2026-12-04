@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import secrets
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -17,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from metis import __version__
 from metis.analytics.repository import AnalyticsRepository
 from metis.analytics.router import router as analytics_router
-from metis.auth import IngestKeyCache, resolve_dashboard_principal
+from metis.auth import IngestKeyCache, IngestKeyLookupBusy, resolve_dashboard_principal
 from metis.cloud.billing import SeatLimitExceededError
 from metis.cloud.billing import router as billing_router
 from metis.cloud.billing import webhook_router as billing_webhook_router
@@ -39,6 +40,7 @@ from metis.ingest.router import router as otlp_router
 from metis.ingest.worker import IngestWorker
 from metis.logging_config import configure_logging
 from metis.oidc import router as oidc_router
+from metis.pipeline_monitor import emit_cloudwatch_metrics, monitor_pipeline
 from metis.platform_telemetry import (
     PlatformTelemetryCollector,
     classify_route_group,
@@ -87,6 +89,12 @@ async def lifespan(app: FastAPI):
     app.state.ingest_worker = worker
     app.state.platform_telemetry = platform_telemetry
 
+    monitor_task = None
+    if settings.cloudwatch_pipeline_scope:
+        probe_key = secrets.token_urlsafe(24)
+        monitor_task = asyncio.create_task(monitor_pipeline(
+            lambda: _sample_edge_pipeline(pool, worker, app.state.key_cache, probe_key)
+        ), name="metis-edge-pipeline-monitor")
     try:
         if settings.metis_demo_mode:
             from metis.demo import provision_demo_workspace
@@ -94,6 +102,9 @@ async def lifespan(app: FastAPI):
             app.state.demo_org_id = await provision_demo_workspace(pool, worker, app.state.analytics_repo)
         yield
     finally:
+        if monitor_task is not None:
+            monitor_task.cancel()
+            await asyncio.gather(monitor_task, return_exceptions=True)
         await platform_telemetry.stop()
         await worker.stop()
         if partition_mgr is not None:
@@ -163,17 +174,24 @@ async def record_platform_http_metrics(request: Request, call_next):
         collector = getattr(request.app.state, "platform_telemetry", None)
         if collector is not None and getattr(request.state, "resolved_workspace", None) != "demo":
             duration_ms = max(0, int((time.perf_counter() - t0) * 1000))
+            org_id = getattr(request.state, "resolved_org_id", None)
+            if org_id is None and (ingest_key := getattr(request.state, "resolved_ingest_key", None)):
+                org_id = ingest_key.org_id
             collector.record_http(
                 route_group=classify_route_group(request.url.path),
                 status_code=status_code,
                 bytes_in=bytes_in,
                 bytes_out=bytes_out,
                 duration_ms=duration_ms,
+                org_id=org_id,
             )
 
 
 async def _check_dashboard_ready(request: Request) -> tuple[bool, str | None]:
-    pool = getattr(request.app.state, "pool", None)
+    return await _check_db_ready(getattr(request.app.state, "pool", None))
+
+
+async def _check_db_ready(pool: asyncpg.Pool | None) -> tuple[bool, str | None]:
     if pool is None:
         return False, "DB pool unavailable"
     try:
@@ -185,7 +203,10 @@ async def _check_dashboard_ready(request: Request) -> tuple[bool, str | None]:
 
 
 async def _check_ingest_ready(request: Request) -> tuple[bool, str | None]:
-    worker = getattr(request.app.state, "ingest_worker", None)
+    return await _check_transport_ready(getattr(request.app.state, "ingest_worker", None))
+
+
+async def _check_transport_ready(worker: IngestWorker | None) -> tuple[bool, str | None]:
     if worker is None:
         return True, None
     if getattr(worker, "uses_stream", False):
@@ -205,6 +226,38 @@ async def _check_ingest_ready(request: Request) -> tuple[bool, str | None]:
     return True, None
 
 
+async def _sample_edge_pipeline(
+    pool: asyncpg.Pool, worker: IngestWorker, key_cache: IngestKeyCache, probe_key: str,
+) -> None:
+    dashboard, transport = await asyncio.gather(_check_db_ready(pool), _check_transport_ready(worker))
+    authenticated_ingest = False
+    if transport[0]:
+        try:
+            # A synthetic key exercises the normal database lookup without using a customer key
+            # or publishing an event. A negative-cache entry expires before the next sample.
+            await key_cache.resolve(probe_key)
+            authenticated_ingest = True
+        except (IngestKeyLookupBusy, asyncpg.PostgresError, OSError, TimeoutError):
+            pass
+    emit_cloudwatch_metrics({
+        "DashboardReady": int(dashboard[0]),
+        "AuthenticatedIngestReady": int(authenticated_ingest),
+    })
+
+
+def _check_authenticated_ingest_ready(
+    ingest_ready: bool,
+    ingest_detail: str | None,
+    dashboard_ready: bool,
+) -> tuple[bool, str | None]:
+    """Return whether authenticated OTLP ingest can accept requests right now."""
+    if not ingest_ready:
+        return False, ingest_detail
+    if not dashboard_ready:
+        return False, "PostgreSQL unreachable for ingest key lookups"
+    return True, None
+
+
 @app.get("/livez", tags=["health"])
 async def livez() -> JSONResponse:
     """Process liveness probe — succeeds whenever the FastAPI event loop is responsive."""
@@ -213,16 +266,37 @@ async def livez() -> JSONResponse:
 
 @app.get("/readyz/ingest", tags=["health"])
 async def readyz_ingest(request: Request) -> JSONResponse:
-    """Ingest readiness probe — actively checks Redpanda readiness independent of PostgreSQL."""
-    ready, detail = await _check_ingest_ready(request)
+    """Ingest readiness probe for the broker/queue and database-backed key lookups."""
+    broker_ready, detail = await _check_ingest_ready(request)
+    if broker_ready:
+        dashboard_ready, _ = await _check_dashboard_ready(request)
+    else:
+        dashboard_ready = True
+    auth_ingest_ready, detail = _check_authenticated_ingest_ready(
+        broker_ready, detail, dashboard_ready
+    )
     if settings.deployment_mode == "shared":
-        return _minimal_readiness(ready)
-    if not ready:
+        return _minimal_readiness(auth_ingest_ready)
+    if not auth_ingest_ready:
         return JSONResponse(
             status_code=503,
-            content={"status": "unhealthy", "ingest_ready": False, "detail": detail},
+            content={
+                "status": "unhealthy",
+                "ingest_ready": False,
+                "broker_ready": broker_ready,
+                "authenticated_ingest_ready": False,
+                "detail": detail,
+            },
         )
-    return JSONResponse(status_code=200, content={"status": "ok", "ingest_ready": True})
+    return JSONResponse(
+        status_code=200,
+        content={
+            "status": "ok",
+            "ingest_ready": True,
+            "broker_ready": broker_ready,
+            "authenticated_ingest_ready": True,
+        },
+    )
 
 
 @app.get("/readyz/dashboard", tags=["health"])
@@ -241,19 +315,22 @@ async def readyz_dashboard(request: Request) -> JSONResponse:
 
 @app.get("/healthz", tags=["health"])
 async def healthz(request: Request) -> JSONResponse:
-    """Combined edge health check for ALB/Docker.
+    """Combined edge dependency health check for local Docker deployments.
 
     In streaming mode (`INGEST_BACKEND=redpanda`), stays 200 (degraded) during a
-    PostgreSQL-only outage so warm-key OTLP ingestion is not pulled from rotation,
-    and returns 503 if ingest is down or both ingest and dashboard are down.
+    PostgreSQL-only outage so warm-key OTLP ingestion / container stability is not
+    disrupted, and returns 503 if the ingest broker is unavailable.
     """
     dashboard_ready, dashboard_detail = await _check_dashboard_ready(request)
     ingest_ready, ingest_detail = await _check_ingest_ready(request)
+    auth_ingest_ready, auth_detail = _check_authenticated_ingest_ready(
+        ingest_ready, ingest_detail, dashboard_ready
+    )
     worker = getattr(request.app.state, "ingest_worker", None)
     uses_stream = bool(getattr(worker, "uses_stream", False))
 
     if uses_stream:
-        healthy = ingest_ready or dashboard_ready
+        healthy = ingest_ready
     else:
         healthy = dashboard_ready and ingest_ready
 
@@ -271,20 +348,31 @@ async def healthz(request: Request) -> JSONResponse:
             content={
                 "status": "unhealthy",
                 "ingest_ready": ingest_ready,
+                "authenticated_ingest_ready": auth_ingest_ready,
                 "dashboard_ready": dashboard_ready,
                 "detail": ingest_detail or dashboard_detail,
             },
         )
 
-    status_label = "ok" if (ingest_ready and dashboard_ready) else "degraded"
-    return JSONResponse(
-        status_code=200,
-        content={
-            "status": status_label,
-            "ingest_ready": ingest_ready,
-            "dashboard_ready": dashboard_ready,
-        },
+    status_label = (
+        "ok" if (ingest_ready and auth_ingest_ready and dashboard_ready) else "degraded"
     )
+    payload: dict[str, object] = {
+        "status": status_label,
+        "ingest_ready": ingest_ready,
+        "authenticated_ingest_ready": auth_ingest_ready,
+        "dashboard_ready": dashboard_ready,
+    }
+    if status_label == "degraded" and (detail := auth_detail or dashboard_detail):
+        payload["detail"] = detail
+    if not uses_stream and worker is not None:
+        flush_failures = int(getattr(worker, "memory_flush_failures", 0) or 0)
+        if flush_failures > 0:
+            payload["memory_flush_failures"] = flush_failures
+            payload["memory_dropped_items"] = int(
+                getattr(worker, "memory_dropped_items", 0) or 0
+            )
+    return JSONResponse(status_code=200, content=payload)
 
 
 def _minimal_readiness(ready: bool) -> JSONResponse:
@@ -374,4 +462,6 @@ if _static_dir and _static_dir.is_dir():
     async def serve_spa(full_path: str):
         if full_path.split("/", 1)[0] in {"api", "v1"}:
             raise HTTPException(status_code=404, detail="Not found")
-        return FileResponse(str(_resolve_spa_file(_static_dir, full_path)))
+        path = _resolve_spa_file(_static_dir, full_path)
+        headers = {"Cache-Control": "no-cache"} if path.name == "index.html" else None
+        return FileResponse(path, headers=headers)

@@ -136,6 +136,8 @@ class ContentCapture:
     tool_arguments: str | None = None
     content_bytes: int = 0
     event_id: bytes | None = None
+    capture_generation: int | None = None
+    has_sensitive_pattern: bool = False
 
 
 @dataclass(slots=True, frozen=True)

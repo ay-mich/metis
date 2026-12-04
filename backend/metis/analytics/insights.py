@@ -1149,10 +1149,10 @@ def compute_content_capture_insights(data: dict[str, Any], days: int) -> dict[st
                 "id": "capture_sensitive_hygiene",
                 "kind": "anomaly",
                 "severity": "warning",
-                "title": "Potential Secrets in Captured Prompts",
+                "title": "Potential Secrets in Captured Content",
                 "metric": f"{sensitive_count:,} payload{'s' if sensitive_count != 1 else ''}",
                 "detail": (
-                    f"{sensitive_count:,} captured prompt{'s' if sensitive_count != 1 else ''} matched "
+                    f"{sensitive_count:,} captured payload{'s' if sensitive_count != 1 else ''} matched "
                     "known API key or private-key patterns. Raw values are never shown in insights."
                 ),
                 "action": "Rotate exposed credentials or enable Privacy-First mode in Workspace Settings.",

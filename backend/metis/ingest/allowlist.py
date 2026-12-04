@@ -13,6 +13,8 @@ Metis follows a strict default-deny policy at the ingestion boundary:
 """
 from __future__ import annotations
 
+import base64
+import json
 import re
 from typing import Any
 
@@ -240,18 +242,137 @@ _IDENTIFIER_ATTRS = frozenset(
         "gen_ai.response.model",
     }
 )
+REDACTED_CREDENTIAL_MARKER = "[REDACTED_CREDENTIAL]"
+
 _CREDENTIAL_TEXT = re.compile(
-    r"mt_live_[A-Za-z0-9_-]{8,}|\bBearer\s+\S+|-----BEGIN [A-Z ]*PRIVATE KEY-----"
-    r"|\b(?:github_pat_|gh[pousr]_|sk-[A-Za-z0-9]+-|xox[baprs]-)[A-Za-z0-9_-]{8,}"
-    r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
-    flags=re.IGNORECASE,
+    r"(?:"
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"(?:(?:\r?\n(?:Proc-Type|DEK-Info):[^\r\n]*)+\r?\n)?"
+    r"(?:(?:\r?\n[A-Za-z0-9+/]{4,}={0,2})*\r?\n-----END [A-Z ]*PRIVATE KEY-----"
+    r"|(?:\r?\n[A-Za-z0-9+/]{16,}={0,2}(?=\r?\n|\Z))*)"
+    r"|(?i:mt_live_[A-Za-z0-9_-]{8,})"
+    r"|(?i:mts_[A-Za-z0-9_-]{16,})"
+    r"|(?P<auth>(?i:\b(?:proxy-)?authorization)[\"']?[ \t]*:[ \t]*[\"']?)"
+    r"(?i:(?:Bearer|Basic)[ \t]+)[A-Za-z0-9._~+/-]+=*"
+    r"|(?i:\bBearer[ \t]+)(?=[A-Za-z0-9._~+/-]{12,})"
+    r"(?=[A-Za-z0-9._~+/-]*[0-9._~+/-])[A-Za-z0-9._~+/-]+=*"
+    r"|(?i:\b(?:github_pat_|gh[pousr]_|xox[baprs]-)[A-Za-z0-9_-]{8,})"
+    r"|(?i:\bsk-(?:[A-Za-z0-9]+-[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]{20,}))(?![A-Za-z0-9_-])"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+    r"|\b(?:(?:sk|rk)_(?:live|test)_|whsec_|glpat-|hf_|pypi-|npm_)[A-Za-z0-9_-]{16,}"
+    r"|\bAIza[0-9A-Za-z_-]{30,}\b"
+    r"|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+    r"|(?P<scheme>://)[^:/\s\"'@]+:[^/\s\"'@]+@"
+    r")"
 )
+_BASIC_CREDENTIAL_TEXT = re.compile(r"(?i:\bBasic[ \t]+)([A-Za-z0-9+/]{4,}={0,2})(?![\w+/=-])")
+_SECRET_FIELDS = frozenset({
+    "authorization", "proxyauthorization", "apikey", "xapikey", "accesstoken", "refreshtoken",
+    "clientsecret", "password", "privatekey", "secretaccesskey", "token",
+})
+_FIELD_SEPARATORS = str.maketrans("", "", "-_")
+_MAX_ENCODED_JSON_DEPTH = 4
+
+
+class _JSONObject(list[tuple[str, Any]]):
+    """Keep duplicate names visible until each member has been inspected."""
+
+
+def _replace_credential(match: re.Match[str]) -> str:
+    if scheme := match["scheme"]:
+        return scheme + REDACTED_CREDENTIAL_MARKER + "@"
+    return (match["auth"] or "") + REDACTED_CREDENTIAL_MARKER
+
+
+def _is_basic_credential(encoded: str) -> bool:
+    try:
+        decoded = base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True)
+    except ValueError:
+        return False
+    return b":" in decoded and all(byte >= 32 and byte != 127 for byte in decoded)
+
+
+def _redact_unstructured_text(text: str) -> str:
+    redacted = _CREDENTIAL_TEXT.sub(_replace_credential, text)
+    return _BASIC_CREDENTIAL_TEXT.sub(
+        lambda match: REDACTED_CREDENTIAL_MARKER if _is_basic_credential(match[1]) else match[0],
+        redacted,
+    )
+
+
+def _redact_structured_text(text: str, encoded_depth: int = 0) -> str | None:
+    """Use field names for structured secrets and preserve valid JSON."""
+    if not text.lstrip().startswith(("{", "[")):
+        return None
+    changed = False
+
+    if encoded_depth == _MAX_ENCODED_JSON_DEPTH:
+        # Discard opaque nested structures once further decoding would exceed the work budget.
+        return REDACTED_CREDENTIAL_MARKER
+
+    def is_secret_field(value: Any) -> bool:
+        return isinstance(value, str) and value.lower().translate(_FIELD_SEPARATORS) in _SECRET_FIELDS
+
+    def redact_values(value: Any) -> Any:
+        nonlocal changed
+        if isinstance(value, str):
+            redacted = _redact_structured_text(value, encoded_depth + 1)
+            if redacted is None:
+                redacted = _redact_unstructured_text(value)
+            changed |= redacted != value
+            return redacted
+        if isinstance(value, _JSONObject):
+            secret_attribute = any(key == "key" and is_secret_field(item) for key, item in value)
+            record = {}
+            for key, item in value:
+                secret_field = is_secret_field(key) or (key == "value" and secret_attribute)
+                if secret_field and item and item != REDACTED_CREDENTIAL_MARKER:
+                    changed = True
+                    item = REDACTED_CREDENTIAL_MARKER
+                record[redact_values(key)] = redact_values(item)
+            return record
+        if isinstance(value, list):
+            if len(value) == 2 and is_secret_field(value[0]) and value[1] and value[1] != REDACTED_CREDENTIAL_MARKER:
+                changed = True
+                return [value[0], REDACTED_CREDENTIAL_MARKER]
+            return [redact_values(item) for item in value]
+        return value
+
+    try:
+        parsed = json.loads(text, object_pairs_hook=_JSONObject)
+        value = redact_values(parsed)
+        if not changed:
+            return text
+        serialized = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        # Preserve escaped lone surrogates from JSON string values as JSON escapes.
+        return serialized.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    except RecursionError:
+        return REDACTED_CREDENTIAL_MARKER
+    except ValueError:
+        return None
+
+
+def redact_credential_text(text: str) -> str:
+    """Replace recognized secret/credential substrings with a non-sensitive placeholder."""
+    structured = _redact_structured_text(text)
+    if structured is not None:
+        return structured
+    return _redact_unstructured_text(text)
+
+
+def contains_credential(text: str) -> bool:
+    structured = _redact_structured_text(text)
+    if structured is not None:
+        return structured != text
+    return _CREDENTIAL_TEXT.search(text) is not None or any(
+        _is_basic_credential(match[1]) for match in _BASIC_CREDENTIAL_TEXT.finditer(text)
+    )
 
 
 def safe_metadata_text(raw: str, *, identifier: bool = False) -> str | None:
     """Keep short, single-line metadata and discard recognizable credential material."""
     value = raw.strip()
-    if not value or len(value) > 4096 or not value.isprintable() or _CREDENTIAL_TEXT.search(value):
+    if not value or len(value) > 4096 or not value.isprintable() or contains_credential(value):
         return None
     if identifier and not all(ch.isalnum() or ch in "@._:/+-%=" for ch in value):
         return None

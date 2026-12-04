@@ -499,3 +499,48 @@ async def test_productivity_by_team_always_joins_seats_and_coalesces_unassigned(
     assert "LEFT JOIN seats s USING (org_id, user_identifier)" in team_sql
     assert "COALESCE(NULLIF(s.team_name, ''), NULLIF(e.team_name, ''), 'Unassigned')" in team_sql
     assert result["productivity"]["by_team"][0]["team_name"] == "Unassigned"
+
+
+async def test_disconnected_report_cancels_repository_work(monkeypatch) -> None:
+    import asyncio
+
+    started, cancelled = asyncio.Event(), asyncio.Event()
+    messages = asyncio.Queue()
+    responses = []
+
+    class Repository:
+        async def get_app_settings(self, _org_id):
+            return {"settings": {"timezone": "UTC"}}
+
+        async def get_deep_insights(self, _org_id, **_filters):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+    monkeypatch.setattr(app.state, "analytics_repo", Repository(), raising=False)
+    monkeypatch.setattr(app.state, "default_org_id", uuid4(), raising=False)
+
+    async def send(message):
+        responses.append(message)
+
+    path = "/api/v1/deep-insights"
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "method": "GET", "scheme": "http",
+        "server": ("localhost", 80), "client": ("127.0.0.1", 19090),
+        "path": path, "raw_path": path.encode(), "query_string": b"section=spend",
+        "root_path": "", "headers": [(b"host", b"localhost")], "http_version": "1.1",
+    }
+    messages.put_nowait({"type": "http.request", "body": b"", "more_body": False})
+    request = asyncio.create_task(app(scope, messages.get, send))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        messages.put_nowait({"type": "http.disconnect"})
+        await asyncio.wait_for(request, timeout=2)
+        assert cancelled.is_set()
+        assert responses[0]["status"] == 499
+    finally:
+        if not request.done():
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)

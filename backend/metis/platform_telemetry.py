@@ -114,7 +114,7 @@ def sanitize_client_network(raw: str) -> str:
 
 @dataclass(slots=True)
 class HttpMetricSample:
-    org_id: UUID
+    org_id: UUID | None
     occurred_at: datetime
     route_group: str
     status_code: int
@@ -196,7 +196,7 @@ class PlatformTelemetryCollector:
             return
         self._http_buffer.append(
             HttpMetricSample(
-                org_id=org_id or self.default_org_id,
+                org_id=org_id,
                 occurred_at=occurred_at or datetime.now(UTC),
                 route_group=route_group,
                 status_code=status_code,
@@ -385,19 +385,18 @@ class PlatformTelemetryCollector:
                 logger.debug("Failed to flush %d DLQ metadata events (%s)", len(dlq_items), type(exc).__name__)
 
     async def _flush_http(self, samples: list[HttpMetricSample]) -> None:
-        # Aggregate by (org_id, bucket_hour, route_group)
+        # Aggregate by (owner, bucket_hour, route_group). A None owner is the instance.
         # value: [req, s2xx, s4xx, s5xx, bytes_in, bytes_out, dur_ms, max_dur, rl_cnt]
-        buckets: dict[tuple[UUID, datetime, str], list[int]] = {}
+        buckets: dict[tuple[UUID | None, datetime, str], list[int]] = {}
         for s in samples:
-            key = (s.org_id, _truncate_hour(s.occurred_at), s.route_group)
+            hour = _truncate_hour(s.occurred_at)
             s2 = 1 if 200 <= s.status_code < 300 else 0
-            s4 = 1 if 400 <= s.status_code < 500 else 0
+            s4 = 1 if 400 <= s.status_code < 499 else 0
             s5 = 1 if s.status_code >= 500 else 0
             rl = 1 if s.status_code == 429 else 0
-            cur = buckets.get(key)
-            if cur is None:
-                buckets[key] = [1, s2, s4, s5, s.bytes_in, s.bytes_out, s.duration_ms, s.duration_ms, rl]
-            else:
+            owners = (None, s.org_id) if s.org_id is not None else (None,)
+            for owner in owners:
+                cur = buckets.setdefault((owner, hour, s.route_group), [0] * 9)
                 cur[0] += 1
                 cur[1] += s2
                 cur[2] += s4
@@ -408,32 +407,47 @@ class PlatformTelemetryCollector:
                 cur[7] = max(cur[7], s.duration_ms)
                 cur[8] += rl
 
-        records = [
-            (org_id, hour, route_group, *vals)
-            for (org_id, hour, route_group), vals in buckets.items()
-        ]
+        instance_records, workspace_records = [], []
+        for (org_id, hour, route_group), vals in buckets.items():
+            records = workspace_records if org_id is not None else instance_records
+            records.append((org_id or self.default_org_id, hour, route_group, *vals))
         async with control_connection(self.pool, transaction=True) as conn:
-            await conn.executemany(
-                """
-                INSERT INTO platform_http_hourly (
-                    org_id, bucket_hour, route_group,
-                    request_count, status_2xx, status_4xx, status_5xx,
-                    bytes_in, bytes_out, total_duration_ms, max_duration_ms, rate_limited_count
+            if workspace_records:
+                # A buffered sample can outlive its workspace. Lock surviving parents
+                # until the rollup commits so a concurrent delete cannot race the FK.
+                parents = await conn.fetch(
+                    "SELECT id FROM organizations WHERE id = ANY($1::uuid[]) ORDER BY id FOR KEY SHARE",
+                    sorted({record[0] for record in workspace_records}),
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-                ON CONFLICT (org_id, bucket_hour, route_group) DO UPDATE SET
-                    request_count      = platform_http_hourly.request_count + EXCLUDED.request_count,
-                    status_2xx         = platform_http_hourly.status_2xx + EXCLUDED.status_2xx,
-                    status_4xx         = platform_http_hourly.status_4xx + EXCLUDED.status_4xx,
-                    status_5xx         = platform_http_hourly.status_5xx + EXCLUDED.status_5xx,
-                    bytes_in           = platform_http_hourly.bytes_in + EXCLUDED.bytes_in,
-                    bytes_out          = platform_http_hourly.bytes_out + EXCLUDED.bytes_out,
-                    total_duration_ms  = platform_http_hourly.total_duration_ms + EXCLUDED.total_duration_ms,
-                    max_duration_ms    = GREATEST(platform_http_hourly.max_duration_ms, EXCLUDED.max_duration_ms),
-                    rate_limited_count = platform_http_hourly.rate_limited_count + EXCLUDED.rate_limited_count
-                """,
-                records,
-            )
+                live_orgs = {row["id"] for row in parents}
+                workspace_records = [record for record in workspace_records if record[0] in live_orgs]
+            for table, records in (
+                ("platform_http_hourly", instance_records),
+                ("platform_workspace_http_hourly", workspace_records),
+            ):
+                if not records:
+                    continue
+                await conn.executemany(
+                    f"""
+                    INSERT INTO {table} AS current_rollup (
+                        org_id, bucket_hour, route_group,
+                        request_count, status_2xx, status_4xx, status_5xx,
+                        bytes_in, bytes_out, total_duration_ms, max_duration_ms, rate_limited_count
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                    ON CONFLICT (org_id, bucket_hour, route_group) DO UPDATE SET
+                        request_count      = current_rollup.request_count + EXCLUDED.request_count,
+                        status_2xx         = current_rollup.status_2xx + EXCLUDED.status_2xx,
+                        status_4xx         = current_rollup.status_4xx + EXCLUDED.status_4xx,
+                        status_5xx         = current_rollup.status_5xx + EXCLUDED.status_5xx,
+                        bytes_in           = current_rollup.bytes_in + EXCLUDED.bytes_in,
+                        bytes_out          = current_rollup.bytes_out + EXCLUDED.bytes_out,
+                        total_duration_ms  = current_rollup.total_duration_ms + EXCLUDED.total_duration_ms,
+                        max_duration_ms    = GREATEST(current_rollup.max_duration_ms, EXCLUDED.max_duration_ms),
+                        rate_limited_count = current_rollup.rate_limited_count + EXCLUDED.rate_limited_count
+                    """,
+                    records,
+                )
 
     async def _flush_pipeline(self, samples: list[PipelineMetricSample]) -> None:
         # Aggregate by (org_id, bucket_hour, ingest_backend)
@@ -669,6 +683,9 @@ async def collect_live_runtime(pool: asyncpg.Pool, worker: Any | None) -> dict[s
         "queue_capacity": queue_capacity,
         "uses_stream": uses_stream,
         "stream_connected": stream_connected,
+        "memory_flush_failures": int(stream.get("memory_flush_failures", 0) or 0),
+        "memory_dropped_items": int(stream.get("memory_dropped_items", 0) or 0),
+        "ingest_key_cache_ttl_seconds": settings.ingest_key_cache_ttl_seconds,
         "worker_state": str(stream.get("worker_state", "running" if worker else "idle")),
         "oldest_unprocessed_event_age_sec": stream.get("oldest_unprocessed_event_age_sec"),
         "events_topic": stream.get("events_topic"),
@@ -737,6 +754,11 @@ def render_prometheus_metrics(runtime: dict[str, Any]) -> str:
     pool_max = int(runtime.get("db_pool_max") or 0)
     queue_depth = int(runtime.get("queue_depth") or 0)
     stream_connected = 1 if runtime.get("stream_connected") else 0
+    memory_flush_failures = int(runtime.get("memory_flush_failures") or 0)
+    memory_dropped_items = int(runtime.get("memory_dropped_items") or 0)
+    key_cache_ttl = runtime.get("ingest_key_cache_ttl_seconds")
+    if key_cache_ttl is None:
+        key_cache_ttl = settings.ingest_key_cache_ttl_seconds
 
     metrics = [
         ("metis_up", "gauge", "1 if Metis instance status is healthy, 0 otherwise.", up),
@@ -753,6 +775,24 @@ def render_prometheus_metrics(runtime: dict[str, Any]) -> str:
             "gauge",
             "1 if stream broker producer/consumer is connected, 0 otherwise.",
             stream_connected,
+        ),
+        (
+            "metis_memory_flush_failures_total",
+            "counter",
+            "Total failed memory-backend ingest batch flushes after bounded retries.",
+            memory_flush_failures,
+        ),
+        (
+            "metis_memory_dropped_items_total",
+            "counter",
+            "Total telemetry items dropped by memory backend after exhausted flush retries.",
+            memory_dropped_items,
+        ),
+        (
+            "metis_ingest_key_cache_ttl_seconds",
+            "gauge",
+            "Configured OTLP ingest key cache TTL in seconds (0 disables result caching).",
+            key_cache_ttl,
         ),
     ]
     lines: list[str] = []

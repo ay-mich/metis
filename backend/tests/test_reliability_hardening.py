@@ -228,7 +228,7 @@ def test_metrics_endpoint_returns_otlp_partial_success_for_mixed_request() -> No
     class _FakeWorker:
         uses_stream = False
 
-        async def publish_many(self, items: list) -> bool:
+        async def publish_many(self, items: list, *, encoded_items: list[bytes] | None = None) -> bool:
             published.extend(items)
             return True
 
@@ -782,8 +782,17 @@ async def test_rebalance_generation_prevents_stale_batch_from_committing_backwar
 
 async def test_producer_active_readiness_detects_outage_and_recovery_without_traffic() -> None:
     broker_up = True
+    topic_leaders_available = True
 
     class _FakeClient:
+        cluster = SimpleNamespace(
+            partitions_for_topic=lambda _: {0, 1},
+            available_partitions_for_topic=lambda _: {0, 1} if topic_leaders_available else {0},
+        )
+
+        async def set_topics(self, topics: set[str]) -> None:
+            assert settings.kafka_usage_topic in topics
+
         async def force_metadata_update(self) -> bool:
             if not broker_up:
                 raise OSError("connection refused")
@@ -801,6 +810,10 @@ async def test_producer_active_readiness_detects_outage_and_recovery_without_tra
     assert producer.connected is False
 
     broker_up = True
+    topic_leaders_available = False
+    assert await producer.check_ready(timeout_sec=0.5) is False
+
+    topic_leaders_available = True
     assert await producer.check_ready(timeout_sec=0.5) is True
     assert producer.connected is True
 
@@ -859,11 +872,11 @@ def test_split_health_probes_for_postgres_and_redpanda_outages() -> None:
     try:
         client = TestClient(main_app)
 
-        # Case A: Postgres down, Redpanda UP -> /livez 200, /readyz/ingest 200, /readyz/dashboard 503, /healthz 200 (degraded)
+        # Case A: Postgres down, Redpanda up. Readiness fails and local health is degraded.
         main_app.state.pool = _DeadPool()
         main_app.state.ingest_worker = _StreamWorker(connected=True)
         assert client.get("/livez").status_code == 200
-        assert client.get("/readyz/ingest").status_code == 200
+        assert client.get("/readyz/ingest").status_code == 503
         assert client.get("/readyz/dashboard").status_code == 503
         hz = client.get("/healthz")
         assert hz.status_code == 200
@@ -874,9 +887,144 @@ def test_split_health_probes_for_postgres_and_redpanda_outages() -> None:
         assert client.get("/livez").status_code == 200
         assert client.get("/readyz/ingest").status_code == 503
         assert client.get("/healthz").status_code == 503
+
+        # Case C: Postgres UP, Redpanda down -> /readyz/ingest 503, /healthz 503 (broker down)
+        class _HealthyPool:
+            def acquire(self, timeout=None):
+                class _Ctx:
+                    async def __aenter__(self):
+                        return SimpleNamespace(fetchval=lambda _sql: asyncio.sleep(0, result=1))
+
+                    async def __aexit__(self, *_exc):
+                        return False
+
+                return _Ctx()
+
+        main_app.state.pool = _HealthyPool()
+        assert client.get("/readyz/dashboard").status_code == 200
+        assert client.get("/readyz/ingest").status_code == 503
+        assert client.get("/healthz").status_code == 503
     finally:
         main_app.state.pool = orig_pool
         main_app.state.ingest_worker = orig_worker
+
+
+@pytest.mark.parametrize("cache_ttl", [0, 10])
+def test_readyz_ingest_requires_postgres_even_with_key_caching(
+    monkeypatch: pytest.MonkeyPatch,
+    cache_ttl: int,
+) -> None:
+    class _DeadPool:
+        def acquire(self, timeout=None):
+            class _Ctx:
+                async def __aenter__(self):
+                    raise ConnectionError("postgres down")
+
+                async def __aexit__(self, *_exc):
+                    return False
+
+            return _Ctx()
+
+    class _StreamWorker:
+        uses_stream = True
+        queue = asyncio.Queue(maxsize=10)
+
+        def __init__(self) -> None:
+            self._producer = SimpleNamespace(connected=True)
+
+    orig_pool = getattr(main_app.state, "pool", None)
+    orig_worker = getattr(main_app.state, "ingest_worker", None)
+    monkeypatch.setattr(settings, "ingest_key_cache_ttl_seconds", cache_ttl)
+    try:
+        main_app.state.pool = _DeadPool()
+        main_app.state.ingest_worker = _StreamWorker()
+        client = TestClient(main_app)
+
+        rz = client.get("/readyz/ingest")
+        assert rz.status_code == 503
+        assert rz.json()["broker_ready"] is True
+        assert rz.json()["authenticated_ingest_ready"] is False
+
+        hz = client.get("/healthz")
+        assert hz.status_code == 200
+        assert hz.json()["status"] == "degraded"
+        assert hz.json()["authenticated_ingest_ready"] is False
+    finally:
+        main_app.state.pool = orig_pool
+        main_app.state.ingest_worker = orig_worker
+
+
+async def test_memory_backend_bounded_retry_visibility_and_stop_abort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "ingest_backend", "memory")
+    org_id = uuid4()
+    now = datetime.now(UTC)
+    ping = SeatPing(
+        org_id=org_id, occurred_at=now, user_identifier="dev@acme.dev", account_uuid=None, team_name="Core"
+    )
+
+    telemetry_events: list[dict] = []
+
+    class _StubTelemetry:
+        def record_pipeline(self, **kwargs) -> None:
+            telemetry_events.append(kwargs)
+
+    worker = IngestWorker(pool=None, telemetry=_StubTelemetry())  # type: ignore[arg-type]
+    worker._MEMORY_FLUSH_MAX_ATTEMPTS = 3
+    worker._MEMORY_FLUSH_BACKOFF_SECONDS = (0.01, 0.01)
+
+    # 1. Transient failure twice then succeeds -> no dropped items
+    attempts = 0
+
+    async def _flaky_flush(_batch):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise ConnectionError("transient pg blip")
+
+    worker.flush_batch = _flaky_flush  # type: ignore[method-assign]
+    await worker._flush_memory_batch_with_retry([ping, ping])
+    assert attempts == 3
+    assert worker.memory_flush_failures == 0
+    assert worker.memory_dropped_items == 0
+
+    # 2. Record-specific DB error -> skips retries immediately
+    fk_attempts = 0
+
+    async def _fk_flush(_batch):
+        nonlocal fk_attempts
+        fk_attempts += 1
+        raise asyncpg.ForeignKeyViolationError("missing org")
+
+    worker.flush_batch = _fk_flush  # type: ignore[method-assign]
+    await worker._flush_memory_batch_with_retry([ping])
+    assert fk_attempts == 1
+    assert worker.memory_flush_failures == 1
+    assert worker.memory_dropped_items == 1
+
+    # 3. Persistent transient failure exhausts bounded retries & surfaces on status
+    fail_attempts = 0
+
+    async def _dead_flush(_batch):
+        nonlocal fail_attempts
+        fail_attempts += 1
+        raise ConnectionError("still down")
+
+    worker.flush_batch = _dead_flush  # type: ignore[method-assign]
+    await worker._flush_memory_batch_with_retry([ping, ping])
+    assert fail_attempts == 3
+    assert worker.memory_flush_failures == 2
+    assert worker.memory_dropped_items == 3
+    assert worker.stream_status()["memory_flush_failures"] == 2
+    assert worker.stream_status()["memory_dropped_items"] == 3
+    assert sum(e.get("flush_errors", 0) for e in telemetry_events) == 2
+
+    # 4. Stop event aborts backoff sleep promptly
+    worker._MEMORY_FLUSH_BACKOFF_SECONDS = (5.0, 5.0)
+    worker.flush_batch = _dead_flush  # type: ignore[method-assign]
+    worker._stop_event.set()
+    await asyncio.wait_for(worker._flush_memory_batch_with_retry([ping]), timeout=0.5)
 
 
 # ── 5. Real Redpanda + PostgreSQL Failure-Recovery Integration Tests ─────────
@@ -1089,6 +1237,7 @@ async def test_real_redpanda_postgres_replay_safety_and_quarantine(
         producer = RedpandaProducer()
         await producer.start()
         try:
+            assert await producer.check_ready(timeout_sec=3)
             assert await producer.publish_many([ev_with_id, ev_without_id, metric_delta]) is True
 
             # Consumer 1: crash after DB flush BEFORE committing Kafka offsets
@@ -1101,17 +1250,26 @@ async def test_real_redpanda_postgres_replay_safety_and_quarantine(
                 if c1.messages_consumed >= 3:
                     break
                 await asyncio.sleep(0.1)
-            await c1.stop()
+            try:
+                await c1.sample_partition_progress()
+                assert sum(p.lag_records for p in c1.partition_progress.values()) == 2
+            finally:
+                await c1.stop()
             assert c1.messages_consumed == 3
 
             # Consumer 2: resumes from offset 0 (replays all 3 records) and commits offsets
             c2 = RedpandaConsumerWorker(flush_fn=ingest_worker.flush_batch, producer=producer)
             await c2.start()
-            for _ in range(40):
-                if c2.messages_consumed >= 3:
-                    break
-                await asyncio.sleep(0.1)
-            await c2.stop()
+            try:
+                async with asyncio.timeout(10):
+                    while True:
+                        if c2.messages_consumed >= 3:
+                            await c2.sample_partition_progress()
+                            if c2.partition_progress and not any(p.lag_records for p in c2.partition_progress.values()):
+                                break
+                        await asyncio.sleep(0.1)
+            finally:
+                await c2.stop()
 
             # Verify exact-once raw rows, rollups, seats, and audit entries despite replay
             async with pool.acquire() as conn:

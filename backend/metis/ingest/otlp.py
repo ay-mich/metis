@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import math
 import re
 import zlib
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -29,8 +31,11 @@ from metis.ingest.allowlist import (
     ALLOWED_EVENT_ATTRS,
     ALLOWED_RESOURCE_ATTRS,
     KNOWN_LOG_EVENTS,
+    REDACTED_CREDENTIAL_MARKER,
     any_value_to_python,
     extract_allowed_attrs,
+    redact_credential_text,
+    safe_metadata_text,
     sanitize_error_type,
 )
 from metis.ingest.genai_metrics import (
@@ -59,6 +64,7 @@ from metis.models import (
 
 DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MB
 _MAX_CAPTURE_FIELD_CHARS = 16_384
+_MAX_CAPTURE_FIELD_BYTES = 32_768
 _PROMPT_ATTR_KEYS = ("prompt", "user.prompt", "gen_ai.prompt", "gen_ai.input.messages", "input", "input.value")
 _RESPONSE_ATTR_KEYS = ("assistant_response", "gen_ai.completion", "gen_ai.output.messages", "output", "output.value")
 _TOOL_ARG_ATTR_KEYS = ("tool_parameters", "function_args", "arguments", "gen_ai.tool.call.arguments")
@@ -366,11 +372,36 @@ def _extract_raw_attr_text(kv_list: Any, candidate_keys: tuple[str, ...]) -> str
             text = str(scalar) if scalar is not None else ""
         stripped = text.strip()
         if stripped:
-            by_key[kv.key] = stripped[:_MAX_CAPTURE_FIELD_CHARS]
+            by_key[kv.key] = stripped
     for key in candidate_keys:
         if key in by_key:
             return by_key[key]
     return None
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """Truncate text to at most max_bytes in UTF-8 without splitting multibyte chars."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def clean_capture_field(value: str | None) -> tuple[str | None, bool]:
+    if not value:
+        return None, False
+    # PostgreSQL text cannot store NUL. Remove it before scanning for credentials.
+    value = value.replace("\x00", "")
+    redacted = redact_credential_text(value)
+    sensitive = redacted != value or REDACTED_CREDENTIAL_MARKER in redacted
+    bounded = _truncate_utf8(redacted[:_MAX_CAPTURE_FIELD_CHARS], _MAX_CAPTURE_FIELD_BYTES)
+    if sensitive and len(bounded) < len(redacted):
+        marker_start = redacted.rfind(
+            REDACTED_CREDENTIAL_MARKER, 0, len(bounded) + len(REDACTED_CREDENTIAL_MARKER) - 1
+        )
+        if 0 <= marker_start < len(bounded) < marker_start + len(REDACTED_CREDENTIAL_MARKER):
+            bounded = bounded[:marker_start]
+    return bounded.strip() or None, sensitive
 
 
 def _extract_content_capture(
@@ -391,9 +422,10 @@ def _extract_content_capture(
     if not prompt_text and body_text:
         stripped_body = body_text.strip()
         if stripped_body and stripped_body not in _USER_PROMPT_LOG_EVENTS:
-            prompt_text = stripped_body[:_MAX_CAPTURE_FIELD_CHARS]
-    response_text = _extract_raw_attr_text(kv_list, _RESPONSE_ATTR_KEYS)
-    tool_arguments = _extract_raw_attr_text(kv_list, _TOOL_ARG_ATTR_KEYS)
+            prompt_text = stripped_body
+    prompt_text, sensitive_prompt = clean_capture_field(prompt_text)
+    response_text, sensitive_response = clean_capture_field(_extract_raw_attr_text(kv_list, _RESPONSE_ATTR_KEYS))
+    tool_arguments, sensitive_arguments = clean_capture_field(_extract_raw_attr_text(kv_list, _TOOL_ARG_ATTR_KEYS))
     if not (prompt_text or response_text or tool_arguments):
         return None
     if tool_arguments:
@@ -424,7 +456,49 @@ def _extract_content_capture(
         tool_arguments=tool_arguments,
         content_bytes=content_bytes,
         event_id=event_id,
+        has_sensitive_pattern=sensitive_prompt or sensitive_response or sensitive_arguments,
     )
+
+
+class _SourceItems(list[IngestItem]):
+    """Track which OTLP record produced each normalized item."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.source = -1
+        self.source_indexes: list[int] = []
+        self.fallbacks: list[tuple[IngestItem, bytes]] = []
+
+    def append(self, item: IngestItem) -> None:
+        super().append(item)
+        self.source_indexes.append(self.source)
+
+    def finalize_fallback_identities(self) -> None:
+        if not self.fallbacks:
+            return
+        # A timestamp and normalized fields are evidence of a retry in the same export,
+        # but two records in that export can legitimately have identical metadata.
+        # Keep capture fingerprints apart so capture consent cannot change usage IDs.
+        usage_signatures: list[bytes] = []
+        capture_signatures: list[bytes] = []
+        for item in self:
+            if item.event_id is not None:
+                signatures = capture_signatures if isinstance(item, ContentCapture) else usage_signatures
+                signatures.append(item.event_id)
+        for item, identity in self.fallbacks:
+            signatures = capture_signatures if isinstance(item, ContentCapture) else usage_signatures
+            signatures.append(identity)
+        usage_export = hashlib.sha256(b"".join(sorted(usage_signatures))).digest()
+        capture_export = hashlib.sha256(b"".join(sorted(capture_signatures))).digest()
+        occurrences: Counter[tuple[bytes, bytes]] = Counter()
+        for item, identity in self.fallbacks:
+            export = capture_export if isinstance(item, ContentCapture) else usage_export
+            key = (export, identity)
+            occurrences[key] += 1
+            item.event_id = hashlib.sha256(
+                b"otlp-export-fallback:" + export + identity + occurrences[key].to_bytes(8, "big")
+            ).digest()
+        self.fallbacks.clear()
 
 
 def parse_otlp_logs(
@@ -435,14 +509,14 @@ def parse_otlp_logs(
     *,
     observations: list[SchemaObservation] | None = None,
     capture_content: bool = False,
-) -> list[IngestItem]:
+) -> _SourceItems:
     req = ExportLogsServiceRequest()
     if "json" in content_type.lower():
         json_format.Parse(payload.decode("utf-8"), req, ignore_unknown_fields=True)
     else:
         req.ParseFromString(payload)
 
-    items: list[IngestItem] = []
+    items = _SourceItems()
     remaining = _consume_event_budget(settings.ingest_max_events_per_request, len(req.resource_logs))
 
     for resource_logs in req.resource_logs:
@@ -453,8 +527,13 @@ def parse_otlp_logs(
 
         remaining = _consume_event_budget(remaining, len(resource_logs.scope_logs))
         for scope_logs in resource_logs.scope_logs:
+            exporter = json.dumps(
+                (res_attrs, safe_metadata_text(scope_logs.scope.name), safe_metadata_text(scope_logs.scope.version)),
+                sort_keys=True, separators=(",", ":"),
+            )
             remaining = _consume_event_budget(remaining, len(scope_logs.log_records))
             for record in scope_logs.log_records:
+                items.source += 1
                 attrs = extract_allowed_attrs(list(record.attributes), ALLOWED_EVENT_ATTRS)
 
                 # Determine event name safely; record.body is only read for prompt capture
@@ -1206,8 +1285,93 @@ def parse_otlp_logs(
                         item.event_id = hashlib.sha256(
                             f"log:{type(item).__name__}{suffix}:{uid}".encode()
                         ).digest()
+                elif (raw_ts_ns := record.time_unix_nano or record.observed_time_unix_nano) > 0:
+                    trace_hex = record.trace_id.hex() if record.trace_id else ""
+                    span_hex = record.span_id.hex() if record.span_id else ""
+                    for item in items[first_item:]:
+                        if item.event_id is None and not isinstance(item, SeatPing):
+                            identity = _fallback_log_event_id(
+                                item,
+                                raw_ts_ns=raw_ts_ns,
+                                event_name=event_name,
+                                trace_hex=trace_hex,
+                                span_hex=span_hex,
+                                exporter=exporter,
+                            )
+                            if identity is not None:
+                                items.fallbacks.append((item, identity))
 
+    items.finalize_fallback_identities()
     return items
+
+
+def _fallback_log_event_id(
+    item: IngestItem,
+    *,
+    raw_ts_ns: int,
+    event_name: str,
+    trace_hex: str,
+    span_hex: str,
+    exporter: str,
+) -> bytes | None:
+    """Derive a deterministic SHA-256 event_id from allowlisted fields when log.record.uid is absent."""
+    base = [exporter, str(raw_ts_ns), event_name, trace_hex, span_hex]
+    if isinstance(item, ApiEvent):
+        parts = [
+            "log_fallback",
+            "ApiEvent",
+            *base,
+            item.agent_type,
+            item.event_type,
+            item.user_identifier,
+            item.session_id,
+            item.model,
+            item.client_surface,
+            str(item.input_tokens),
+            str(item.output_tokens),
+            str(item.cache_read_tokens),
+            str(item.cache_creation_tokens),
+            str(item.reasoning_tokens),
+            str(item.cost_usd),
+            str(item.duration_ms),
+            str(item.status_code),
+            str(item.error_type or ""),
+        ]
+    elif isinstance(item, ToolEvent):
+        parts = [
+            "log_fallback",
+            "ToolEvent",
+            *base,
+            item.agent_type,
+            item.user_identifier,
+            item.session_id,
+            item.tool_name,
+            str(item.decision),
+            str(item.success),
+            str(item.duration_ms),
+        ]
+    elif isinstance(item, ContentCapture):
+        content_digest = hashlib.sha256(
+            "\x1f".join(
+                (item.prompt_text or "", item.response_text or "", item.tool_arguments or "")
+            ).encode("utf-8")
+        ).hexdigest()
+        parts = [
+            "log_fallback",
+            "ContentCapture",
+            *base,
+            item.agent_type,
+            item.user_identifier,
+            item.session_id,
+            item.capture_type,
+            item.model,
+            item.tool_name or "",
+            str(item.content_bytes),
+            content_digest,
+        ]
+    else:
+        return None
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).digest()
 
 
 def _nonnegative_numeric(value: Any) -> float | None:
@@ -1332,7 +1496,7 @@ def _genai_metric_items(metric, data_kind: str, res_attrs: dict[str, Any], org_i
     ):
         return []
     items = []
-    for point in data.data_points:
+    for point_index, point in enumerate(data.data_points):
         if point.flags & 1:
             continue
         attrs = extract_allowed_attrs(list(point.attributes), _METRIC_POINT_ATTRS)
@@ -1402,7 +1566,7 @@ def _genai_metric_items(metric, data_kind: str, res_attrs: dict[str, Any], org_i
                 total=amount, bounds=edges, buckets=counts,
             )
             if item is not None:
-                items.append(item)
+                items.append((point_index, item))
     return items
 
 
@@ -1412,6 +1576,9 @@ class MetricsParseResult:
     rejected_data_points: int = 0
     error_message: str = ""
     observations: list[SchemaObservation] | None = None
+    rejected_error_types: tuple[str, ...] = ()
+    rejected_source_indexes: frozenset[int] = frozenset()
+    encoded_items: list[bytes] | None = None
 
 
 def parse_otlp_logs_with_observations(
@@ -1453,9 +1620,10 @@ def parse_otlp_metrics_with_status(
     else:
         req.ParseFromString(payload)
 
-    items: list[IngestItem] = []
+    items = _SourceItems()
     observations: list[SchemaObservation] = []
-    rejected_data_points = 0
+    rejected_sources: set[int] = set()
+    source_offset = 0
     rejected_reasons: set[str] = set()
     remaining = _consume_event_budget(
         settings.ingest_max_events_per_request, len(req.resource_metrics)
@@ -1468,13 +1636,19 @@ def parse_otlp_metrics_with_status(
 
         remaining = _consume_event_budget(remaining, len(resource_metrics.scope_metrics))
         for scope_metrics in resource_metrics.scope_metrics:
+            scope = scope_metrics.scope
+            scope_identity = (
+                safe_metadata_text(scope.name),
+                safe_metadata_text(scope.version),
+                extract_allowed_attrs(list(scope.attributes), _METRIC_POINT_ATTRS),
+            )
             remaining = _consume_event_budget(remaining, len(scope_metrics.metrics))
             for metric in scope_metrics.metrics:
                 data_kind = metric.WhichOneof("data")
-                if data_kind:
-                    remaining = _consume_event_budget(
-                        remaining, len(getattr(metric, data_kind).data_points)
-                    )
+                source_count = len(getattr(metric, data_kind).data_points) if data_kind else 0
+                remaining = _consume_event_budget(remaining, source_count)
+                source_start = source_offset
+                source_offset += source_count
                 raw_name = metric.name
                 temporality_label = ""
                 if data_kind in ("sum", "histogram"):
@@ -1492,10 +1666,12 @@ def parse_otlp_metrics_with_status(
                 aggregated = []
                 if raw_name in SUPPORTED_METRICS and data_kind:
                     aggregated = _genai_metric_items(metric, data_kind, res_attrs, org_id, default_team)
-                    items.extend(aggregated)
+                    for point_index, item in aggregated:
+                        items.source = source_start + point_index
+                        items.append(item)
                 if raw_name not in METRIC_NAME_MAP and raw_name not in LOC_METRIC_NAMES:
                     if raw_name and len(observations) < 100:
-                        source = aggregated[0].agent_type if aggregated else _metric_source(raw_name, {}, res_attrs)
+                        source = aggregated[0][1].agent_type if aggregated else _metric_source(raw_name, {}, res_attrs)
                         observations.append(
                             SchemaObservation(
                                 org_id=org_id,
@@ -1517,7 +1693,7 @@ def parse_otlp_metrics_with_status(
                     ):
                         count = len(metric.sum.data_points)
                         if count > 0:
-                            rejected_data_points += count
+                            rejected_sources.update(range(source_start, source_start + count))
                             rejected_reasons.add(
                                 "Cumulative or unspecified sum temporality is unsupported; "
                                 "configure OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=delta"
@@ -1544,7 +1720,7 @@ def parse_otlp_metrics_with_status(
                     continue
 
                 prior_items = len(items)
-                for dp in data_points:
+                for point_index, dp in enumerate(data_points):
                     attrs = extract_allowed_attrs(list(dp.attributes), ALLOWED_EVENT_ATTRS)
                     val_kind = dp.WhichOneof("value")
                     if val_kind == "as_int":
@@ -1573,21 +1749,41 @@ def parse_otlp_metrics_with_status(
                     session_id = sid or None
 
                     metric_agent = _metric_source(raw_name, attrs, res_attrs)
-
-                    items.append(
-                        ActivityMetric(
-                            org_id=org_id,
-                            occurred_at=occurred_at,
-                            session_id=session_id,
-                            user_identifier=user_identifier,
-                            account_uuid=account_uuid,
-                            team_name=team_name,
-                            agent_type=metric_agent,
-                            client_surface=surface,
-                            metric_name=mapped_name,
-                            value=val,
+                    metric_event_id: bytes | None = None
+                    if dp.time_unix_nano > 0:
+                        metric_parts = (
+                            "activity_metric_v2",
+                            res_attrs,
+                            scope_identity,
+                            raw_name,
+                            data_kind,
+                            temporality_label,
+                            unit_label,
+                            dp.start_time_unix_nano,
+                            dp.time_unix_nano,
+                            getattr(dp, val_kind),
+                            attrs,
                         )
+                        metric_event_id = hashlib.sha256(
+                            json.dumps(metric_parts, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                        ).digest()
+
+                    items.source = source_start + point_index
+                    item = ActivityMetric(
+                        org_id=org_id,
+                        occurred_at=occurred_at,
+                        session_id=session_id,
+                        user_identifier=user_identifier,
+                        account_uuid=account_uuid,
+                        team_name=team_name,
+                        agent_type=metric_agent,
+                        client_surface=surface,
+                        metric_name=mapped_name,
+                        value=val,
                     )
+                    items.append(item)
+                    if metric_event_id is not None:
+                        items.fallbacks.append((item, metric_event_id))
                 if len(items) > prior_items and len(observations) < 100:
                     observations.append(SchemaObservation(
                         org_id=org_id, signal="metrics", item_name=raw_name, temporality=temporality_label,
@@ -1595,11 +1791,13 @@ def parse_otlp_metrics_with_status(
                         unit=unit_label, point_kind=data_kind or "",
                     ))
 
+    items.finalize_fallback_identities()
     return MetricsParseResult(
         items=items,
-        rejected_data_points=rejected_data_points,
+        rejected_data_points=len(rejected_sources),
         error_message="; ".join(sorted(rejected_reasons)),
         observations=observations or None,
+        rejected_source_indexes=frozenset(rejected_sources),
     )
 
 
@@ -1634,7 +1832,7 @@ def parse_otlp_traces(
     observations: list[SchemaObservation] | None = None,
     codex_timing_only: bool = False,
     capture_content: bool = False,
-) -> list[IngestItem]:
+) -> _SourceItems:
     """Extract privacy-filtered GenAI / OpenRouter usage from OTLP trace spans.
 
     Supports OpenRouter Broadcast (`/v1/traces`) and standard OTel GenAI spans.
@@ -1650,7 +1848,7 @@ def parse_otlp_traces(
     else:
         req.ParseFromString(payload)
 
-    items: list[IngestItem] = []
+    items = _SourceItems()
     remaining = _consume_event_budget(settings.ingest_max_events_per_request, len(req.resource_spans))
 
     for resource_spans in req.resource_spans:
@@ -1674,6 +1872,7 @@ def parse_otlp_traces(
         emitted_traces: set[bytes] = set()
 
         for span in all_spans:
+            items.source += 1
             if json_payload:
                 _decode_otlp_json_span_ids(span)
             attrs = extract_allowed_attrs(list(span.attributes), ALLOWED_EVENT_ATTRS)

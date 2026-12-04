@@ -15,9 +15,18 @@ from metis.main import app
 from metis.platform_telemetry import (
     PlatformTelemetryCollector,
     classify_route_group,
+    collect_live_runtime,
     get_process_resource_usage,
+    render_prometheus_metrics,
     sanitize_user_agent,
 )
+
+
+async def test_fractional_ingest_key_cache_ttl_is_reported(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "ingest_key_cache_ttl_seconds", 0.5)
+    runtime = await collect_live_runtime(None, None)
+    assert runtime["ingest_key_cache_ttl_seconds"] == 0.5
+    assert "metis_ingest_key_cache_ttl_seconds 0.5\n" in render_prometheus_metrics(runtime)
 
 
 class _RecordingConn:

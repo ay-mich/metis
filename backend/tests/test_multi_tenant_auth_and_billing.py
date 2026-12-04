@@ -811,14 +811,26 @@ class _SeatLimitPool:
         return None
 
     async def fetch(self, sql: str, *args):
-        if "SELECT user_identifier" in sql and "FROM seats" in sql:
-            org_id, uids = args
-            uid_set = set(uids)
+        if "WHERE NOT EXISTS" in sql and "FROM seats" in sql:
             return [
-                {"user_identifier": uid}
-                for (oid, uid) in self.seats
-                if oid == org_id and uid in uid_set
+                {"org_id": org_id, "user_identifier": user_id}
+                for org_id, user_id in zip(*args, strict=True)
+                if (org_id, user_id) not in self.seats
             ]
+        if "INSERT INTO seats" in sql:
+            inserted = []
+            for org_id, uid, _account, team, licensed, first_seen, last_seen in zip(*args, strict=True):
+                if (org_id, uid) not in self.seats:
+                    self.seats[org_id, uid] = {
+                        "display_name": None,
+                        "team_name": team,
+                        "is_licensed": licensed,
+                        "monthly_seat_cost": 0.0,
+                        "first_seen_at": first_seen,
+                        "last_seen_at": last_seen,
+                    }
+                    inserted.append({"org_id": org_id, "user_identifier": uid})
+            return inserted
         if "FROM org_subscriptions" in sql and "ANY($1::uuid[])" in sql:
             org_ids = set(args[0])
             return [
@@ -871,34 +883,19 @@ class _SeatLimitPool:
                         prev["monthly_seat_cost"] = cost
                         changed += 1
             return f"INSERT 0 {changed}"
+        if "UPDATE seats s SET" in sql:
+            for org_id, uid, _account, team, first_seen, last_seen in zip(*args, strict=True):
+                seat = self.seats[org_id, uid]
+                if seat["team_name"] == "Unassigned" and team != "Unassigned":
+                    seat["team_name"] = team
+                seat["first_seen_at"] = min(seat["first_seen_at"] or first_seen, first_seen)
+                seat["last_seen_at"] = max(seat["last_seen_at"] or last_seen, last_seen)
+        if "INSERT INTO daily_user_stats" in sql:
+            self.daily_stats.extend(zip(*args, strict=True))
         if "INSERT INTO audit_logs" in sql:
             self.audit_logs.append(args)
             return "INSERT 0 1"
         return "OK"
-
-    async def executemany(self, sql: str, records):
-        records_list = list(records)
-        if "INSERT INTO seats" in sql:
-            for org_id, uid, _acct, team, lic, first_seen, last_seen in records_list:
-                key = (org_id, uid)
-                if key not in self.seats:
-                    self.seats[key] = {
-                        "display_name": None,
-                        "team_name": team,
-                        "is_licensed": lic,
-                        "monthly_seat_cost": 0.0,
-                        "first_seen_at": first_seen,
-                        "last_seen_at": last_seen,
-                    }
-                else:
-                    seat = self.seats[key]
-                    if seat["team_name"] == "Unassigned" and team != "Unassigned":
-                        seat["team_name"] = team
-                    seat["last_seen_at"] = last_seen
-        elif "INSERT INTO daily_user_stats" in sql:
-            self.daily_stats.extend(records_list)
-        elif "INSERT INTO audit_logs" in sql:
-            self.audit_logs.extend(records_list)
 
     async def copy_records_to_table(self, table: str, *, records, columns):
         if table == "api_events":

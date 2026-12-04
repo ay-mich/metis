@@ -9,7 +9,7 @@ import ssl
 import time
 import zlib
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -24,6 +24,7 @@ from aiokafka.errors import (
     GroupCoordinatorNotAvailableError,
     IllegalGenerationError,
     IllegalStateError,
+    IncompatibleBrokerVersion,
     KafkaError,
     NoError,
     NotCoordinatorForGroupError,
@@ -43,6 +44,7 @@ from metis.ingest.genai_metrics import (
     METRIC_TYPES,
     valid_buckets,
 )
+from metis.ingest.kafka_metadata import TopicIdentity, TopicIdentityRequest
 from metis.ingest.otlp import METRIC_NAME_MAP, event_time_window
 from metis.ingest.providers import PROVIDER_SPECS
 from metis.models import (
@@ -55,6 +57,7 @@ from metis.models import (
     StreamSource,
     ToolEvent,
 )
+from metis.pipeline_monitor import emit_cloudwatch_metrics
 
 logger = logging.getLogger("metis.ingest.stream")
 
@@ -76,7 +79,12 @@ _RECORD_SPECIFIC_DB_ERRORS = (
     asyncpg.StringDataRightTruncationError,
     asyncpg.InvalidTextRepresentationError,
     asyncpg.NumericValueOutOfRangeError,
+    asyncpg.CharacterNotInRepertoireError,
 )
+
+
+class StreamRecordTooLargeError(ValueError):
+    """Raised when a single normalized stream record exceeds _MAX_STREAM_BATCH_BYTES."""
 
 
 def _is_record_specific_db_error(exc: Exception) -> bool:
@@ -87,11 +95,12 @@ def _is_record_specific_db_error(exc: Exception) -> bool:
 class _RebalanceTracker(ConsumerRebalanceListener):
     """Tracks partition ownership and assignment generation across rebalances."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_revoked: Callable[[set[Any]], None] | None = None) -> None:
         self.assigned: set[Any] = set()
         self.revoked: set[Any] = set()
         self.generation: int = 0
         self.partition_generation: dict[Any, int] = {}
+        self._on_revoked = on_revoked
 
     async def on_partitions_revoked(self, revoked: set[Any]) -> None:
         self.generation += 1
@@ -99,6 +108,8 @@ class _RebalanceTracker(ConsumerRebalanceListener):
         self.assigned.difference_update(revoked)
         for tp in revoked:
             self.partition_generation.pop(tp, None)
+        if self._on_revoked is not None:
+            self._on_revoked(revoked)
         logger.info(
             "Redpanda partitions revoked (gen=%d): %s",
             self.generation,
@@ -388,6 +399,8 @@ def _item_to_dict(item: IngestItem) -> dict[str, Any]:
             "tool_arguments": item.tool_arguments,
             "content_bytes": item.content_bytes,
             "event_id": event_id_hex,
+            "capture_generation": item.capture_generation,
+            "has_sensitive_pattern": item.has_sensitive_pattern,
         }
     raise TypeError(f"Unsupported IngestItem type: {type(item).__name__}")
 
@@ -452,7 +465,7 @@ def _item_from_dict(data: dict[str, Any]) -> IngestItem:
             account_uuid=_opt_cap_str(data.get("account_uuid"), 256, identifier=True),
             team_name=_cap_str(data["team_name"], 120),
             client_surface=_enum(data["client_surface"], _SURFACES),
-            tool_name=_cap_str(data["tool_name"], 128, identifier=True),
+            tool_name=_cap_str(data["tool_name"], 128),
             decision=_optional_enum(data.get("decision"), ("accept", "reject")),
             success=_optional_bool(data.get("success")),
             duration_ms=_bounded_int(data["duration_ms"], field="duration_ms"),
@@ -512,12 +525,16 @@ def _item_from_dict(data: dict[str, Any]) -> IngestItem:
             agent_type=_enum(data.get("agent_type", "unknown"), (*PROVIDER_SPECS, "unknown")),
             model=_cap_str(data.get("model", "unknown"), 128, identifier=True),
             capture_type=_enum(data["capture_type"], ("prompt", "response", "tool_call", "exchange")),
-            tool_name=_opt_cap_str(data.get("tool_name"), 128, identifier=True),
+            tool_name=_opt_cap_str(data.get("tool_name"), 128),
             prompt_text=_opt_content_str(data.get("prompt_text"), 16_384),
             response_text=_opt_content_str(data.get("response_text"), 16_384),
             tool_arguments=_opt_content_str(data.get("tool_arguments"), 16_384),
             content_bytes=_bounded_int(data.get("content_bytes", 0), field="content_bytes"),
             event_id=event_id,
+            capture_generation=_opt_bounded_int(
+                data.get("capture_generation"), field="capture_generation", min_val=0, max_val=2**63 - 1
+            ),
+            has_sensitive_pattern=_optional_bool(data.get("has_sensitive_pattern")) or False,
         )
     raise ValueError("Unknown stream event kind")
 
@@ -532,19 +549,33 @@ def deserialize_item(raw: bytes) -> IngestItem:
     return _item_from_dict(data)
 
 
+def _batch_prefix(org_id: UUID) -> bytes:
+    return f'{{"v":2,"kind":"batch","org_id":"{org_id}","items":['.encode("ascii")
+
+
+def _encode_stream_item(data: dict[str, Any]) -> bytes:
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def normalize_stream_item(item: IngestItem) -> IngestItem:
+    return _item_from_dict(_item_to_dict(item))
+
+
+def prepare_stream_item(item: IngestItem) -> tuple[IngestItem, bytes]:
+    """Apply the consumer's field rules and encode the item once at the edge."""
+    data = _item_to_dict(item)
+    normalized = _item_from_dict(data)
+    encoded = _encode_stream_item(data)
+    if len(_batch_prefix(item.org_id)) + len(encoded) + 2 > _MAX_STREAM_BATCH_BYTES:
+        raise StreamRecordTooLargeError("Single ingest item exceeds maximum stream envelope size")
+    return normalized, encoded
+
+
 def serialize_batch(items: list[IngestItem], *, org_id: UUID) -> bytes:
     """Serialize a homogeneous-org list of IngestItems into a UTF-8 JSON v2 batch envelope."""
     if not items:
         raise ValueError("Cannot serialize empty stream batch")
-    return json.dumps(
-        {
-            "v": 2,
-            "kind": "batch",
-            "org_id": str(org_id),
-            "items": [_item_to_dict(item) for item in items],
-        },
-        separators=(",", ":"),
-    ).encode("utf-8")
+    return _batch_prefix(org_id) + b",".join(_encode_stream_item(_item_to_dict(item)) for item in items) + b"]}"
 
 
 def _decode_v2_batch_dict(data: dict[str, Any]) -> list[IngestItem]:
@@ -742,28 +773,44 @@ class RedpandaProducer:
         client = getattr(self._producer, "client", None)
         if client is None or not hasattr(client, "force_metadata_update"):
             return self.connected
+        topics = {
+            settings.kafka_usage_topic, settings.kafka_metrics_topic, settings.kafka_content_topic,
+            settings.kafka_dlq_topic,
+        }
         try:
             async with asyncio.timeout(max(0.2, timeout_sec)):
+                await client.set_topics(topics)
                 updated = await client.force_metadata_update()
-            self.connected = bool(updated)
+            self.connected = bool(updated) and all(
+                (partitions := client.cluster.partitions_for_topic(topic))
+                and client.cluster.available_partitions_for_topic(topic) == partitions
+                for topic in topics
+            )
             return self.connected
         except (TimeoutError, KafkaError, OSError):
             self.connected = False
             return False
 
-    @classmethod
+    @staticmethod
     def _encode_batch_chunks(
-        cls, items: list[IngestItem], *, org_id: UUID
-    ) -> list[tuple[bytes, int]]:
-        encoded = serialize_batch(items, org_id=org_id)
-        if len(encoded) <= _MAX_STREAM_BATCH_BYTES or len(items) <= 1:
-            return [(encoded, len(items))]
-        mid = len(items) // 2
-        return cls._encode_batch_chunks(items[:mid], org_id=org_id) + cls._encode_batch_chunks(
-            items[mid:], org_id=org_id
-        )
+        items: list[bytes], *, org_id: UUID
+    ) -> Iterator[tuple[bytes, int]]:
+        prefix = _batch_prefix(org_id)
+        capacity = _MAX_STREAM_BATCH_BYTES - len(prefix) - 2
+        max_items = max(1, min(settings.stream_batch_max_items, settings.ingest_max_events_per_request))
+        chunk: list[bytes] = []
+        size = 0
+        for encoded in items:
+            if chunk and (len(chunk) >= max_items or size + 1 + len(encoded) > capacity):
+                yield prefix + b",".join(chunk) + b"]}", len(chunk)
+                chunk = []
+                size = 0
+            size += len(encoded) + bool(chunk)
+            chunk.append(encoded)
+        if chunk:
+            yield prefix + b",".join(chunk) + b"]}", len(chunk)
 
-    async def publish_many(self, items: list[IngestItem]) -> bool:
+    async def publish_many(self, items: list[IngestItem], *, encoded_items: list[bytes] | None = None) -> bool:
         """Publish sanitized items as compressed batch envelopes grouped by domain topic and org_id."""
         if not items:
             return True
@@ -777,25 +824,31 @@ class RedpandaProducer:
                 await self._inflight.acquire()
                 acquired = True
                 secret = settings.metis_stream_signing_secret
-                max_batch_items = max(1, settings.stream_batch_max_items)
-                grouped: dict[tuple[str, UUID], list[IngestItem]] = defaultdict(list)
-                for item in items:
-                    grouped[(topic_for_item(item), item.org_id)].append(item)
+                grouped: dict[tuple[str, UUID], list[bytes]] = defaultdict(list)
+                if encoded_items is None:
+                    encoded_items = [_encode_stream_item(_item_to_dict(item)) for item in items]
+                for item, encoded in zip(items, encoded_items, strict=True):
+                    grouped[(topic_for_item(item), item.org_id)].append(encoded)
+
+                # Validate every group before enqueuing any broker records. This also
+                # covers internal callers that supply items without going through OTLP.
+                for (_, org_id), group_items in grouped.items():
+                    capacity = _MAX_STREAM_BATCH_BYTES - len(_batch_prefix(org_id)) - 2
+                    if any(len(encoded) > capacity for encoded in group_items):
+                        raise StreamRecordTooLargeError("Single ingest item exceeds maximum stream envelope size")
 
                 futures = []
                 for (topic, org_id), group_items in grouped.items():
                     key = str(org_id).encode("utf-8")
-                    for offset in range(0, len(group_items), max_batch_items):
-                        chunk = group_items[offset : offset + max_batch_items]
-                        for value, count in self._encode_batch_chunks(chunk, org_id=org_id):
-                            headers = [
-                                ("x-metis-encoding", b"json-v2"),
-                                ("x-metis-batch-size", str(count).encode("ascii")),
-                            ]
-                            if secret:
-                                headers.append((_SIGNATURE_HEADER, _event_signature(secret, value)))
-                            fut = await self._producer.send(topic, value=value, key=key, headers=headers)
-                            futures.append(fut)
+                    for value, count in self._encode_batch_chunks(group_items, org_id=org_id):
+                        headers = [
+                            ("x-metis-encoding", b"json-v2"),
+                            ("x-metis-batch-size", str(count).encode("ascii")),
+                        ]
+                        if secret:
+                            headers.append((_SIGNATURE_HEADER, _event_signature(secret, value)))
+                        fut = await self._producer.send(topic, value=value, key=key, headers=headers)
+                        futures.append(fut)
                 await asyncio.gather(*futures)
             self.connected = True
             self.messages_published += len(items)
@@ -898,7 +951,36 @@ class RedpandaProducer:
             return False
 
 
+class StreamTopicIdentityError(RuntimeError):
+    """The broker identity could not be verified against its replay ledger."""
+
+
 class _GenerationFencedConsumer(AIOKafkaConsumer):
+    async def topic_identities(self, topics: Collection[str]) -> dict[str, TopicIdentity]:
+        node = self._client.get_random_node()
+        try:
+            response = await self._client.send(node, TopicIdentityRequest(topics))
+        except (IncompatibleBrokerVersion, NotImplementedError) as exc:
+            raise StreamTopicIdentityError("The broker must support Kafka Metadata v10 topic IDs") from exc
+        if not response.cluster_id:
+            raise StreamTopicIdentityError("The broker did not provide a cluster ID")
+        identities = {}
+        for error_code, name, topic_id, *_ in response.topics:
+            if name not in topics:
+                continue
+            if error_code:
+                raise for_code(error_code)()
+            if not topic_id.int:
+                raise StreamTopicIdentityError(f"The broker did not provide a topic ID for {name}")
+            identities[name] = (response.cluster_id, topic_id)
+        if set(identities) != set(topics):
+            raise KafkaError("Broker metadata did not contain all requested topics")
+        return identities
+
+    async def committed_offsets(self, partitions: list[TopicPartition]) -> dict[TopicPartition, int]:
+        offsets = await self._coordinator.fetch_committed_offsets(partitions)
+        return {tp: entry.offset for tp, entry in offsets.items() if entry.offset >= 0}
+
     async def commit_partition(self, tp: TopicPartition, next_offset: int) -> bool:
         coordinator = self._coordinator
         subscription = self._subscription.subscription
@@ -947,6 +1029,20 @@ class _GenerationFencedConsumer(AIOKafkaConsumer):
         raise KafkaError("Offset commit response did not include the requested partition")
 
 
+@dataclass(frozen=True, slots=True)
+class PartitionProgress:
+    generation: int
+    next_offset: int
+    lag_records: int
+    sampled_at: float
+    stalled_since: float
+    estimated_drain_seconds: float | None
+
+    @property
+    def stalled_seconds(self) -> float:
+        return round(self.sampled_at - self.stalled_since, 2)
+
+
 class RedpandaConsumerWorker:
     """Rebalance-safe consumer group draining Redpanda into PostgreSQL with isolation and DLQ."""
 
@@ -957,14 +1053,20 @@ class RedpandaConsumerWorker:
         *,
         on_fatal: Callable[[Exception], None] | None = None,
         checkpoint_lookup: Callable[[str, str, int], Awaitable[int | None]] | None = None,
+        bind_topic_identities: Callable[[str, dict[str, TopicIdentity]], Awaitable[None]] | None = None,
     ) -> None:
         self._flush_fn = flush_fn
         self._producer = producer
         self._on_fatal = on_fatal
         self._checkpoint_lookup = checkpoint_lookup
+        self._bind_topic_identities = bind_topic_identities
+        self._topic_identities: dict[str, TopicIdentity] = {}
         self._verified_partitions: dict[TopicPartition, int | None] = {}
+        self._expected_offsets: dict[TopicPartition, int] = {}
+        self.retention_gap_detected = False
+        self._last_retention_gap_end: dict[TopicPartition, int] = {}
         self._consumer: _GenerationFencedConsumer | None = None
-        self._rebalance_tracker = _RebalanceTracker()
+        self._rebalance_tracker = _RebalanceTracker(self._prune_revoked_partitions)
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self.connected: bool = False
@@ -973,6 +1075,69 @@ class RedpandaConsumerWorker:
         self.offset_commit_failures: int = 0
         self.fatal_error: str | None = None
         self._partition_unprocessed_since: dict[Any, float] = {}
+        self.partition_progress: dict[TopicPartition, PartitionProgress] = {}
+
+    def _prune_revoked_partitions(self, revoked: set[TopicPartition]) -> None:
+        for tp in revoked:
+            self._verified_partitions.pop(tp, None)
+            self._expected_offsets.pop(tp, None)
+            self._last_retention_gap_end.pop(tp, None)
+            self._partition_unprocessed_since.pop(tp, None)
+            self.partition_progress.pop(tp, None)
+
+    def _record_retention_gap(self, tp: TopicPartition, expected: int, available: int) -> None:
+        if available <= expected or available <= self._last_retention_gap_end.get(tp, -1):
+            return
+        self.retention_gap_detected = True
+        self._last_retention_gap_end[tp] = available
+        logger.error(
+            "Broker offsets unavailable for %s: expected next offset %d, earliest available %d",
+            tp, expected, available,
+        )
+        emit_cloudwatch_metrics({"WorkerRetentionGapDetected": 1})
+        emit_cloudwatch_metrics(
+            {"WorkerUnavailableOffsets": available - expected},
+            Topic=tp.topic, Partition=str(tp.partition),
+        )
+
+    async def sample_partition_progress(self) -> None:
+        """Measure backlog against committed offsets, which advance after database writes."""
+        consumer = self._consumer
+        assignments = self._rebalance_tracker.partition_generation.copy()
+        if consumer is None or not assignments:
+            self.partition_progress = {}
+            return
+
+        partitions = list(assignments)
+        async with asyncio.timeout(5):
+            committed = await consumer.committed_offsets(partitions)
+            starts = await consumer.beginning_offsets(partitions)
+            ends = await consumer.end_offsets(partitions)
+
+        now = time.monotonic()
+        samples: dict[TopicPartition, PartitionProgress] = {}
+        for tp, generation in assignments.items():
+            if self._rebalance_tracker.partition_generation.get(tp) != generation:
+                continue
+            start = starts[tp]
+            group_offset = committed.get(tp)
+            if group_offset is not None and self._verified_partitions.get(tp) == generation:
+                group_offset = max(group_offset, self._expected_offsets.get(tp, group_offset))
+            missing_offsets = group_offset is not None and group_offset < start
+            if missing_offsets:
+                self._record_retention_gap(tp, group_offset, start)
+            next_offset = max(start, group_offset if group_offset is not None else start)
+            lag = max(0, ends[tp] - next_offset)
+            previous = self.partition_progress.get(tp)
+            stalled_since = now
+            drain = None
+            if previous is not None and previous.generation == generation and lag > 0:
+                if previous.lag_records > 0 and previous.next_offset == next_offset:
+                    stalled_since = previous.stalled_since
+                if previous.lag_records > lag and not missing_offsets:
+                    drain = round(lag * (now - previous.sampled_at) / (previous.lag_records - lag), 2)
+            samples[tp] = PartitionProgress(generation, next_offset, lag, now, stalled_since, drain)
+        self.partition_progress = samples
 
     @property
     def task(self) -> asyncio.Task[None] | None:
@@ -1017,6 +1182,7 @@ class RedpandaConsumerWorker:
             "messages_consumed": self.messages_consumed,
             "dlq_count": self._producer.dlq_published,
             "offset_commit_failures": self.offset_commit_failures,
+            "retention_gap_detected": self.retention_gap_detected,
             "oldest_unprocessed_event_age_sec": age,
             "fatal_error": self.fatal_error,
         }
@@ -1042,7 +1208,13 @@ class RedpandaConsumerWorker:
             topics,
             listener=self._rebalance_tracker,
         )
-        await self._consumer.start()
+        try:
+            await self._consumer.start()
+            await self._verify_topic_identities(topics)
+        except BaseException:
+            await self._consumer.stop()
+            self._consumer = None
+            raise
         self.connected = True
         self.fatal_error = None
         self._stop_event.clear()
@@ -1089,6 +1261,8 @@ class RedpandaConsumerWorker:
             self.fatal_error = type(exc).__name__
             self.connected = False
             logger.error("Fatal error in Redpanda consumer task: %s", self.fatal_error)
+            if isinstance(exc, StreamTopicIdentityError):
+                logger.error("%s", exc)
             if self._on_fatal is not None:
                 self._on_fatal(exc)
             raise
@@ -1184,12 +1358,16 @@ class RedpandaConsumerWorker:
             )
             return False
         try:
-            return await self._consumer.commit_partition(tp, next_offset)
+            committed = await self._consumer.commit_partition(tp, next_offset)
+            if committed and tp in self._verified_partitions and self._verified_partitions[tp] == expected_gen:
+                self._expected_offsets[tp] = next_offset
+            return committed
         except (CommitFailedError, IllegalStateError) as exc:
             self.offset_commit_failures += 1
             if self._rebalance_tracker.partition_generation.get(tp) == expected_gen:
                 self._rebalance_tracker.revoked.add(tp)
                 self._rebalance_tracker.partition_generation.pop(tp, None)
+                self._prune_revoked_partitions({tp})
             logger.warning(
                 "Offset commit failed for %s at offset %d (%s); partition will resume from last committed offset",
                 tp,
@@ -1228,11 +1406,24 @@ class RedpandaConsumerWorker:
             return False
 
         stream_id = settings.kafka_stream_id
-        if self._checkpoint_lookup is not None and (
+        verify_checkpoint = self._checkpoint_lookup is not None and (
             tp not in self._verified_partitions or self._verified_partitions[tp] != expected_gen
-        ):
+        )
+        first_offset = recs[0].offset
+        expected = self._expected_offsets.get(tp)
+        if verify_checkpoint or (expected is not None and first_offset > expected):
             try:
-                await self._verify_stream_checkpoint(tp, stream_id)
+                available = None
+                if verify_checkpoint:
+                    highest = await self._verify_stream_checkpoint(tp, stream_id)
+                    async with asyncio.timeout(5):
+                        committed = await self._consumer.committed_offsets([tp])
+                    # The group commit is the contiguous checkpoint. PostgreSQL's
+                    # highest applied offset is a fallback when there is no group commit.
+                    expected = committed.get(tp, highest + 1 if highest is not None else first_offset)
+                if expected is not None and first_offset > expected:
+                    async with asyncio.timeout(5):
+                        available = (await self._consumer.beginning_offsets([tp]))[tp]
             except (asyncpg.PostgresError, KafkaError, OSError, TimeoutError) as exc:
                 logger.warning("Could not verify stream checkpoint for %s (%s)", tp, type(exc).__name__)
                 now = time.time()
@@ -1242,6 +1433,11 @@ class RedpandaConsumerWorker:
             if not _is_partition_owned(self._consumer, tp, self._rebalance_tracker, expected_gen=expected_gen):
                 return False
             self._verified_partitions[tp] = expected_gen
+            if expected is not None:
+                if available is not None and available > expected:
+                    self._record_retention_gap(tp, expected, available)
+                    expected = available
+                self._expected_offsets[tp] = expected
 
         decoded_entries: list[_DecodedRecord] = []
         malformed_by_offset: dict[int, str] = {}
@@ -1379,12 +1575,12 @@ class RedpandaConsumerWorker:
         self._partition_unprocessed_since.pop(tp, None)
         return False
 
-    async def _verify_stream_checkpoint(self, tp: TopicPartition, stream_id: str) -> None:
+    async def _verify_stream_checkpoint(self, tp: TopicPartition, stream_id: str) -> int | None:
         assert self._consumer is not None and self._checkpoint_lookup is not None
         broker_end = self._consumer.highwater(tp)
         highest = await self._checkpoint_lookup(stream_id, tp.topic, tp.partition)
         if highest is None or (broker_end is not None and broker_end > highest):
-            return
+            return highest
         # The fetch response can lag a commit from the previous group assignment.
         async with asyncio.timeout(5):
             fresh_end = (await self._consumer.end_offsets([tp]))[tp]
@@ -1397,6 +1593,26 @@ class RedpandaConsumerWorker:
                 tp,
             )
             raise StreamCheckpointAheadError("The broker's end offset is behind the persisted stream checkpoint")
+        return highest
+
+    async def _verify_topic_identities(self, topics: Collection[str]) -> None:
+        if self._bind_topic_identities is None:
+            return
+        assert self._consumer is not None
+        async with asyncio.timeout(5):
+            current = await self._consumer.topic_identities(topics)
+            missing = {}
+            for topic, identity in current.items():
+                if topic not in self._topic_identities:
+                    missing[topic] = identity
+                elif self._topic_identities[topic] != identity:
+                    raise StreamTopicIdentityError(
+                        f"Broker identity changed for {topic}. Verify the broker and configure a new "
+                        "KAFKA_STREAM_ID and consumer group before replaying a replacement topic."
+                    )
+            if missing:
+                await self._bind_topic_identities(settings.kafka_stream_id, missing)
+                self._topic_identities.update(missing)
 
     async def _run(self) -> None:
         assert self._consumer is not None
@@ -1425,6 +1641,24 @@ class RedpandaConsumerWorker:
                 tp: self._rebalance_tracker.partition_generation.get(tp)
                 for tp in records_by_tp
             }
+            try:
+                # Check after fetching and before writing. Topic recreation does not
+                # necessarily revoke an existing assignment for a reused topic name.
+                if self._bind_topic_identities is not None:
+                    await self._verify_topic_identities({tp.topic for tp in records_by_tp})
+            except (asyncpg.PostgresError, KafkaError, OSError, TimeoutError) as exc:
+                self.connected = False
+                logger.warning("Broker identity check unavailable (%s); preserving batch", type(exc).__name__)
+                now = time.time()
+                for tp, recs in records_by_tp.items():
+                    if recs:
+                        self._partition_unprocessed_since.setdefault(tp, now)
+                        _safe_seek(
+                            self._consumer, tp, recs[0].offset, self._rebalance_tracker,
+                            expected_gen=poll_generations[tp],
+                        )
+                await asyncio.sleep(1)
+                continue
             needs_backoff = False
             for tp, recs in records_by_tp.items():
                 if self._stop_event.is_set():

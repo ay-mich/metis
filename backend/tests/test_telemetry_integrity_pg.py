@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 import os
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -17,10 +18,12 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
+from fastapi import FastAPI
 from psycopg import sql
 from starlette.requests import Request
 
 from metis.analytics.repository import AnalyticsRepository
+from metis.analytics.router import purge_content_captures
 from metis.auth import (
     IngestKeyCache,
     create_dashboard_session,
@@ -36,11 +39,15 @@ from metis.db import (
     hash_api_key,
 )
 from metis.demo import seed_demo_data
+from metis.ingest.allowlist import REDACTED_CREDENTIAL_MARKER
+from metis.ingest.otlp import parse_otlp_logs
+from metis.ingest.stream import deserialize_batch, serialize_batch
 from metis.ingest.worker import IngestWorker
 from metis.main import app
 from metis.models import (
     ActivityMetric,
     ApiEvent,
+    ContentCapture,
     GenAiMetricPoint,
     SchemaObservation,
     ToolEvent,
@@ -94,6 +101,54 @@ def _request(org, timestamp, *, event_id=None, model="unmatched-model", cost=Non
         event_type="api_request", input_tokens=1_000, output_tokens=0, cache_read_tokens=0,
         cache_creation_tokens=0, cost_usd=cost, duration_ms=150, event_id=event_id,
     )
+
+
+async def test_capture_consent_locks_opt_out_and_rejects_previous_generations(pg):
+    pool, org = pg
+    generation = await pool.fetchval(
+        "UPDATE organizations SET privacy_mode = 'full_capture' WHERE id = $1 RETURNING capture_generation", org,
+    )
+    assert generation == 1
+    capture = ContentCapture(
+        org_id=org, occurred_at=datetime.now(UTC), session_id="capture", user_identifier="test",
+        team_name="Core", agent_type="claude_code", model="test", capture_type="prompt",
+        prompt_text="ordinary\x00 text", capture_generation=generation,
+    )
+
+    async with pool.acquire() as writer, writer.transaction():
+        await writer.execute("SET LOCAL ROLE metis_worker_runtime")
+        policies = await writer.fetch("SELECT * FROM lock_capture_policies($1::uuid[])", [org])
+        assert [(row["org_id"], row["capture_generation"]) for row in policies] == [(org, generation)]
+        async with pool.acquire() as edge, edge.transaction():
+            await edge.execute("SET LOCAL ROLE metis_edge_runtime")
+            await edge.execute("SELECT set_config('metis.tenant_id', $1, true)", str(org))
+            await edge.execute("SET LOCAL lock_timeout = '100ms'")
+            with pytest.raises(asyncpg.LockNotAvailableError):
+                await edge.execute("UPDATE organizations SET privacy_mode = 'privacy_first' WHERE id = $1", org)
+
+    await pool.execute("UPDATE organizations SET privacy_mode = 'privacy_first' WHERE id = $1", org)
+    current_generation = await pool.fetchval(
+        "UPDATE organizations SET privacy_mode = 'full_capture' WHERE id = $1 RETURNING capture_generation", org,
+    )
+    assert current_generation == 3
+
+    class WorkerPool:
+        @asynccontextmanager
+        async def acquire(self):
+            async with pool.acquire() as conn, conn.transaction():
+                await conn.execute("SET LOCAL ROLE metis_worker_runtime")
+                yield conn
+
+    worker = IngestWorker(WorkerPool())  # type: ignore[arg-type]
+    await worker.flush_batch([capture])
+    capture.capture_generation = None  # An unversioned record cannot enter a later opt-in.
+    await worker.flush_batch([capture])
+    assert await pool.fetchval("SELECT COUNT(*) FROM content_captures WHERE org_id = $1", org) == 0
+
+    capture.capture_generation = current_generation
+    await worker.flush_batch([capture])
+    stored = await pool.fetchval("SELECT prompt_text FROM content_captures WHERE org_id = $1", org)
+    assert stored == "ordinary text"
 
 
 async def test_partition_retention_skips_tables_from_other_schemas(pg):
@@ -925,3 +980,405 @@ async def test_roster_import_rolls_back_if_audit_fails_and_audits_changes_only(p
     assert await pool.fetchval(
         "SELECT COUNT(*) FROM audit_logs WHERE org_id = $1 AND action = 'account.imported'", org
     ) == 1
+
+
+async def test_worker_retains_indistinguishable_records_and_deduplicates_export_retries(pg):
+    import json
+
+    from metis.ingest.otlp import parse_otlp_logs, parse_otlp_metrics
+
+    pool, org = pg
+    timestamp = str(int(datetime.now(UTC).timestamp()) * 1_000_000_000)
+    resource = {"attributes": [{"key": "service.name", "value": {"stringValue": "claude-code"}}]}
+    user = {"key": "user.email", "value": {"stringValue": "duplicate-check@acme.test"}}
+    record = {
+        "timeUnixNano": timestamp,
+        "attributes": [
+            {"key": "event.name", "value": {"stringValue": "claude_code.api_request"}},
+            {"key": "model", "value": {"stringValue": "claude-sonnet-4"}}, user,
+        ],
+    }
+    point = {"timeUnixNano": timestamp, "asInt": "3", "attributes": [user]}
+    logs = json.dumps({"resourceLogs": [
+        {"resource": resource, "scopeLogs": [{"logRecords": [record, record]}]},
+    ]}).encode()
+    metrics = json.dumps({"resourceMetrics": [{"resource": resource, "scopeMetrics": [{"metrics": [{
+        "name": "claude_code.session.count",
+        "sum": {"aggregationTemporality": 1, "isMonotonic": True, "dataPoints": [point, point]},
+    }]}]}]}).encode()
+    worker = IngestWorker(pool)
+    for _ in range(2):
+        items = parse_otlp_logs(logs, "application/json", org)
+        items.extend(parse_otlp_metrics(metrics, "application/json", org))
+        assert len(items) == 4
+        await worker.flush_batch(items)
+
+    assert await pool.fetchval("""
+        SELECT count(*) FROM api_events WHERE org_id = $1 AND user_identifier = 'duplicate-check@acme.test'
+    """, org) == 2
+    assert await pool.fetchval("""
+        SELECT count(*) FROM activity_metrics WHERE org_id = $1 AND user_identifier = 'duplicate-check@acme.test'
+    """, org) == 2
+    stats = await pool.fetchrow("""
+        SELECT SUM(request_count) AS requests, SUM(session_count) AS sessions
+        FROM daily_user_stats WHERE org_id = $1 AND user_identifier = 'duplicate-check@acme.test'
+    """, org)
+    assert (stats["requests"], stats["sessions"]) == (2, 6)
+
+
+async def test_capture_hygiene_counts_all_fields_and_remains_workspace_scoped(pg):
+    from metis.ingest.allowlist import REDACTED_CREDENTIAL_MARKER
+
+    pool, org = pg
+    other_org = await pool.fetchval(
+        "INSERT INTO organizations (name, slug) VALUES ('Other test', 'other-captures') RETURNING id"
+    )
+    await pool.execute(
+        "UPDATE organizations SET privacy_mode = 'full_capture' WHERE id = ANY($1::uuid[])", [org, other_org],
+    )
+    stamp = datetime.now(UTC)
+    synthetic = "AKIA" + "A" * 16
+
+    def capture(org_id, session, **fields):
+        return ContentCapture(
+            org_id=org_id, occurred_at=stamp, session_id=session, user_identifier="capture-check",
+            team_name="Core", agent_type="claude_code", model="test", capture_type="prompt",
+            capture_generation=1, **fields,
+        )
+
+    await IngestWorker(pool).flush_batch([
+        capture(org, "late-prompt", prompt_text="x" * 17000 + " " + synthetic),
+        capture(org, "response", response_text=synthetic),
+        capture(org, "tool", tool_arguments='{"password":"small synthetic credential"}'),
+        capture(org, "clean", prompt_text="ordinary text"),
+        capture(other_org, "other", response_text=synthetic),
+    ])
+    await pool.execute("""
+        UPDATE content_captures SET has_sensitive_pattern = NULL
+        WHERE org_id = $1 AND session_id = 'response'
+    """, org)
+    late = await pool.fetchrow("""
+        SELECT prompt_text, has_sensitive_pattern FROM content_captures
+        WHERE org_id = $1 AND session_id = 'late-prompt'
+    """, org)
+    assert late["has_sensitive_pattern"] is True
+    assert synthetic not in late["prompt_text"] and REDACTED_CREDENTIAL_MARKER not in late["prompt_text"]
+    report = await AnalyticsRepository(pool).get_content_captures(org)
+    assert report["summary"]["total_captures"] == 4
+    assert report["summary"]["sensitive_pattern_count"] == 3
+    assert synthetic not in repr(report)
+    assert "small synthetic credential" not in repr(report)
+
+
+async def test_concurrent_worker_seat_enrollment_enforces_cap_and_audits_once(pg, monkeypatch):
+    from metis.models import SeatPing
+
+    pool, org = pg
+    monkeypatch.setattr(settings, "billing_enabled", True)
+    await pool.execute("""
+        INSERT INTO org_subscriptions (org_id, plan, status, seat_limit)
+        VALUES ($1, 'team', 'active', 1)
+    """, org)
+    early = datetime.now(UTC)
+    late = early + timedelta(seconds=1)
+
+    def ping(user, seen):
+        return SeatPing(
+            org_id=org, occurred_at=seen, user_identifier=user, account_uuid=None, team_name="Core",
+        )
+
+    await asyncio.gather(
+        IngestWorker(pool).flush_batch([ping("shared-seat", late), ping("one-more", early)]),
+        IngestWorker(pool).flush_batch([ping("shared-seat", early), ping("also-new", early)]),
+    )
+    assert await pool.fetchval("SELECT count(*) FROM seats WHERE org_id = $1 AND is_licensed", org) == 1
+    shared = await pool.fetchrow("""
+        SELECT first_seen_at, last_seen_at FROM seats WHERE org_id = $1 AND user_identifier = 'shared-seat'
+    """, org)
+    assert (shared["first_seen_at"], shared["last_seen_at"]) == (early, late)
+    audits = await pool.fetch("""
+        SELECT entity_id FROM audit_logs WHERE org_id = $1 AND action = 'account.discovered' ORDER BY entity_id
+    """, org)
+    assert [row["entity_id"] for row in audits] == ["also-new", "one-more", "shared-seat"]
+
+
+async def test_ingest_pricing_locks_share_reads_and_exclude_changes(pg):
+    from metis.pricing import lock_pricing_workspaces
+
+    pool, org = pg
+    async with pool.acquire() as first, first.transaction(), pool.acquire() as second, second.transaction():
+        await lock_pricing_workspaces(first, [org], shared=True)
+        await second.execute("SET LOCAL lock_timeout = '250ms'")
+        await lock_pricing_workspaces(second, [org], shared=True)
+        async with pool.acquire() as writer:
+            can_write = await writer.fetchval("""
+                SELECT pg_try_advisory_xact_lock(hashtextextended('metis.model_pricing:' || $1, 0))
+            """, str(org))
+            assert can_write is False
+    async with pool.acquire() as writer, writer.transaction():
+        await lock_pricing_workspaces(writer, [org])
+
+
+async def test_structured_credentials_are_cleaned_before_broker_encoding_and_pg(pg):
+    pool, org = pg
+    generation = await pool.fetchval(
+        "UPDATE organizations SET privacy_mode = 'full_capture' WHERE id = $1 RETURNING capture_generation", org,
+    )
+    fixture = "synthetic-placeholder-value"
+    tool_args = {
+        "arguments": json.dumps({"password": fixture, "query": "hello"}),
+        "config": {"apiKey": fixture, "clientSecret": fixture},
+        "headers": [["X-API-Key", fixture]],
+    }
+    attributes = [
+        {"key": key, "value": {"stringValue": value}}
+        for key, value in {"event.name": "claude_code.user_prompt", "tool_parameters": json.dumps(tool_args)}.items()
+    ]
+    record = {"timeUnixNano": str(int(datetime.now(UTC).timestamp()) * 10**9), "attributes": attributes}
+    payload = json.dumps({"resourceLogs": [{"scopeLogs": [{"logRecords": [record]}]}]}).encode()
+    [capture] = [x for x in parse_otlp_logs(payload, "application/json", org, capture_content=True)
+                 if isinstance(x, ContentCapture)]
+    capture.capture_generation = generation
+    envelope = serialize_batch([capture], org_id=org)
+    assert fixture.encode() not in envelope
+    await IngestWorker(pool).flush_batch(deserialize_batch(envelope))
+    stored = await pool.fetchrow(
+        "SELECT tool_arguments, has_sensitive_pattern FROM content_captures WHERE org_id = $1", org,
+    )
+    fields = json.loads(stored["tool_arguments"])
+    assert json.loads(fields["arguments"]) == {"password": REDACTED_CREDENTIAL_MARKER, "query": "hello"}
+    assert fields["config"] == dict.fromkeys(("apiKey", "clientSecret"), REDACTED_CREDENTIAL_MARKER)
+    assert fields["headers"] == [["X-API-Key", REDACTED_CREDENTIAL_MARKER]]
+    assert stored["has_sensitive_pattern"] is True
+    report = await AnalyticsRepository(pool).get_content_captures(org)
+    assert fixture not in repr(report)
+    assert report["summary"]["sensitive_pattern_count"] == 1
+
+
+async def test_purge_invalidates_queued_captures_even_when_no_rows_exist(pg, monkeypatch):
+    pool, org = pg
+    monkeypatch.setattr(settings, "deployment_mode", "shared")
+    other_org = await pool.fetchval(
+        "INSERT INTO organizations (name, slug) VALUES ('Other captures', 'purge-other') RETURNING id"
+    )
+    await pool.execute(
+        "UPDATE organizations SET privacy_mode = 'full_capture' WHERE id = ANY($1::uuid[])", [org, other_org],
+    )
+    stamp = datetime.now(UTC)
+
+    def capture(org_id, session, generation):
+        return ContentCapture(
+            org_id=org_id, occurred_at=stamp, session_id=session, user_identifier="audit",
+            team_name="Core", agent_type="claude_code", model="audit", capture_type="prompt",
+            capture_generation=generation, prompt_text="Synthetic example",
+        )
+
+    class EdgePool:
+        @asynccontextmanager
+        async def acquire(self):
+            async with pool.acquire() as connection, connection.transaction():
+                await connection.execute("SET LOCAL ROLE metis_edge_runtime")
+                yield connection
+
+    edge = FastAPI()
+    edge.state.pool = EdgePool()
+    edge.state.default_org_id = org
+    edge.state.analytics_repo = AnalyticsRepository(pool)
+    request = Request({"type": "http", "app": edge, "headers": [], "query_string": b""})
+    worker = IngestWorker(pool)
+
+    await worker.flush_batch([capture(other_org, "other", 1)])
+    assert await purge_content_captures(request) == {"deleted": 0}
+    await worker.flush_batch([capture(org, "older", 1), capture(org, "fresh", 2)])
+    assert await purge_content_captures(request) == {"deleted": 1}
+    await worker.flush_batch([capture(org, "older-still", 2), capture(org, "newest", 3)])
+    rows = await pool.fetch(
+        "SELECT session_id FROM content_captures WHERE org_id = ANY($1::uuid[]) ORDER BY session_id",
+        [org, other_org],
+    )
+    assert [row["session_id"] for row in rows] == ["newest", "other"]
+    assert await pool.fetchval(
+        "SELECT count(*) FROM audit_logs WHERE org_id = $1 AND action = 'content_captures.purged'", org,
+    ) == 2
+
+
+async def test_workspace_http_rollups_isolate_verified_attribution_and_ignore_499_errors(pg, monkeypatch):
+    from fastapi import Response
+
+    from metis.main import record_platform_http_metrics
+    from metis.platform_telemetry import PlatformTelemetryCollector
+
+    pool, default_org = pg
+    other_org = await pool.fetchval(
+        "INSERT INTO organizations (name, slug) VALUES ('HTTP test', 'http-test') RETURNING id"
+    )
+    deleted_org = await pool.fetchval(
+        "INSERT INTO organizations (name, slug) VALUES ('Deleted HTTP test', 'http-deleted') RETURNING id"
+    )
+    monkeypatch.setattr(settings, "deployment_mode", "shared")
+
+    class EdgePool:
+        @asynccontextmanager
+        async def acquire(self):
+            async with pool.acquire() as conn, conn.transaction():
+                await conn.execute("SET LOCAL ROLE metis_edge_runtime")
+                yield conn
+
+    edge = FastAPI()
+    edge_pool = EdgePool()
+    collector = PlatformTelemetryCollector(edge_pool, default_org)
+    edge.state.platform_telemetry = collector
+
+    async def sample(status_code, *, org_id=None, ingest=False):
+        request = Request({
+            "type": "http", "app": edge, "headers": [],
+            "path": "/v1/logs" if ingest else "/api/v1/content-captures",
+        })
+        if ingest:
+            request.state.resolved_ingest_key = SimpleNamespace(org_id=org_id)
+        elif org_id is not None:
+            request.state.resolved_org_id = org_id
+
+        async def handler(_request):
+            return Response(content=b"fixture", status_code=status_code)
+
+        await record_platform_http_metrics(request, handler)
+
+    await sample(499, org_id=other_org)
+    await sample(200, org_id=other_org, ingest=True)
+    await sample(400, org_id=default_org)
+    await sample(200, org_id=deleted_org)
+    await sample(401)  # Unauthenticated traffic is instance-only.
+    await pool.execute("DELETE FROM organizations WHERE id = $1", deleted_org)
+    await collector.flush_all()
+    repo = AnalyticsRepository(edge_pool)
+
+    async def totals(org_id, scope):
+        report = await repo.get_platform_health(
+            org_id, runtime={"scope": scope}, include_snapshots=False, include_dlq_internals=False,
+        )
+        return report["summary"]
+
+    default = await totals(default_org, "workspace")
+    other = await totals(other_org, "workspace")
+    instance = await totals(default_org, "instance")
+    assert (default["total_requests"], default["error_4xx"]) == (1, 1)
+    assert (other["total_requests"], other["error_4xx"], other["bytes_out"]) == (2, 0, 14)
+    assert (instance["total_requests"], instance["error_4xx"]) == (5, 2)
+    assert not await pool.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM platform_workspace_http_hourly WHERE org_id = $1)", deleted_org,
+    )
+
+
+async def test_legacy_topic_identity_adoption_requires_confirmation_and_cannot_rebind(pg, monkeypatch):
+    from metis.ingest.stream import StreamTopicIdentityError
+
+    pool, _ = pg
+
+    class WorkerPool:
+        @asynccontextmanager
+        async def acquire(self):
+            async with pool.acquire() as conn, conn.transaction():
+                await conn.execute("SET LOCAL ROLE metis_worker_runtime")
+                yield conn
+
+    worker = IngestWorker(WorkerPool())
+    await pool.execute(
+        "INSERT INTO ingest_stream_offsets (stream_id, topic, partition_id, record_offset) "
+        "VALUES ('legacy', 'topic', 0, 0)"
+    )
+    topic_id = uuid4()
+    monkeypatch.setattr(settings, "kafka_adopt_existing_stream_topics", False)
+    with pytest.raises(StreamTopicIdentityError, match="Existing checkpoints"):
+        await worker._bind_stream_topics("legacy", {"topic": ("cluster", topic_id)})
+    monkeypatch.setattr(settings, "kafka_adopt_existing_stream_topics", True)
+    await worker._bind_stream_topics("legacy", {"topic": ("cluster", topic_id)})
+    with pytest.raises(StreamTopicIdentityError, match="identity changed"):
+        await worker._bind_stream_topics("legacy", {"topic": ("cluster", uuid4())})
+    assert await pool.fetchval("SELECT topic_id FROM ingest_stream_topics WHERE stream_id = 'legacy'") == topic_id
+
+
+async def test_recreated_topic_cannot_reuse_postgres_replay_ledger(pg, monkeypatch):
+    from aiokafka.admin import AIOKafkaAdminClient, NewTopic
+    from aiokafka.structs import TopicPartition
+
+    from metis.ingest.stream import RedpandaProducer, StreamTopicIdentityError
+    from metis.models import SeatPing
+
+    bootstrap = os.environ.get("METIS_TEST_KAFKA_BOOTSTRAP")
+    if not bootstrap:
+        pytest.skip("Set METIS_TEST_KAFKA_BOOTSTRAP for Redpanda tests")
+    pool, org = pg
+    suffix = uuid4().hex
+    group = f"metis-topic-test-{suffix}"
+    for option, value in {
+        "kafka_bootstrap_servers": bootstrap,
+        "kafka_usage_topic": f"metis-identity-usage-{suffix}",
+        "kafka_metrics_topic": f"metis-identity-metrics-{suffix}",
+        "kafka_content_topic": f"metis-identity-content-{suffix}",
+        "kafka_dlq_topic": f"metis-identity-dlq-{suffix}",
+        "kafka_usage_partitions": 1,
+        "kafka_consumer_group": group,
+        "kafka_stream_id": group,
+        "kafka_auto_create_topics": True,
+        "ingest_backend": "redpanda",
+        "metis_run_mode": "worker",
+    }.items():
+        monkeypatch.setattr(settings, option, value)
+    topic = settings.kafka_usage_topic
+    partition = TopicPartition(topic, 0)
+
+    def ping(name):
+        return SeatPing(
+            org_id=org, occurred_at=datetime.now(UTC), user_identifier=name,
+            account_uuid=None, team_name="Core",
+        )
+
+    async def wait_for_commit(worker, target):
+        consumer = worker._consumer._consumer
+        async with asyncio.timeout(15):
+            while (await consumer.committed_offsets([partition])).get(partition) != target:
+                await asyncio.sleep(0.1)
+
+    original = IngestWorker(pool)
+    await original.start()
+    try:
+        assert await original.publish_many([ping("original-one")])
+        assert await original.publish_many([ping("original-two")])
+        await wait_for_commit(original, 2)
+    finally:
+        await original.stop()
+    assert await original._last_stream_offset(group, topic, 0) == 1
+
+    admin = AIOKafkaAdminClient(bootstrap_servers=bootstrap)
+    await admin.start()
+    try:
+        await admin.delete_topics([topic])
+        await admin.create_topics([NewTopic(name=topic, num_partitions=1, replication_factor=1)])
+    finally:
+        await admin.close()
+    replacement = RedpandaProducer()
+    await replacement.start()
+    try:
+        for i in range(3):
+            assert await replacement.publish_many([ping(f"replacement-{i}")])
+    finally:
+        await replacement.stop()
+
+    with pytest.raises(StreamTopicIdentityError, match="identity changed"):
+        await IngestWorker(pool).start()
+    assert await pool.fetchval(
+        "SELECT count(*) FROM seats WHERE org_id = $1 AND user_identifier LIKE 'replacement-%'", org,
+    ) == 0
+
+    monkeypatch.setattr(settings, "kafka_stream_id", f"{group}-replacement")
+    monkeypatch.setattr(settings, "kafka_consumer_group", f"{group}-replacement")
+    rotated = IngestWorker(pool)
+    await rotated.start()
+    try:
+        await wait_for_commit(rotated, 3)
+    finally:
+        await rotated.stop()
+    assert await pool.fetchval(
+        "SELECT count(*) FROM seats WHERE org_id = $1 AND user_identifier LIKE 'replacement-%'", org,
+    ) == 3

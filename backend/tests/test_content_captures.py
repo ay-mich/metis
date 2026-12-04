@@ -264,7 +264,7 @@ async def test_repository_get_content_captures_populated_and_empty() -> None:
                     "tool_name": None,
                     "capture_type": "prompt",
                     "prompt_text": "Fix this TypeError exception in router.py please",
-                    "response_text": None,
+                    "response_text": "AKIA" + "A" * 16,
                     "tool_arguments": None,
                     "content_bytes": 48,
                 }
@@ -291,6 +291,7 @@ async def test_repository_get_content_captures_populated_and_empty() -> None:
     assert result["summary"]["prompts_with_code_count"] == 1
     assert result["summary"]["correlated_cost_usd"] == 0.42
     assert result["captures"][0]["intent"] == "debugging"
+    assert result["captures"][0]["response_text"] == "[REDACTED_CREDENTIAL]"
     assert result["captures"][0]["session_requests"] == 6
     assert result["insights"]["highlights"]
     assert all(q_args[0] == org_id for _sql, q_args in conn.queries)

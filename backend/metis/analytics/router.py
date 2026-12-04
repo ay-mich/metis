@@ -5,6 +5,7 @@ import csv
 import io
 import math
 import secrets
+from collections.abc import Awaitable, Callable
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
@@ -23,6 +24,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, field_validator
 
 from metis import __version__
@@ -64,8 +66,49 @@ from metis.ingest.router import SlidingWindowRateLimiter, _client_ip
 from metis.platform_telemetry import collect_live_runtime, collect_workspace_runtime
 from metis.tenant import control_connection, tenant_connection
 
+_CANCELLABLE_REPORTS = frozenset({
+    "/adoption", "/cache", "/changes", "/content-captures", "/deep-insights", "/seats",
+    "/setup", "/spend", "/system/health", "/pricing",
+})
+_CANCELLABLE_REPORT_PREFIXES = ("/clients/", "/models/", "/providers/", "/tools/", "/users/")
+
+
+class AnalyticsRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+        handler = super().get_route_handler()
+        path = self.path.removeprefix("/api/v1")
+        if self.methods != {"GET"} or not (
+            path in _CANCELLABLE_REPORTS or path.startswith(_CANCELLABLE_REPORT_PREFIXES)
+        ):
+            return handler
+
+        async def wait_for_disconnect(request: Request) -> None:
+            while (await request.receive())["type"] != "http.disconnect":
+                pass
+
+        async def run_report(request: Request) -> Response:
+            # These GET handlers never read a request body. Watching receive lets
+            # asyncpg cancel work and release the connection when the client leaves.
+            report = asyncio.create_task(handler(request))
+            disconnect = asyncio.create_task(wait_for_disconnect(request))
+            try:
+                await asyncio.wait((report, disconnect), return_when=asyncio.FIRST_COMPLETED)
+                if report.done():
+                    return report.result()
+                disconnect.result()
+                return Response(status_code=499)
+            finally:
+                for task in (report, disconnect):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(report, disconnect, return_exceptions=True)
+
+        return run_report
+
+
 router = APIRouter(
-    prefix="/api/v1", tags=["analytics"], dependencies=[Depends(require_dashboard_access)]
+    prefix="/api/v1", tags=["analytics"], dependencies=[Depends(require_dashboard_access)],
+    route_class=AnalyticsRoute,
 )
 
 
@@ -1226,6 +1269,12 @@ async def purge_content_captures(request: Request) -> dict:
     org_id = _get_org_id(request)
     repo = _get_repo(request)
     async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
+        # Take the same policy lock as the writer before deleting. Separate statements
+        # let the DELETE see a capture transaction that committed while we waited.
+        await conn.execute(
+            "UPDATE organizations SET capture_generation = capture_generation + 1 WHERE id = $1",
+            org_id,
+        )
         deleted = int(
             await conn.fetchval(
                 """
@@ -1238,18 +1287,19 @@ async def purge_content_captures(request: Request) -> dict:
             )
             or 0
         )
-        if deleted > 0:
-            await repo.record_audit_log(
-                org_id=org_id,
-                actor=get_current_actor(request),
-                category="system",
-                action="content_captures.purged",
-                entity_type="content_captures",
-                entity_id=str(org_id),
-                summary=f"Purged {deleted} captured content record(s)",
-                changes={"deleted_count": {"from": deleted, "to": 0}},
-                connection=conn,
-            )
+        await repo.record_audit_log(
+            org_id=org_id,
+            actor=get_current_actor(request),
+            category="system",
+            action="content_captures.purged",
+            entity_type="content_captures",
+            entity_id=str(org_id),
+            summary=f"Purged {deleted} stored captures and invalidated queued captures",
+            changes={"deleted_count": {"from": deleted, "to": 0}} if deleted else None,
+            connection=conn,
+        )
+    if key_cache := getattr(request.app.state, "key_cache", None):
+        key_cache.invalidate()
     return {"deleted": deleted}
 
 

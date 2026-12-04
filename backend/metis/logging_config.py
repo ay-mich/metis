@@ -27,7 +27,14 @@ class _JsonFormatter(logging.Formatter):
 def configure_logging(log_format: str = "text", *, level: int = logging.INFO) -> None:
     """Configure root and Uvicorn loggers in either plain text or single-line JSON format."""
     normalized = (log_format or "text").strip().lower()
-    uvicorn_loggers = ("uvicorn", "uvicorn.error", "uvicorn.access")
+    access_logger = logging.getLogger("uvicorn.access")
+    # Uvicorn disables its access logger by removing handlers and stopping propagation.
+    # Inspect that configuration before installing a handler on the root logger.
+    access_enabled = access_logger.hasHandlers()
+    uvicorn_loggers = ("uvicorn", "uvicorn.error", "uvicorn.access") if access_enabled else (
+        "uvicorn", "uvicorn.error"
+    )
+    access_logger.addFilter(_ACCESS_FILTER)
     if normalized == "json":
         handler = logging.StreamHandler()
         handler.setFormatter(_JsonFormatter())
@@ -43,3 +50,15 @@ def configure_logging(log_format: str = "text", *, level: int = logging.INFO) ->
         uv_logger = logging.getLogger(name)
         uv_logger.handlers.clear()
         uv_logger.propagate = True
+
+
+class _AccessPathFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Uvicorn supplies the request target as the third positional argument.
+        if isinstance(record.args, tuple) and len(record.args) == 5 and isinstance(record.args[2], str):
+            client, method, target, version, status = record.args
+            record.args = (client, method, target.partition("?")[0], version, status)
+        return True
+
+
+_ACCESS_FILTER = _AccessPathFilter()

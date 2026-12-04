@@ -93,7 +93,7 @@ def test_client_ip_enforces_trusted_proxy_rules(monkeypatch: pytest.MonkeyPatch)
 
 class _FakeConn:
     def __init__(self) -> None:
-        self.executemany_calls: list[tuple[str, list[tuple]]] = []
+        self.batch_calls: list[tuple[str, list[tuple]]] = []
         self.copy_calls: list[tuple[str, list[tuple]]] = []
         self.pricing_fetched = 0
 
@@ -102,9 +102,15 @@ class _FakeConn:
         yield
 
     async def execute(self, query: str, *args):
-        assert "pg_advisory_xact_lock" in query
+        if "pg_advisory_xact_lock" not in query:
+            self.batch_calls.append((query, list(zip(*args, strict=True))))
 
     async def fetch(self, query: str, *args):
+        if "WHERE NOT EXISTS" in query and "FROM seats" in query:
+            return [{"org_id": org_id, "user_identifier": uid} for org_id, uid in zip(*args, strict=True)]
+        if "INSERT INTO seats" in query:
+            self.batch_calls.append((query, list(zip(*args, strict=True))))
+            return [{"org_id": org_id, "user_identifier": uid} for org_id, uid in zip(*args[:2], strict=True)]
         if "FROM model_pricing" in query:
             self.pricing_fetched += 1
             return [
@@ -121,10 +127,6 @@ class _FakeConn:
 
     async def copy_records_to_table(self, table_name: str, *, records, columns):
         self.copy_calls.append((table_name, list(records)))
-
-    async def executemany(self, query: str, records):
-        self.executemany_calls.append((query, list(records)))
-
 
 class _FakePool:
     def __init__(self, conn: _FakeConn) -> None:
@@ -241,13 +243,13 @@ async def test_ingest_worker_batched_pricing_sorted_upserts_and_clamping() -> No
     assert zoe_row[19] == "estimated"
 
     # 2. Seat upsert records are deterministically sorted by (org_id, user_identifier)
-    seat_records = next(recs for q, recs in conn.executemany_calls if "INSERT INTO seats" in q)
+    seat_records = next(recs for q, recs in conn.batch_calls if "INSERT INTO seats" in q)
     seat_keys = [(r[0], r[1]) for r in seat_records]
     assert seat_keys == sorted(seat_keys)
 
     # 3. Daily stats records are deterministically sorted and numerically guarded
     daily_records = next(
-        recs for q, recs in conn.executemany_calls if "INSERT INTO daily_user_stats" in q
+        recs for q, recs in conn.batch_calls if "INSERT INTO daily_user_stats" in q
     )
     daily_keys = [(r[0], r[1], r[2], r[4], r[5], r[6]) for r in daily_records]
     assert daily_keys == sorted(daily_keys)

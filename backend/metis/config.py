@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     kafka_replication_factor: int = 1
     kafka_auto_create_topics: bool = True
     kafka_stream_id: str = "default"
+    kafka_adopt_existing_stream_topics: bool = False
     kafka_consumer_group: str = "metis-ingest-workers"
     kafka_security_protocol: str = "PLAINTEXT"  # PLAINTEXT | SSL | SASL_PLAINTEXT | SASL_SSL
     kafka_sasl_mechanism: str = ""  # SCRAM-SHA-256 | SCRAM-SHA-512 | PLAIN
@@ -114,6 +115,7 @@ class Settings(BaseSettings):
     metis_demo_mode: bool = False
     log_format: Literal["text", "json"] = "text"
     metrics_enabled: bool = False
+    cloudwatch_pipeline_scope: str = ""
 
     @field_validator("ingest_backend", "metis_run_mode", mode="before")
     @classmethod

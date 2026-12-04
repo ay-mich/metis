@@ -16,7 +16,11 @@ from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
-from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
+from opentelemetry.proto.common.v1.common_pb2 import (
+    AnyValue,
+    InstrumentationScope,
+    KeyValue,
+)
 from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord, ResourceLogs, ScopeLogs
 from opentelemetry.proto.metrics.v1.metrics_pb2 import (
     AggregationTemporality,
@@ -1328,3 +1332,377 @@ def test_opencode_user_prompt_ignores_literal_event_name_body() -> None:
     assert captures[0].agent_type == "opencode"
     assert captures[0].session_id == "sess-oc-2"
     assert captures[0].prompt_text == "Refactor auth middleware"
+
+
+def test_full_capture_redacts_credentials_before_emitting() -> None:
+    from metis.analytics.content_analysis import detect_sensitive_patterns
+    from metis.ingest.allowlist import REDACTED_CREDENTIAL_MARKER
+
+    org_id = uuid4()
+    ts = 1_700_000_000_000_000_000
+    secrets = (
+        "sk-proj-secret1234567890abcdef",
+        "AKIAIOSFODNN7EXAMPLE",
+        "mt_live_secretkey12345",
+        "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig12345",
+        "ghp_1234567890abcdefghijklmnop",
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAnFakeKeyMaterial\n-----END RSA PRIVATE KEY-----",
+    )
+    req = ExportLogsServiceRequest(
+        resource_logs=[
+            ResourceLogs(
+                resource=Resource(attributes=[_kv("service.name", "claude-code")]),
+                scope_logs=[
+                    ScopeLogs(
+                        log_records=[
+                            LogRecord(
+                                time_unix_nano=ts,
+                                attributes=[
+                                    _kv("event.name", "claude_code.user_prompt"),
+                                    _kv("user.email", "dev@acme.dev"),
+                                    _kv("session.id", "sess-cred-1"),
+                                    _kv(
+                                        "prompt",
+                                        f"Please check akia and aiza words plus {secrets[0]} and {secrets[1]} and {secrets[2]}",
+                                    ),
+                                    _kv(
+                                        "assistant_response",
+                                        f"Do not paste {secrets[3]} or:\n{secrets[5]}",
+                                    ),
+                                    _kv("tool_parameters", f'{{"token":"{secrets[4]}"}}'),
+                                ],
+                            )
+                        ]
+                    )
+                ],
+            )
+        ]
+    )
+
+    items = parse_otlp_logs(
+        req.SerializeToString(), "application/x-protobuf", org_id=org_id, capture_content=True
+    )
+    captures = [item for item in items if isinstance(item, ContentCapture)]
+    assert len(captures) == 1
+    cap = captures[0]
+    assert cap.prompt_text is not None
+    assert cap.response_text is not None
+    assert cap.tool_arguments is not None
+    assert "akia and aiza words" in cap.prompt_text
+    for secret in secrets:
+        assert secret not in repr(items)
+    assert "MIIEowIBAAKCAQEAnFakeKeyMaterial" not in repr(items)
+    assert REDACTED_CREDENTIAL_MARKER in cap.prompt_text
+    assert REDACTED_CREDENTIAL_MARKER in cap.response_text
+    assert REDACTED_CREDENTIAL_MARKER in cap.tool_arguments
+    assert detect_sensitive_patterns(cap.prompt_text) is True
+
+
+def test_capture_redacts_before_truncation_and_metadata_uses_the_same_detector() -> None:
+    from metis.ingest.allowlist import safe_metadata_text
+
+    placeholder = "AKIA" + "A" * 16
+    assert safe_metadata_text(placeholder, identifier=True) is None
+    request = ExportLogsServiceRequest(resource_logs=[ResourceLogs(scope_logs=[ScopeLogs(log_records=[
+        LogRecord(attributes=[
+            _kv("event.name", "claude_code.api_request"),
+            _kv("prompt", "x" * 16_374 + " " + placeholder),
+            _kv("assistant_response", "ordinary\x00 response"),
+        ]),
+    ])])])
+    items = parse_otlp_logs(request.SerializeToString(), "application/x-protobuf", uuid4(), capture_content=True)
+    [capture] = [item for item in items if isinstance(item, ContentCapture)]
+    assert "AKIA" not in (capture.prompt_text or "")
+    assert "[REDACTED_" not in (capture.prompt_text or "")
+    assert capture.response_text == "ordinary response"
+    assert capture.has_sensitive_pattern
+
+
+def test_capture_redaction_preserves_prose_and_json_while_covering_more_credentials() -> None:
+    import base64
+    import json
+
+    from metis.ingest.allowlist import (
+        REDACTED_CREDENTIAL_MARKER,
+        contains_credential,
+        redact_credential_text,
+    )
+
+    marker = REDACTED_CREDENTIAL_MARKER
+    prose = "Do not shoot the bearer of bad news. Use Bearer token auth. Basic introductory notes."
+    assert redact_credential_text(prose) == prose
+    assert not contains_credential(prose)
+
+    malformed_pem = "-----BEGIN PRIVATE KEY-----\n" + prose + "\nKeep the rest of the text."
+    assert redact_credential_text(malformed_pem) == marker + "\n" + malformed_pem.split("\n", 1)[1]
+    closed_pem = "-----BEGIN PRIVATE KEY-----\nQUJD\n-----END PRIVATE KEY-----\n" + prose
+    assert redact_credential_text(closed_pem) == marker + "\n" + prose
+
+    fields = {"headers": {"Authorization": "Bearer abc", "X-Api-Key": "short"}, "ok": True, "note": prose}
+    assert json.loads(redact_credential_text(json.dumps(fields))) == {
+        "headers": {"Authorization": marker, "X-Api-Key": marker}, "ok": True, "note": prose,
+    }
+    unpadded = base64.b64encode(b"test:dummy12").decode().rstrip("=")
+    for prefix in ("sk_test_", "rk_live_", "whsec_", "ASIA", "glpat-", "hf_", "pypi-", "npm_"):
+        credential = prefix + "A" * 16
+        assert redact_credential_text(credential) == marker
+        assert contains_credential(credential)
+    assert redact_credential_text(f"Basic {unpadded}") == marker
+    assert redact_credential_text("postgres://dummy:fake@localhost/db") == f"postgres://{marker}@localhost/db"
+
+
+def test_credential_scanner_is_fast_on_long_plain_capture_text() -> None:
+    from time import thread_time
+
+    from metis.ingest.allowlist import contains_credential, redact_credential_text
+
+    text = "a" * (128 * 1024)
+    start = thread_time()
+    assert redact_credential_text(text) == text
+    assert not contains_credential(text)
+    # CPU time excludes scheduling delays. The old scanner needed several seconds
+    # for each pass, while the fixed scanner normally takes tens of milliseconds.
+    assert thread_time() - start < 1.0
+
+
+def test_duplicate_json_keys_only_flag_captures_when_content_is_redacted() -> None:
+    from metis.ingest.allowlist import contains_credential, redact_credential_text
+    from metis.ingest.otlp import clean_capture_field
+
+    ordinary = '{"label": "one", "label": "two"}'
+    assert redact_credential_text(ordinary) == ordinary
+    assert clean_capture_field(ordinary) == (ordinary, False)
+    assert not contains_credential(ordinary)
+
+    synthetic = "synthetic-credential-fixture"
+    for value in (
+        f'{{"key":"apiKey","key":"other","value":"{synthetic}"}}',
+        f'{{"key":"other","key":"apiKey","value":"{synthetic}"}}',
+        f'{{"details":{{"password":"{synthetic}"}},"details":"replacement"}}',
+    ):
+        redacted, flagged = clean_capture_field(value)
+        assert flagged and contains_credential(value)
+        assert synthetic not in redacted
+
+
+async def test_worker_skips_queued_content_captures_after_opt_out() -> None:
+    from contextlib import asynccontextmanager
+    from datetime import UTC, datetime
+
+    from metis.ingest.worker import IngestWorker
+
+    org_opted_out = uuid4()
+    org_opted_in = uuid4()
+    now = datetime.now(UTC)
+
+    inserted_captures: list[list[tuple]] = []
+
+    class _StubConn:
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+        async def fetch(self, sql: str, *args):
+            if "lock_capture_policies" in sql:
+                requested = set(args[0])
+                return [{"org_id": oid, "capture_generation": 2} for oid in (org_opted_in,) if oid in requested]
+            return []
+
+        async def executemany(self, sql: str, rows) -> None:
+            if "INSERT INTO content_captures" in sql:
+                inserted_captures.append(list(rows))
+
+    class _Pool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield _StubConn()
+
+    worker = IngestWorker(_Pool())  # type: ignore[arg-type]
+    cap_out = ContentCapture(
+        org_id=org_opted_out,
+        occurred_at=now,
+        session_id="s-out",
+        user_identifier="dev@acme.dev",
+        team_name="Core",
+        agent_type="claude_code",
+        model="claude-sonnet-4-6",
+        capture_type="prompt",
+        tool_name=None,
+        prompt_text="queued before opt-out",
+        response_text=None,
+        tool_arguments=None,
+        content_bytes=21,
+    )
+    cap_in = ContentCapture(
+        org_id=org_opted_in,
+        occurred_at=now,
+        session_id="s-in",
+        user_identifier="dev@acme.dev",
+        team_name="Core",
+        agent_type="claude_code",
+        model="claude-sonnet-4-6",
+        capture_type="prompt",
+        tool_name=None,
+        prompt_text="still opted in",
+        response_text=None,
+        tool_arguments=None,
+        content_bytes=14,
+        capture_generation=2,
+    )
+    await worker.flush_batch([cap_out, cap_in])
+    assert len(inserted_captures) == 1
+    assert len(inserted_captures[0]) == 1
+    assert inserted_captures[0][0][0] == org_opted_in
+
+    inserted_captures.clear()
+    cap_in.capture_generation = 0
+    await worker.flush_batch([cap_out, cap_in])
+    assert inserted_captures == []
+
+
+def test_deterministic_event_ids_for_common_logs_and_scalar_metrics() -> None:
+    org_id = uuid4()
+    ts = 1_700_000_000_123_456_789
+
+    def _build_log(time_ns: int, input_tokens: int = 120) -> bytes:
+        req = ExportLogsServiceRequest(
+            resource_logs=[
+                ResourceLogs(
+                    resource=Resource(attributes=[_kv("service.name", "claude-code")]),
+                    scope_logs=[
+                        ScopeLogs(
+                            log_records=[
+                                LogRecord(
+                                    time_unix_nano=time_ns,
+                                    attributes=[
+                                        _kv("event.name", "claude_code.api_request"),
+                                        _kv("user.email", "dev@acme.dev"),
+                                        _kv("session.id", "sess-retry-1"),
+                                        _kv("model", "claude-sonnet-4-6"),
+                                        _kv("input_tokens", input_tokens),
+                                        _kv("output_tokens", 45),
+                                        _kv("duration_ms", 310),
+                                    ],
+                                ),
+                                LogRecord(
+                                    time_unix_nano=time_ns,
+                                    attributes=[
+                                        _kv("event.name", "claude_code.api_error"),
+                                        _kv("user.email", "dev@acme.dev"),
+                                        _kv("session.id", "sess-retry-1"),
+                                        _kv("model", "claude-sonnet-4-6"),
+                                        _kv("status_code", 429),
+                                    ],
+                                ),
+                                LogRecord(
+                                    time_unix_nano=time_ns,
+                                    attributes=[
+                                        _kv("event.name", "claude_code.tool_result"),
+                                        _kv("user.email", "dev@acme.dev"),
+                                        _kv("session.id", "sess-retry-1"),
+                                        _kv("tool_name", "Read"),
+                                        _kv("decision", "accept"),
+                                        _kv("success", True),
+                                    ],
+                                ),
+                            ]
+                        )
+                    ],
+                )
+            ]
+        )
+        return req.SerializeToString()
+
+    first = parse_otlp_logs(_build_log(ts), "application/x-protobuf", org_id=org_id)
+    retry = parse_otlp_logs(_build_log(ts), "application/x-protobuf", org_id=org_id)
+    different = parse_otlp_logs(_build_log(ts, input_tokens=121), "application/x-protobuf", org_id=org_id)
+    no_client_ts = parse_otlp_logs(_build_log(0), "application/x-protobuf", org_id=org_id)
+
+    assert len(first) == 3
+    assert all(item.event_id is not None for item in first)
+    assert [item.event_id for item in first] == [item.event_id for item in retry]
+    assert first[0].event_id != different[0].event_id
+    # Never hash server-fallback timestamps when client time_unix_nano == 0
+    assert all(item.event_id is None for item in no_client_ts)
+
+    repeated_log = ExportLogsServiceRequest.FromString(_build_log(ts))
+    records = repeated_log.resource_logs[0].scope_logs[0].log_records
+    records[0].attributes.append(_kv("prompt", "An example prompt"))
+    records.add().CopyFrom(records[0])
+    repeated_payload = repeated_log.SerializeToString()
+    parsed_logs = parse_otlp_logs(repeated_payload, "application/x-protobuf", org_id=org_id)
+    assert len({item.event_id for item in parsed_logs}) == 4
+    opted_in = parse_otlp_logs(repeated_payload, "application/x-protobuf", org_id=org_id, capture_content=True)
+    assert sum(isinstance(item, ContentCapture) for item in opted_in) == 2
+    assert [item.event_id for item in opted_in if not isinstance(item, ContentCapture)] == [
+        item.event_id for item in parsed_logs
+    ]
+    reorder = list(reversed(records))
+    del records[:]
+    records.extend(reorder)
+    reordered_logs = parse_otlp_logs(repeated_log.SerializeToString(), "application/x-protobuf", org_id=org_id)
+    assert sorted(item.event_id for item in parsed_logs) == sorted(item.event_id for item in reordered_logs)
+
+    def _build_metric(time_ns: int, value: int = 1, instance: str = "agent-1", scope: str = "otel") -> bytes:
+        req = ExportMetricsServiceRequest(
+            resource_metrics=[
+                ResourceMetrics(
+                    resource=Resource(attributes=[
+                        _kv("service.name", "claude-code"), _kv("service.instance.id", instance),
+                    ]),
+                    scope_metrics=[
+                        ScopeMetrics(
+                            scope=InstrumentationScope(name=scope),
+                            metrics=[
+                                Metric(
+                                    name="claude_code.session.count",
+                                    sum=Sum(
+                                        aggregation_temporality=AggregationTemporality.AGGREGATION_TEMPORALITY_DELTA,
+                                        is_monotonic=True,
+                                        data_points=[
+                                            NumberDataPoint(
+                                                start_time_unix_nano=time_ns - 1_000_000 if time_ns else 0,
+                                                time_unix_nano=time_ns,
+                                                as_int=value,
+                                                attributes=[
+                                                    _kv("user.email", "dev@acme.dev"),
+                                                    _kv("session.id", "sess-retry-1"),
+                                                ],
+                                            )
+                                        ],
+                                    ),
+                                )
+                            ]
+                        )
+                    ],
+                )
+            ]
+        )
+        return req.SerializeToString()
+
+    m_first = parse_otlp_metrics(_build_metric(ts), "application/x-protobuf", org_id=org_id)
+    m_retry = parse_otlp_metrics(_build_metric(ts), "application/x-protobuf", org_id=org_id)
+    m_diff = parse_otlp_metrics(_build_metric(ts, value=2), "application/x-protobuf", org_id=org_id)
+    m_zero = parse_otlp_metrics(_build_metric(0), "application/x-protobuf", org_id=org_id)
+
+    assert isinstance(m_first[0], ActivityMetric)
+    assert m_first[0].event_id is not None
+    assert m_first[0].event_id == m_retry[0].event_id
+    assert m_first[0].event_id != m_diff[0].event_id
+    assert m_first[0].event_id != parse_otlp_metrics(
+        _build_metric(ts, instance="agent-2"), "application/x-protobuf", org_id=org_id
+    )[0].event_id
+    assert m_first[0].event_id != parse_otlp_metrics(
+        _build_metric(ts, scope="other-scope"), "application/x-protobuf", org_id=org_id
+    )[0].event_id
+    assert m_zero[0].event_id is None
+
+    repeated_metric = ExportMetricsServiceRequest.FromString(_build_metric(ts))
+    points = repeated_metric.resource_metrics[0].scope_metrics[0].metrics[0].sum.data_points
+    points.add().CopyFrom(points[0])
+    payload = repeated_metric.SerializeToString()
+    parsed_metrics = parse_otlp_metrics(payload, "application/x-protobuf", org_id=org_id)
+    assert len({item.event_id for item in parsed_metrics}) == 2
+    assert [item.event_id for item in parsed_metrics] == [
+        item.event_id for item in parse_otlp_metrics(payload, "application/x-protobuf", org_id=org_id)
+    ]

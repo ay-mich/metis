@@ -9,14 +9,22 @@ from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from functools import lru_cache, partial
-from typing import Annotated
+from typing import Annotated, Literal
 
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from google.protobuf import json_format
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
+    ExportLogsPartialSuccess,
+    ExportLogsServiceResponse,
+)
 from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
     ExportMetricsPartialSuccess,
     ExportMetricsServiceResponse,
+)
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+    ExportTracePartialSuccess,
+    ExportTraceServiceResponse,
 )
 from starlette.concurrency import run_in_threadpool
 
@@ -32,14 +40,20 @@ from metis.ingest.otlp import (
     InvalidEventTimestampError,
     MetricsParseResult,
     PayloadTooLargeError,
+    _SourceItems,
     decompress_body,
     event_time_window,
     parse_otlp_logs_with_observations,
     parse_otlp_metrics_with_status,
     parse_otlp_traces_with_observations,
 )
+from metis.ingest.stream import (
+    StreamRecordTooLargeError,
+    normalize_stream_item,
+    prepare_stream_item,
+)
 from metis.ingest.worker import IngestWorker
-from metis.models import IngestItem, KeyUsageEvent
+from metis.models import ContentCapture, IngestItem, KeyUsageEvent
 from metis.tenant import control_connection
 
 logger = logging.getLogger("metis.ingest.router")
@@ -268,17 +282,57 @@ def _parse_payload[ParsedPayload: (list[IngestItem], MetricsParseResult)](
     encoding: str | None,
     max_bytes: int,
     resolved: ResolvedKey,
+    encode_for_stream: bool = True,
 ) -> ParsedPayload:
     body = decompress_body(raw, encoding, max_bytes=max_bytes)
     team = safe_metadata_text(resolved.default_team or "")
     parsed = parser(body, content_type, org_id=resolved.org_id, default_team=team)
     items = parsed.items if isinstance(parsed, MetricsParseResult) else parsed
     min_time, max_time = event_time_window(datetime.now(UTC))
-    for item in items:
+
+    valid_items: list[IngestItem] = []
+    encoded_items: list[bytes] | None = [] if encode_for_stream else None
+    rejections: dict[type[ValueError], str] = {}
+    rejected_sources: set[int] = set()
+    sources = items.source_indexes if isinstance(items, _SourceItems) else range(len(items))
+    for source, item in zip(sources, items, strict=True):
         if not min_time <= item.occurred_at <= max_time:
-            raise InvalidEventTimestampError("Invalid OTLP event timestamp")
+            rejected_sources.add(source)
+            rejections[InvalidEventTimestampError] = "Invalid OTLP event timestamp"
+            continue
         if settings.ingest_lock_key_team:
             item.team_name = team or "Unassigned"
+        if isinstance(item, ContentCapture):
+            item.capture_generation = resolved.capture_generation
+        try:
+            if encoded_items is None:
+                normalized = normalize_stream_item(item)
+            else:
+                normalized, encoded = prepare_stream_item(item)
+                encoded_items.append(encoded)
+        except StreamRecordTooLargeError:
+            rejected_sources.add(source)
+            rejections[PayloadTooLargeError] = "OTLP record exceeds maximum stream envelope size"
+            continue
+        except (TypeError, ValueError):
+            rejected_sources.add(source)
+            rejections[ValueError] = "Invalid OTLP record fields"
+            continue
+        valid_items.append(normalized)
+
+    if items and not valid_items:
+        error_type = next((error for error in rejections if error is not PayloadTooLargeError), PayloadTooLargeError)
+        raise error_type(rejections[error_type])
+
+    if isinstance(parsed, MetricsParseResult):
+        parsed.rejected_data_points += len(rejected_sources - parsed.rejected_source_indexes)
+        if rejections:
+            parsed.error_message = "; ".join(filter(None, (parsed.error_message, *rejections.values())))
+            parsed.rejected_error_types = tuple(error.__name__ for error in rejections)
+        parsed.items = valid_items
+        parsed.encoded_items = encoded_items
+    else:
+        parsed[:] = valid_items
     return parsed
 
 
@@ -288,20 +342,36 @@ def _otlp_ok_response(content_type: str) -> Response:
     return Response(content=b"", media_type="application/x-protobuf", status_code=200)
 
 
-def _otlp_metrics_response(
+def _otlp_partial_response(
+    signal: Literal["logs", "metrics", "traces"],
     content_type: str,
     *,
-    rejected_data_points: int = 0,
+    rejected_count: int = 0,
     error_message: str = "",
 ) -> Response:
-    if rejected_data_points <= 0:
+    if rejected_count <= 0:
         return _otlp_ok_response(content_type)
-    msg = ExportMetricsServiceResponse(
-        partial_success=ExportMetricsPartialSuccess(
-            rejected_data_points=rejected_data_points,
-            error_message=error_message,
+    if signal == "logs":
+        msg = ExportLogsServiceResponse(
+            partial_success=ExportLogsPartialSuccess(
+                rejected_log_records=rejected_count,
+                error_message=error_message,
+            )
         )
-    )
+    elif signal == "traces":
+        msg = ExportTraceServiceResponse(
+            partial_success=ExportTracePartialSuccess(
+                rejected_spans=rejected_count,
+                error_message=error_message,
+            )
+        )
+    else:
+        msg = ExportMetricsServiceResponse(
+            partial_success=ExportMetricsPartialSuccess(
+                rejected_data_points=rejected_count,
+                error_message=error_message,
+            )
+        )
     if "json" in content_type.lower():
         body = json_format.MessageToJson(msg, indent=None).encode("utf-8")
         return Response(content=body, media_type="application/json", status_code=200)
@@ -389,6 +459,90 @@ def _record_key_usage(
         )
 
 
+async def _publish_parsed_signal(
+    request: Request,
+    resolved: ResolvedKey,
+    *,
+    signal: Literal["logs", "metrics", "traces"],
+    content_type: str,
+    started_at: float,
+    raw_len: int,
+    parsed: MetricsParseResult,
+) -> Response:
+    """Publish parsed items or return a retryable HTTP error / OTLP partial_success response."""
+    items = parsed.items
+    if items:
+        worker: IngestWorker = request.app.state.ingest_worker
+        try:
+            accepted = (
+                await worker.publish_many(items, encoded_items=parsed.encoded_items)
+                if hasattr(worker, "publish_many")
+                else worker.enqueue_many(items)
+            )
+        except StreamRecordTooLargeError as exc:
+            await _record_otlp_dlq(
+                request,
+                resolved,
+                signal=signal,
+                error_type=PayloadTooLargeError.__name__,
+                payload_bytes=raw_len,
+            )
+            _record_key_usage(
+                request,
+                resolved,
+                signal=signal,
+                started_at=started_at,
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                bytes_received=raw_len,
+                events_count=0,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=str(exc),
+            ) from exc
+        if not accepted:
+            err_status, err_detail, err_headers = _ingest_rejection(worker)
+            _record_key_usage(
+                request,
+                resolved,
+                signal=signal,
+                started_at=started_at,
+                status_code=err_status,
+                bytes_received=raw_len,
+                events_count=0,
+            )
+            raise HTTPException(
+                status_code=err_status,
+                detail=err_detail,
+                headers=err_headers,
+            )
+
+    for err_type in parsed.rejected_error_types:
+        await _record_otlp_dlq(
+            request,
+            resolved,
+            signal=signal,
+            error_type=err_type,
+            payload_bytes=raw_len,
+        )
+
+    _record_key_usage(
+        request,
+        resolved,
+        signal=signal,
+        started_at=started_at,
+        status_code=200,
+        bytes_received=raw_len,
+        events_count=len(items),
+    )
+    return _otlp_partial_response(
+        signal,
+        content_type,
+        rejected_count=parsed.rejected_data_points,
+        error_message=parsed.error_message,
+    )
+
+
 @router.post("/v1/logs")
 async def ingest_logs(request: Request) -> Response:
     resolved = await _authenticate_otlp(request)
@@ -419,8 +573,8 @@ async def ingest_logs(request: Request) -> Response:
         parsed = await run_in_threadpool(
             _parse_payload, parser, raw, content_type,
             request.headers.get("content-encoding"), max_bytes, resolved,
+            settings.ingest_backend != "memory",
         )
-        items = parsed.items
         if parsed.observations:
             worker = getattr(request.app.state, "ingest_worker", None)
             if worker is not None and hasattr(worker, "record_schema_observations"):
@@ -458,39 +612,15 @@ async def ingest_logs(request: Request) -> Response:
         )
         raise HTTPException(status_code=400, detail="Invalid OTLP logs payload") from exc
 
-    if items:
-        worker: IngestWorker = request.app.state.ingest_worker
-        accepted = (
-            await worker.publish_many(items)
-            if hasattr(worker, "publish_many")
-            else worker.enqueue_many(items)
-        )
-        if not accepted:
-            err_status, err_detail, err_headers = _ingest_rejection(worker)
-            _record_key_usage(
-                request,
-                resolved,
-                signal="logs",
-                started_at=t0,
-                status_code=err_status,
-                bytes_received=raw_len,
-                events_count=0,
-            )
-            raise HTTPException(
-                status_code=err_status,
-                detail=err_detail,
-                headers=err_headers,
-            )
-    _record_key_usage(
+    return await _publish_parsed_signal(
         request,
         resolved,
         signal="logs",
+        content_type=content_type,
         started_at=t0,
-        status_code=200,
-        bytes_received=raw_len,
-        events_count=len(items),
+        raw_len=raw_len,
+        parsed=parsed,
     )
-    return _otlp_ok_response(content_type)
 
 
 @router.post("/v1/metrics")
@@ -519,8 +649,8 @@ async def ingest_metrics(request: Request) -> Response:
         parsed = await run_in_threadpool(
             _parse_payload, parse_otlp_metrics_with_status, raw, content_type,
             request.headers.get("content-encoding"), max_bytes, resolved,
+            settings.ingest_backend != "memory",
         )
-        items = parsed.items
         if parsed.observations:
             worker = getattr(request.app.state, "ingest_worker", None)
             if worker is not None and hasattr(worker, "record_schema_observations"):
@@ -558,42 +688,14 @@ async def ingest_metrics(request: Request) -> Response:
         )
         raise HTTPException(status_code=400, detail="Invalid OTLP metrics payload") from exc
 
-    if items:
-        worker: IngestWorker = request.app.state.ingest_worker
-        accepted = (
-            await worker.publish_many(items)
-            if hasattr(worker, "publish_many")
-            else worker.enqueue_many(items)
-        )
-        if not accepted:
-            err_status, err_detail, err_headers = _ingest_rejection(worker)
-            _record_key_usage(
-                request,
-                resolved,
-                signal="metrics",
-                started_at=t0,
-                status_code=err_status,
-                bytes_received=raw_len,
-                events_count=0,
-            )
-            raise HTTPException(
-                status_code=err_status,
-                detail=err_detail,
-                headers=err_headers,
-            )
-    _record_key_usage(
+    return await _publish_parsed_signal(
         request,
         resolved,
         signal="metrics",
+        content_type=content_type,
         started_at=t0,
-        status_code=200,
-        bytes_received=raw_len,
-        events_count=len(items),
-    )
-    return _otlp_metrics_response(
-        content_type,
-        rejected_data_points=parsed.rejected_data_points,
-        error_message=parsed.error_message,
+        raw_len=raw_len,
+        parsed=parsed,
     )
 
 
@@ -620,7 +722,6 @@ async def ingest_traces(request: Request) -> Response:
         )
         raise
 
-    events_count = 0
     if raw:
         try:
             parser = partial(
@@ -631,8 +732,8 @@ async def ingest_traces(request: Request) -> Response:
             parsed = await run_in_threadpool(
                 _parse_payload, parser, raw, content_type,
                 request.headers.get("content-encoding"), max_bytes, resolved,
+                settings.ingest_backend != "memory",
             )
-            items = parsed.items
             worker = getattr(request.app.state, "ingest_worker", None)
             if parsed.observations and worker is not None and hasattr(worker, "record_schema_observations"):
                 worker.record_schema_observations(parsed.observations)
@@ -669,30 +770,16 @@ async def ingest_traces(request: Request) -> Response:
             )
             raise HTTPException(status_code=400, detail="Invalid OTLP traces payload") from exc
 
-        events_count = len(items)
-        if items:
-            worker: IngestWorker = request.app.state.ingest_worker
-            accepted = (
-                await worker.publish_many(items)
-                if hasattr(worker, "publish_many")
-                else worker.enqueue_many(items)
-            )
-            if not accepted:
-                err_status, err_detail, err_headers = _ingest_rejection(worker)
-                _record_key_usage(
-                    request,
-                    resolved,
-                    signal="traces",
-                    started_at=t0,
-                    status_code=err_status,
-                    bytes_received=raw_len,
-                    events_count=0,
-                )
-                raise HTTPException(
-                    status_code=err_status,
-                    detail=err_detail,
-                    headers=err_headers,
-                )
+        return await _publish_parsed_signal(
+            request,
+            resolved,
+            signal="traces",
+            content_type=content_type,
+            started_at=t0,
+            raw_len=raw_len,
+            parsed=parsed,
+        )
+
     _record_key_usage(
         request,
         resolved,
@@ -700,7 +787,7 @@ async def ingest_traces(request: Request) -> Response:
         started_at=t0,
         status_code=200,
         bytes_received=raw_len,
-        events_count=events_count,
+        events_count=0,
     )
     return _otlp_ok_response(content_type)
 

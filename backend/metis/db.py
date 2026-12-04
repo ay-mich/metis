@@ -132,17 +132,23 @@ async def create_runtime_pool(process: Literal["edge", "worker"]) -> asyncpg.Poo
 
 
 async def get_default_org_id(pool: asyncpg.Pool) -> UUID:
-    # A separately deployed worker may start before the edge bootstraps the workspace.
+    # Local workers may start while the edge is still initializing the database.
     for attempt in range(15):
-        async with control_connection(pool) as conn:
-            org_id = await conn.fetchval(
-                "SELECT id FROM organizations WHERE slug = $1", settings.default_org_slug
-            )
+        try:
+            async with control_connection(pool) as conn:
+                org_id = await conn.fetchval(
+                    "SELECT id FROM organizations WHERE slug = $1", settings.default_org_slug
+                )
+        except asyncpg.UndefinedTableError:
+            org_id = None
         if org_id is not None:
             return org_id
         if attempt < 14:
             await asyncio.sleep(2)
-    raise RuntimeError("The dashboard edge must initialize the workspace before workers can start")
+    raise RuntimeError(
+        "The default workspace is missing. Run metis.db_admin migrate for shared mode "
+        "or start the dashboard edge first in local mode."
+    )
 
 
 def month_bounds(year: int, month: int) -> tuple[date, date]:
@@ -304,6 +310,7 @@ class PartitionManager:
         await conn.execute("DELETE FROM platform_auth_events WHERE occurred_at < $1", security_cutoff)
         await conn.execute("DELETE FROM platform_dlq_events WHERE occurred_at < $1", security_cutoff)
         await conn.execute("DELETE FROM platform_http_hourly WHERE bucket_hour < $1", platform_cutoff)
+        await conn.execute("DELETE FROM platform_workspace_http_hourly WHERE bucket_hour < $1", platform_cutoff)
         await conn.execute("DELETE FROM platform_pipeline_hourly WHERE bucket_hour < $1", platform_cutoff)
         await conn.execute(
             "DELETE FROM platform_instance_snapshots WHERE captured_at < $1", platform_cutoff
@@ -343,7 +350,7 @@ class PartitionManager:
                 logger.exception("PartitionManager daily run failed")
 
 
-async def bootstrap_default_org(pool: asyncpg.Pool) -> UUID:
+async def bootstrap_default_org(pool: asyncpg.Pool, *, register_ingest_key: bool = True) -> UUID:
     """Ensure the default org exists and register an optional operator-supplied key."""
     async with control_connection(pool, transaction=True) as conn:
         org_row = await conn.fetchrow(
@@ -358,6 +365,8 @@ async def bootstrap_default_org(pool: asyncpg.Pool) -> UUID:
         )
         org_id: UUID = org_row["id"]
 
+        if not register_ingest_key:
+            return org_id
         raw_key = settings.initial_ingest_key.strip()
         if not raw_key:
             return org_id

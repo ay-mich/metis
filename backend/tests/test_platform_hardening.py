@@ -387,8 +387,10 @@ async def test_prune_platform_telemetry_prunes_oidc_states_and_invitations(monke
     assert invite_call[1] == (now, now - timedelta(days=30))
 
 
-def test_configure_logging_json_emits_valid_json_lines() -> None:
+def test_configure_logging_json_emits_valid_json_lines(monkeypatch) -> None:
     stream = io.StringIO()
+    uv_access = logging.getLogger("uvicorn.access")
+    monkeypatch.setattr(uv_access, "handlers", [logging.NullHandler()])
     try:
         configure_logging("json")
         root = logging.getLogger()
@@ -406,8 +408,7 @@ def test_configure_logging_json_emits_valid_json_lines() -> None:
 
         uv_error = logging.getLogger("uvicorn.error")
         uv_error.info("uvicorn startup %d", 8000)
-        uv_access = logging.getLogger("uvicorn.access")
-        uv_access.info("GET /healthz 200")
+        uv_access.info('%s - "%s %s HTTP/%s" %d', "localhost", "GET", "/healthz?audit=sample", "1.1", 200)
 
         lines = [line for line in stream.getvalue().splitlines() if line.strip()]
         assert len(lines) == 4
@@ -431,7 +432,19 @@ def test_configure_logging_json_emits_valid_json_lines() -> None:
 
         fourth = json.loads(lines[3])
         assert fourth["logger"] == "uvicorn.access"
-        assert fourth["message"] == "GET /healthz 200"
+        assert fourth["message"] == 'localhost - "GET /healthz HTTP/1.1" 200'
+    finally:
+        configure_logging("text")
+
+
+@pytest.mark.parametrize("log_format", ["text", "json"])
+def test_configure_logging_preserves_disabled_uvicorn_access(log_format, monkeypatch) -> None:
+    access = logging.getLogger("uvicorn.access")
+    monkeypatch.setattr(access, "handlers", [])
+    monkeypatch.setattr(access, "propagate", False)
+    try:
+        configure_logging(log_format)
+        assert not access.hasHandlers()
     finally:
         configure_logging("text")
 
@@ -570,6 +583,9 @@ async def test_worker_health_server_metrics_and_probes(monkeypatch) -> None:
     pool = _StubPool(uuid4())
 
     class _StubConsumer:
+        def __init__(self) -> None:
+            self.partition_progress = {}
+
         def progress_status(self) -> dict:
             return {
                 "worker_state": "catching_up",
@@ -657,6 +673,31 @@ async def test_worker_health_server_metrics_and_probes(monkeypatch) -> None:
     finally:
         server.close()
         await server.wait_closed()
+
+
+async def test_hosted_monitor_reports_auth_lookup_and_dashboard_independently(monkeypatch, capsys) -> None:
+    from metis.auth import IngestKeyLookupBusy
+    from metis.main import _sample_edge_pipeline
+
+    monkeypatch.setattr(settings, "cloudwatch_pipeline_scope", "test-deployment")
+
+    async def ready(_target):
+        return True, None
+
+    class BusyKeyCache:
+        async def resolve(self, _probe_key):
+            raise IngestKeyLookupBusy
+
+    monkeypatch.setattr("metis.main._check_db_ready", ready)
+    monkeypatch.setattr("metis.main._check_transport_ready", ready)
+    await _sample_edge_pipeline(None, None, BusyKeyCache(), "synthetic-probe")  # type: ignore[arg-type]
+    line = capsys.readouterr().out
+    event = json.loads(line)
+    assert event["Deployment"] == "test-deployment"
+    assert event["DashboardReady"] == 1
+    assert event["AuthenticatedIngestReady"] == 0
+    assert event["_aws"]["CloudWatchMetrics"][0]["Dimensions"] == [["Deployment"]]
+    assert "synthetic-probe" not in line
 
 
 @pytest.mark.asyncio

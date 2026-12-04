@@ -9,6 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from metis.ingest.allowlist import REDACTED_CREDENTIAL_MARKER, contains_credential
 
 INTENT_LABELS: dict[str, str] = {
     "debugging": "Debugging & Errors",
@@ -98,19 +103,6 @@ _CODE_CONTEXT_RE = re.compile(
     re.MULTILINE,
 )
 
-# Boolean-only secret detection. Never return or log matched groups.
-_SENSITIVE_PATTERN_RE = re.compile(
-    r"(?:"
-    r"\bsk-[A-Za-z0-9_-]{20,}\b|"
-    r"\bghp_[A-Za-z0-9]{20,}\b|"
-    r"\bAKIA[0-9A-Z]{16}\b|"
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|"
-    r"\bmts_[A-Za-z0-9_-]{16,}\b|"
-    r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b|"
-    r"\bAIza[0-9A-Za-z_-]{30,}\b"
-    r")"
-)
-
 LENGTH_BUCKETS: tuple[tuple[str, str, int, int | None], ...] = (
     ("short", "Short (<200)", 0, 200),
     ("medium", "Medium (200–1k)", 200, 1000),
@@ -138,13 +130,14 @@ def has_code_context(text: str | None) -> bool:
 
 
 def detect_sensitive_patterns(text: str | None) -> bool:
-    """Return True if text matches a known API key or private-key pattern.
+    """Return True if text matches a known or edge-redacted secret/key pattern.
 
     Security invariant: callers must never return, persist, or log the matched text.
     """
     if not text:
         return False
-    return bool(_SENSITIVE_PATTERN_RE.search(text[:8000]))
+    sample = text[:8000]
+    return REDACTED_CREDENTIAL_MARKER in text or contains_credential(sample)
 
 
 def prompt_length_bucket(char_len: int) -> str:
@@ -164,3 +157,41 @@ def normalize_prompt_fingerprint(text: str | None) -> str | None:
     if len(normalized) < 12:
         return None
     return hashlib.sha256(normalized[:512].encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass(slots=True)
+class PromptSampleAnalysis:
+    intents: dict[str, dict[str, Any]]
+    buckets: dict[str, dict[str, Any]]
+    duplicates: int
+    with_code: int
+    legacy_sensitive: int
+
+
+def analyze_prompt_samples(rows: Iterable[Mapping[str, Any]]) -> PromptSampleAnalysis:
+    analysis = PromptSampleAnalysis(
+        intents={key: {"captures": 0, "char_sum": 0, "sessions": set()} for key in INTENT_LABELS},
+        buckets={key: {"captures": 0, "char_sum": 0, "sessions": set()} for key, *_ in LENGTH_BUCKETS},
+        duplicates=0,
+        with_code=0,
+        legacy_sensitive=0,
+    )
+    seen_fingerprints: set[str] = set()
+    for row in rows:
+        text = row["prompt_sample"]
+        chars = int(row["prompt_chars"] or 0)
+        session = str(row["session_id"] or "")
+        intent = analysis.intents[classify_prompt_intent(text)]
+        bucket = analysis.buckets[prompt_length_bucket(chars)]
+        for stats in (intent, bucket):
+            stats["captures"] += 1
+            stats["char_sum"] += chars
+            if session and session != "unknown":
+                stats["sessions"].add(session)
+        analysis.with_code += has_code_context(text)
+        if row.get("needs_legacy_scan") and detect_sensitive_patterns(text):
+            analysis.legacy_sensitive += 1
+        if fingerprint := normalize_prompt_fingerprint(text):
+            analysis.duplicates += fingerprint in seen_fingerprints
+            seen_fingerprints.add(fingerprint)
+    return analysis
