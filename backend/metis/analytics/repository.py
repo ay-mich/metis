@@ -16,6 +16,7 @@ from metis.analytics.content_analysis import (
     LENGTH_BUCKETS,
     analyze_prompt_samples,
     classify_prompt_intent,
+    count_sensitive_captures,
     has_code_context,
 )
 from metis.analytics.insights import (
@@ -250,6 +251,20 @@ def _seat_fee_ctes(
         )"""
 
 
+def _agent_seen_cte(agent_clause: str, user_clause: str = "") -> str:
+    sources = " UNION ALL ".join(
+        f"SELECT user_identifier, MIN(occurred_at) AS first_seen_at, "
+        f"MAX(occurred_at) AS last_seen_at FROM {table} "
+        f"WHERE org_id = $1 {agent_clause} {user_clause} GROUP BY user_identifier"
+        for table in ("api_events", "tool_events", "activity_metrics")
+    )
+    return f""",
+        agent_seen AS (
+            SELECT user_identifier, MIN(first_seen_at) AS first_seen_at, MAX(last_seen_at) AS last_seen_at
+            FROM ({sources}) AS sightings GROUP BY user_identifier
+        )"""
+
+
 def _effective_seat_fee_select(
     seat_alias: str = "s", sub_alias: str = "ups", meta_alias: str = "wsm"
 ) -> str:
@@ -333,16 +348,7 @@ class AnalyticsRepository:
             stats = report_rollup(timezone, "$2::date", f"({until_day_param}::date + 1)", activity=True)
 
             if agent_vals:
-                agent_seen_cte = f""",
-                agent_seen AS (
-                    SELECT
-                        user_identifier,
-                        MIN(occurred_at) AS first_seen_at,
-                        MAX(occurred_at) AS last_seen_at
-                    FROM api_events
-                    WHERE org_id = $1 {agent_filter}
-                    GROUP BY user_identifier
-                )"""
+                agent_seen_cte = _agent_seen_cte(agent_filter)
                 first_seen_expr = "ag.first_seen_at"
                 last_seen_expr = "ag.last_seen_at"
                 dormant_expr = "(ag.last_seen_at IS NULL OR ag.last_seen_at < $3) AS is_dormant"
@@ -1288,20 +1294,25 @@ class AnalyticsRepository:
         weekly_rollup = report_rollup(timezone, weekly_start, weekly_end, user="$2", activity=True)
         request_rollup = report_rollup(timezone, "$3::date", daily_end, user="$2")
 
+        agent_seen = _agent_seen_cte(agent_4, "AND user_identifier = $2") if agent_vals else ""
+        seen_alias = "ag" if agent_vals else "s"
+        seen_join = "LEFT JOIN agent_seen ag USING (user_identifier)" if agent_vals else ""
+
         async with report_connection(self.pool, org_id, timezone) as conn:
             seat_row = await conn.fetchrow(
                 f"""
-                WITH {_seat_fee_ctes(user_clause="AND user_identifier = $2", agent_clause=agent_4, group_by_user=False)}
+                WITH {_seat_fee_ctes(user_clause="AND user_identifier = $2", agent_clause=agent_4, group_by_user=False)}{agent_seen}
                 SELECT
                     s.user_identifier,
                     COALESCE(s.display_name, s.user_identifier) AS display_name,
                     s.team_name,
                     s.is_licensed,
                     {_effective_seat_fee_select()},
-                    s.first_seen_at,
-                    s.last_seen_at,
-                    (s.last_seen_at IS NULL OR s.last_seen_at < $3) AS is_dormant
+                    {seen_alias}.first_seen_at,
+                    {seen_alias}.last_seen_at,
+                    ({seen_alias}.last_seen_at IS NULL OR {seen_alias}.last_seen_at < $3) AS is_dormant
                 FROM seats s
+                {seen_join}
                 CROSS JOIN workspace_sub_meta wsm
                 CROSS JOIN user_provider_subs ups
                 WHERE s.org_id = $1 AND s.user_identifier = $2
@@ -1313,18 +1324,18 @@ class AnalyticsRepository:
             )
 
             if seat_row is None:
+                seen_scope = f"FILTER (WHERE {agent_3.removeprefix('AND ')})" if agent_vals else ""
                 fallback = await conn.fetchrow(
                     f"""
                     WITH fallback_stats AS (
                         SELECT
                             user_identifier,
-                            team_name,
-                            MIN(day) AS first_day,
-                            MAX(day) AS last_day
+                            (array_agg(team_name ORDER BY day DESC, agent_type, team_name))[1] AS team_name,
+                            MIN(day) {seen_scope} AS first_day,
+                            MAX(day) {seen_scope} AS last_day
                         FROM daily_user_stats
                         WHERE org_id = $1 AND user_identifier = $2
-                        GROUP BY user_identifier, team_name
-                        LIMIT 1
+                        GROUP BY user_identifier
                     ),
                     workspace_sub_meta AS (
                         SELECT EXISTS(
@@ -2147,7 +2158,11 @@ class AnalyticsRepository:
                 SET
                     display_name = CASE WHEN $3::boolean THEN $4 ELSE s.display_name END,
                     team_name = CASE WHEN $5::boolean THEN $6 ELSE s.team_name END,
-                    monthly_seat_cost = CASE WHEN $7::boolean THEN $8 ELSE s.monthly_seat_cost END,
+                    monthly_seat_cost = CASE
+                        WHEN $12::boolean AND s.custom_seat_cost_override THEN 0
+                        WHEN $7::boolean THEN $8
+                        ELSE s.monthly_seat_cost
+                    END,
                     custom_seat_cost_override = CASE
                         WHEN $12::boolean THEN FALSE
                         WHEN $7::boolean THEN TRUE
@@ -2227,11 +2242,8 @@ class AnalyticsRepository:
                     if fallback_map["last_day"]
                     else None
                 )
-                conflict_override_expr = (
-                    "FALSE" if use_provider_pricing else "seats.custom_seat_cost_override"
-                )
                 row = await conn.fetchrow(
-                    f"""
+                    """
                     INSERT INTO seats (
                         org_id, user_identifier, display_name, team_name,
                         is_licensed, monthly_seat_cost, custom_seat_cost_override,
@@ -2242,10 +2254,15 @@ class AnalyticsRepository:
                         display_name = CASE WHEN $10::boolean THEN EXCLUDED.display_name ELSE seats.display_name END,
                         team_name = CASE WHEN $11::boolean THEN EXCLUDED.team_name ELSE seats.team_name END,
                         is_licensed = CASE WHEN $12::boolean THEN EXCLUDED.is_licensed ELSE seats.is_licensed END,
-                        monthly_seat_cost = CASE WHEN $13::boolean THEN EXCLUDED.monthly_seat_cost ELSE seats.monthly_seat_cost END,
+                        monthly_seat_cost = CASE
+                            WHEN $14::boolean AND seats.custom_seat_cost_override THEN 0
+                            WHEN $13::boolean THEN EXCLUDED.monthly_seat_cost
+                            ELSE seats.monthly_seat_cost
+                        END,
                         custom_seat_cost_override = CASE
+                            WHEN $14::boolean THEN FALSE
                             WHEN $13::boolean THEN TRUE
-                            ELSE {conflict_override_expr}
+                            ELSE seats.custom_seat_cost_override
                         END
                     RETURNING
                         user_identifier,
@@ -2271,6 +2288,7 @@ class AnalyticsRepository:
                     team_name_set,
                     is_licensed_set,
                     apply_manual_cost,
+                    use_provider_pricing,
                 )
 
         row_map = dict(row)
@@ -2421,7 +2439,10 @@ class AnalyticsRepository:
                 """
                 UPDATE seats
                 SET team_name = COALESCE($3::text, team_name),
-                    monthly_seat_cost = COALESCE($4::numeric, monthly_seat_cost),
+                    monthly_seat_cost = CASE
+                        WHEN $5::boolean AND custom_seat_cost_override THEN 0
+                        ELSE COALESCE($4::numeric, monthly_seat_cost)
+                    END,
                     custom_seat_cost_override = CASE
                         WHEN $5::boolean THEN FALSE
                         WHEN $4::numeric IS NOT NULL THEN TRUE
@@ -3596,6 +3617,7 @@ class AnalyticsRepository:
             if section in (None, "adoption"):
                 # 5. Adoption Maturity Cohorts (Power / Regular / Casual / Dormant)
                 coh_params: list[Any] = [org_id, since_day]
+                history_team_f = _sql_in_expr("COALESCE(s.team_name, d.team_name, 'Unassigned')", team_vals, 3)
                 coh_team_f = _sql_in_clause("s.team_name", team_vals, coh_params)
                 coh_agent_f = _sql_in_clause("agent_type", agent_vals, coh_params)
                 coh_params.append(until_day)
@@ -3689,7 +3711,7 @@ class AnalyticsRepository:
                     WITH activity AS MATERIALIZED (
                         SELECT DISTINCT d.user_identifier, d.day, d.agent_type
                         FROM {history_stats} d LEFT JOIN seats s USING (org_id, user_identifier)
-                        WHERE d.org_id = $1 AND d.request_count > 0 {coh_until_f} {coh_agent_f} {coh_team_f}
+                        WHERE d.org_id = $1 AND d.request_count > 0 {coh_until_f} {coh_agent_f} {history_team_f}
                     ), first_uses AS (
                         SELECT user_identifier, MIN(day) AS first_day
                         FROM activity GROUP BY user_identifier HAVING MIN(day) >= $2
@@ -5781,12 +5803,17 @@ class AnalyticsRepository:
                 f"""
                 SELECT
                     COUNT(*)::int AS total_captures,
-                    COUNT(DISTINCT NULLIF(NULLIF(cc.session_id, ''), 'unknown'))::int AS unique_sessions,
+                    COUNT(DISTINCT (cc.session_id, cc.user_identifier, cc.agent_type)) FILTER (
+                        WHERE cc.session_id NOT IN ('', 'unknown')
+                    )::int AS unique_sessions,
                     COUNT(DISTINCT cc.user_identifier)::int AS unique_users,
                     COALESCE(SUM(cc.content_bytes), 0)::bigint AS total_bytes,
                     COUNT(*) FILTER (
                         WHERE COALESCE(cc.has_sensitive_pattern, {legacy_redaction})
                     )::int AS sensitive_pattern_count,
+                    COUNT(*) FILTER (
+                        WHERE cc.has_sensitive_pattern IS NULL AND NOT {legacy_redaction}
+                    )::int AS legacy_scan_candidates,
                     COUNT(*) FILTER (
                         WHERE cc.prompt_text IS NOT NULL AND LENGTH(BTRIM(cc.prompt_text)) > 0
                     )::int AS prompt_count,
@@ -5833,7 +5860,9 @@ class AnalyticsRepository:
                 SELECT
                     (cc.occurred_at AT TIME ZONE {SQL_ZONE})::date AS day,
                     COUNT(*)::int AS captures,
-                    COUNT(DISTINCT NULLIF(NULLIF(cc.session_id, ''), 'unknown'))::int AS unique_sessions,
+                    COUNT(DISTINCT (cc.session_id, cc.user_identifier, cc.agent_type)) FILTER (
+                        WHERE cc.session_id NOT IN ('', 'unknown')
+                    )::int AS unique_sessions,
                     COALESCE(
                         AVG(LENGTH(cc.prompt_text)) FILTER (
                             WHERE cc.prompt_text IS NOT NULL AND LENGTH(BTRIM(cc.prompt_text)) > 0
@@ -5876,10 +5905,10 @@ class AnalyticsRepository:
                 WITH matched_sessions AS (
                     SELECT
                         cc.session_id,
-                        MAX(cc.user_identifier) AS user_identifier,
+                        cc.user_identifier,
                         MAX(COALESCE(NULLIF(s.display_name, ''), cc.user_identifier)) AS display_name,
                         MAX({team_expr}) AS team_name,
-                        MAX(cc.agent_type) AS agent_type,
+                        cc.agent_type,
                         MAX(cc.model) AS model,
                         COUNT(*)::int AS captures,
                         COALESCE(
@@ -5895,25 +5924,25 @@ class AnalyticsRepository:
                       AND cc.session_id IS NOT NULL
                       AND cc.session_id <> ''
                       AND cc.session_id <> 'unknown'
-                    GROUP BY cc.session_id
+                    GROUP BY cc.session_id, cc.user_identifier, cc.agent_type
                 ),
                 session_api AS (
                     SELECT
-                        e.session_id,
+                        e.session_id, e.user_identifier, e.agent_type,
                         COUNT(*)::int AS api_requests,
                         COALESCE(
-                            SUM(e.input_tokens + e.output_tokens + e.cache_read_tokens + e.cache_creation_tokens),
+                            SUM(e.input_tokens::bigint + e.output_tokens + e.cache_read_tokens + e.cache_creation_tokens),
                             0
                         )::bigint AS total_tokens,
                         COALESCE(SUM(e.cost_usd), 0)::float AS cost_usd,
                         COALESCE(AVG(e.duration_ms), 0)::float AS avg_duration_ms
                     FROM api_events e
-                    JOIN matched_sessions ms ON ms.session_id = e.session_id
+                    JOIN matched_sessions ms USING (session_id, user_identifier, agent_type)
                     WHERE e.org_id = $1
                       AND e.event_type = 'api_request'
                       AND e.occurred_at >= $2
                       AND e.occurred_at < $3
-                    GROUP BY e.session_id
+                    GROUP BY e.session_id, e.user_identifier, e.agent_type
                 )
                 SELECT
                     ms.session_id,
@@ -5931,7 +5960,7 @@ class AnalyticsRepository:
                     COALESCE(sa.cost_usd, 0)::float AS cost_usd,
                     COALESCE(sa.avg_duration_ms, 0)::float AS avg_duration_ms
                 FROM matched_sessions ms
-                LEFT JOIN session_api sa ON sa.session_id = ms.session_id
+                LEFT JOIN session_api sa USING (session_id, user_identifier, agent_type)
                 ORDER BY COALESCE(sa.cost_usd, 0) DESC, ms.captures DESC, ms.last_occurred_at DESC
                 """,
                 *params,
@@ -5942,6 +5971,7 @@ class AnalyticsRepository:
                 WITH filtered AS (
                     SELECT
                         cc.user_identifier,
+                        cc.agent_type,
                         COALESCE(NULLIF(s.display_name, ''), cc.user_identifier) AS display_name,
                         {team_expr} AS team_name,
                         NULLIF(NULLIF(cc.session_id, ''), 'unknown') AS session_id,
@@ -5956,7 +5986,7 @@ class AnalyticsRepository:
                         MAX(display_name) AS display_name,
                         MAX(team_name) AS team_name,
                         COUNT(*)::int AS captures,
-                        COUNT(DISTINCT session_id)::int AS unique_sessions,
+                        COUNT(DISTINCT (session_id, agent_type)) FILTER (WHERE session_id IS NOT NULL)::int AS unique_sessions,
                         COALESCE(
                             AVG(LENGTH(prompt_text)) FILTER (
                                 WHERE prompt_text IS NOT NULL AND LENGTH(BTRIM(prompt_text)) > 0
@@ -5968,7 +5998,7 @@ class AnalyticsRepository:
                     GROUP BY user_identifier
                 ),
                 user_sessions AS (
-                    SELECT DISTINCT user_identifier, session_id
+                    SELECT DISTINCT user_identifier, session_id, agent_type
                     FROM filtered
                     WHERE session_id IS NOT NULL
                 ),
@@ -5977,13 +6007,13 @@ class AnalyticsRepository:
                         us.user_identifier,
                         COUNT(*)::int AS api_requests,
                         COALESCE(
-                            SUM(e.input_tokens + e.output_tokens + e.cache_read_tokens + e.cache_creation_tokens),
+                            SUM(e.input_tokens::bigint + e.output_tokens + e.cache_read_tokens + e.cache_creation_tokens),
                             0
                         )::bigint AS total_tokens,
                         COALESCE(SUM(e.cost_usd), 0)::float AS cost_usd
                     FROM api_events e
                     JOIN user_sessions us
-                      ON us.session_id = e.session_id AND us.user_identifier = e.user_identifier
+                      USING (session_id, user_identifier, agent_type)
                     WHERE e.org_id = $1
                       AND e.event_type = 'api_request'
                       AND e.occurred_at >= $2
@@ -6014,9 +6044,9 @@ class AnalyticsRepository:
                 SELECT
                     cc.session_id,
                     cc.user_identifier,
+                    cc.agent_type,
                     LENGTH(cc.prompt_text)::int AS prompt_chars,
-                    LEFT(cc.prompt_text, 4000) AS prompt_sample,
-                    cc.has_sensitive_pattern IS NULL AND NOT {legacy_redaction} AS needs_legacy_scan
+                    LEFT(cc.prompt_text, 4000) AS prompt_sample
                 {base_from}
                 WHERE {where_sql}
                   AND cc.prompt_text IS NOT NULL
@@ -6026,6 +6056,20 @@ class AnalyticsRepository:
                 """,
                 *params,
             )
+
+            legacy_rows = []
+            if summary_row and summary_row.get("legacy_scan_candidates"):
+                legacy_rows = await conn.fetch(
+                    f"""
+                    SELECT cc.prompt_text, cc.response_text, cc.tool_arguments
+                    {base_from}
+                    WHERE {where_sql}
+                      AND cc.has_sensitive_pattern IS NULL AND NOT {legacy_redaction}
+                    ORDER BY cc.occurred_at DESC, cc.id DESC
+                    LIMIT 2000
+                    """,
+                    *params,
+                )
 
             capture_rows = await conn.fetch(
                 f"""
@@ -6055,7 +6099,7 @@ class AnalyticsRepository:
                 offset,
             )
 
-        session_stats_map: dict[str, dict[str, Any]] = {}
+        session_stats_map: dict[tuple[str, str, str], dict[str, Any]] = {}
         correlated_requests = 0
         correlated_tokens = 0
         correlated_cost_usd = 0.0
@@ -6070,7 +6114,7 @@ class AnalyticsRepository:
             correlated_requests += api_reqs
             correlated_tokens += toks
             correlated_cost_usd += cost
-            session_stats_map[sid] = {
+            session_stats_map[(sid, r["user_identifier"], r["agent_type"])] = {
                 "api_requests": api_reqs,
                 "total_tokens": toks,
                 "cost_usd": cost,
@@ -6102,7 +6146,7 @@ class AnalyticsRepository:
         duplicate_prompt_count = analysis.duplicates
         prompts_with_code_count = analysis.with_code
         sensitive_pattern_count = int(summary_row.get("sensitive_pattern_count") or 0) if summary_row else 0
-        sensitive_pattern_count += analysis.legacy_sensitive
+        sensitive_pattern_count += await run_in_threadpool(count_sensitive_captures, legacy_rows)
         analyzed_prompts = len(sample_rows)
 
         by_intent: list[dict[str, Any]] = []
@@ -6111,7 +6155,7 @@ class AnalyticsRepository:
             cnt = int(st["captures"])
             if cnt == 0:
                 continue
-            sids: set[str] = st["sessions"]
+            sids: set[tuple[str, str, str]] = st["sessions"]
             linked_sids = [s for s in sids if s in session_stats_map]
             avg_sess_tokens = (
                 sum(session_stats_map[s]["total_tokens"] for s in linked_sids) / len(linked_sids)
@@ -6184,6 +6228,7 @@ class AnalyticsRepository:
             "unique_users": int(summary_row["unique_users"] or 0) if summary_row else 0,
             "total_bytes": int(summary_row["total_bytes"] or 0) if summary_row else 0,
             "prompt_count": prompt_count,
+            "analyzed_prompt_count": analyzed_prompts,
             "avg_prompt_chars": round(float(summary_row["avg_prompt_chars"] or 0.0)) if summary_row else 0,
             "median_prompt_chars": round(float(summary_row["median_prompt_chars"] or 0.0)) if summary_row else 0,
             "p95_prompt_chars": round(float(summary_row["p95_prompt_chars"] or 0.0)) if summary_row else 0,
@@ -6197,41 +6242,45 @@ class AnalyticsRepository:
             "correlated_cost_usd": round(correlated_cost_usd, 4),
         }
 
-        captures_out: list[dict[str, Any]] = []
-        for r in capture_rows:
-            p_text, response, arguments = (
-                redact_credential_text(text) if text else text
-                for text in (r["prompt_text"], r["response_text"], r["tool_arguments"])
-            )
-            text_for_intent = p_text or response or arguments
-            intent = classify_prompt_intent(text_for_intent)
-            sid = str(r["session_id"] or "")
-            s_stats = session_stats_map.get(sid)
-            captures_out.append(
-                {
-                    "id": int(r["id"]),
-                    "occurred_at": r["occurred_at"].isoformat(),
-                    "session_id": sid,
-                    "user_identifier": r["user_identifier"],
-                    "display_name": r["display_name"],
-                    "team_name": r["team_name"],
-                    "agent_type": r["agent_type"],
-                    "model": r["model"],
-                    "tool_name": r["tool_name"],
-                    "capture_type": r["capture_type"],
-                    "prompt_text": p_text,
-                    "response_text": response,
-                    "tool_arguments": arguments,
-                    "content_bytes": int(r["content_bytes"] or 0),
-                    "intent": intent,
-                    "intent_label": INTENT_LABELS.get(intent, "General / Other"),
-                    "prompt_chars": len(p_text) if p_text else 0,
-                    "has_code_context": has_code_context(p_text or response),
-                    "session_requests": int(s_stats["api_requests"]) if s_stats else 0,
-                    "session_tokens": int(s_stats["total_tokens"]) if s_stats else 0,
-                    "session_cost_usd": round(float(s_stats["cost_usd"]), 4) if s_stats else 0.0,
-                }
-            )
+        def format_captures() -> list[dict[str, Any]]:
+            captures_out: list[dict[str, Any]] = []
+            for r in capture_rows:
+                p_text, response, arguments = (
+                    redact_credential_text(text) if text else text
+                    for text in (r["prompt_text"], r["response_text"], r["tool_arguments"])
+                )
+                text_for_intent = p_text or response or arguments
+                intent = classify_prompt_intent(text_for_intent)
+                sid = str(r["session_id"] or "")
+                s_stats = session_stats_map.get((sid, r["user_identifier"], r["agent_type"]))
+                captures_out.append(
+                    {
+                        "id": int(r["id"]),
+                        "occurred_at": r["occurred_at"].isoformat(),
+                        "session_id": sid,
+                        "user_identifier": r["user_identifier"],
+                        "display_name": r["display_name"],
+                        "team_name": r["team_name"],
+                        "agent_type": r["agent_type"],
+                        "model": r["model"],
+                        "tool_name": r["tool_name"],
+                        "capture_type": r["capture_type"],
+                        "prompt_text": p_text,
+                        "response_text": response,
+                        "tool_arguments": arguments,
+                        "content_bytes": int(r["content_bytes"] or 0),
+                        "intent": intent,
+                        "intent_label": INTENT_LABELS.get(intent, "General / Other"),
+                        "prompt_chars": len(p_text) if p_text else 0,
+                        "has_code_context": has_code_context(p_text or response),
+                        "session_requests": int(s_stats["api_requests"]) if s_stats else 0,
+                        "session_tokens": int(s_stats["total_tokens"]) if s_stats else 0,
+                        "session_cost_usd": round(float(s_stats["cost_usd"]), 4) if s_stats else 0.0,
+                    }
+                )
+            return captures_out
+
+        captures_out = await run_in_threadpool(format_captures)
 
         payload: dict[str, Any] = {
             "privacy_mode": privacy_mode,

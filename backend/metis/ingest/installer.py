@@ -178,57 +178,50 @@ if raw is None and uninstall:
 data = json.loads(raw) if raw and raw.strip() else {{}}
 
 if mode == "claude_code":
-    env = data.setdefault("env", {{}})
-    keys = [
-        "CLAUDE_CODE_ENABLE_TELEMETRY",
-        "OTEL_METRICS_EXPORTER",
-        "OTEL_LOGS_EXPORTER",
-        "OTEL_EXPORTER_OTLP_PROTOCOL",
-        "OTEL_EXPORTER_OTLP_ENDPOINT",
-        "OTEL_EXPORTER_OTLP_HEADERS",
-        "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE",
-        "OTEL_LOG_USER_PROMPTS",
-    ]
-    if uninstall:
-        if not any(k in env for k in keys) and "OTEL_RESOURCE_ATTRIBUTES" not in env:
-            raise SystemExit(0)
-        for k in keys:
-            env.pop(k, None)
-    else:
-        env["CLAUDE_CODE_ENABLE_TELEMETRY"] = "1"
-        env["OTEL_METRICS_EXPORTER"] = "otlp"
-        env["OTEL_LOGS_EXPORTER"] = "otlp"
-        env["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf"
-        env["OTEL_EXPORTER_OTLP_ENDPOINT"] = url
-        env["OTEL_EXPORTER_OTLP_HEADERS"] = f"Authorization=Bearer {{key}}"
-        env["OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE"] = "delta"
-        if capture_content:
-            env["OTEL_LOG_USER_PROMPTS"] = "1"
-        else:
-            env.pop("OTEL_LOG_USER_PROMPTS", None)
-        res_attrs = []
-        if team:
-            res_attrs.append(f"team.name={{team}}")
-        if email:
-            res_attrs.append(f"user.email={{email}}")
-        if res_attrs:
-            env["OTEL_RESOURCE_ATTRIBUTES"] = ",".join(res_attrs)
-
+    env = json_object(data.get("env"))
+    owned = metis_authorization(str(env.get("OTEL_EXPORTER_OTLP_HEADERS", "")).removeprefix("Authorization="))
+    attrs = dict(
+        part.split("=", 1) for part in str(env.get("OTEL_RESOURCE_ATTRIBUTES", "")).split(",")
+        if "=" in part
+    )
+    if team:
+        attrs["team.name"] = team
+    if email:
+        attrs["user.email"] = email
+    settings = {{
+        "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+        "OTEL_METRICS_EXPORTER": "otlp",
+        "OTEL_LOGS_EXPORTER": "otlp",
+        "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": url,
+        "OTEL_EXPORTER_OTLP_HEADERS": f"Authorization=Bearer {{key}}",
+        "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE": "delta",
+        "OTEL_LOG_USER_PROMPTS": "1" if capture_content else "0",
+    }}
+    if attrs or uninstall:
+        settings["OTEL_RESOURCE_ATTRIBUTES"] = ",".join(f"{{k}}={{v}}" for k, v in attrs.items())
+    # Old installers replaced the attribute string. Keep any unrelated attributes
+    # a user added after that installation.
+    if owned and uninstall and read_config(path.with_name(path.name + ".metis-claude_code.json")) is None:
+        attrs.pop("team.name", None)
+        attrs.pop("user.email", None)
+        if attrs:
+            env["OTEL_RESOURCE_ATTRIBUTES"] = ",".join(f"{{k}}={{v}}" for k, v in attrs.items())
+            settings.pop("OTEL_RESOURCE_ATTRIBUTES", None)
+    updates = {{("env", name): value for name, value in settings.items()}}
 elif mode == "gemini_cli":
-    if uninstall:
-        if "telemetry" not in data:
-            raise SystemExit(0)
-        data.pop("telemetry", None)
-    else:
-        tel = data.setdefault("telemetry", {{}})
-        tel["enabled"] = True
-        tel["target"] = "local"
-        tel["otlpEndpoint"] = url
-        tel["otlpProtocol"] = "http"
-        tel["otlpHeaders"] = {{"Authorization": f"Bearer {{key}}"}}
-        tel["logPrompts"] = capture_content
+    telemetry = json_object(data.get("telemetry"))
+    owned = metis_authorization(json_object(telemetry.get("otlpHeaders")).get("Authorization"))
+    updates = {{
+        ("telemetry", "enabled"): True,
+        ("telemetry", "target"): "local",
+        ("telemetry", "otlpEndpoint"): url,
+        ("telemetry", "otlpProtocol"): "http",
+        ("telemetry", "otlpHeaders", "Authorization"): f"Bearer {{key}}",
+        ("telemetry", "logPrompts"): capture_content,
+    }}
 
-write_config(path, json.dumps(data, indent=2) + "\\n")
+update_managed_settings(path, data, mode, updates, uninstall=uninstall, legacy_owned=owned)
 PY
 }}
 
@@ -825,43 +818,31 @@ if raw is None and uninstall:
 data = json.loads(raw) if raw and raw.strip() else {{}}
 
 if mdm:
-    if uninstall:
-        if "telemetry" not in data:
-            raise SystemExit(0)
-        data.pop("telemetry", None)
-    else:
-        data["telemetry"] = {{
-            "otlpEndpoint": url,
-            "otlpProtocol": "otlp-http",
-            "otlpHeaders": {{"Authorization": f"Bearer {{key}}"}},
-            "captureContent": capture_content,
-            "capture": {{"identity": True}},
-        }}
+    telemetry = json_object(data.get("telemetry"))
+    owned = metis_authorization(json_object(telemetry.get("otlpHeaders")).get("Authorization"))
+    updates = {{
+        ("telemetry", "otlpEndpoint"): url,
+        ("telemetry", "otlpProtocol"): "otlp-http",
+        ("telemetry", "otlpHeaders", "Authorization"): f"Bearer {{key}}",
+        ("telemetry", "captureContent"): capture_content,
+        ("telemetry", "capture", "identity"): True,
+    }}
 else:
-    keys = [
-        "github.copilot.chat.otel.enabled",
-        "github.copilot.chat.otel.exporterType",
-        "github.copilot.chat.otel.protocol",
-        "github.copilot.chat.otel.otlpEndpoint",
-        "github.copilot.chat.otel.headers",
-        "github.copilot.chat.otel.serviceName",
-        "github.copilot.chat.otel.captureContent",
-    ]
-    if uninstall:
-        if not any(k in data for k in keys):
-            raise SystemExit(0)
-        for k in keys:
-            data.pop(k, None)
-    else:
-        data["github.copilot.chat.otel.enabled"] = True
-        data["github.copilot.chat.otel.exporterType"] = "otlp-http"
-        data["github.copilot.chat.otel.protocol"] = "http/protobuf"
-        data["github.copilot.chat.otel.otlpEndpoint"] = url
-        data["github.copilot.chat.otel.headers"] = {{"authorization": f"Bearer {{key}}"}}
-        data["github.copilot.chat.otel.serviceName"] = "copilot-chat"
-        data["github.copilot.chat.otel.captureContent"] = capture_content
+    prefix = "github.copilot.chat.otel."
+    owned = metis_authorization(json_object(data.get(prefix + "headers")).get("authorization"))
+    updates = {{
+        (prefix + "enabled",): True,
+        (prefix + "exporterType",): "otlp-http",
+        (prefix + "protocol",): "http/protobuf",
+        (prefix + "otlpEndpoint",): url,
+        (prefix + "headers", "authorization"): f"Bearer {{key}}",
+        (prefix + "serviceName",): "copilot-chat",
+        (prefix + "captureContent",): capture_content,
+    }}
 
-write_config(p, json.dumps(data, indent=2) + "\\n")
+update_managed_settings(
+    p, data, "copilot-mdm" if mdm else "copilot", updates, uninstall=uninstall, legacy_owned=owned,
+)
 PY
   if [[ "$MDM_MODE" != "1" ]]; then
     local cp_email="$METIS_EMAIL"
@@ -877,7 +858,6 @@ export COPILOT_OTEL_EXPORTER_TYPE=otlp-http
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 export OTEL_EXPORTER_OTLP_ENDPOINT=$endpoint_arg
 export OTEL_EXPORTER_OTLP_HEADERS=$headers_arg
-export OTEL_SERVICE_NAME=github-copilot
 export OTEL_RESOURCE_ATTRIBUTES=$identity_arg"
   fi
   if [[ "$SYNC_QUIET" != "1" ]]; then

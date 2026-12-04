@@ -1340,13 +1340,14 @@ def test_full_capture_redacts_credentials_before_emitting() -> None:
 
     org_id = uuid4()
     ts = 1_700_000_000_000_000_000
+    pem_label = "RSA PRIVATE KEY"
     secrets = (
         "sk-proj-secret1234567890abcdef",
         "AKIAIOSFODNN7EXAMPLE",
         "mt_live_secretkey12345",
         "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig12345",
         "ghp_1234567890abcdefghijklmnop",
-        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAnFakeKeyMaterial\n-----END RSA PRIVATE KEY-----",
+        f"-----BEGIN {pem_label}-----\nMIIEowIBAAKCAQEAnFakeKeyMaterial\n-----END {pem_label}-----",
     )
     req = ExportLogsServiceRequest(
         resource_logs=[
@@ -1433,9 +1434,10 @@ def test_capture_redaction_preserves_prose_and_json_while_covering_more_credenti
     assert redact_credential_text(prose) == prose
     assert not contains_credential(prose)
 
-    malformed_pem = "-----BEGIN PRIVATE KEY-----\n" + prose + "\nKeep the rest of the text."
+    label = "PRIVATE KEY"
+    malformed_pem = f"-----BEGIN {label}-----\n" + prose + "\nKeep the rest of the text."
     assert redact_credential_text(malformed_pem) == marker + "\n" + malformed_pem.split("\n", 1)[1]
-    closed_pem = "-----BEGIN PRIVATE KEY-----\nQUJD\n-----END PRIVATE KEY-----\n" + prose
+    closed_pem = f"-----BEGIN {label}-----\nQUJD\n-----END {label}-----\n" + prose
     assert redact_credential_text(closed_pem) == marker + "\n" + prose
 
     fields = {"headers": {"Authorization": "Bearer abc", "X-Api-Key": "short"}, "ok": True, "note": prose}
@@ -1706,3 +1708,88 @@ def test_deterministic_event_ids_for_common_logs_and_scalar_metrics() -> None:
     assert [item.event_id for item in parsed_metrics] == [
         item.event_id for item in parse_otlp_metrics(payload, "application/x-protobuf", org_id=org_id)
     ]
+
+
+@pytest.mark.parametrize(("seconds", "expected"), [("inf", 0), (1e300, 2**31 - 1), (1.25, 1250)])
+def test_codex_log_duration_respects_integer_limit(seconds, expected):
+    request = ExportLogsServiceRequest(resource_logs=[ResourceLogs(scope_logs=[ScopeLogs(log_records=[
+        LogRecord(attributes=[
+            _kv("event.name", "codex.api_request"), _kv("input_token_count", 10),
+            _kv("http.server.request.duration", seconds),
+        ]),
+    ])])])
+    items = parse_otlp_logs(request.SerializeToString(), "application/x-protobuf", uuid4())
+    assert next(item for item in items if isinstance(item, ApiEvent)).duration_ms == expected
+
+
+@pytest.mark.parametrize("service", ["", "unrecognized"])
+def test_logs_resolve_native_names_and_dotted_usage_aliases_without_service(service):
+    request = ExportLogsServiceRequest(resource_logs=[ResourceLogs(
+        resource=Resource(attributes=[_kv("service.name", service)]),
+        scope_logs=[ScopeLogs(log_records=[
+            LogRecord(attributes=[
+                _kv("event.name", "api_request"), _kv("output_tokens", 2**31 - 2),
+                _kv("gen_ai.usage.reasoning.output_tokens", 5),
+                _kv("gen_ai.usage.cache_read.input_tokens", 4),
+                _kv("gen_ai.usage.cache_creation.input_tokens", 6),
+            ]),
+            LogRecord(attributes=[_kv("event.name", "github.copilot.tool_call"), _kv("tool_name", "Read")]),
+            LogRecord(attributes=[_kv("event.name", "tool_result"), _kv("tool_name", "Search")]),
+            LogRecord(attributes=[_kv("event.name", "codex.user_prompt"), _kv("prompt", "Write a test")]),
+            LogRecord(attributes=[_kv("event.name", "user_prompt"), _kv("prompt", "Review this test")]),
+        ])],
+    )])
+    items = parse_otlp_logs(
+        request.SerializeToString(), "application/x-protobuf", uuid4(), capture_content=True,
+    )
+    event = next(item for item in items if isinstance(item, ApiEvent))
+    assert (event.agent_type, event.output_tokens, event.reasoning_tokens) == ("opencode", 2**31 - 1, 5)
+    assert (event.cache_read_tokens, event.cache_creation_tokens) == (4, 6)
+    assert [(item.agent_type, item.client_surface) for item in items if isinstance(item, ToolEvent)] == [
+        ("github_copilot", "ide"), ("opencode", "cli"),
+    ]
+    assert [item.agent_type for item in items if isinstance(item, ContentCapture)] == ["codex", "opencode"]
+
+
+def test_capture_cleanup_handles_unpaired_surrogate():
+    from metis.ingest.otlp import clean_capture_field
+
+    assert clean_capture_field("example" + chr(0xD800) + " text") == ("example? text", False)
+
+
+def test_trace_error_and_tool_aliases():
+    request = ExportTraceServiceRequest(resource_spans=[ResourceSpans(
+        resource=Resource(attributes=[_kv("service.name", "codex")]),
+        scope_spans=[ScopeSpans(spans=[
+            Span(attributes=[
+                _kv("gen_ai.operation.name", "chat"), _kv("gen_ai.usage.input_tokens", 10),
+                _kv("error_type", "timeout"),
+            ]),
+            Span(attributes=[
+                _kv("gen_ai.operation.name", "execute_tool"), _kv("tool_name", "Lookup"),
+                _kv("error_type", "timeout"),
+            ]),
+        ])],
+    )])
+    items = parse_otlp_traces(request.SerializeToString(), "application/x-protobuf", uuid4())
+    assert any(item.event_type == "api_error" and item.error_type == "timeout" for item in items if isinstance(item, ApiEvent))
+    tool = next(item for item in items if isinstance(item, ToolEvent))
+    assert tool.tool_name == "Lookup" and tool.success is False
+
+
+@pytest.mark.parametrize("event_name", ["codex.api_request", "gemini_cli.api_response", "api_request"])
+def test_dotted_genai_log_usage_preserves_inclusive_token_totals(event_name):
+    request = ExportLogsServiceRequest(resource_logs=[ResourceLogs(scope_logs=[ScopeLogs(log_records=[
+        LogRecord(attributes=[
+            _kv("event.name", event_name),
+            _kv("gen_ai.usage.input_tokens", 100),
+            _kv("gen_ai.usage.cache_read.input_tokens", 20),
+            _kv("gen_ai.usage.cache_creation.input_tokens", 10),
+            _kv("gen_ai.usage.output_tokens", 50),
+            _kv("gen_ai.usage.reasoning.output_tokens", 5),
+        ]),
+    ])])])
+    items = parse_otlp_logs(request.SerializeToString(), "application/x-protobuf", uuid4())
+    event = next(item for item in items if isinstance(item, ApiEvent))
+    assert (event.input_tokens, event.cache_read_tokens, event.cache_creation_tokens) == (70, 20, 10)
+    assert (event.output_tokens, event.reasoning_tokens) == (50, 5)

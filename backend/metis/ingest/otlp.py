@@ -68,12 +68,17 @@ _MAX_CAPTURE_FIELD_BYTES = 32_768
 _PROMPT_ATTR_KEYS = ("prompt", "user.prompt", "gen_ai.prompt", "gen_ai.input.messages", "input", "input.value")
 _RESPONSE_ATTR_KEYS = ("assistant_response", "gen_ai.completion", "gen_ai.output.messages", "output", "output.value")
 _TOOL_ARG_ATTR_KEYS = ("tool_parameters", "function_args", "arguments", "gen_ai.tool.call.arguments")
-_USER_PROMPT_LOG_EVENTS = frozenset({
-    "claude_code.user_prompt",
-    "codex.user_prompt",
-    "gemini_cli.user_prompt",
-    "opencode.user_prompt",
-    "user_prompt",
+_PROMPT_LOG_AGENTS = {
+    "claude_code.user_prompt": "claude_code",
+    "codex.user_prompt": "codex",
+    "gemini_cli.user_prompt": "gemini_cli",
+    "opencode.user_prompt": "opencode",
+}
+_USER_PROMPT_LOG_EVENTS = frozenset((*_PROMPT_LOG_AGENTS, "user_prompt"))
+_IDE_AGENTS = frozenset({"github_copilot", "cursor", "cline"})
+_OPENCODE_LOG_EVENTS = frozenset({
+    "api_request", "api_error", "tool_result", "tool_decision", "user_prompt",
+    "session.error", "commit", "session.created", "session.idle",
 })
 
 
@@ -276,6 +281,17 @@ def _resolve_client_version(res_attrs: dict[str, Any]) -> str | None:
     return str(ver).strip()[:64] if ver else None
 
 
+def _log_output_tokens(
+    attrs: dict[str, Any], reasoning: int, *native_fields: str, split_native: bool = False,
+) -> int:
+    native = _first_non_none(*(attrs.get(field) for field in native_fields))
+    conventional = _first_non_none(attrs.get("gen_ai.usage.output_tokens"), attrs.get("gen_ai.usage.completion_tokens"))
+    if native is None and conventional is not None:
+        # The GenAI output total already includes reasoning.
+        return _to_int(conventional)
+    return min(_MAX_INT32, _to_int(native) + (reasoning if split_native else 0))
+
+
 def _resolve_model(attrs: dict[str, Any]) -> str:
     model = (
         attrs.get("model")
@@ -381,9 +397,7 @@ def _extract_raw_attr_text(kv_list: Any, candidate_keys: tuple[str, ...]) -> str
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
     """Truncate text to at most max_bytes in UTF-8 without splitting multibyte chars."""
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
+    encoded = text.encode("utf-8", errors="replace")
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
@@ -560,6 +574,10 @@ def parse_otlp_logs(
                 surface = _resolve_surface(attrs, res_attrs)
                 session_id = _resolve_session(attrs)
 
+                fallback_agent = "opencode" if event_name in _OPENCODE_LOG_EVENTS else "unknown"
+                log_agent = _PROMPT_LOG_AGENTS.get(event_name) or _resolve_trace_agent_type(
+                    attrs, res_attrs, fallback=fallback_agent,
+                )
                 first_item = len(items)
 
                 # ── 1. Claude Code (CLI & Desktop) ────────────────────────────
@@ -570,12 +588,16 @@ def parse_otlp_logs(
                         _first_non_none(
                             attrs.get("cache_read_tokens"),
                             attrs.get("cache_read_input_tokens"),
+                            attrs.get("gen_ai.usage.cache_read_input_tokens"),
+                            attrs.get("gen_ai.usage.cache_read.input_tokens"),
                         )
                     )
                     cache_create = _to_int(
                         _first_non_none(
                             attrs.get("cache_creation_tokens"),
                             attrs.get("cache_creation_input_tokens"),
+                            attrs.get("gen_ai.usage.cache_creation_input_tokens"),
+                            attrs.get("gen_ai.usage.cache_creation.input_tokens"),
                         )
                     )
                     reasoning_tok = _to_int(
@@ -584,6 +606,7 @@ def parse_otlp_logs(
                             attrs.get("reasoning_token_count"),
                             attrs.get("thoughts_token_count"),
                             attrs.get("gen_ai.usage.reasoning_tokens"),
+                            attrs.get("gen_ai.usage.reasoning.output_tokens"),
                         )
                     )
                     items.append(
@@ -685,34 +708,27 @@ def parse_otlp_logs(
                             attrs.get("reasoning_token_count"),
                             attrs.get("reasoning_tokens"),
                             attrs.get("gen_ai.usage.reasoning_tokens"),
+                            attrs.get("gen_ai.usage.reasoning.output_tokens"),
                         )
                     )
-                    output_tok = min(
-                        _MAX_INT32,
-                        _to_int(
-                            _first_non_none(
-                                attrs.get("output_token_count"),
-                                attrs.get("output_tokens"),
-                                attrs.get("gen_ai.usage.output_tokens"),
-                            )
-                        )
-                        + reasoning_tok,
+                    output_tok = _log_output_tokens(
+                        attrs, reasoning_tok, "output_token_count", "output_tokens", split_native=True,
                     )
                     cache_read = _to_int(
                         _first_non_none(
                             attrs.get("cached_token_count"),
                             attrs.get("cache_read_tokens"),
                             attrs.get("gen_ai.usage.cache_read_input_tokens"),
+                            attrs.get("gen_ai.usage.cache_read.input_tokens"),
                             attrs.get("gen_ai.usage.cached_tokens"),
                             attrs.get("usage.cached_tokens"),
                         )
                     )
+                    cache_create = _to_int(attrs.get("gen_ai.usage.cache_creation.input_tokens"))
                     # OpenAI/Codex reports input_token_count inclusive of cached tokens.
                     # Normalize to uncached input tokens so cache-hit and cost math match
                     # Metis's uncached-input convention without double-counting cached reads.
-                    uncached_input = (
-                        max(0, input_tok - cache_read)
-                    )
+                    uncached_input = max(0, input_tok - cache_read - cache_create)
                     duration_ms = _to_int(
                         _first_non_none(
                             attrs.get("duration_ms"),
@@ -723,10 +739,12 @@ def parse_otlp_logs(
                     )
                     if duration_ms <= 0 and attrs.get("http.server.request.duration") is not None:
                         try:
-                            duration_ms = max(0, int(float(attrs["http.server.request.duration"]) * 1000))
-                        except (ValueError, TypeError):
+                            seconds = float(attrs["http.server.request.duration"])
+                            if math.isfinite(seconds) and seconds > 0:
+                                duration_ms = int(min(_MAX_INT32, seconds * 1000))
+                        except (ValueError, TypeError, OverflowError):
                             duration_ms = 0
-                    has_tokens = (uncached_input + output_tok + cache_read) > 0
+                    has_tokens = (uncached_input + output_tok + cache_read + cache_create) > 0
 
                     if is_error:
                         items.append(
@@ -771,7 +789,7 @@ def parse_otlp_logs(
                                 input_tokens=uncached_input,
                                 output_tokens=output_tok,
                                 cache_read_tokens=cache_read,
-                                cache_creation_tokens=0,
+                                cache_creation_tokens=cache_create,
                                 cost_usd=_to_decimal(
                                     _first_non_none(
                                         attrs.get("cost_usd"),
@@ -838,22 +856,12 @@ def parse_otlp_logs(
                             attrs.get("reasoning_tokens"),
                             attrs.get("reasoning_token_count"),
                             attrs.get("gen_ai.usage.reasoning_tokens"),
+                            attrs.get("gen_ai.usage.reasoning.output_tokens"),
                         )
                     )
-                    output_tok = min(
-                        _MAX_INT32,
-                        _to_int(
-                            _first_non_none(
-                                attrs.get("output_token_count"),
-                                attrs.get("output_tokens"),
-                                attrs.get("candidates_token_count"),
-                                attrs.get("completion_tokens"),
-                                attrs.get("usage.output_tokens"),
-                                attrs.get("gen_ai.usage.output_tokens"),
-                                attrs.get("gen_ai.usage.completion_tokens"),
-                            )
-                        )
-                        + thoughts_tok,
+                    output_tok = _log_output_tokens(
+                        attrs, thoughts_tok, "output_token_count", "output_tokens", "candidates_token_count",
+                        "completion_tokens", "usage.output_tokens", split_native=True,
                     )
                     cache_read = _to_int(
                         _first_non_none(
@@ -862,12 +870,12 @@ def parse_otlp_logs(
                             attrs.get("cache_read_tokens"),
                             attrs.get("usage.cached_tokens"),
                             attrs.get("gen_ai.usage.cache_read_input_tokens"),
+                            attrs.get("gen_ai.usage.cache_read.input_tokens"),
                             attrs.get("gen_ai.usage.cached_tokens"),
                         )
                     )
-                    uncached_input = (
-                        max(0, input_tok - cache_read)
-                    )
+                    cache_create = _to_int(attrs.get("gen_ai.usage.cache_creation.input_tokens"))
+                    uncached_input = max(0, input_tok - cache_read - cache_create)
                     duration_ms = _to_int(
                         _first_non_none(
                             attrs.get("duration_ms"),
@@ -879,7 +887,7 @@ def parse_otlp_logs(
                     # Skip bare gemini_cli.api_request logs that carry no token counts
                     # (gemini_cli.api_response carries the actual usage).
                     if event_name == "gemini_cli.api_request" and (
-                        uncached_input + output_tok + cache_read
+                        uncached_input + output_tok + cache_read + cache_create
                     ) == 0:
                         continue
                     if (
@@ -913,7 +921,7 @@ def parse_otlp_logs(
                             input_tokens=uncached_input,
                             output_tokens=output_tok,
                             cache_read_tokens=cache_read,
-                            cache_creation_tokens=0,
+                            cache_creation_tokens=cache_create,
                             cost_usd=_to_decimal(
                                 _first_non_none(
                                     attrs.get("cost_usd"),
@@ -953,7 +961,7 @@ def parse_otlp_logs(
 
                 elif event_name in ("agy.run_ended", "gemini_cli.agent.recovery_attempt") or (
                     event_name in ("session.error", "commit", "session.idle")
-                    and _resolve_trace_agent_type(attrs, res_attrs) == "opencode"
+                    and log_agent == "opencode"
                 ):
                     reason = attrs.get("termination_reason")
                     kind = TRACE_METRICS[event_name]
@@ -1034,34 +1042,21 @@ def parse_otlp_logs(
                     agent_map = {
                         "github.copilot.api_request": "github_copilot",
                         "opencode.api_request": "opencode",
-                        "api_request": _resolve_trace_agent_type(attrs, res_attrs)
-                        if res_attrs.get("service.name")
-                        else "opencode",
+                        "api_request": log_agent,
                         "cursor.api_request": "cursor",
                         "cline.api_request": "cline",
                     }
-                    input_tok = _to_int(
-                        _first_non_none(
-                            attrs.get("input_tokens"),
-                            attrs.get("input_token_count"),
-                            attrs.get("gen_ai.usage.input_tokens"),
-                            attrs.get("gen_ai.usage.prompt_tokens"),
-                        )
-                    )
-                    output_tok = _to_int(
-                        _first_non_none(
-                            attrs.get("output_tokens"),
-                            attrs.get("output_token_count"),
-                            attrs.get("gen_ai.usage.output_tokens"),
-                            attrs.get("gen_ai.usage.completion_tokens"),
-                        )
-                    )
+                    native_input = _first_non_none(attrs.get("input_tokens"), attrs.get("input_token_count"))
+                    input_tok = _to_int(_first_non_none(
+                        native_input, attrs.get("gen_ai.usage.input_tokens"), attrs.get("gen_ai.usage.prompt_tokens"),
+                    ))
                     cache_read = _to_int(
                         _first_non_none(
                             attrs.get("cache_read_tokens"),
                             attrs.get("cache_read_input_tokens"),
                             attrs.get("cached_token_count"),
                             attrs.get("gen_ai.usage.cache_read_input_tokens"),
+                            attrs.get("gen_ai.usage.cache_read.input_tokens"),
                             attrs.get("gen_ai.usage.cached_tokens"),
                         )
                     )
@@ -1070,6 +1065,7 @@ def parse_otlp_logs(
                             attrs.get("cache_creation_tokens"),
                             attrs.get("cache_creation_input_tokens"),
                             attrs.get("gen_ai.usage.cache_creation_input_tokens"),
+                            attrs.get("gen_ai.usage.cache_creation.input_tokens"),
                         )
                     )
                     reasoning_tok = _to_int(
@@ -1078,12 +1074,18 @@ def parse_otlp_logs(
                             attrs.get("reasoning_token_count"),
                             attrs.get("thoughts_token_count"),
                             attrs.get("gen_ai.usage.reasoning_tokens"),
+                            attrs.get("gen_ai.usage.reasoning.output_tokens"),
                         )
                     )
-                    # OpenCode emits an explicit reasoning count only in split mode. Metis stores
-                    # total output inclusive of reasoning for spend and reasoning-share calculations.
-                    if event_name == "api_request" and agent_map[event_name] == "opencode":
-                        output_tok = _to_int(output_tok + _to_int(attrs.get("reasoning_tokens")))
+                    if native_input is None and (
+                        attrs.get("gen_ai.usage.cache_read.input_tokens") is not None
+                        or attrs.get("gen_ai.usage.cache_creation.input_tokens") is not None
+                    ):
+                        input_tok = max(0, input_tok - cache_read - cache_create)
+                    output_tok = _log_output_tokens(
+                        attrs, reasoning_tok, "output_tokens", "output_token_count",
+                        split_native=event_name == "api_request" and log_agent == "opencode",
+                    )
                     items.append(
                         ApiEvent(
                             org_id=org_id,
@@ -1095,7 +1097,7 @@ def parse_otlp_logs(
                             agent_type=agent_map[event_name],
                             client_surface=(
                                 "ide"
-                                if agent_map[event_name] in ("github_copilot", "cursor", "cline")
+                                if agent_map[event_name] in _IDE_AGENTS
                                 else surface
                             ),
                             client_version=client_version,
@@ -1126,9 +1128,7 @@ def parse_otlp_logs(
                     err_agent_map = {
                         "github.copilot.api_error": "github_copilot",
                         "opencode.api_error": "opencode",
-                        "api_error": _resolve_trace_agent_type(attrs, res_attrs)
-                        if res_attrs.get("service.name")
-                        else "opencode",
+                        "api_error": log_agent,
                         "cursor.api_error": "cursor",
                         "cline.api_error": "cline",
                     }
@@ -1144,7 +1144,7 @@ def parse_otlp_logs(
                             agent_type=err_agent_map[event_name],
                             client_surface=(
                                 "ide"
-                                if err_agent_map[event_name] in ("github_copilot", "cursor", "cline")
+                                if err_agent_map[event_name] in _IDE_AGENTS
                                 else surface
                             ),
                             client_version=client_version,
@@ -1176,12 +1176,8 @@ def parse_otlp_logs(
                         "github.copilot.tool_call": "github_copilot",
                         "opencode.tool_call": "opencode",
                         "opencode.tool_result": "opencode",
-                        "tool_result": _resolve_trace_agent_type(attrs, res_attrs)
-                        if res_attrs.get("service.name")
-                        else "opencode",
-                        "tool_decision": _resolve_trace_agent_type(attrs, res_attrs)
-                        if res_attrs.get("service.name")
-                        else "opencode",
+                        "tool_result": log_agent,
+                        "tool_decision": log_agent,
                         "cursor.tool_call": "cursor",
                         "cursor.tool_result": "cursor",
                         "cline.tool_call": "cline",
@@ -1199,7 +1195,7 @@ def parse_otlp_logs(
                             account_uuid=account_uuid,
                             team_name=team_name,
                             agent_type=tool_agent_map[event_name],
-                            client_surface=surface,
+                            client_surface="ide" if tool_agent_map[event_name] in _IDE_AGENTS else surface,
                             tool_name=tool_name,
                             decision=_normalize_decision(attrs.get("decision")),
                             success=_to_bool(attrs.get("success")),
@@ -1230,7 +1226,7 @@ def parse_otlp_logs(
                     emitted_slice = items[first_item:]
                     capture_agent = next(
                         (item.agent_type for item in emitted_slice if not isinstance(item, SeatPing)),
-                        _resolve_trace_agent_type(attrs, res_attrs, fallback="unknown"),
+                        log_agent,
                     )
                     capture_tool = next(
                         (item.tool_name for item in emitted_slice if isinstance(item, ToolEvent)),
@@ -1272,7 +1268,7 @@ def parse_otlp_logs(
                 if observations is not None and len(observations) < 100:
                     emitted = items[first_item:]
                     source = next((item.agent_type for item in emitted if not isinstance(item, SeatPing)),
-                                  _resolve_trace_agent_type(attrs, res_attrs, fallback="unknown"))
+                                  log_agent)
                     observations.append(SchemaObservation(
                         org_id=org_id, signal="logs", item_name=event_name, agent_type=source,
                         status="captured" if any(not isinstance(item, SeatPing) for item in emitted)
@@ -1935,7 +1931,7 @@ def parse_otlp_traces(
             is_error = (
                 span.status.code == Status.STATUS_CODE_ERROR
                 or (status_code is not None and status_code >= 400)
-                or bool(attrs.get("error.type"))
+                or bool(_resolve_error_raw(attrs))
             )
             occurred_at = _ns_to_datetime(span.end_time_unix_nano or span.start_time_unix_nano)
             duration_ms = _to_int(attrs.get("duration_ms"))
@@ -1945,7 +1941,9 @@ def parse_otlp_traces(
             if len(span.trace_id) == 16 and len(span.span_id) == 8 and any(span.trace_id) and any(span.span_id):
                 event_id = hashlib.sha256(b"span:" + span.trace_id + span.span_id).digest()
             if op == "execute_tool":
-                tool_name = str(attrs.get("gen_ai.tool.name") or "unknown")
+                tool_name = str(
+                    attrs.get("gen_ai.tool.name") or attrs.get("tool_name") or attrs.get("function_name") or "unknown"
+                )
                 server_hash = str(attrs.get("github.copilot.tool.parameters.mcp_server_name_hash") or "")
                 if attrs.get("gen_ai.tool.type") == "extension" and re.fullmatch(r"[0-9a-f]{64}", server_hash):
                     tool_name = f"mcp__{server_hash}__{tool_name}"

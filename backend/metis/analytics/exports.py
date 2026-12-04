@@ -328,7 +328,7 @@ async def build_report_archive(
                         await write("telemetry-coverage", report["telemetry_coverage"])
                     await write_exporter_metrics(report)
                 case "changes":
-                    report = await repo.get_audit_logs(org_id, limit=500, **dates)
+                    report = await repo.get_audit_logs(org_id, limit=MAX_REPORT_ROWS + 1, **dates)
                     await write("changes", report["changes"])
                 case "developer":
                     if not request.developer_id:

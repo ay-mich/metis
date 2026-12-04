@@ -468,3 +468,21 @@ async def test_validation_guards_date_bounds_csv_import_user_patch_and_offset():
         # Events offset > 1_000_000 -> 422
         bad_offset = await client.get("/api/v1/users/dev@acme.dev/events?offset=1000001")
         assert bad_offset.status_code == 422
+
+
+async def test_changes_csv_exports_more_than_one_page_and_rejects_oversized_reports(monkeypatch):
+    class Repo:
+        async def get_app_settings(self, org):
+            return {"settings": {"timezone": "UTC"}}
+
+        async def get_audit_logs(self, org, *, limit, **_filters):
+            return {"changes": [{"actor": "fixture", "action": "test"}] * min(limit, 501)}
+
+    request = exports.ReportExportRequest(sections=["changes"])
+    report = await exports.build_report_archive(Repo(), uuid4(), request, {"timezone": "UTC"})
+    with ZipFile(io.BytesIO(report)) as archive:
+        assert len(archive.read("changes.csv").splitlines()) == 502
+
+    monkeypatch.setattr(exports, "MAX_REPORT_ROWS", 500)
+    with pytest.raises(exports.ReportExportTooLarge):
+        await exports.build_report_archive(Repo(), uuid4(), request, {"timezone": "UTC"})

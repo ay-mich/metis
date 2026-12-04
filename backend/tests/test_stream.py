@@ -737,6 +737,11 @@ async def test_flush_batch_persists_and_dedups_multi_item_batch_sharing_offset(
     shared_source = StreamSource(stream_id="default", topic="metis.usage.events", partition=0, offset=99)
     claimed_offsets: set[tuple[str, str, int, int]] = set()
     written_batches: list[list[str]] = []
+    pipeline_calls: list[dict] = []
+
+    class _Telemetry:
+        def record_pipeline(self, **sample) -> None:
+            pipeline_calls.append(sample)
 
     class _FakeConn:
         @asynccontextmanager
@@ -761,7 +766,7 @@ async def test_flush_batch_persists_and_dedups_multi_item_batch_sharing_offset(
         async def acquire(self):
             yield fake_conn
 
-    worker = IngestWorker(_Pool())  # type: ignore[arg-type]
+    worker = IngestWorker(_Pool(), telemetry=_Telemetry())  # type: ignore[arg-type]
 
     async def _capture_write(_conn, batch) -> None:
         written_batches.append([item.user_identifier for item in batch])
@@ -776,6 +781,8 @@ async def test_flush_batch_persists_and_dedups_multi_item_batch_sharing_offset(
     written_batches.clear()
     await worker.flush_batch(items, stream_sources=[shared_source] * 3)
     assert written_batches == []
+    assert pipeline_calls[-1]["messages_deduplicated"] == len(items)
+    assert pipeline_calls[-1]["messages_consumed"] == 0
 
 
 async def test_publish_edge_dlq_routes_to_dlq_topic_without_double_counting(

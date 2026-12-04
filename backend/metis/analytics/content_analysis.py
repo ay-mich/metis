@@ -136,8 +136,7 @@ def detect_sensitive_patterns(text: str | None) -> bool:
     """
     if not text:
         return False
-    sample = text[:8000]
-    return REDACTED_CREDENTIAL_MARKER in text or contains_credential(sample)
+    return REDACTED_CREDENTIAL_MARKER in text or contains_credential(text)
 
 
 def prompt_length_bucket(char_len: int) -> str:
@@ -165,7 +164,6 @@ class PromptSampleAnalysis:
     buckets: dict[str, dict[str, Any]]
     duplicates: int
     with_code: int
-    legacy_sensitive: int
 
 
 def analyze_prompt_samples(rows: Iterable[Mapping[str, Any]]) -> PromptSampleAnalysis:
@@ -174,7 +172,6 @@ def analyze_prompt_samples(rows: Iterable[Mapping[str, Any]]) -> PromptSampleAna
         buckets={key: {"captures": 0, "char_sum": 0, "sessions": set()} for key, *_ in LENGTH_BUCKETS},
         duplicates=0,
         with_code=0,
-        legacy_sensitive=0,
     )
     seen_fingerprints: set[str] = set()
     for row in rows:
@@ -187,11 +184,16 @@ def analyze_prompt_samples(rows: Iterable[Mapping[str, Any]]) -> PromptSampleAna
             stats["captures"] += 1
             stats["char_sum"] += chars
             if session and session != "unknown":
-                stats["sessions"].add(session)
+                stats["sessions"].add((session, row["user_identifier"], row.get("agent_type")))
         analysis.with_code += has_code_context(text)
-        if row.get("needs_legacy_scan") and detect_sensitive_patterns(text):
-            analysis.legacy_sensitive += 1
         if fingerprint := normalize_prompt_fingerprint(text):
             analysis.duplicates += fingerprint in seen_fingerprints
             seen_fingerprints.add(fingerprint)
     return analysis
+
+
+def count_sensitive_captures(rows: Iterable[Mapping[str, Any]]) -> int:
+    return sum(
+        any(detect_sensitive_patterns(row[column]) for column in ("prompt_text", "response_text", "tool_arguments"))
+        for row in rows
+    )

@@ -1115,7 +1115,7 @@ def compute_content_capture_insights(data: dict[str, Any], days: int) -> dict[st
 
     total_captures = int(summary.get("total_captures", 0) or 0)
     unique_sessions = int(summary.get("unique_sessions", 0) or 0)
-    prompt_count = int(summary.get("prompt_count", 0) or 0)
+    analyzed_prompts = int(summary.get("analyzed_prompt_count", summary.get("prompt_count", 0)) or 0)
     avg_prompt_chars = float(summary.get("avg_prompt_chars", 0.0) or 0.0)
     median_prompt_chars = float(summary.get("median_prompt_chars", 0.0) or 0.0)
     p95_prompt_chars = float(summary.get("p95_prompt_chars", 0.0) or 0.0)
@@ -1181,7 +1181,7 @@ def compute_content_capture_insights(data: dict[str, Any], days: int) -> dict[st
                 "title": f"Top Workflow: {dominant_row['label']}",
                 "metric": f"{dominant_share_pct:.1f}% ({dom_captures:,})",
                 "detail": (
-                    f"{dom_captures:,} of {max(1, prompt_count):,} analyzed prompts focus on "
+                    f"{dom_captures:,} of {max(1, analyzed_prompts):,} analyzed prompts focus on "
                     f"{dominant_row['label'].lower()} (avg {dom_avg_chars:,} chars).{cost_note}"
                 ),
             }

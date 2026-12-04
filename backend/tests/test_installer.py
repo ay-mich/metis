@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import grp
 import hashlib
 import io
 import json
@@ -22,6 +23,7 @@ from starlette.requests import Request
 
 from metis import __version__
 from metis.auth import ResolvedKey
+from metis.ingest.install_files import update_managed_settings
 from metis.ingest.installer import get_install_script, render_install_script
 from metis.ingest.router import get_agent_config
 
@@ -207,7 +209,7 @@ def test_installer_capture_content_flag_toggles_client_prompt_logging(tmp_path: 
     # Default (Privacy-First): prompt logging disabled
     assert _run_installer(tmp_path, "--agent", "claude").returncode == 0
     claude_cfg = json.loads((tmp_path / ".claude" / "settings.json").read_text())
-    assert "OTEL_LOG_USER_PROMPTS" not in claude_cfg["env"]
+    assert claude_cfg["env"]["OTEL_LOG_USER_PROMPTS"] == "0"
 
     assert _run_installer(tmp_path, "--agent", "gemini").returncode == 0
     gemini_cfg = json.loads((tmp_path / ".gemini" / "settings.json").read_text())
@@ -245,7 +247,7 @@ def test_installer_capture_content_flag_toggles_client_prompt_logging(tmp_path: 
     # Re-running without --capture-content removes OTEL_LOG_USER_PROMPTS cleanly
     assert _run_installer(tmp_path, "--agent", "claude").returncode == 0
     claude_cfg = json.loads((tmp_path / ".claude" / "settings.json").read_text())
-    assert "OTEL_LOG_USER_PROMPTS" not in claude_cfg["env"]
+    assert claude_cfg["env"]["OTEL_LOG_USER_PROMPTS"] == "0"
 
 
 def test_antigravity_hook_captures_content_when_enabled(tmp_path: Path, monkeypatch) -> None:
@@ -392,7 +394,7 @@ def test_installer_workspace_sync_and_unified_uninstall(tmp_path: Path) -> None:
     )
     assert uninstall_proc.returncode == 0, uninstall_proc.stderr
     claude_after = json.loads((tmp_path / ".claude" / "settings.json").read_text())
-    assert "CLAUDE_CODE_ENABLE_TELEMETRY" not in claude_after["env"]
+    assert "CLAUDE_CODE_ENABLE_TELEMETRY" not in claude_after.get("env", {})
     oc_after = json.loads((tmp_path / ".config" / "opencode" / "opencode.json").read_text())
     assert oc_after["plugins"] == []
 
@@ -443,3 +445,74 @@ async def test_get_agent_config_returns_org_agents_and_privacy_mode() -> None:
         "capture_content": True,
         "default_team": "Platform",
     }
+
+
+@pytest.mark.parametrize(("agent", "relative_path", "config"), [
+    ("claude", ".claude/settings.json", {"env": {
+        "OTEL_RESOURCE_ATTRIBUTES": "deployment.environment=stage",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": "https://external.example.test",
+    }}),
+    ("gemini", ".gemini/settings.json", {"telemetry": {
+        "target": "gcp", "otlpEndpoint": "https://external.example.test",
+        "otlpHeaders": {"tenant": "example"}, "outFile": "existing.log",
+    }}),
+])
+def test_installer_restores_prior_agent_telemetry_after_key_rotation(tmp_path, agent, relative_path, config):
+    target = tmp_path / relative_path
+    target.parent.mkdir(parents=True)
+    target.write_text(json.dumps(config))
+
+    untouched = _run_installer(tmp_path, "--agent", agent, "--uninstall")
+    assert untouched.returncode == 0, untouched.stderr
+    assert json.loads(target.read_text()) == config
+
+    for key in ("test_initial", "test_rotated"):
+        installed = _run_installer(tmp_path, "--agent", agent, "--team", "Core", key=key)
+        assert installed.returncode == 0, installed.stderr
+    removed = _run_installer(tmp_path, "--agent", agent, "--uninstall", key="")
+    assert removed.returncode == 0, removed.stderr
+    assert json.loads(target.read_text()) == config
+
+
+def test_copilot_installer_keeps_service_identity_out_of_the_shell(tmp_path):
+    result = _run_installer(tmp_path, "--agent", "copilot")
+    assert result.returncode == 0, result.stderr
+    assert "OTEL_SERVICE_NAME" not in (tmp_path / ".zshrc").read_text()
+
+
+def test_mdm_first_write_grants_directory_traversal_and_keeps_state_private(tmp_path, monkeypatch):
+    group = grp.getgrgid(os.getegid())
+    monkeypatch.setenv("METIS_MDM", "1")
+    monkeypatch.setenv("METIS_CONFIG_GROUP", group.gr_name)
+    path = tmp_path / "managed" / "settings.json"
+    update_managed_settings(
+        path, {}, "fixture", {("telemetry", "enabled"): True}, uninstall=False, legacy_owned=False,
+    )
+    state = path.with_name("settings.json.metis-fixture.json")
+    assert path.parent.stat().st_gid == path.stat().st_gid == group.gr_gid
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o750
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert stat.S_IMODE(state.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize(("agent", "path", "config"), [
+    ("claude", ".claude/settings.json", {"env": None}),
+    ("gemini", ".gemini/settings.json", {"telemetry": None}),
+    ("gemini", ".gemini/settings.json", {"telemetry": {"otlpHeaders": None, "other": "keep"}}),
+    ("copilot", ".config/Code/User/settings.json", {"github.copilot.chat.otel.headers": None}),
+])
+def test_installer_handles_null_sections_and_restores_them(tmp_path, agent, path, config):
+    if agent == "copilot" and sys.platform == "darwin":
+        path = "Library/Application Support/Code/User/settings.json"
+    target = tmp_path / path
+    target.parent.mkdir(parents=True)
+    target.write_text(json.dumps(config))
+    for _ in range(2):
+        installed = _run_installer(tmp_path, "--agent", agent)
+        assert installed.returncode == 0, installed.stderr
+    if agent == "claude":
+        env = json.loads(target.read_text())["env"]
+        assert "OTEL_RESOURCE_ATTRIBUTES" not in env
+    removed = _run_installer(tmp_path, "--agent", agent, "--uninstall", key="")
+    assert removed.returncode == 0, removed.stderr
+    assert json.loads(target.read_text()) == config

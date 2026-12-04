@@ -669,8 +669,6 @@ class IngestWorker:
                     if src is None or src in claimed_sources:
                         unseen_batch.append(item)
                 batch = unseen_batch
-                if not batch:
-                    return
 
             # Check capture consent before claiming item identities. The policy lookup
             # holds share locks until this transaction commits.

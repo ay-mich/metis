@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -473,6 +475,7 @@ async def test_workspace_owner_can_delete_only_their_workspace_and_leave_an_audi
 
     monkeypatch.setattr(settings, "deployment_mode", "shared")
     monkeypatch.setattr(settings, "auth_mode", "oidc")
+    monkeypatch.setattr(settings, "metis_demo_mode", True)
     monkeypatch.setattr(settings, "public_url", "https://metis.example.test")
     monkeypatch.setattr(settings, "session_secret", "disposable-test-session-secret")
     session_app = SimpleNamespace(state=SimpleNamespace(pool=pool, default_org_id=default))
@@ -515,7 +518,9 @@ async def test_workspace_owner_can_delete_only_their_workspace_and_leave_an_audi
         assert (await client.delete(f"/api/v1/workspaces/{demo}", headers=headers)).status_code == 400
         assert (await client.delete(f"/api/v1/workspaces/{org}", headers=headers)).status_code == 409
         await pool.execute("UPDATE org_subscriptions SET status='canceled' WHERE org_id=$1", org)
-        deleted = await client.delete(f"/api/v1/workspaces/{org}", headers=headers)
+        deleted = await client.delete(
+            f"/api/v1/workspaces/{org}", headers={**headers, "X-Metis-Workspace": "demo"},
+        )
         assert deleted.status_code == 200, deleted.text
         assert deleted.json() == {"deleted": True, "id": str(org), "slug": "delete-me"}
         remaining = await client.get("/api/v1/workspaces", headers=headers)
@@ -1382,3 +1387,281 @@ async def test_recreated_topic_cannot_reuse_postgres_replay_ledger(pg, monkeypat
     assert await pool.fetchval(
         "SELECT count(*) FROM seats WHERE org_id = $1 AND user_identifier LIKE 'replacement-%'", org,
     ) == 3
+
+
+async def test_capture_correlation_and_legacy_hygiene_are_scoped_by_developer_and_agent(pg):
+    pool, org = pg
+    await pool.execute("UPDATE organizations SET privacy_mode = 'full_capture' WHERE id = $1", org)
+    stamp = datetime.now(UTC)
+    request_a = _request(org, stamp)
+    request_b = _request(org, stamp)
+    request_b.agent_type = "codex"
+    request_b.input_tokens = 400
+    request_c = _request(org, stamp)
+    request_c.user_identifier = "other-developer"
+    request_c.input_tokens = 8000
+    await IngestWorker(pool).flush_batch([request_a, request_b, request_c])
+    for agent, field in (("claude_code", "response_text"), ("codex", "tool_arguments")):
+        payload = json.dumps({"notes": "x" * 9000, "password": "synthetic-fixture-value"})
+        await pool.execute(
+            f"""
+            INSERT INTO content_captures (
+                org_id, occurred_at, session_id, user_identifier, team_name, agent_type, capture_type, {field}
+            ) VALUES ($1, $2, $3, $4, 'Core', $5, 'prompt', $6)
+            """,
+            org, stamp, request_a.session_id, request_a.user_identifier, agent, payload,
+        )
+    report = await AnalyticsRepository(pool).get_content_captures(org)
+    assert report["summary"]["unique_sessions"] == 2
+    assert report["summary"]["sensitive_pattern_count"] == 2
+    assert report["summary"]["correlated_tokens"] == 1400
+    assert {row["agent_type"]: row["session_tokens"] for row in report["captures"]} == {
+        "claude_code": 1000, "codex": 400,
+    }
+    assert report["top_users"][0]["total_tokens"] == 1400
+    assert "synthetic-fixture-value" not in repr(report)
+    filtered = await AnalyticsRepository(pool).get_content_captures(org, provider="codex")
+    assert filtered["summary"]["correlated_tokens"] == 400
+
+
+async def test_agent_filtered_seat_sightings_include_tool_activity(pg):
+    pool, org = pg
+    stamp = datetime.now(UTC)
+    api_event = _request(org, stamp - timedelta(days=45))
+    tool_event = ToolEvent(
+        org, stamp, "tool-session", api_event.user_identifier, None, "Core", "ide", "Read",
+        None, True, 30, agent_type="cursor",
+    )
+    await IngestWorker(pool).flush_batch([api_event, tool_event])
+    repo = AnalyticsRepository(pool)
+    details = await repo.get_user_detail(org, api_event.user_identifier, agent="cursor")
+    roster = await repo.get_seat_utilization(org, agent="cursor")
+    assert details["profile"]["last_seen_at"] == stamp.isoformat()
+    assert roster["seats"][0]["first_seen_at"] == details["profile"]["first_seen_at"]
+    assert details["profile"]["status"] == "active"
+    older = await repo.get_user_detail(org, api_event.user_identifier, agent="claude_code")
+    assert older["profile"]["status"] == "dormant"
+
+
+async def test_unrostered_adoption_and_profile_follow_the_recorded_team(pg):
+    pool, org = pg
+    repo = AnalyticsRepository(pool)
+    await pool.executemany(
+        """
+        INSERT INTO daily_user_stats (org_id, day, user_identifier, team_name, agent_type, model, request_count)
+        VALUES ($1, $2, 'unrostered', $3, 'codex', 'fixture', 1)
+        """,
+        [(org, date(2026, 10, 5), "Previous"), (org, date(2026, 10, 6), "Current")],
+    )
+    report = await repo.get_deep_insights(
+        org, section="adoption", team="Current", start_date=date(2026, 10, 5), end_date=date(2026, 10, 7),
+    )
+    assert report["adoption_mix"]["active_developers"] == 1
+    details = await repo.get_user_detail(org, "unrostered", agent="codex")
+    assert details["profile"]["team_name"] == "Current"
+    assert details["profile"]["first_seen_at"].startswith("2026-10-05")
+
+
+async def test_automatic_seat_pricing_discards_old_overrides(pg):
+    pool, org = pg
+    repo = AnalyticsRepository(pool)
+    await pool.executemany(
+        """
+        INSERT INTO seats (org_id, user_identifier, monthly_seat_cost, custom_seat_cost_override)
+        VALUES ($1, $2, 65, TRUE)
+        """,
+        [(org, "individual"), (org, "bulk")],
+    )
+    await repo.update_user_profile(org, "individual", use_provider_pricing=True)
+    assert await repo.update_developer_seats(
+        org, ["bulk"], team_name=None, monthly_seat_cost=None, use_provider_pricing=True, actor="test",
+    ) == 1
+    values = await pool.fetch(
+        "SELECT monthly_seat_cost, custom_seat_cost_override FROM seats WHERE org_id = $1", org,
+    )
+    assert [tuple(row) for row in values] == [(0, False), (0, False)]
+
+
+async def test_named_auth_profile_and_demo_export_use_selected_workspace_role(pg, monkeypatch):
+    pool, org = pg
+    demo = await bootstrap_demo_org(pool)
+    viewer = await pool.fetchval("INSERT INTO users (email) VALUES ('viewer@example.test') RETURNING id")
+    outsider = await pool.fetchval("INSERT INTO users (email) VALUES ('new@example.test') RETURNING id")
+    await pool.execute(
+        "INSERT INTO org_memberships (org_id, user_id, role) VALUES ($1, $2, 'viewer')", org, viewer,
+    )
+
+    monkeypatch.setattr(settings, "deployment_mode", "shared")
+    monkeypatch.setattr(settings, "auth_mode", "oidc")
+    monkeypatch.setattr(settings, "public_url", "https://metis.example.test")
+    monkeypatch.setattr(settings, "session_secret", "disposable-test-session-secret")
+    monkeypatch.setattr(settings, "metis_demo_mode", True)
+    monkeypatch.setattr(app.state, "pool", pool, raising=False)
+    monkeypatch.setattr(app.state, "analytics_repo", AnalyticsRepository(pool), raising=False)
+    monkeypatch.setattr(app.state, "default_org_id", org, raising=False)
+    monkeypatch.setattr(app.state, "demo_org_id", demo, raising=False)
+    request = Request({"type": "http", "headers": [], "app": app})
+    viewer_cookie = await create_user_dashboard_session(request, viewer)
+    outsider_cookie = await create_user_dashboard_session(request, outsider)
+    csrf = {"X-Metis-CSRF": "1"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=settings.public_url) as client:
+        client.cookies.set("metis_session", viewer_cookie)
+        for path in ("status", "me"):
+            response = await client.get(f"/api/v1/auth/{path}")
+            assert response.status_code == 200
+            assert response.json()["role"] == "viewer"
+        updated = await client.patch("/api/v1/auth/me", headers=csrf, json={"display_name": "Updated Viewer"})
+        assert updated.status_code == 200
+        assert updated.json()["role"] == "viewer"
+        assert updated.json()["user"]["display_name"] == "Updated Viewer"
+
+        live_export = await client.post("/api/v1/exports", headers=csrf, json={"sections": ["changes"]})
+        assert live_export.status_code == 403
+        demo_export = await client.post(
+            "/api/v1/exports?workspace=demo", headers=csrf, json={"sections": ["changes"]},
+        )
+        assert demo_export.status_code == 200
+        with ZipFile(io.BytesIO(demo_export.content)) as archive:
+            assert len(archive.read("changes.csv").splitlines()) == 1
+
+        client.cookies.set("metis_session", outsider_cookie)
+        for path in ("status", "me"):
+            response = await client.get(f"/api/v1/auth/{path}")
+            assert response.status_code == 200
+            assert response.json()["authenticated"] is True
+            assert response.json()["role"] is None
+        assert (await client.get("/api/v1/teams")).status_code == 403
+
+        monkeypatch.setattr(settings, "auth_mode", "hybrid")
+        client.cookies.set("metis_session", await create_dashboard_session(request, "admin"))
+        assert (await client.get("/api/v1/workspaces/members?workspace=demo")).status_code == 403
+
+
+@pytest.mark.parametrize("previous_edge_won", [False, True])
+async def test_stripe_checkout_expiry_releases_only_its_own_reservation(pg, monkeypatch, previous_edge_won):
+    from metis.cloud import billing
+
+    pool, default_org = pg
+    workspace = await pool.fetchval(
+        "INSERT INTO organizations (slug, name) VALUES ('checkout', 'Checkout fixture') RETURNING id"
+    )
+    owner = await pool.fetchval("INSERT INTO users (email) VALUES ('owner@example.test') RETURNING id")
+    await pool.execute(
+        "INSERT INTO org_memberships (org_id, user_id, role) VALUES ($1, $2, 'owner')", workspace, owner,
+    )
+    secret = "signed_fixture_value"
+    monkeypatch.setattr(settings, "deployment_mode", "shared")
+    monkeypatch.setattr(settings, "auth_mode", "oidc")
+    monkeypatch.setattr(settings, "public_url", "https://metis.example.test")
+    monkeypatch.setattr(settings, "session_secret", "disposable-test-session-secret")
+    monkeypatch.setattr(settings, "billing_enabled", True)
+    monkeypatch.setattr(settings, "stripe_secret_key", "api_key_fixture")
+    monkeypatch.setattr(settings, "stripe_webhook_secret", secret)
+    monkeypatch.setattr(settings, "stripe_price_id_pro", "price_pro_fixture")
+    monkeypatch.setattr(settings, "stripe_price_id_team", "price_team_fixture")
+    monkeypatch.setattr(app.state, "pool", pool, raising=False)
+    monkeypatch.setattr(app.state, "default_org_id", default_org, raising=False)
+    monkeypatch.setattr(app.state, "analytics_repo", AnalyticsRepository(pool), raising=False)
+    session_request = Request({"type": "http", "headers": [], "app": app})
+    token = await create_user_dashboard_session(session_request, owner)
+    customer = "cus_checkout_fixture"
+    session_status = "open"
+    has_subscription = False
+    stripe_requests = []
+    legacy_key = None
+
+    async def stripe(method, path, data, *, idempotency_key=None):
+        if path == "/customers":
+            return {"id": customer}
+        if path == "/subscriptions":
+            return {"data": [{"id": "sub_fixture", "status": "active"}] if has_subscription else []}
+        if method == "GET" and path == "/checkout/sessions/cs_fixture":
+            return {
+                "status": session_status,
+                "url": "https://checkout.example.test/fixture" if session_status == "open" else None,
+            }
+        assert path == "/checkout/sessions" and method == "POST"
+        stripe_requests.append((dict(data), idempotency_key))
+        if idempotency_key == legacy_key and "metadata[metis_checkout_attempt]" in data:
+            raise billing._CheckoutIdempotencyMismatch(status_code=502)
+        return {"id": "cs_fixture", "status": "open", "url": "https://checkout.example.test/fixture"}
+
+    async def reservation():
+        return await pool.fetchrow(
+            """
+            SELECT checkout_attempt, checkout_plan, checkout_expires_at, checkout_correlated_attempt
+            FROM org_subscriptions WHERE org_id = $1
+            """,
+            workspace,
+        )
+
+    async def expire(client, *, attempt=None, expires=None):
+        obj = {
+            "customer": customer, "mode": "subscription", "status": "expired",
+            "client_reference_id": str(workspace), "expires_at": expires,
+            "metadata": {"metis_checkout_attempt": str(attempt)} if attempt else {},
+        }
+        raw = json.dumps({"type": "checkout.session.expired", "data": {"object": obj}}).encode()
+        stamp = int(datetime.now(UTC).timestamp())
+        signature = hmac.new(secret.encode(), f"{stamp}.".encode() + raw, hashlib.sha256).hexdigest()
+        response = await client.post(
+            "/api/v1/billing/webhook", content=raw, headers={"Stripe-Signature": f"t={stamp},v1={signature}"},
+        )
+        assert response.status_code == 200
+
+    monkeypatch.setattr(billing, "_stripe_request", stripe)
+    headers = {"X-Metis-Workspace": "checkout", "X-Metis-CSRF": "1"}
+    checkout = "/api/v1/billing/checkout"
+    delete = f"/api/v1/workspaces/{workspace}"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url=settings.public_url, cookies={"metis_session": token},
+    ) as client:
+        first = await client.post(checkout, headers=headers, json={"plan": "pro"})
+        assert first.status_code == 200
+        attempt = (await reservation())["checkout_attempt"]
+        assert stripe_requests[-1][0]["metadata[metis_checkout_attempt]"] == str(attempt)
+        assert (await client.delete(delete, headers=headers)).status_code == 409
+
+        has_subscription = True
+        await expire(client, attempt=attempt)
+        assert (await reservation())["checkout_attempt"] == attempt
+
+        has_subscription = False
+        await expire(client, attempt=attempt)
+        assert tuple(await reservation()) == (None, None, None, None)
+        assert (await client.post(checkout, headers=headers, json={"plan": "team"})).status_code == 200
+        newer = await reservation()
+        assert newer["checkout_attempt"] != attempt
+        await expire(client, attempt=attempt)
+        await expire(client, expires=int(newer["checkout_expires_at"].timestamp()))
+        assert await reservation() == newer
+
+        session_status = "expired"
+        expired = await client.post(checkout, headers=headers, json={"plan": "team"})
+        assert expired.status_code == 409
+        assert tuple(await reservation()) == (None, None, None, None)
+
+        # Simulate a reservation created by the previous edge deployment.
+        legacy_attempt = uuid4()
+        legacy_expires = datetime.now(UTC) + timedelta(hours=20)
+        legacy_key = f"metis-checkout-{legacy_attempt}"
+        await pool.execute(
+            """
+            UPDATE org_subscriptions SET checkout_attempt = $2, checkout_plan = 'pro',
+                checkout_expires_at = $3, checkout_correlated_attempt = $4
+            WHERE org_id = $1
+            """,
+            workspace, legacy_attempt, legacy_expires, legacy_attempt if previous_edge_won else None,
+        )
+        session_status = "open"
+        assert (await client.post(checkout, headers=headers, json={"plan": "pro"})).status_code == 200
+        # The retry uses the original key and parameter format.
+        assert stripe_requests[-1][1] == legacy_key
+        assert "metadata[metis_checkout_attempt]" not in stripe_requests[-1][0]
+        if previous_edge_won:
+            assert stripe_requests[-2][1] == legacy_key
+            assert stripe_requests[-2][0]["metadata[metis_checkout_attempt]"] == str(legacy_attempt)
+        assert (await reservation())["checkout_correlated_attempt"] is None
+        await expire(client, expires=int(legacy_expires.timestamp()))
+        assert tuple(await reservation()) == (None, None, None, None)
+        assert (await client.delete(delete, headers=headers)).status_code == 200
