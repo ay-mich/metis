@@ -146,6 +146,8 @@ resource "docker_container" "metis_edge" {
   image         = var.metis_image
   init          = true
   restart       = "unless-stopped"
+  wait          = true
+  wait_timeout  = 180
   security_opts = ["no-new-privileges:true"]
   read_only     = true
   tmpfs         = { "/tmp" = "rw,noexec,nosuid,nodev,size=64m" }
@@ -175,8 +177,8 @@ resource "docker_container" "metis_edge" {
     "KAFKA_METRICS_TOPIC=${var.metrics_topic}",
     "KAFKA_CONTENT_TOPIC=${var.content_topic}",
     "KAFKA_DLQ_TOPIC=${var.dlq_topic}",
-    "KAFKA_STREAM_ID=local",
-    "KAFKA_CONSUMER_GROUP=metis-ingest-workers",
+    "KAFKA_STREAM_ID=${var.kafka_stream_id}",
+    "KAFKA_CONSUMER_GROUP=${var.kafka_consumer_group}",
     "PUBLIC_URL=${var.public_url}",
   ]
 
@@ -222,16 +224,18 @@ resource "docker_container" "metis_worker" {
   env = [
     "DATABASE_URL=${local.database_url}",
     "DEPLOYMENT_MODE=local",
+    "METIS_MANAGE_SCHEMA=false",
     "INGEST_BACKEND=redpanda",
     "METIS_RUN_MODE=worker",
     "WORKER_HEALTH_PORT=8001",
-    "KAFKA_STREAM_ID=local",
+    "KAFKA_STREAM_ID=${var.kafka_stream_id}",
+    "KAFKA_ADOPT_EXISTING_STREAM_TOPICS=${var.kafka_adopt_existing_stream_topics}",
     "KAFKA_BOOTSTRAP_SERVERS=metis-redpanda:9092",
     "KAFKA_USAGE_TOPIC=${var.usage_topic}",
     "KAFKA_METRICS_TOPIC=${var.metrics_topic}",
     "KAFKA_CONTENT_TOPIC=${var.content_topic}",
     "KAFKA_DLQ_TOPIC=${var.dlq_topic}",
-    "KAFKA_CONSUMER_GROUP=metis-ingest-workers",
+    "KAFKA_CONSUMER_GROUP=${var.kafka_consumer_group}",
   ]
 
   networks_advanced {

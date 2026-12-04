@@ -394,7 +394,7 @@ resource "aws_lb_target_group" "edge" {
   vpc_id      = var.vpc_id
 
   health_check {
-    path                = "/healthz"
+    path                = "/livez"
     matcher             = "200"
     interval            = 15
     timeout             = 5
@@ -531,6 +531,8 @@ resource "aws_ecs_cluster" "metis" {
 }
 
 locals {
+  kafka_stream_id      = coalesce(var.kafka_stream_id, local.name_prefix)
+  kafka_consumer_group = local.kafka_stream_id == local.name_prefix ? "${local.name_prefix}-workers" : "${local.name_prefix}-workers-${local.kafka_stream_id}"
   common_env = [
     { name = "DEPLOYMENT_MODE", value = "shared" },
     { name = "METIS_MANAGE_SCHEMA", value = "false" },
@@ -542,13 +544,14 @@ locals {
     { name = "KAFKA_METRICS_TOPIC", value = var.kafka_metrics_topic },
     { name = "KAFKA_CONTENT_TOPIC", value = var.kafka_content_topic },
     { name = "KAFKA_DLQ_TOPIC", value = var.kafka_dlq_topic },
-    { name = "KAFKA_CONSUMER_GROUP", value = "${local.name_prefix}-workers" },
-    { name = "KAFKA_STREAM_ID", value = local.name_prefix },
+    { name = "KAFKA_CONSUMER_GROUP", value = local.kafka_consumer_group },
+    { name = "KAFKA_STREAM_ID", value = local.kafka_stream_id },
     { name = "KAFKA_AUTO_CREATE_TOPICS", value = "false" },
     { name = "BILLING_ENABLED", value = tostring(var.billing_enabled) },
     { name = "RETENTION_DAYS", value = tostring(var.retention_days) },
     { name = "LOG_FORMAT", value = var.log_format },
     { name = "METRICS_ENABLED", value = tostring(var.metrics_enabled) },
+    { name = "CLOUDWATCH_PIPELINE_SCOPE", value = var.enable_cloudwatch_alarms ? local.name_prefix : "" },
   ]
 
   edge_env = concat(local.common_env, [
@@ -659,14 +662,16 @@ resource "aws_ecs_task_definition" "worker" {
 
   container_definitions = jsonencode([merge(local.runtime, {
     name    = "metis-worker"
+    image   = var.metis_worker_image == null ? var.metis_image : var.metis_worker_image
     command = ["python", "-m", "metis.worker_main"]
     environment = concat(local.common_env, [
       { name = "METIS_RUN_MODE", value = "worker" },
       { name = "WORKER_HEALTH_PORT", value = "8001" },
+      { name = "KAFKA_ADOPT_EXISTING_STREAM_TOPICS", value = tostring(var.kafka_adopt_existing_stream_topics) },
     ])
     secrets = local.worker_secrets
     healthCheck = {
-      command     = ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=2)"]
+      command     = ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/livez', timeout=2)"]
       interval    = 15
       timeout     = 5
       retries     = 3
@@ -720,6 +725,7 @@ resource "aws_ecs_service" "edge" {
   }
 
   depends_on = [
+    aws_ecs_service.worker,
     aws_lb_listener_rule.dashboard,
     aws_lb_listener_rule.ingest,
     aws_lb_listener_rule.agent_config,
@@ -737,12 +743,13 @@ resource "aws_ecs_service" "edge" {
 }
 
 resource "aws_ecs_service" "worker" {
-  count           = var.enable_application ? 1 : 0
-  name            = "${local.name_prefix}-worker"
-  cluster         = aws_ecs_cluster.metis.id
-  task_definition = aws_ecs_task_definition.worker[0].arn
-  desired_count   = var.worker_desired_count
-  launch_type     = "FARGATE"
+  count                 = var.enable_application ? 1 : 0
+  name                  = "${local.name_prefix}-worker"
+  cluster               = aws_ecs_cluster.metis.id
+  task_definition       = aws_ecs_task_definition.worker[0].arn
+  desired_count         = var.worker_desired_count
+  launch_type           = "FARGATE"
+  wait_for_steady_state = true
 
   deployment_circuit_breaker {
     enable   = true
@@ -1188,6 +1195,64 @@ resource "aws_cloudwatch_metric_alarm" "worker_running_tasks_low" {
   dimensions = {
     ClusterName = aws_ecs_cluster.metis.name
     ServiceName = aws_ecs_service.worker[0].name
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "pipeline" {
+  for_each = var.enable_cloudwatch_alarms && var.enable_application ? {
+    authenticated-ingest = {
+      metric      = "AuthenticatedIngestReady"
+      comparison  = "LessThanThreshold"
+      statistic   = "Minimum"
+      threshold   = 1
+      description = "Metis could not reach the ingest transport or verify an ingest key."
+    }
+    dashboard = {
+      metric      = "DashboardReady"
+      comparison  = "LessThanThreshold"
+      statistic   = "Minimum"
+      threshold   = 1
+      description = "Metis dashboard could not query PostgreSQL."
+    }
+    worker-offset-sample = {
+      metric      = "WorkerOffsetSampleReady"
+      comparison  = "LessThanThreshold"
+      statistic   = "Minimum"
+      threshold   = 1
+      description = "Metis worker could not sample broker offsets."
+    }
+    worker-stalled = {
+      metric      = "WorkerStalledSeconds"
+      comparison  = "GreaterThanOrEqualToThreshold"
+      statistic   = "Maximum"
+      threshold   = var.worker_backlog_stall_seconds
+      description = "A Metis partition has backlog and its committed offset has stopped advancing."
+    }
+    worker-retention-gap = {
+      metric      = "WorkerRetentionGapDetected"
+      comparison  = "GreaterThanOrEqualToThreshold"
+      statistic   = "Maximum"
+      threshold   = 1
+      description = "A Metis worker detected broker offsets unavailable before its resume point."
+    }
+  } : {}
+
+  alarm_name          = "${local.name_prefix}-${each.key}"
+  alarm_description   = each.value.description
+  comparison_operator = each.value.comparison
+  evaluation_periods  = each.key == "worker-retention-gap" ? 1 : 3
+  datapoints_to_alarm = each.key == "worker-retention-gap" ? 1 : 2
+  metric_name         = each.value.metric
+  namespace           = "Metis/Pipeline"
+  period              = 60
+  statistic           = each.value.statistic
+  threshold           = each.value.threshold
+  treat_missing_data  = lookup({ worker-stalled = "missing", worker-retention-gap = "notBreaching" }, each.key, "breaching")
+  alarm_actions       = local.alarm_actions
+  ok_actions          = local.alarm_actions
+
+  dimensions = {
+    Deployment = local.name_prefix
   }
 }
 

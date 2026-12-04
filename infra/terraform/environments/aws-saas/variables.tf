@@ -203,6 +203,32 @@ variable "metis_image" {
   }
 }
 
+variable "metis_worker_image" {
+  description = "Optional worker image digest for a worker-first rollout. Defaults to metis_image."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.metis_worker_image == null || can(regex("@sha256:[0-9a-f]{64}$", var.metis_worker_image))
+    error_message = "The worker image reference must end in @sha256 and a full lowercase digest."
+  }
+}
+
+variable "kafka_stream_id" {
+  description = "Replay ledger and consumer-group generation. Set a new identifier when replacing broker topics."
+  type        = string
+  default     = null
+  validation {
+    condition     = var.kafka_stream_id == null || can(regex("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$", var.kafka_stream_id))
+    error_message = "A stream ID must be 1–64 letters, digits, dots, underscores, or hyphens and start with a letter or digit."
+  }
+}
+
+variable "kafka_adopt_existing_stream_topics" {
+  description = "Allow existing replay checkpoints without topic identities to be bound to the verified original broker."
+  type        = bool
+  default     = false
+}
+
 variable "enable_application" {
   description = "Start application services after provisioning DB roles, schema, Kafka ACLs, and runtime secrets"
   type        = bool
@@ -304,6 +330,17 @@ variable "worker_max_count" {
   validation {
     condition     = var.worker_max_count >= var.worker_desired_count && floor(var.worker_max_count) == var.worker_max_count
     error_message = "worker_max_count must be an integer >= worker_desired_count."
+  }
+}
+
+variable "worker_backlog_stall_seconds" {
+  description = "Seconds without committed progress on a partition with backlog before the worker stall alarm"
+  type        = number
+  default     = 300
+
+  validation {
+    condition     = var.worker_backlog_stall_seconds >= 60 && floor(var.worker_backlog_stall_seconds) == var.worker_backlog_stall_seconds
+    error_message = "worker_backlog_stall_seconds must be a whole number of at least 60 seconds."
   }
 }
 

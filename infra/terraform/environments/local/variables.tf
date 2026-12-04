@@ -72,6 +72,24 @@ variable "worker_replicas" {
   }
 }
 
+variable "kafka_stream_id" {
+  description = "Replay ledger generation. Change it and the consumer group when replacing broker topics."
+  type        = string
+  default     = "local"
+}
+
+variable "kafka_consumer_group" {
+  description = "Consumer group for the current broker generation"
+  type        = string
+  default     = "metis-ingest-workers"
+}
+
+variable "kafka_adopt_existing_stream_topics" {
+  description = "Allow existing checkpoint ledgers to bind to the verified original broker topics"
+  type        = bool
+  default     = false
+}
+
 variable "usage_topic" {
   description = "Primary Redpanda topic for sanitized OTLP usage events"
   type        = string

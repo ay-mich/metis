@@ -21,6 +21,9 @@ service_https_prefix_list_ids = ["pl-0123456789abcdef0"]
 # Enable only after migrating the database and provisioning the separate credentials.
 enable_application = false
 # metis_image       = "ghcr.io/org/metis@sha256:FULL_IMAGE_DIGEST"
+# metis_worker_image = "ghcr.io/org/metis@sha256:WORKER_IMAGE_DIGEST" # For a staged worker-first upgrade
+# kafka_adopt_existing_stream_topics = true # First upgrade only, after verifying the original broker topics
+# kafka_stream_id = "generation-2" # Set when replacing a broker topic
 # edge_secret_arn   = "arn:aws:secretsmanager:us-east-1:123456789012:secret:metis/edge-ABC123"
 # worker_secret_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:metis/worker-DEF456"
 # stream_secret_arn = "arn:aws:secretsmanager:us-east-1:123456789012:secret:metis/stream-GHI789"

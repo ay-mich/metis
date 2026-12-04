@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **Access logs and workspace isolation**. Respect disabled Uvicorn access logs, strip queries from enabled access logs, protect ambiguous capture credential fields, and keep workspace HTTP metrics separate from instance totals.
+- **Capture credential redaction and purge**. Scrub credential fields in nested JSON, camel-case keys, and header pairs. Purging a workspace also invalidates captures already waiting in the ingest pipeline.
+- **Capture credential detection**: Preserve ordinary prose and valid JSON during redaction, recognize additional credential formats, and count affected captures across prompts, responses, and tool arguments before text is truncated (migration `0028_capture_hygiene_flag`).
+- **Full Content Capture Credential Redaction & Opt-Out Gate (`0026_worker_privacy_mode_read`)**:
+  - Unified credential detection for ingest metadata and captures. Redact opt-in content before truncation and redact recognized credentials when serving older capture rows.
+  - Migration `0027_capture_policy_generation` makes capture writes atomic with changes to workspace privacy settings. Queued captures from earlier opt-ins are discarded after a workspace turns capture off and back on.
 - **Edge Telemetry RLS, Auth Profile, & Caddy Routing Hardening (`0025_edge_obs_rls_pruning`)**:
   - Granted `INSERT, UPDATE` on `otlp_schema_observations` to `metis_edge_runtime` and updated `metis_tenant_isolation` RLS policies on `genai_metric_points` and `otlp_schema_observations` to permit `metis.control_plane = 'on'` pruning during scheduled partition maintenance (`0025_edge_obs_rls_pruning`).
   - Wrapped `GET /api/v1/auth/me` and `PATCH /api/v1/auth/me` in `control_connection`, scoping profile-update audit logs to the user's matching or primary workspace membership (`metis.tenant_id`) and skipping workspace audit logging when a user has no memberships rather than falling back to `default_org_id`.
@@ -36,6 +42,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1), `.github/PULL_REQUEST_TEMPLATE.md`, CI version-sync, Caddyfile validation, and Docker Compose validation checks, and linked Git worktree support in `.github/security/scan-secrets.py`.
 
 ### Fixed
+- **Shared deployment startup and HTTP rollups**. Database initialization creates the default workspace before workers start. Deleting a workspace with buffered HTTP samples preserves the instance totals and other workspaces' metrics.
+- **Stream replay and rollout**. Bind replay ledgers to immutable broker topic IDs, support worker-first ECS deployment, release revoked partition state, and clear the retention-gap alarm after quiet periods. Cancelled reports no longer count as HTTP errors, and Settings navigation remains usable when a section fails.
+- **Pipeline and dashboard reliability**. Bound redaction work on long capture fields, alert when unread broker offsets become unavailable, verify database access in ingest readiness, preserve fractional cache TTL metrics, and let users recover from a failed dashboard page load.
+- **Telemetry persistence and startup**: Preserve repeated log and scalar metric records within the same OTLP export while deduplicating retries. Validate broker batches before enqueueing them, skip broker encoding for the in-memory queue, and wait for migrations on a fresh local Terraform deployment.
+- **Ingest bursts and worker writes**: Share simultaneous lookups for the same ingest key and bound the number of distinct pending lookups. Batch seat discovery and daily rollup writes, avoid taking billing locks for existing seats, and let ingest writers share pricing locks.
+- **Dashboard performance**: Load report pages on demand, cancel superseded report requests at the browser and API, and move capture prompt analysis off the API event loop.
+- **Data-Flow Reliability, Deduplication & Readiness Fixes**:
+  - Encoded Redpanda JSON v2 batch envelopes with compact UTF-8 (`ensure_ascii=False`), enforced a 32 KB UTF-8 byte cap per capture field, and failed closed (`413` / `StreamRecordTooLargeError`) when a single normalized record exceeds `_MAX_STREAM_BATCH_BYTES` so the edge never acknowledges items the worker would quarantine.
+  - Share field validation between edge and worker, report OTLP rejections in source-record units, and reuse encoded items when constructing broker batches. Keep valid siblings and accept printable tool display names.
+  - Include exporter resource identity and instrumentation scope when deduplicating retried scalar metric points so data from separate sources stays distinct.
+  - Normalize captured text for PostgreSQL and let the worker quarantine records that return a definite encoding error.
+  - Use process liveness for hosted task replacement. Monitor authenticated ingest, dashboard readiness, and worker commit progress separately. Expose per-partition lag and a drain estimate while the backlog is shrinking.
+  - Fixed `/healthz` in streaming mode to require ingest broker readiness (`503` when Redpanda is down), exposed authenticated-ingest readiness on `/readyz/ingest` when `INGEST_KEY_CACHE_TTL_SECONDS=0`, added bounded shutdown-interruptible flush retries and dropped-item counters (`metis_memory_flush_failures_total`, `metis_memory_dropped_items_total`) to the `memory` backend, and gave `metis` sole ownership of schema/partition management in local Compose and local Terraform.
 - **Whole-App Audit Fixes (Backend, Frontend & Infra)**:
   - Preserved custom/enterprise Stripe subscription plans and seat limits in `stripe_webhook` when an active/trialing subscription uses an unrecognized non-empty `price_id`, removed a duplicate rate-limit check on `GET /v1/agent-config`, fixed `UserDetail` weekly active-hour slicing in positive-UTC timezones (`weekly_since_day`), and aligned team filtering/grouping in tool, model, and client-version drill-downs to `COALESCE(s.team_name, e.team_name, 'Unassigned')`.
   - Null-guarded redacted `source_topic`, `source_partition`, and `source_offset` fields in `SystemHealth` (`PlatformDlqEvent`) for non-operator SaaS admins, synced self-role/removal updates in `WorkspaceAccessSettings` / `App.tsx`, and fixed `popstate` canonical live URL parsing in `App.tsx`.
