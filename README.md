@@ -9,8 +9,6 @@
 - **Insights**: Seat Utilization with developer profiles, Spend, Cache Efficiency, Adoption, Productivity & MCP, Reasoning Tokens, Model Right-Sizing, Latency Percentiles, and Client Version Drift.
 - **Local and shared deployment**: `docker compose up` for loopback development, a shared HTTPS overlay, and local Docker and AWS ECS Fargate configurations under [infra/terraform/](./infra/terraform/README.md).
 
-See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the full system design and streaming data flow, [docs/SECURITY.md](./docs/SECURITY.md) for privacy & security guarantees, and [CHANGELOG.md](./CHANGELOG.md) for release history.
-
 ---
 
 ## Quick Start (Docker Compose)
@@ -99,15 +97,19 @@ The UI includes a sample for each dataset. Aggregate provider exports to the doc
 
 ## Upgrading & Backups
 
-Back up PostgreSQL before upgrading Metis or changing retention settings:
+Back up PostgreSQL before upgrading Metis or changing retention settings. Store backups in a private directory outside the checkout.
 
 ```bash
-# Create a logical backup from a local Compose deployment
-docker compose exec -T postgres pg_dump -U "${POSTGRES_USER:-metis}" "${POSTGRES_DB:-metis}" > metis-backup.sql
+# Create a private logical backup from a local Compose deployment
+umask 077
+backup_dir="$HOME/.local/share/metis/backups"
+mkdir -p "$backup_dir"
+docker compose exec -T postgres pg_dump -U "${POSTGRES_USER:-metis}" "${POSTGRES_DB:-metis}" \
+  > "$backup_dir/metis-$(date -u +%Y%m%dT%H%M%SZ).sql"
 
 # Check out the release so Compose and migrations match the application
 git fetch --tags
-git checkout v0.5.0
+git checkout "$METIS_RELEASE_TAG"  # Set this to the tag of the release you are installing.
 
 # Rebuild the API and worker from that exact source checkout
 docker compose up -d --build --wait
@@ -119,12 +121,19 @@ In shared deployments (`DEPLOYMENT_MODE=shared`), run schema migrations first wi
 
 Schedule a brief maintenance window for shared deployments upgrading through migration `0015`. Pause the edge before applying the migration and start the new edge once it completes so requests use the new database tenant scope. Keep the database backup for recovery.
 
+## Documentation
+
+- [Architecture and ingestion pipeline](./docs/ARCHITECTURE.md)
+- [Deployment security and operations](./docs/SECURITY.md)
+- [Bruno and Postman API collections](./api/collections/README.md)
+- [Release history](./CHANGELOG.md)
+
 ## Contributing & Support
 
 - See [CONTRIBUTING.md](./CONTRIBUTING.md) for local setup, testing, and pull-request guidelines.
 - Report bugs or request features via GitHub Issues (never include raw ingest keys, passwords, or private telemetry).
-- Report security vulnerabilities privately following [docs/SECURITY.md](./docs/SECURITY.md).
+- Report vulnerabilities through the [security policy](./SECURITY.md).
 
 ## License
 
-AGPL-3.0 — see [LICENSE](./LICENSE).
+Metis is licensed under [AGPL-3.0-only](./LICENSE). Official images link to their exact source revision in the dashboard and list the source repository and commit in their OCI labels. Bundled dashboard dependency notices are available at `/assets/third-party-licenses.md`. Compose pulls the separately licensed Redpanda image from its upstream registry.

@@ -18,6 +18,34 @@ frontend/tsconfig.tsbuildinfo
 *.log
 .DS_Store
 .playwright-cli/
+.private/
+docker-compose.override.yml
+docker-compose.override.yaml
+.npmrc
+.netrc
+.pypirc
+.git-credentials
+credentials.json
+service-account*.json
+*serviceAccountKey*.json
+client_secret*.json
+secrets.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+
+# Database snapshots and local storage
+backups/
+*.dump
+*.backup
+*-backup.sql
+dump.sql
+*.sql.gz
+*.sqlite
+*.sqlite3
+*.db
 
 # Terraform
 **/.terraform/

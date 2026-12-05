@@ -65,4 +65,4 @@ Review retention before deploying against existing data. Default retention is 90
 
 CI checks source, dependencies, history or changes for secrets, container configuration, built images, and the disposable web deployment. Treat scanner reports as inputs to triage. Check the affected package, deployed version, reachability, and fix. Keep any suppression specific and time-limited. Use an SBOM and provenance to relate release artifacts to scanned commits.
 
-Report suspected vulnerabilities privately using **GitHub Private Vulnerability Reporting** under the repository's **Security** tab (**Report a vulnerability**), or contact the workspace or repository maintainers directly. Do not open public GitHub issues for security reports. Include the affected version and a brief impact description, and keep credentials, real telemetry, and private data out of reports.
+Report suspected vulnerabilities using the [security policy](../SECURITY.md). For a deployment-specific incident, contact the operator responsible for that instance.

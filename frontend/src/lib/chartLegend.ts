@@ -67,4 +67,3 @@ export function chartLegendItems(children: ReactNode): ChartLegendItem[] {
     ...item, axis: dualAxis && axisId !== undefined ? axes.get(axisId) : undefined,
   }));
 }
-

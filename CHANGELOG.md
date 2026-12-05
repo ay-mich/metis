@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- Keep local credential files and PostgreSQL backups out of Git and restrict the Docker build context to required source files.
 - **Access logs and workspace isolation**. Respect disabled Uvicorn access logs, strip queries from enabled access logs, protect ambiguous capture credential fields, and keep workspace HTTP metrics separate from instance totals.
 - **Capture credential redaction and purge**. Scrub credential fields in nested JSON, camel-case keys, and header pairs. Purging a workspace also invalidates captures already waiting in the ingest pipeline.
 - **Capture credential detection**: Preserve ordinary prose and valid JSON during redaction, recognize additional credential formats, and count affected captures across prompts, responses, and tool arguments before text is truncated (migration `0028_capture_hygiene_flag`).
@@ -33,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `@stripe_webhook` IP allowlisting (`METIS_STRIPE_WEBHOOK_CIDRS`) and `@agent_config` (`GET /v1/agent-config`) routing to `Caddyfile` / `docker-compose.caddy.yml`, documented dual-stack `0.0.0.0/0 ::/0` public OIDC access, multi-replica `INGEST_KEY_CACHE_TTL_SECONDS=0`, WAF rate limiting, and GitHub Private Vulnerability Reporting in `docs/SECURITY.md`, raised CI `trivy config` to `HIGH,CRITICAL`, and added `caddy validate` in CI.
 
 ### Added
+- Include the project license and dependency notices in container builds, and link official images to the exact commit used to build them.
 - **Shared Table Pagination & Unified Feed Components**: Added shared `TablePagination` (`25` default with `25 / 50 / 100` selector, `Page X of Y`, auto-hidden on single-page tables ≤ 25 rows), `useServerPagination` hook, and `CaptureFeedCard` components, upgraded `DataTable` with client-side and controlled server-side pagination/search/sorting plus keyboard row activation, and migrated Developer Detail (`Tool Usage & Accept Rates`, `Prompt & Capture Profile`, `Recent Activity Log`), Workspace Changes, and Prompt Captures onto them.
 - **Provider-Level Subscription Seat Pricing**: Moved per-seat subscription configuration out of per-developer editing into **Settings → Analytics** (`workspace_provider_subscriptions` via Alembic `0023_provider_subscriptions`). Workspaces can set monthly or annual per-seat fees per provider (e.g., Google Pro, Claude Team, OpenAI Codex) with an `"Include all models from this provider in subscription"` toggle, automatically calculate each developer's monthly seat fee across subscribed providers on Seat Utilization and Developer Detail, optionally set or clear per-seat overrides (including in bulk edit), include `total_monthly_seat_spend_usd` in `seat-summary.csv`, and audit every change.
 - **Observability, AWS Operations & Community Templates**:

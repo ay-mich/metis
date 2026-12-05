@@ -5,8 +5,10 @@ import tailwindcss from "@tailwindcss/vite";
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   build: {
+    license: { fileName: "assets/third-party-licenses.md" },
     rolldownOptions: {
       output: {
+        postBanner: "/* Bundled dependency notices: /assets/third-party-licenses.md */",
         codeSplitting: {
           groups: [
             {

@@ -4,7 +4,8 @@ WORKDIR /app/frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
-RUN npm run build
+ARG METIS_SOURCE_URL
+RUN VITE_METIS_SOURCE_URL="$METIS_SOURCE_URL" npm run build
 
 # Install frozen Python dependencies in a build stage so uv stays out of the runtime.
 FROM ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f AS uv
@@ -12,12 +13,13 @@ FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0
 FROM python-base AS python-builder
 WORKDIR /app
 COPY --from=uv /uv /usr/local/bin/uv
-COPY backend/pyproject.toml backend/uv.lock ./
+COPY backend/pyproject.toml backend/uv.lock backend/LICENSE ./
 COPY backend/metis ./metis
 RUN uv sync --frozen --no-dev --no-editable --compile-bytecode --link-mode copy
 
 FROM python-base AS runtime
 WORKDIR /app
+LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/app/.venv/bin:$PATH" \
@@ -31,6 +33,7 @@ RUN groupadd --gid 10001 appuser \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin appuser \
     && chown 10001:10001 /tmp && chmod 0700 /tmp
 COPY --from=python-builder /app/.venv /app/.venv
+COPY LICENSE ./
 COPY backend/alembic.ini ./
 COPY backend/migrations ./migrations
 COPY --from=frontend-builder /app/frontend/dist /app/static

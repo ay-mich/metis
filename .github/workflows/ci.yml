@@ -168,6 +168,8 @@ jobs:
           assert len(set(versions.values())) == 1, f"Version mismatch: {versions}"
           print(f"Verified synced version: {next(iter(versions.values()))}")
           PY
+      - name: Verify the Python distribution license matches the repository
+        run: cmp LICENSE backend/LICENSE
       - name: Validate Docker Compose configurations
         run: |
           docker compose config --quiet
@@ -242,6 +244,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Identify the image source revision
+        id: source
+        run: printf 'revision=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Build production image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
@@ -249,9 +254,21 @@ jobs:
           load: true
           pull: true
           tags: metis:ci
+          build-args: |
+            METIS_SOURCE_URL=${{ github.server_url }}/${{ github.repository }}/tree/${{ steps.source.outputs.revision }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.source.outputs.revision }}
           no-cache-filters: runtime
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      - name: Verify image license and dependency notices
+        run: |
+          docker run --rm --network none --entrypoint sh metis:ci -ec '
+            test -s /app/LICENSE
+            test -s /app/static/assets/third-party-licenses.md
+            test -s /app/.venv/lib/python3.12/site-packages/metis-*.dist-info/licenses/LICENSE
+          '
       - name: Scan release images and generate CycloneDX SBOM
         env:
           METIS_ENFORCE_IMAGE_POLICY: ${{ ((github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))) && 'app' || 'none' }}
@@ -336,11 +353,13 @@ jobs:
             exit 1
           fi
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-          printf 'name=%s\ndigest=%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
+          printf 'name=%s\ndigest=%s\nrevision=%s\n' "$image" "$digest" "$commit" >> "$GITHUB_OUTPUT"
       - name: Enforce release policy on the exact registry digest
         env:
           IMAGE: ${{ steps.image.outputs.name }}
           DIGEST: ${{ steps.image.outputs.digest }}
+          REVISION: ${{ steps.image.outputs.revision }}
+          SOURCE_REPO: ${{ github.server_url }}/${{ github.repository }}
           METIS_ENFORCE_IMAGE_POLICY: app
         run: |
           # A commit tag may already point at an older build. Pull and scan the
@@ -357,6 +376,9 @@ jobs:
             else has("config") end
           ' > /dev/null
           docker pull --platform linux/amd64 "$candidate"
+          [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.source"}}' "$candidate") == "$SOURCE_REPO" ]]
+          [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$candidate") == "$REVISION" ]]
+          [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.licenses"}}' "$candidate") == AGPL-3.0-only ]]
           METIS_IMAGE_UNDER_TEST="$candidate" \
             bash .github/security/scan-images.sh "$RUNNER_TEMP/metis-release/verified" --app-only
       - name: Attest build provenance

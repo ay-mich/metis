@@ -4,7 +4,7 @@ Thank you for your interest in contributing to **Metis**! Metis is an open-sourc
 
 ## Core Principles
 
-1. **Privacy First**: Never capture, persist, log, or expose prompts, assistant responses, source code, file contents, tool arguments, or raw API keys. Any change to OTLP parsing must pass `backend/tests/test_otlp_privacy.py`.
+1. **Privacy first.** The default mode drops prompts, responses, source code, file contents, and tool arguments at ingestion. Workspaces that enable Full Content Capture use the isolated capture pipeline and redact recognized credentials. Keep raw secrets out of logs and persisted data. Run `backend/tests/test_otlp_privacy.py` for ingestion changes.
 2. **Full Product in Open Source**: Every analytics capability, account/workspace feature, and security control belongs in the open-source codebase. Optional hosted-cloud hooks (like public sign-up or billing) are strictly off by default.
 3. **Database & Security Hygiene**: Deliver schema changes via Alembic migrations in `backend/migrations/versions/`, keep SQL parameterized, and preserve `org_id` tenant boundaries.
 
@@ -65,4 +65,4 @@ This project adheres to the [Contributor Covenant Code of Conduct](./CODE_OF_CON
 
 ## Reporting Security Issues
 
-Please do **not** open public GitHub issues for security vulnerabilities. Follow the private reporting guidance in [docs/SECURITY.md](./docs/SECURITY.md).
+Follow the private reporting instructions in the [security policy](./SECURITY.md).

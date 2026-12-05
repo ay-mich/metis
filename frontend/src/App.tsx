@@ -44,6 +44,8 @@ import {
   type Tab,
 } from "./lib/router";
 
+const sourceUrl: string | undefined = import.meta.env.VITE_METIS_SOURCE_URL;
+
 const ApiKeysSettings = lazy(() => import("./components/ApiKeysSettings").then((module) => ({ default: module.ApiKeysSettings })));
 const WorkspaceAccessSettings = lazy(() => import("./components/WorkspaceAccessSettings").then((module) => ({ default: module.WorkspaceAccessSettings })));
 const HomePage = lazy(() => import("./pages/HomePage").then((module) => ({ default: module.HomePage })));
@@ -1172,6 +1174,11 @@ export default function App() {
         <div className={setupData?.privacy_mode === "full_capture" ? "text-indigo-400" : "text-emerald-400"}>
           {setupData?.privacy_mode === "full_capture" ? "Full content capture active" : "Privacy-first active"}
         </div>
+        {sourceUrl && (
+          <a href={sourceUrl} className="mt-1 inline-block underline underline-offset-2 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400">
+            Source code
+          </a>
+        )}
       </div>
     </>
   );

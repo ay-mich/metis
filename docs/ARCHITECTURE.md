@@ -11,13 +11,11 @@
    - **Privacy-First (Default)**: Enforces a strict server-side attribute allowlist at the HTTP ingest edge and discards raw prompts, assistant responses, code snippets, and tool arguments in memory **before** anything touches Redpanda or PostgreSQL.
    - **Full Content Capture (Opt-In)**: Extracts bounded prompt, response, and tool-argument payloads for that workspace only and isolates them on a dedicated Redpanda topic (`metis.content.captures`) and RLS-protected PostgreSQL table (`content_captures`, 1–90d retention) to unlock Prompt Intelligence (`/captures`).
 3. **Opinionated Over Generic**: Built specifically for engineering leaders managing AI coding seats (seat utilization, dormant license reclamation, spend & token burn, prompt cache efficiency, and weekly adoption)—no PromQL, LogQL, or Grafana dashboard wrangling.
-4. **Single-Command Self-Hosting, Cloud-Ready Core**: Runs locally or on a \$6–\$12/mo VPS with `docker compose up`, while scoping every table by `org_id` so multi-tenant auth and billing layer on cleanly without a rewrite.
+4. **Local and shared deployments.** Local Compose provides a self-hosted edge, worker, broker, and database. Shared deployments also support workspace memberships, OIDC, and optional billing. Tenant-owned data is scoped by `org_id`.
 
 ---
 
-## 2. Proposed Tech Stack
-
-Optimized for **a solo developer**, **long-term Python maintainability**, **low hosting cost**, and **clean OTLP ingestion**:
+## 2. Technology stack
 
 | Layer | Choice | Why |
 |---|---|---|
@@ -26,15 +24,14 @@ Optimized for **a solo developer**, **long-term Python maintainability**, **low 
 | **Event Stream & DLQ** | **Redpanda (Kafka protocol)** + **`aiokafka`** + **Redpanda Console** | Single-binary C++ Kafka-compatible broker using 4 domain-split topics (`metis.usage.events`, `metis.metrics.points`, `metis.content.captures`, `metis.ingest.dlq`), UTF-8 JSON v2 batch envelopes (`compression_type="gzip"`, `acks="all"`, keyed by `org_id`), and unified Edge + Stream DLQ metadata isolation. Same codebase runs locally on Redpanda or in SaaS on Redpanda Cloud / Confluent Cloud / AWS MSK. |
 | **Ingest Consumer Workers** | **Dedicated Python Worker** (`python -m metis.worker_main`, `METIS_RUN_MODE=worker`) | Horizontally-scalable Kafka consumer group (`metis-ingest-workers`) subscribing to `metis.usage.events`, `metis.metrics.points`, and `metis.content.captures`, writing batches into PostgreSQL via `COPY`, committing offsets only after DB commit, with exponential-backoff retries and `metis.ingest.dlq` routing. |
 | **Database & Driver** | **PostgreSQL 16** + **`asyncpg`** | `asyncpg`'s `copy_records_to_table` gives high-throughput batched async writes. Holds both relational data (orgs, seats, ingest keys, pricing, audit logs) and monthly range-partitioned event tables. |
-| **Migrations** | **Alembic** | Standard, versioned SQL schema migrations run automatically on container startup. |
+| **Migrations** | **Alembic** | Local startup runs schema migrations. Shared deployments run the migration job before the runtime services roll out. |
 | **Frontend** | **React 19 + TypeScript + Vite** | Fast HMR in dev; compiled static bundle served directly by FastAPI (`StaticFiles`) in the same Docker container. |
 | **UI & Charts** | **Tailwind CSS + Recharts + Lucide Icons** | Clean, opinionated executive dashboard components with full light/dark theme support. |
 | **Packaging & IaC** | **Docker Compose (6 services)** & **Terraform (`infra/terraform/`)** | `postgres`, `redpanda`, `redpanda-console` (`:8080`), `metis` Edge (`:8000`), `metis-worker`, and `metis-db-admin` (`db-maintenance` profile). Includes runnable local Docker Terraform and production AWS ECS Fargate + RDS + Redpanda Cloud Terraform environments. |
-| **License** | **AGPL-3.0** | Strong copyleft open-source license covering network and hosted SaaS use. |
+| **License** | **AGPL-3.0-only** | See the [project license](../LICENSE). |
 
 ### Why Not ClickHouse / Grafana?
 - **vs. ClickHouse**: ClickHouse shines at 50,000+ seats, but doubles operational and RAM overhead for 120–2,000 seats. All analytics queries sit behind a clean repository interface (`AnalyticsRepository`) so the event-table backend can be swapped to ClickHouse/TimescaleDB later if hosted SaaS scale demands it.
-- **Estimated Self-Hosted Cost (120-person team)**: ~1.5M–3M events/month (<600 MB/month in Postgres). Runs comfortably on a single **1–2 vCPU, 2 GB RAM VPS (~$8–$15/month)**.
 
 ---
 
@@ -104,7 +101,7 @@ flowchart LR
 2. **Auth, Tenant & Privacy Resolution**: Validates `Authorization: Bearer mt_...` (or `X-Metis-Key`) against SHA-256 hashed `ingest_keys`, resolving `org_id`, optional `default_team`, and the workspace's `privacy_mode` (`privacy_first` or `full_capture`). Concurrent requests with the same key share an in-flight database lookup. Privacy-first results can be cached when the TTL is enabled. Full Capture results require a fresh lookup after the in-flight query finishes.
 3. **Workspace Privacy Enforcement (Before Queuing)**:
    - In **`privacy_first` mode (default)**, only explicitly allowlisted metadata attributes are extracted. Log `body` text, `prompt`, `assistant_response`, `tool_parameters`, and raw payloads are **dropped in memory before anything is serialized or published to Redpanda**—so raw prompts never enter the broker, DLQ, database, or logs.
-   - In **`full_capture` mode (opt-in)**, the edge reads the current capture policy, redacts recognized credentials before truncation, and routes content exclusively to `metis.content.captures` → `content_captures`. Capture hygiene counts use a boolean recorded at ingestion across all captured fields. For older rows, the report counts existing redaction markers and checks a bounded sample of unmarked historical prompts. The worker checks the capture generation while holding a share lock on the workspace policy. A change of privacy mode invalidates older queued captures. Broker retention also applies to content requests already acknowledged under an earlier policy.
+   - In **`full_capture` mode (opt-in)**, the edge reads the current capture policy, redacts recognized credentials before truncation, and routes content exclusively to `metis.content.captures` → `content_captures`. Capture hygiene counts use a boolean recorded at ingestion across all captured fields. For older rows, the report counts existing redaction markers and checks a bounded sample of unmarked historical prompts, responses, and tool arguments. The worker checks the capture generation while holding a share lock on the workspace policy. Privacy changes and purges invalidate older queued captures. Workers discard captures that have expired under the current retention policy. Broker records and backups expire on their own schedules.
 4. **Durable Domain-Split Stream Publish**. The edge groups items by `(topic, org_id)` into UTF-8 JSON v2 batch envelopes (`gzip` compressed at the Kafka batch layer) across `metis.usage.events`, `metis.metrics.points`, and (only when `full_capture` is enabled) `metis.content.captures`. Shared deployments use authenticated TLS and sign envelopes so workers can verify the record and its workspace key. Local development can also use a bounded in-memory queue.
 5. **Consumer workers and retries**. Workers verify and decode broker batches, bulk-write usage events, metrics, and isolated content captures, and update seats and rollups in one PostgreSQL transaction. They commit offsets after database writes succeed. Dead-letter records preserve failure metadata and source coordinates (`metis.ingest.dlq`).
 6. **Partition & Content Retention Management**. Monthly partitions are normally created two months ahead. Local mode runs maintenance at startup and daily. Shared mode schedules a separate database administration job for partition maintenance, retention expiry, and per-workspace `content_captures` pruning (`content_retention_days`, 1–90 days).
@@ -169,7 +166,7 @@ CREATE TABLE ingest_keys (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Licensed seat roster (enables Active vs. Dormant tracking for 120-person team)
+-- Licensed seat roster for activity and dormancy reporting
 -- Phase 1 uses raw user.email to match directly against the team roster;
 -- Phase 2 adds optional HMAC-SHA256 pseudonymization.
 CREATE TABLE seats (
@@ -404,38 +401,7 @@ Local Compose publishes the dashboard and OTLP receiver on loopback and provisio
 
 ### Multi-Tenant Cloud SaaS (Implemented Core & Future Extensions)
 
-Every query and table is `org_id`-scoped, with core multi-tenant SaaS capabilities already implemented:
+Workspace analytics and telemetry are scoped to `org_id`. Identity, membership, and operator services use separate access rules.
 - **OIDC/SSO & Workspaces (Implemented)**: Standards-compliant OIDC authentication (`AUTH_MODE=oidc` or `hybrid`) with PKCE (`S256`), mapping verified `users` to `organizations` via `org_memberships` (`owner`/`admin`/`viewer`) and `workspace_invitations`.
 - **Stripe Billing (Implemented)**: Optional `BILLING_ENABLED=true` integration (`backend/metis/cloud/billing.py`) providing Checkout, Customer Portal, HMAC-verified `/api/v1/billing/webhook` handling, `org_subscriptions`, and transactional `seat_limit` enforcement.
 - **PostgreSQL Row-Level Security (Implemented)**: `FORCE ROW LEVEL SECURITY` policies (`metis.tenant_id` / `metis.control_plane`) enforced across tenant-scoped, content-capture, and platform telemetry tables under least-privilege runtime database roles.
-- **Future External Extensions**: High-volume ClickHouse/TimescaleDB event-store offloading behind `AnalyticsRepository`, enterprise SAML/SCIM directory sync, and multi-region active-active replication.
-
----
-
-## 8. Phased MVP Roadmap
-
-### Phase 1: Local Pilot (120-Person Team)
-*Goal: Deploy internally, onboard 120 engineers with zero workflow friction, and validate data accuracy & dashboard value.*
-
-1. **Repo & Docker Scaffold**: Python `uv` project layout (`backend/`), Alembic migrations, Vite+React frontend (`frontend/`), multi-stage `Dockerfile`, and `docker-compose.yml`.
-2. **OTLP/HTTP Ingest Engine**:
-   - `POST /v1/logs` and `POST /v1/metrics` supporting `http/protobuf`, `http/json`, and `gzip`.
-   - API key auth, strict privacy allowlist filter, `asyncio.Queue` + batched `asyncpg.copy_records_to_table` writer, incremental `daily_user_stats` upserter, and automatic `PartitionManager` (+2 months ahead + `DEFAULT` partitions).
-   - Synthetic Claude Code OTLP load generator CLI (`metis-sim`) to simulate 120 developers locally.
-3. **Core Analytics API & Seat Roster**:
-   - REST endpoints for the 4 dashboard views (date-range & team filters).
-   - CSV roster import (`email,display_name,team_name,monthly_seat_cost`) for mapping 120 licensed seats and tracking dormant seats.
-4. **Opinionated Dashboard UI**:
-   - Seat Utilization, Spend & Token Burn, Cache Efficiency, and Weekly Adoption Trends views.
-   - Setup/Onboarding page with copy-paste CLI env vars and MDM `managed-settings.json`.
-5. **Pilot Hardening**: Optional password auth, retention cleanup task (drops partitions older than `RETENTION_DAYS`, default 90d), and unit/integration tests.
-
-### Phase 2: Open-Source GitHub Release
-*Goal: Make Metis effortless for external engineering teams to adopt, self-host, and contribute to.*
-
-1. **Zero-Friction Onboarding**: Interactive setup wizard, pre-built multi-arch Docker images (`ghcr.io/<org>/metis:latest`), and a `docker-compose.yml` + optional Caddy TLS template.
-2. **Privacy & Security Polish**: Optional user-ID pseudonymization mode (HMAC-SHA256 with org salt), privacy audit doc proving zero prompt/code storage, and configurable model pricing UI.
-3. **Community & Extensibility**:
-   - Pluggable agent-adapter interface (`agent_type`) ready for Cursor, OpenAI Codex CLI, and Gemini CLI telemetry.
-   - GitHub Actions CI (pytest, frontend build, Docker image publish), `LICENSE` (AGPL-3.0), `CONTRIBUTING.md`, and screenshot-rich `README.md` with a live demo mode (`METIS_DEMO_MODE=true`).
-4. **Alerts & Exports**: Scheduled weekly Slack/email digest (active seats, weekly spend, dormant seats) and CSV exports across all tables.
