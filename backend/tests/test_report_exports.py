@@ -233,6 +233,23 @@ async def test_report_exports_all_sections_user_limit_and_date_validation():
                 }
             raise AssertionError(f"Unexpected section {section}")
 
+        async def get_seat_utilization(self, org, **filters):
+            return {"summary": {}, "seats": []}
+
+        async def get_audit_logs(self, org, **filters):
+            return {"changes": []}
+
+        async def get_capture_export_rows(self, org, **filters):
+            assert org == org_id
+            assert filters["limit"] == exports.MAX_REPORT_ROWS + 1
+            assert filters["agent"] == "codex" and filters["team"] == "Core"
+            return [{
+                "occurred_at": "2026-11-27T00:00:00+00:00", "session_id": "capture-fixture",
+                "user_identifier": "fixture-developer", "capture_type": "exchange", "content_bytes": 42,
+                "prompt_text": "synthetic prompt", "response_text": "synthetic response",
+                "tool_arguments": "synthetic arguments",
+            }]
+
         async def get_user_detail(self, org, developer_id, **filters):
             if developer_id == "missing@acme.dev":
                 return None
@@ -285,12 +302,23 @@ async def test_report_exports_all_sections_user_limit_and_date_validation():
         with ZipFile(io.BytesIO(dev_ok.content)) as archive:
             assert set(archive.namelist()) == {"developer-daily.csv"}
 
-        # Multi-section bundle: spend, cache, productivity, mcp, reliability, adoption (week)
+        # Every section advertised by the catalog builds into one report bundle.
+        catalog = await client.get("/api/v1/exports/catalog")
+        assert catalog.status_code == 200
+        catalog_entries = catalog.json()["reports"]
+        sections = [report["id"] for report in catalog_entries]
+        schema = app.openapi()["components"]["schemas"]["ReportExportRequest"]
+        assert sections == schema["properties"]["sections"]["items"]["enum"]
+        assert [r["id"] for r in catalog_entries if r["requires_developer"]] == ["developer"]
+        assert next(r["label"] for r in catalog_entries if r["id"] == "captures") == "Prompt Captures"
         bundle = await client.post(
             "/api/v1/exports",
             json={
-                "sections": ["spend", "cache", "adoption", "productivity", "mcp", "reliability"],
+                "sections": sections,
                 "adoption_interval": "week",
+                "developer_id": "dev1@acme.dev",
+                "team": "Core",
+                "agent": "codex",
             },
         )
         assert bundle.status_code == 200
@@ -307,7 +335,13 @@ async def test_report_exports_all_sections_user_limit_and_date_validation():
                 "session-depth.csv",
                 "mcp-summary.csv", "mcp-servers.csv", "tool-hotspots.csv",
                 "reliability-summary.csv", "reliability-models.csv", "reliability-daily.csv", "client-versions.csv",
+                "seat-summary.csv", "seat-roster.csv", "changes.csv", "developer-daily.csv", "prompt-captures.csv",
             }.issubset(names)
+            captures_csv = archive.read("prompt-captures.csv").decode("utf-8-sig")
+            capture = next(csv.DictReader(io.StringIO(captures_csv)))
+            assert capture["session_id"] == "capture-fixture" and capture["content_bytes"] == "42"
+            assert {"prompt_text", "response_text", "tool_arguments"}.isdisjoint(capture)
+            assert "synthetic" not in captures_csv
             depth_rows = list(csv.DictReader(io.StringIO(archive.read("session-depth.csv").decode("utf-8-sig"))))
             assert depth_rows[0]["avg_cost_usd"] == "0.25"
             assert depth_rows[1]["avg_cost_usd"] == ""

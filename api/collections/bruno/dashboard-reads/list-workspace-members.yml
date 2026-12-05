@@ -2,7 +2,7 @@
 info:
   name: List Workspace Members
   type: http
-  seq: 25
+  seq: 27
 http:
   method: GET
   url: '{{base_url}}/api/v1/workspaces/members'

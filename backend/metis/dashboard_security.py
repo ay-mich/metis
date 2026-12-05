@@ -30,7 +30,7 @@ _WEBHOOK_API = frozenset({
 _VIEWER_API = frozenset({
     "/api/v1/teams", "/api/v1/seats", "/api/v1/spend", "/api/v1/cache", "/api/v1/adoption",
     "/api/v1/deep-insights", "/api/v1/setup", "/api/v1/settings", "/api/v1/workspaces",
-    "/api/v1/billing/status",
+    "/api/v1/billing/status", "/api/v1/tool-events",
 })
 _VIEWER_API_PREFIXES = (
     "/api/v1/users/",
@@ -184,7 +184,7 @@ async def _check_dashboard_access(request: Request) -> None:
         request.state.dashboard_role = role
 
     demo_export = False
-    if route == ("POST", "/api/v1/exports"):
+    if route in {("GET", "/api/v1/exports/catalog"), ("POST", "/api/v1/exports")}:
         if getattr(request.state, "resolved_org_id", None) is None:
             from metis.analytics.router import _get_org_id
 

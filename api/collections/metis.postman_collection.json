@@ -1882,6 +1882,46 @@
           ]
         },
         {
+          "name": "Get Report Export Catalog",
+          "request": {
+            "method": "GET",
+            "description": "GET /api/v1/exports/catalog",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/exports/catalog",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "exports",
+                "catalog"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "Get Model Detail",
           "request": {
             "method": "GET",
@@ -2023,6 +2063,119 @@
                 "v1",
                 "providers",
                 "overview"
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Get Tool Events",
+          "request": {
+            "method": "GET",
+            "description": "List execution metadata for one tool and outcome in the selected workspace and report window.\n\n- days: Range 1 through 365.\n- start_date: Use YYYY-MM-DD.\n- end_date: Use YYYY-MM-DD.\n- outcome: Allowed values are all, failed, accepted, rejected.\n- limit: Range 1 through 100.\n- offset: Range 0 through 1000000.",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/tool-events?tool_name=example&days=30&outcome=all&limit=50&offset=0",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "tool-events"
+              ],
+              "query": [
+                {
+                  "key": "tool_name",
+                  "value": "example",
+                  "disabled": false,
+                  "description": ""
+                },
+                {
+                  "key": "days",
+                  "value": "30",
+                  "disabled": false,
+                  "description": "Range 1 through 365."
+                },
+                {
+                  "key": "team",
+                  "value": "API Collection",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "agent",
+                  "value": "claude_code",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "user_identifier",
+                  "value": "example",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "team_name",
+                  "value": "example",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "agent_type",
+                  "value": "example",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "start_date",
+                  "value": "2026-01-01",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                },
+                {
+                  "key": "end_date",
+                  "value": "2026-01-31",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                },
+                {
+                  "key": "outcome",
+                  "value": "all",
+                  "disabled": false,
+                  "description": "Allowed values are all, failed, accepted, rejected."
+                },
+                {
+                  "key": "limit",
+                  "value": "50",
+                  "disabled": false,
+                  "description": "Range 1 through 100."
+                },
+                {
+                  "key": "offset",
+                  "value": "0",
+                  "disabled": false,
+                  "description": "Range 0 through 1000000."
+                }
               ]
             }
           },

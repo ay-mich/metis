@@ -56,6 +56,16 @@ def _active_time_source(measured: float, estimated: float) -> str:
 
 AdoptionInterval = Literal["day", "week", "month"]
 InsightSection = Literal["spend", "adoption", "productivity", "mcp", "reliability"]
+ToolEventOutcome = Literal["all", "failed", "accepted", "rejected"]
+
+_TOOL_EVENT_TEAM = "COALESCE(NULLIF(s.team_name, ''), NULLIF(e.team_name, ''), 'Unassigned')"
+_TOOL_EVENT_ROSTER = "LEFT JOIN seats s ON s.org_id = e.org_id AND s.user_identifier = e.user_identifier"
+_TOOL_EVENT_OUTCOME_FILTER = {
+    "all": "",
+    "failed": "AND e.success IS FALSE",
+    "accepted": "AND e.decision = 'accept'",
+    "rejected": "AND e.decision = 'reject'",
+}
 
 
 def _ingest_key_status(row: asyncpg.Record, now: datetime) -> str:
@@ -166,6 +176,13 @@ def _resolve_date_window(
     except OverflowError:
         until_ts = datetime.max.replace(tzinfo=UTC)
     return since_day, until_day, since_ts, until_ts, (until_day - since_day).days + 1
+
+
+_CAPTURE_TEAM = "COALESCE(NULLIF(s.team_name, ''), NULLIF(cc.team_name, ''), 'Unassigned')"
+_CAPTURE_FROM = (
+    "FROM content_captures cc "
+    "LEFT JOIN seats s ON s.org_id = cc.org_id AND s.user_identifier = cc.user_identifier"
+)
 
 
 # Both raw events and daily rollups use the workspace's configured week boundary.
@@ -1666,6 +1683,7 @@ class AnalyticsRepository:
                     COUNT(*)::int AS calls,
                     COUNT(*) FILTER (WHERE decision = 'accept')::int AS accepted,
                     COUNT(*) FILTER (WHERE decision = 'reject')::int AS rejected,
+                    COUNT(*) FILTER (WHERE success IS FALSE)::int AS failed,
                     COALESCE(AVG(duration_ms) FILTER (WHERE duration_ms > 0), 0)::float AS avg_duration_ms
                 FROM tool_events
                 WHERE org_id = $1 AND user_identifier = $2 AND occurred_at >= $3 {agent_4} {ut_4}
@@ -1851,6 +1869,7 @@ class AnalyticsRepository:
                     "calls": r["calls"],
                     "accepted": r["accepted"],
                     "rejected": r["rejected"],
+                    "failed": r["failed"],
                     "accept_rate_pct": (
                         round((r["accepted"] / (r["accepted"] + r["rejected"])) * 100.0, 1)
                         if (r["accepted"] + r["rejected"]) > 0
@@ -3117,7 +3136,7 @@ class AnalyticsRepository:
         agent_filter = _sql_in_clause("agent_type", agent_vals, params)
         rows = await conn.fetch(
             f"""
-            WITH points AS MATERIALIZED (
+            WITH points AS NOT MATERIALIZED (
                 SELECT occurred_at, started_at, series_id, agent_type, model, metric_name, source_metric,
                        cumulative, total, bounds, bucket_counts
                 FROM genai_metric_points
@@ -3138,29 +3157,38 @@ class AnalyticsRepository:
                 SELECT *,
                     LAG(total) OVER series AS previous_total,
                     LAG(bucket_counts) OVER series AS previous_buckets
-                FROM (SELECT * FROM points UNION ALL SELECT * FROM baselines) entries
-                WINDOW series AS (PARTITION BY series_id, started_at, cumulative ORDER BY occurred_at)
+                FROM (SELECT * FROM points WHERE cumulative UNION ALL SELECT * FROM baselines) entries
+                WINDOW series AS (PARTITION BY series_id, started_at ORDER BY occurred_at)
             ), deltas AS (
                 SELECT agent_type, model, metric_name, source_metric, bounds,
-                    total - CASE WHEN cumulative THEN COALESCE(previous_total, 0) ELSE 0 END AS amount,
-                    CASE WHEN cumulative AND previous_buckets IS NOT NULL THEN
+                    total - COALESCE(previous_total, 0) AS amount,
+                    CASE WHEN previous_buckets IS NOT NULL THEN
                         ARRAY(SELECT bucket_counts[i] - previous_buckets[i]
                               FROM generate_subscripts(bucket_counts, 1) i ORDER BY i)
                         ELSE bucket_counts END AS counts
                 FROM with_previous
                 WHERE occurred_at >= $2
-                  AND (NOT cumulative OR previous_total IS NOT NULL OR started_at >= $2)
+                  AND (previous_total IS NOT NULL OR started_at >= $2)
+                UNION ALL
+                SELECT agent_type, model, metric_name, source_metric, bounds, total, bucket_counts
+                FROM points WHERE NOT cumulative
             ), valid_deltas AS (
                 SELECT * FROM deltas
                 WHERE amount >= 0 AND NOT EXISTS (SELECT 1 FROM unnest(counts) n WHERE n < 0)
+            ), distribution_inputs AS (
+                -- Identical bucket vectors can share one expansion, weighted by their point count.
+                SELECT agent_type, model, metric_name, source_metric, bounds, counts,
+                       SUM(amount) AS amount, COUNT(*) AS point_count
+                FROM valid_deltas
+                GROUP BY 1, 2, 3, 4, 5, 6
             ), totals AS (
                 SELECT agent_type, model, metric_name, source_metric, SUM(amount) AS total
-                FROM valid_deltas
+                FROM distribution_inputs
                 GROUP BY 1, 2, 3, 4
             ), buckets AS (
                 SELECT agent_type, model, metric_name, source_metric, bounds[i] AS upper_ms,
-                       SUM(counts[i])::bigint AS bucket_count
-                FROM valid_deltas CROSS JOIN LATERAL generate_subscripts(counts, 1) i
+                       SUM(counts[i] * point_count)::bigint AS bucket_count
+                FROM distribution_inputs CROSS JOIN LATERAL generate_subscripts(counts, 1) i
                 GROUP BY 1, 2, 3, 4, 5
             ), distribution AS (
                 SELECT *,
@@ -4211,13 +4239,17 @@ class AnalyticsRepository:
                         WHERE e.org_id = $1 AND e.occurred_at >= $2
                           {event_until_f} {event_team_f} {event_agent_f}
                         GROUP BY e.agent_type
-                    ), metrics AS (
-                        SELECT e.agent_type, MAX(e.occurred_at) AS last_metric_at,
-                               COUNT(DISTINCT e.source_metric) AS exporter_metrics
+                    ), metric_freshness AS (
+                        SELECT e.agent_type, e.source_metric, MAX(e.occurred_at) AS last_metric_at
                         FROM genai_metric_points e
                         WHERE e.org_id = $1 AND e.occurred_at >= $2
                           {event_until_f} {metric_team_f} {event_agent_f}
-                        GROUP BY e.agent_type
+                        GROUP BY e.agent_type, e.source_metric
+                    ), metrics AS (
+                        SELECT agent_type, MAX(last_metric_at) AS last_metric_at,
+                               COUNT(*) AS exporter_metrics
+                        FROM metric_freshness
+                        GROUP BY agent_type
                     )
                     SELECT agent_type, COALESCE(requests.requests, 0) AS requests, COALESCE(with_usage, 0) AS with_usage,
                            COALESCE(with_duration, 0) AS with_duration, COALESCE(with_version, 0) AS with_version,
@@ -4848,6 +4880,56 @@ class AnalyticsRepository:
 
     # ── Entity Drill-Downs (Tool, Model, Client Version) ──────────────────────
 
+    async def get_tool_events(
+        self,
+        org_id: UUID,
+        tool_name: str,
+        *,
+        days: int = 30,
+        team: str | None = None,
+        agent: str | None = None,
+        user_identifier: str | None = None,
+        team_name: str | None = None,
+        agent_type: str | None = None,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        timezone: str = "UTC",
+        outcome: ToolEventOutcome = "all",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Return the safe event metadata behind a tool count."""
+        _, _, since_ts, until_ts, _ = _resolve_date_window(days, start_date, end_date, timezone)
+        params: list[Any] = [org_id, tool_name, since_ts]
+        until_filter = ""
+        if until_ts is not None:
+            params.append(until_ts)
+            until_filter = f"AND e.occurred_at < ${len(params)}"
+        team_filter = _sql_in_clause(_TOOL_EVENT_TEAM, _normalize_filter_values(team), params)
+        agent_filter = _sql_in_clause("e.agent_type", _normalize_filter_values(agent), params)
+        user_filter = _sql_in_clause("e.user_identifier", [user_identifier] if user_identifier else None, params)
+        exact_team = _sql_in_clause(_TOOL_EVENT_TEAM, [team_name] if team_name else None, params)
+        exact_agent = _sql_in_clause("e.agent_type", [agent_type] if agent_type else None, params)
+        outcome_filter = _TOOL_EVENT_OUTCOME_FILTER[outcome]
+        params.extend((limit + 1, offset))
+
+        async with report_connection(self.pool, org_id, timezone) as conn:
+            rows = await conn.fetch(
+                f"""
+                SELECT e.occurred_at, e.user_identifier, {_TOOL_EVENT_TEAM} AS team_name,
+                       e.agent_type, e.success, e.decision, e.duration_ms
+                FROM tool_events e {_TOOL_EVENT_ROSTER}
+                WHERE e.org_id = $1 AND e.tool_name = $2 AND e.occurred_at >= $3
+                  {until_filter} {team_filter} {agent_filter} {user_filter}
+                  {exact_team} {exact_agent} {outcome_filter}
+                ORDER BY e.occurred_at DESC, e.user_identifier, team_name, e.agent_type,
+                         e.success, e.decision, e.duration_ms
+                LIMIT ${len(params) - 1} OFFSET ${len(params)}
+                """,
+                *params,
+            )
+        return {"events": [dict(row) for row in rows[:limit]], "has_more": len(rows) > limit}
+
     async def get_tool_detail(
         self,
         org_id: UUID,
@@ -4869,10 +4951,10 @@ class AnalyticsRepository:
         if until_ts is not None:
             params.append(until_ts)
             until_f = f"AND e.occurred_at < ${len(params)}"
-        team_expr = "COALESCE(NULLIF(s.team_name, ''), NULLIF(e.team_name, ''), 'Unassigned')"
+        team_expr = _TOOL_EVENT_TEAM
         team_f = _sql_in_clause(team_expr, team_vals, params)
         agent_f = _sql_in_clause("e.agent_type", agent_vals, params)
-        join_s = "LEFT JOIN seats s ON s.org_id = e.org_id AND s.user_identifier = e.user_identifier"
+        join_s = _TOOL_EVENT_ROSTER
 
         async with report_connection(self.pool, org_id, timezone) as conn:
             summary_row = await conn.fetchrow(
@@ -5721,6 +5803,70 @@ class AnalyticsRepository:
         )
         return {"events_updated": events_count, "daily_rows_updated": daily_count}
 
+    @staticmethod
+    def _capture_report_filters(
+        org_id: UUID,
+        since_ts: datetime,
+        until_ts: datetime,
+        provider: str | list[str] | None,
+        team: str | list[str] | None,
+    ) -> tuple[list[Any], list[str]]:
+        params: list[Any] = [org_id, since_ts, until_ts]
+        filters = [
+            "cc.org_id = $1",
+            "cc.occurred_at >= $2",
+            "cc.occurred_at < $3",
+        ]
+        for column, value in (("cc.agent_type", provider), (_CAPTURE_TEAM, team)):
+            if clause := _sql_in_clause(column, _normalize_filter_values(value), params):
+                filters.append(clause.removeprefix("AND "))
+        return params, filters
+
+    @staticmethod
+    async def _capture_policy(conn: asyncpg.Connection, org_id: UUID) -> tuple[str, int]:
+        org_row = await conn.fetchrow(
+            "SELECT privacy_mode, content_retention_days FROM organizations WHERE id = $1",
+            org_id,
+        )
+        if org_row is None:
+            return "privacy_first", 14
+        return str(org_row.get("privacy_mode") or "privacy_first"), int(org_row.get("content_retention_days") or 14)
+
+    async def get_capture_export_rows(
+        self,
+        org_id: UUID,
+        *,
+        days: int,
+        start_date: date | None,
+        end_date: date | None,
+        timezone: str,
+        agent: str | None,
+        team: str | None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Export retained capture metadata using the dashboard's workspace and calendar scope."""
+        _, _, since_ts, until_ts, _ = _resolve_date_window(days, start_date, end_date, timezone)
+        params, filters = self._capture_report_filters(org_id, since_ts, until_ts, agent, team)
+        async with report_connection(self.pool, org_id, timezone) as conn:
+            _, content_retention_days = await self._capture_policy(conn, org_id)
+            params.append(datetime.now(UTC) - timedelta(days=content_retention_days))
+            filters.append(f"cc.occurred_at >= ${len(params)}")
+            rows = await conn.fetch(
+                f"""
+                SELECT cc.occurred_at, cc.session_id, cc.user_identifier,
+                       COALESCE(NULLIF(s.display_name, ''), cc.user_identifier) AS display_name,
+                       {_CAPTURE_TEAM} AS team_name, cc.agent_type, cc.model,
+                       cc.tool_name, cc.capture_type, cc.content_bytes
+                {_CAPTURE_FROM}
+                WHERE {" AND ".join(filters)}
+                ORDER BY cc.occurred_at DESC, cc.id DESC
+                LIMIT ${len(params) + 1}
+                """,
+                *params,
+                limit,
+            )
+        return [dict(row) for row in rows]
+
     async def get_content_captures(
         self,
         org_id: UUID,
@@ -5741,23 +5887,10 @@ class AnalyticsRepository:
         _, _, since_ts, until_ts, span_days = _resolve_date_window(
             days, start_date, end_date, timezone
         )
-        agent_vals = _normalize_filter_values(provider)
-        team_vals = _normalize_filter_values(team)
         cleaned_search = search.strip() if search and search.strip() else None
 
-        params: list[Any] = [org_id, since_ts, until_ts]
-        filters = [
-            "cc.org_id = $1",
-            "cc.occurred_at >= $2",
-            "cc.occurred_at < $3",
-        ]
-        team_expr = "COALESCE(NULLIF(s.team_name, ''), NULLIF(cc.team_name, ''), 'Unassigned')"
-        agent_filter = _sql_in_clause("cc.agent_type", agent_vals, params)
-        team_filter = _sql_in_clause(team_expr, team_vals, params)
-        if agent_filter:
-            filters.append(agent_filter.removeprefix("AND "))
-        if team_filter:
-            filters.append(team_filter.removeprefix("AND "))
+        params, filters = self._capture_report_filters(org_id, since_ts, until_ts, provider, team)
+        team_expr = _CAPTURE_TEAM
         if capture_type:
             params.append(capture_type)
             filters.append(f"cc.capture_type = ${len(params)}")
@@ -5780,32 +5913,14 @@ class AnalyticsRepository:
                 f"OR cc.session_id ILIKE {sp})"
             )
 
-        base_from = (
-            "FROM content_captures cc "
-            "LEFT JOIN seats s ON s.org_id = cc.org_id AND s.user_identifier = cc.user_identifier"
-        )
+        base_from = _CAPTURE_FROM
         legacy_redaction = "(" + " OR ".join(
             f"strpos(COALESCE(cc.{column}, ''), '{REDACTED_CREDENTIAL_MARKER}') > 0"
             for column in ("prompt_text", "response_text", "tool_arguments")
         ) + ")"
 
         async with report_connection(self.pool, org_id, timezone) as conn:
-            org_row = await conn.fetchrow(
-                "SELECT privacy_mode, content_retention_days FROM organizations WHERE id = $1",
-                org_id,
-            )
-            privacy_mode = (
-                str(org_row["privacy_mode"])
-                if org_row and "privacy_mode" in org_row and org_row["privacy_mode"]
-                else "privacy_first"
-            )
-            content_retention_days = (
-                int(org_row["content_retention_days"])
-                if org_row
-                and "content_retention_days" in org_row
-                and org_row["content_retention_days"] is not None
-                else 14
-            )
+            privacy_mode, content_retention_days = await self._capture_policy(conn, org_id)
 
             params.append(datetime.now(UTC) - timedelta(days=content_retention_days))
             filters.append(f"cc.occurred_at >= ${len(params)}")

@@ -290,13 +290,13 @@ async def test_exporter_histograms_and_counters_use_deltas_and_existing_filters(
     start = datetime(2026, 10, 6, tzinfo=UTC)
     baseline = start - timedelta(hours=2)
 
-    def point(at, total, bucket_counts, identifier, org_id=org, team="Core"):
+    def point(at, total, bucket_counts, identifier, org_id=org, team="Core", *, cumulative=True):
         is_latency = bool(bucket_counts)
         return GenAiMetricPoint(
             org_id, at, start - timedelta(days=1), b"h" * 32 if is_latency else b"u" * 32,
             "gemini_cli", team, "test", "latency_inference" if is_latency else "input_tokens",
             "gen_ai.client.inference.duration" if is_latency else "gen_ai.client.inference.usage.input_tokens",
-            True, total, (100.0, 300.0) if is_latency else (), bucket_counts, identifier,
+            cumulative, total, (100.0, 300.0) if is_latency else (), bucket_counts, identifier,
         )
 
     points = [
@@ -307,17 +307,24 @@ async def test_exporter_histograms_and_counters_use_deltas_and_existing_filters(
         point(start + timedelta(hours=1), 1_000_300, (), b"e" * 32),
         point(start + timedelta(hours=2), 1_000_450, (), b"f" * 32),
         point(start + timedelta(hours=2), 900, (0, 0, 3), b"g" * 32, org_id=other),
+        point(start + timedelta(hours=3), 30, (0, 2, 0), b"i" * 32, cumulative=False),
+        point(start + timedelta(hours=4), 30, (0, 2, 0), b"j" * 32, cumulative=False),
+        point(start + timedelta(hours=3), 15, (), b"k" * 32, cumulative=False),
+        point(start + timedelta(hours=4), 15, (), b"l" * 32, cumulative=False),
     ]
     await worker.flush_batch(points)
     await worker.flush_batch(points)
     flt = {"start_date": start.date(), "end_date": start.date(), "team": "Core", "agent": "gemini_cli"}
     reliability = await repo.get_deep_insights(org, section="reliability", **flt)
-    assert reliability["exporter_latency"][0]["samples"] == 8
-    assert reliability["exporter_latency"][0]["p50_upper_ms"] == 100
+    assert reliability["exporter_latency"][0]["samples"] == 12
+    assert reliability["exporter_latency"][0]["total"] == 1360
+    assert reliability["exporter_latency"][0]["p50_upper_ms"] == 300
     assert reliability["exporter_latency"][0]["p95_upper_ms"] == 300
     assert reliability["latency_reliability"]["summary"]["timed_requests"] == 0
+    assert reliability["telemetry_coverage"][0]["exporter_metrics"] == 2
+    assert reliability["telemetry_coverage"][0]["last_seen_at"] == start + timedelta(hours=4)
     spend = await repo.get_deep_insights(org, section="spend", **flt)
-    assert spend["exporter_tokens"][0]["total"] == 450
+    assert spend["exporter_tokens"][0]["total"] == 480
     assert (await repo.get_spend_and_tokens(org, **flt))["summary"]["total_tokens"] == 0
     assert (await repo.get_deep_insights(org, section="spend", **{**flt, "team": "Other"}))["exporter_tokens"] == []
 
@@ -1815,3 +1822,79 @@ async def test_capture_retention_hides_legacy_rows_and_rejects_late_deliveries(p
     assert health["summary"]["messages_deduplicated"] == 0
     assert health["summary"]["captures_policy_discarded"] == 1
     assert sum(day["captures_policy_discarded"] for day in health["daily"]) == 1
+
+
+async def test_capture_export_uses_current_retention_and_workspace_filters(pg):
+    pool, org = pg
+    other = await pool.fetchval("INSERT INTO organizations (name, slug) VALUES ('Other', 'other') RETURNING id")
+    await pool.execute("UPDATE organizations SET content_retention_days = 1 WHERE id = $1", org)
+    await pool.execute(
+        "INSERT INTO seats (org_id, user_identifier, team_name) VALUES ($1, 'fixture', 'Core')", org,
+    )
+    recent = datetime.now(UTC) - timedelta(minutes=1)
+    await pool.executemany(
+        """
+        INSERT INTO content_captures (
+            org_id, occurred_at, session_id, user_identifier, team_name, agent_type,
+            capture_type, prompt_text, response_text, tool_arguments, content_bytes
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, 'exchange', 'fixture prompt', 'fixture answer', 'fixture tool args', 42)
+        """,
+        [
+            (org, recent, "matching", "fixture", "Old team", "codex"),
+            (org, recent, "other-provider", "fixture", "Core", "claude_code"),
+            (org, recent, "other-team", "different developer", "Other team", "codex"),
+            (org, recent - timedelta(days=2), "expired", "fixture", "Core", "codex"),
+            (other, recent, "other-workspace", "fixture", "Core", "codex"),
+        ],
+    )
+    rows = await AnalyticsRepository(pool).get_capture_export_rows(
+        org, days=14, start_date=None, end_date=None, timezone="Australia/Sydney", team="Core", agent="codex", limit=100,
+    )
+    assert len(rows) == 1
+    assert rows[0]["session_id"] == "matching" and rows[0]["team_name"] == "Core"
+    assert rows[0]["content_bytes"] == 42
+    assert {"prompt_text", "response_text", "tool_arguments"}.isdisjoint(rows[0])
+
+
+async def test_tool_event_breakdown_matches_aggregate_and_paginates(pg):
+    pool, org = pg
+    other_org = await pool.fetchval("INSERT INTO organizations (name, slug) VALUES ('Other', 'other') RETURNING id")
+    await pool.execute(
+        "INSERT INTO seats (org_id, user_identifier, team_name) VALUES ($1, 'dev', 'Core, Australia')", org,
+    )
+    event_time = datetime(2026, 12, 4, 13, 30, tzinfo=UTC)
+    await pool.executemany(
+        """
+        INSERT INTO tool_events (
+            org_id, occurred_at, session_id, user_identifier, team_name, agent_type,
+            tool_name, success, decision, duration_ms
+        )
+        VALUES ($1, $2, 'fixture-session', $3, $4, $5, $6, $7, $8, $9)
+        """,
+        [
+            (org, event_time, "dev", "Old team", "codex", "exec_command", False, "accept", 100),
+            (org, event_time, "dev", "Old team", "codex", "exec_command", False, "reject", 101),
+            (org, event_time, "dev", "Old team", "codex", "exec_command", True, "accept", 102),
+            (org, event_time, "dev", "Old team", "codex", "exec_command", None, None, 103),
+            (org, event_time, "dev", "Old team", "claude_code", "exec_command", False, "accept", 104),
+            (org, event_time, "dev", "Old team", "codex", "Read", False, "accept", 105),
+            (org, event_time, "another dev", "Different", "codex", "exec_command", False, "accept", 106),
+            (other_org, event_time, "dev", "Core, Australia", "codex", "exec_command", False, "accept", 107),
+            (org, event_time - timedelta(hours=1), "dev", "Old team", "codex", "exec_command", False, "accept", 108),
+        ],
+    )
+    repo = AnalyticsRepository(pool)
+    date_scope = {"start_date": date(2026, 12, 5), "end_date": date(2026, 12, 5), "timezone": "Australia/Sydney"}
+    report = await repo.get_tool_detail(org, "exec_command", agent="codex", **date_scope)
+    dev_row = next(row for row in report["by_user"] if row["user_identifier"] == "dev")
+    assert dev_row["failed"] == 2 and dev_row["team_name"] == "Core, Australia"
+    filters = {**date_scope, "user_identifier": "dev", "team_name": dev_row["team_name"], "agent_type": "codex"}
+    first = await repo.get_tool_events(org, "exec_command", outcome="failed", limit=1, **filters)
+    second = await repo.get_tool_events(org, "exec_command", outcome="failed", limit=1, offset=1, **filters)
+    assert first["has_more"] is True and second["has_more"] is False
+    events = first["events"] + second["events"]
+    assert {event["duration_ms"] for event in events} == {100, 101}
+    assert all(event["success"] is False and "session_id" not in event for event in events)
+    accepted = await repo.get_tool_events(org, "exec_command", outcome="accepted", **filters)
+    assert {event["duration_ms"] for event in accepted["events"]} == {100, 102}

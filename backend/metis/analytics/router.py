@@ -30,10 +30,13 @@ from pydantic import BaseModel, Field, field_validator
 from metis import __version__
 from metis.analytics.exchange_rates import get_aud_exchange_rate
 from metis.analytics.exports import (
+    ADMIN_ONLY_REPORT_SECTIONS,
     DeveloperReportNotFound,
+    ReportExportCatalog,
     ReportExportRequest,
     ReportExportTooLarge,
     build_report_archive,
+    report_export_catalog,
 )
 from metis.analytics.report_calendar import report_zone
 from metis.analytics.report_imports import (
@@ -46,6 +49,7 @@ from metis.analytics.repository import (
     AdoptionInterval,
     AnalyticsRepository,
     InsightSection,
+    ToolEventOutcome,
     cost_coverage,
 )
 from metis.auth import (
@@ -68,7 +72,7 @@ from metis.tenant import control_connection, tenant_connection
 
 _CANCELLABLE_REPORTS = frozenset({
     "/adoption", "/cache", "/changes", "/content-captures", "/deep-insights", "/seats",
-    "/setup", "/spend", "/system/health", "/pricing",
+    "/setup", "/spend", "/system/health", "/pricing", "/tool-events",
 })
 _CANCELLABLE_REPORT_PREFIXES = ("/clients/", "/models/", "/providers/", "/tools/", "/users/")
 
@@ -855,6 +859,57 @@ async def update_developer_seats(request: Request, payload: BulkDeveloperUpdateR
     return {"updated": changed, "selected": len(ids)}
 
 
+class ToolEventRow(BaseModel):
+    occurred_at: datetime
+    user_identifier: str
+    team_name: str
+    agent_type: str
+    success: bool | None
+    decision: str | None
+    duration_ms: int
+
+
+class ToolEventPage(BaseModel):
+    events: list[ToolEventRow]
+    has_more: bool
+
+
+@router.get("/tool-events", response_model=ToolEventPage)
+async def get_tool_events(
+    request: Request,
+    tool_name: Annotated[str, Query(min_length=1, max_length=256)],
+    days: int = Query(30, ge=1, le=365),
+    team: str | None = Query(None, max_length=5000),
+    agent: str | None = Query(None, max_length=1500),
+    user_identifier: str | None = Query(None, min_length=1, max_length=512),
+    team_name: str | None = Query(None, min_length=1, max_length=512),
+    agent_type: str | None = Query(None, min_length=1, max_length=120),
+    start_date: Annotated[date | None, Query()] = None,
+    end_date: Annotated[date | None, Query()] = None,
+    outcome: ToolEventOutcome = "all",
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=1_000_000),
+) -> dict:
+    """List execution metadata for one tool and outcome in the selected workspace and report window."""
+    repo, org_id, preferences = await _report_scope(request, start_date, end_date)
+    return await repo.get_tool_events(
+        org_id,
+        tool_name,
+        days=days,
+        team=team,
+        agent=agent,
+        user_identifier=user_identifier,
+        team_name=team_name,
+        agent_type=agent_type,
+        start_date=start_date,
+        end_date=end_date,
+        timezone=preferences["timezone"],
+        outcome=outcome,
+        limit=limit,
+        offset=offset,
+    )
+
+
 @router.get("/tools/{tool_name:path}")
 async def get_tool_detail(
     request: Request,
@@ -1311,8 +1366,15 @@ async def _settings_with_exchange_rate(result: dict) -> dict:
     return {**result, "display_exchange_rate": await get_aud_exchange_rate() if use_aud else None}
 
 
+@router.get("/exports/catalog")
+async def get_report_export_catalog(request: Request) -> ReportExportCatalog:
+    return report_export_catalog(is_admin=request.state.dashboard_role == "admin")
+
+
 @router.post("/exports")
 async def export_reports(request: Request, payload: ReportExportRequest) -> Response:
+    if request.state.dashboard_role != "admin" and not ADMIN_ONLY_REPORT_SECTIONS.isdisjoint(payload.sections):
+        raise HTTPException(status_code=403, detail="Administrator access required for the selected reports")
     if "developer" in payload.sections and not payload.developer_id:
         raise HTTPException(status_code=422, detail="Select a developer to export their report")
     try:

@@ -218,6 +218,44 @@ async def test_login_throttles_and_validation_does_not_echo_input(shared_dashboa
         assert blocked.headers["Retry-After"] == "60"
 
 
+async def test_tool_events_allow_viewers_and_scope_to_the_selected_workspace(shared_dashboard, monkeypatch):
+    app, _ = shared_dashboard
+    repo = app.state.analytics_repo
+
+    async def get_app_settings(org_id):
+        assert org_id == app.state.demo_org_id
+        return {"settings": {"timezone": "Australia/Sydney"}}
+
+    async def get_tool_events(org_id, tool_name, **filters):
+        assert org_id == app.state.demo_org_id and tool_name == "exec_command"
+        assert filters["user_identifier"] == "fixture@example.test"
+        assert filters["team_name"] == "Core, Australia"
+        assert filters["outcome"] == "failed"
+        assert filters["timezone"] == "Australia/Sydney"
+        return {"events": [{
+            "occurred_at": datetime(2026, 12, 4, 14, tzinfo=UTC), "user_identifier": "fixture@example.test",
+            "team_name": "Core, Australia", "agent_type": "codex", "success": False,
+            "decision": "accept", "duration_ms": 27, "session_id": "internal-session",
+        }], "has_more": False}
+
+    monkeypatch.setattr(repo, "get_app_settings", get_app_settings, raising=False)
+    monkeypatch.setattr(repo, "get_tool_events", get_tool_events, raising=False)
+    params = {
+        "workspace": "demo", "tool_name": "exec_command", "user_identifier": "fixture@example.test",
+        "team_name": "Core, Australia", "outcome": "failed",
+    }
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=DASHBOARD) as client:
+        assert (await client.get("/api/v1/tool-events", params=params)).status_code == 401
+        login = await client.post("/api/v1/auth/login", headers=CSRF_HEADER, json={"password": VIEWER_FIXTURE})
+        assert login.json()["role"] == "viewer"
+        response = await client.get("/api/v1/tool-events", params=params)
+        assert response.status_code == 200
+        event, = response.json()["events"]
+        assert event["success"] is False
+        assert "session_id" not in event
+        invalid = await client.get("/api/v1/tool-events", params={**params, "outcome": "raw"})
+        assert invalid.status_code == 422
+
 async def test_dashboard_pre_parser_body_limit_and_access_check(shared_dashboard):
     app, _ = shared_dashboard
     consumed = []

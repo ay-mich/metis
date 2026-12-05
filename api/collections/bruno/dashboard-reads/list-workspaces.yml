@@ -2,7 +2,7 @@
 info:
   name: List Workspaces
   type: http
-  seq: 24
+  seq: 26
 http:
   method: GET
   url: '{{base_url}}/api/v1/workspaces'

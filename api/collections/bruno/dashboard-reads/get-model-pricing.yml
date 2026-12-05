@@ -2,7 +2,7 @@
 info:
   name: Get Model Pricing
   type: http
-  seq: 21
+  seq: 22
 http:
   method: GET
   url: '{{base_url}}/api/v1/pricing'

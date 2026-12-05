@@ -140,6 +140,7 @@ async def test_get_user_detail_computes_stats_and_trends() -> None:
                     "calls": 50,
                     "accepted": 45,
                     "rejected": 5,
+                    "failed": 3,
                     "avg_duration_ms": 180.2,
                 }
             ],
@@ -174,6 +175,7 @@ async def test_get_user_detail_computes_stats_and_trends() -> None:
     assert len(detail["weekly"]) == 1
     assert detail["weekly"][0]["error_rate_pct"] == 2.0
     assert detail["top_tools"][0]["accept_rate_pct"] == 90.0
+    assert detail["top_tools"][0]["failed"] == 3
 
 
 @pytest.mark.asyncio

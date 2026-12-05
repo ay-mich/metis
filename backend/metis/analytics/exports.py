@@ -8,7 +8,7 @@ import io
 import json
 from datetime import date, datetime
 from functools import partial
-from typing import Any, Literal
+from typing import Any, Literal, assert_never, get_args
 from unicodedata import normalize
 from uuid import UUID
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -20,13 +20,49 @@ from metis.analytics.report_calendar import report_zone
 from metis.analytics.repository import AdoptionInterval, AnalyticsRepository
 
 ReportSection = Literal[
-    "seats", "spend", "cache", "adoption", "productivity", "mcp", "reliability",
-    "changes", "developer",
+    "adoption", "seats", "spend", "cache", "productivity", "reliability", "mcp",
+    "captures", "changes", "developer",
 ]
+_REPORT_SECTION_IDS: tuple[ReportSection, ...] = get_args(ReportSection)
+_REPORT_LABELS: dict[ReportSection, str] = {
+    "seats": "Seat Utilization",
+    "cache": "Cache Efficiency",
+    "mcp": "MCP",
+    "captures": "Prompt Captures",
+    "developer": "Selected developer",
+}
+ADMIN_ONLY_REPORT_SECTIONS = frozenset({"captures"})
+
+
+class ReportCatalogEntry(BaseModel):
+    id: ReportSection
+    label: str
+    requires_developer: bool = False
+    description: str | None = None
+
+
+class ReportExportCatalog(BaseModel):
+    reports: list[ReportCatalogEntry]
+
+
+def report_export_catalog(*, is_admin: bool) -> ReportExportCatalog:
+    return ReportExportCatalog(reports=[
+        ReportCatalogEntry(
+            id=section,
+            label=_REPORT_LABELS.get(section, section.title()),
+            requires_developer=section == "developer",
+            description=(
+                "Capture metadata only. Prompt text, responses, and tool arguments are excluded."
+                if section == "captures" else None
+            ),
+        )
+        for section in _REPORT_SECTION_IDS
+        if is_admin or section not in ADMIN_ONLY_REPORT_SECTIONS
+    ])
 
 
 class ReportExportRequest(BaseModel):
-    sections: list[ReportSection] = Field(min_length=1, max_length=9)
+    sections: list[ReportSection] = Field(min_length=1, max_length=len(_REPORT_SECTION_IDS))
     days: int = Field(default=30, ge=1, le=365)
     start_date: date | None = None
     end_date: date | None = None
@@ -125,6 +161,7 @@ _FILE_COLUMNS = {
         "failure_known failed rework_known rework median_lead_seconds median_recovery_seconds"
     ),
     "changes": "occurred_at actor category action entity_type entity_id summary changes",
+    "prompt-captures": f"occurred_at session_id {_DEVELOPER} agent_type model tool_name capture_type content_bytes",
     "developer-daily": f"day {_PERIOD} {_PROMPT_TOKENS} cache_hit_ratio_pct {_SPEND} active_time_source",
 }
 
@@ -330,6 +367,9 @@ async def build_report_archive(
                 case "changes":
                     report = await repo.get_audit_logs(org_id, limit=MAX_REPORT_ROWS + 1, **dates)
                     await write("changes", report["changes"])
+                case "captures":
+                    captures = await repo.get_capture_export_rows(org_id, limit=MAX_REPORT_ROWS + 1, **filters)
+                    await write("prompt-captures", captures)
                 case "developer":
                     if not request.developer_id:
                         raise DeveloperReportNotFound
@@ -339,4 +379,6 @@ async def build_report_archive(
                     if report is None:
                         raise DeveloperReportNotFound
                     await write("developer-daily", report["daily"])
+                case _:
+                    assert_never(section)
     return archive_bytes.getvalue()

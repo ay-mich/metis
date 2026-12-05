@@ -320,7 +320,7 @@ async def test_deep_insights_runs_only_section_queries(section, fields, response
     for query, args in conn.queries:
         assert args[0] == org_id
         assert "$1" in query
-        if "WITH points AS MATERIALIZED" in query:
+        if "WITH points AS NOT MATERIALIZED" in query:
             assert "ANY($5::text[])" in query and "ANY($6::text[])" in query
             assert args[4:] == (["Platform", "Core"], ["claude_code", "codex"])
             assert args[1:3] == (datetime(2026, 11, 1, tzinfo=UTC), datetime(2026, 11, 8, tzinfo=UTC))

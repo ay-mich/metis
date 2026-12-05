@@ -1470,6 +1470,15 @@ async def test_password_viewer_exports_only_a_valid_demo_workspace(monkeypatch, 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url=DASHBOARD, cookies={"metis_session": token},
     ) as client:
+        assert (await client.get("/api/v1/exports/catalog")).status_code == 403
+        demo_catalog = await client.get("/api/v1/exports/catalog?workspace=demo")
+        assert demo_catalog.status_code == 200
+        assert "changes" in {item["id"] for item in demo_catalog.json()["reports"]}
+        assert "captures" not in {item["id"] for item in demo_catalog.json()["reports"]}
+        restricted = await client.post(
+            "/api/v1/exports?workspace=demo", headers=CSRF_HEADER, json={"sections": ["changes", "captures"]},
+        )
+        assert restricted.status_code == 403
         exported = await client.post("/api/v1/exports?workspace=demo", headers=CSRF_HEADER, json=payload)
         assert exported.status_code == 200
         assert exported.headers["content-type"] == "application/zip"
