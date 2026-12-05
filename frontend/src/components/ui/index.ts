@@ -1,6 +1,5 @@
 export { AlertBanner } from "./AlertBanner";
 export { CaptureFeedCard } from "../CaptureFeedCard";
-export { ChartCard } from "./ChartCard";
 export { ChartLegend } from "./ChartLegend";
 export { SelectableCard } from "./SelectableCard";
 export { DataTable, type Column } from "../DataTable";

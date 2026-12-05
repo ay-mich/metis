@@ -1,5 +1,6 @@
 import { useMemo } from "react";
-import { ChartCard, ChartLegend, DataTable, KpiCard, type Column } from "../components/ui";
+import { ChartLegend, DataTable, KpiCard, type Column } from "../components/ui";
+import { ChartCard } from "../components/ui/ChartCard";
 import { ImportedProviderReport } from "../components/ImportedReports";
 import { InsightBars } from "../components/InsightBars";
 import { formatNumber, type AdoptionRetentionRow, type DeepInsightSections } from "../lib/api";

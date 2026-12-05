@@ -14,7 +14,8 @@ import {
 import { AlertTriangle, ArrowLeft, Brain, DollarSign, Gauge } from "lucide-react";
 import { AnalyticsError } from "../components/AnalyticsError";
 import { DeveloperLink, type DeveloperNavigation } from "../components/DeveloperLink";
-import { ChartCard, DataTable, KpiCard, type Column } from "../components/ui";
+import { DataTable, KpiCard, type Column } from "../components/ui";
+import { ChartCard } from "../components/ui/ChartCard";
 import { getAgentLabel } from "../lib/agents";
 import {
   api,
@@ -266,9 +267,10 @@ export function ModelDetail({
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
                   labelFormatter={(label) => formatChartDate(String(label))}
-                  formatter={(val: number, name: string) =>
-                    name === "Spend" ? [formatMoney(val), name] : [val.toLocaleString(), name]
-                  }
+                  formatter={(val, name) => {
+                    if (typeof val !== "number") return val;
+                    return [name === "Spend" ? formatMoney(val) : val.toLocaleString(), name];
+                  }}
                 />
                 <Area
                   yAxisId="left"
@@ -363,7 +365,7 @@ export function ModelDetail({
                 labelStyle={chartTheme.tooltipLabelStyle}
                 itemStyle={chartTheme.tooltipItemStyle}
                 labelFormatter={(label) => formatChartDate(String(label))}
-                formatter={(val: number, name: string) => [formatNumber(val), name]}
+                formatter={(val, name) => typeof val === "number" ? [formatNumber(val), name] : val}
               />
               <Area type="monotone" dataKey="cache_read_tokens" name="Cache Read" stackId="1" stroke={chartTheme.series.emerald} fill={chartTheme.areaFill.emerald} />
               <Area type="monotone" dataKey="cache_creation_tokens" name="Cache Write" stackId="1" stroke={chartTheme.series.indigoSoft} fill={chartTheme.areaFill.indigo} />

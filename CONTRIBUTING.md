@@ -12,7 +12,7 @@ Thank you for your interest in contributing to **Metis**! Metis is an open-sourc
 
 ### Prerequisites
 - Python 3.12+ with [`uv`](https://docs.astral.sh/uv/)
-- Node.js 22+ with `npm`
+- Node.js 22.12+ with `npm`
 - Docker (for disposable PostgreSQL and optional Redpanda)
 
 ### Running Locally

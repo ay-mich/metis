@@ -26,7 +26,6 @@ import {
 } from "lucide-react";
 import { AnalyticsError } from "../components/AnalyticsError";
 import {
-  ChartCard,
   DataTable,
   InfoTooltip,
   InsightsPanel,
@@ -34,6 +33,7 @@ import {
   PageHeading,
   type Column,
 } from "../components/ui";
+import { ChartCard } from "../components/ui/ChartCard";
 import {
   api,
   formatBytes,
@@ -579,8 +579,8 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
-                  labelFormatter={(v: string) => formatChartDate(v)}
-                  formatter={(value: number) => formatBytes(Number(value))}
+                  labelFormatter={(v) => formatChartDate(v)}
+                  formatter={(value) => typeof value === "number" ? formatBytes(value) : value}
                 />
                 <Area
                   type="monotone"
@@ -635,8 +635,8 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
-                  labelFormatter={(v: string) => formatChartDate(v)}
-                  formatter={(value: number) => Number(value).toLocaleString()}
+                  labelFormatter={(v) => formatChartDate(v)}
+                  formatter={(value) => typeof value === "number" ? value.toLocaleString() : value}
                 />
                 <Bar yAxisId="left" dataKey="messages_consumed" name="Consumed messages" stackId="msgs" fill={chartTheme.series.indigo} radius={[2, 2, 0, 0]} />
                 <Bar yAxisId="left" dataKey="messages_deduplicated" name="Deduplicated messages" stackId="msgs" fill={chartTheme.series.slate} radius={[2, 2, 0, 0]} />
@@ -690,9 +690,11 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
-                  labelFormatter={(v: string) => formatChartDate(v)}
-                  formatter={(value: number, _name, item) => item.dataKey === "avg_latency_ms"
-                    ? `${value} ms` : Number(value).toLocaleString()}
+                  labelFormatter={(v) => formatChartDate(v)}
+                  formatter={(value, _name, item) => {
+                    if (typeof value !== "number") return value;
+                    return item.dataKey === "avg_latency_ms" ? `${value} ms` : value.toLocaleString();
+                  }}
                 />
                 <Bar yAxisId="left" dataKey="requests" name="HTTP requests" fill={chartTheme.series.sky} radius={[2, 2, 0, 0]} />
                 <Bar yAxisId="left" dataKey="errors" name="HTTP errors" fill={chartTheme.series.rose} radius={[2, 2, 0, 0]} />
@@ -743,8 +745,8 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
                     contentStyle={chartTheme.tooltipContentStyle}
                     labelStyle={chartTheme.tooltipLabelStyle}
                     itemStyle={chartTheme.tooltipItemStyle}
-                    formatter={(value: number, _name, item) =>
-                      `${value} ${item.dataKey === "memory_rss_mb" ? "MB" : "ms"}`}
+                    formatter={(value, _name, item) => typeof value === "number"
+                      ? `${value} ${item.dataKey === "memory_rss_mb" ? "MB" : "ms"}` : value}
                   />
                   <Area
                     yAxisId="left"

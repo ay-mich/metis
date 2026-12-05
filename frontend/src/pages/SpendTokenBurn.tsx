@@ -12,7 +12,8 @@ import {
   YAxis,
 } from "recharts";
 import { Cpu, DollarSign, Layers, Zap } from "lucide-react";
-import { ChartCard, DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { ChartCard } from "../components/ui/ChartCard";
 import { api, formatCostCoverage, formatKnownCost, formatNumber, formatMoney, knownCost, type SpendResponse } from "../lib/api";
 import { formatMoneyAxis } from "../lib/money";
 import { useLocalization } from "../lib/localization";
@@ -410,7 +411,7 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
                   labelFormatter={(label) => formatChartDate(label)}
-                  formatter={(val: number) => formatMoney(Number(val))}
+                  formatter={(val) => typeof val === "number" ? formatMoney(val) : val}
                 />
                 {data.insights && data.insights.metrics.avg_daily_cost_usd > 0 && (
                   <ReferenceLine

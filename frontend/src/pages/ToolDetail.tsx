@@ -13,7 +13,8 @@ import {
 import { Activity, ArrowLeft, CheckCircle2, Clock, ShieldAlert } from "lucide-react";
 import { AnalyticsError } from "../components/AnalyticsError";
 import { DeveloperLink, type DeveloperNavigation } from "../components/DeveloperLink";
-import { ChartCard, DataTable, KpiCard, type Column } from "../components/ui";
+import { DataTable, KpiCard, type Column } from "../components/ui";
+import { ChartCard } from "../components/ui/ChartCard";
 import { getAgentLabel } from "../lib/agents";
 import {
   api,

@@ -48,12 +48,12 @@ import { formatMoneyAxis } from "../lib/money";
 import { useChartTheme } from "../lib/chartTheme";
 import {
   CaptureFeedCard,
-  ChartCard,
   DataTable,
   InfoTooltip,
   KpiCard,
   type Column,
 } from "../components/ui";
+import { ChartCard } from "../components/ui/ChartCard";
 import type { CaptureTypeFilter } from "../components/CaptureFeedCard";
 import { UserActivityTable } from "../components/UserActivityTable";
 
@@ -789,9 +789,10 @@ export function UserDetail({
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
                   labelFormatter={(label) => formatChartDate(label)}
-                  formatter={(val: number, name: string) =>
-                    name === "Spend" ? [formatMoney(val), name] : [val.toLocaleString(), name]
-                  }
+                  formatter={(val, name) => {
+                    if (typeof val !== "number") return val;
+                    return [name === "Spend" ? formatMoney(val) : val.toLocaleString(), name];
+                  }}
                 />
                 <Area
                   yAxisId="left"
@@ -843,7 +844,7 @@ export function UserDetail({
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
                   labelFormatter={(label) => formatChartDate(label)}
-                  formatter={(val: number) => [`${val}%`, "Cache Hit Ratio"]}
+                  formatter={(val) => typeof val === "number" ? [`${val}%`, "Cache Hit Ratio"] : val}
                 />
                 <Line
                   type="monotone"
@@ -942,7 +943,7 @@ export function UserDetail({
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
                   labelFormatter={(label) => formatChartDate(label)}
-                  formatter={(val: number, name: string) => [formatNumber(val), name]}
+                  formatter={(val, name) => typeof val === "number" ? [formatNumber(val), name] : val}
                 />
                 <Area
                   type="monotone"

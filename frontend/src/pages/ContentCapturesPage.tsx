@@ -25,7 +25,6 @@ import { InsightBars } from "../components/InsightBars";
 import {
   Button,
   CaptureFeedCard,
-  ChartCard,
   ChartLegend,
   DataTable,
   InsightsPanel,
@@ -33,6 +32,7 @@ import {
   PageHeading,
   type Column,
 } from "../components/ui";
+import { ChartCard } from "../components/ui/ChartCard";
 import type { CaptureTypeFilter } from "../components/CaptureFeedCard";
 import { getAgentLabel } from "../lib/agents";
 import {
@@ -571,11 +571,12 @@ export function ContentCapturesPage({
                   contentStyle={chartTheme.tooltipContentStyle}
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
-                  formatter={(val: unknown, name: string) =>
-                    name.includes("tokens")
-                      ? [formatNumber(Number(val)), name]
-                      : [Number(val).toLocaleString(), name]
-                  }
+                  formatter={(val, name) => {
+                    if (typeof val !== "number") return val;
+                    return typeof name === "string" && name.includes("tokens")
+                      ? [formatNumber(val), name]
+                      : [val.toLocaleString(), name];
+                  }}
                 />
                 <Bar
                   yAxisId="left"

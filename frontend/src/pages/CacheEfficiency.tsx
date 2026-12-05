@@ -10,7 +10,8 @@ import {
   YAxis,
 } from "recharts";
 import { Database, Gauge, PiggyBank, Sparkles } from "lucide-react";
-import { ChartCard, DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { ChartCard } from "../components/ui/ChartCard";
 import { api, formatCacheSavings, formatNumber, formatMoney, type CacheResponse } from "../lib/api";
 import { useChartTheme } from "../lib/chartTheme";
 import { useAppSettings, useLocalization } from "../lib/localization";
@@ -270,7 +271,7 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
                 labelStyle={chartTheme.tooltipLabelStyle}
                 itemStyle={chartTheme.tooltipItemStyle}
                 labelFormatter={(label) => formatChartDate(label)}
-                formatter={(val: number) => `${val}%`}
+                formatter={(val) => typeof val === "number" ? `${val}%` : val}
               />
               <ReferenceLine
                 y={targetHitPct}

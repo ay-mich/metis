@@ -13,7 +13,8 @@ import {
 import { Code2, GitCommitHorizontal, Layers } from "lucide-react";
 import { ExporterMetricsTable } from "../components/ExporterMetricsTable";
 import { DeliveryOutcomes } from "../components/ImportedReports";
-import { ChartCard, DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { ChartCard } from "../components/ui/ChartCard";
 import { useChartTheme } from "../lib/chartTheme";
 import { useLocalization } from "../lib/localization";
 import { formatNumber, formatMoney, type DeepInsightSections, type InsightCard, type TeamProductivityRow } from "../lib/api";
@@ -37,7 +38,7 @@ function DailyProductivity({ rows, kind }: {
           tickFormatter={(day: string) => formatChartDate(day)} />
         <YAxis tick={tick} stroke={theme.axisStroke} tickFormatter={formatNumber} />
         <Tooltip contentStyle={theme.tooltipContentStyle} labelStyle={theme.tooltipLabelStyle}
-          itemStyle={theme.tooltipItemStyle} labelFormatter={(day: string) => formatChartDate(day)} />
+          itemStyle={theme.tooltipItemStyle} labelFormatter={(day) => formatChartDate(day)} />
         <Area type="monotone" dataKey="primary" name={code ? "LOC added" : "Tool events"}
           stroke={code ? theme.series.emerald : theme.series.indigo}
           fill={code ? theme.areaFill.emerald : theme.areaFill.indigo} strokeWidth={2} />
@@ -234,7 +235,7 @@ export function Productivity({ productivity, session_depth: sess, exporter_produ
                   labelStyle={chartTheme.tooltipLabelStyle}
                   itemStyle={chartTheme.tooltipItemStyle}
                   cursor={{ fill: chartTheme.cursorFill }}
-                  formatter={(val: number) => [val.toLocaleString(), "Sessions"]}
+                  formatter={(val) => typeof val === "number" ? [val.toLocaleString(), "Sessions"] : val}
                 />
                 <Bar dataKey="sessions" name="Sessions" fill={chartTheme.series.indigo} radius={[4, 4, 0, 0]} />
               </BarChart>

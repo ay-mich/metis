@@ -5,7 +5,8 @@ import { ExporterMetricsTable } from "../components/ExporterMetricsTable";
 import { ExporterTimingChart } from "../components/ExporterTimingChart";
 import { InsightBars } from "../components/InsightBars";
 import { Activity, Clock } from "lucide-react";
-import { ChartCard, DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { ChartCard } from "../components/ui/ChartCard";
 import { getAgentLabel } from "../lib/agents";
 import { useChartTheme } from "../lib/chartTheme";
 import { formatDate, formatDateTime, useAppSettings, useLocalization } from "../lib/localization";
@@ -37,7 +38,7 @@ function ReliabilityTrends({ daily }: { daily: DeepInsightSections["reliability"
   });
   const tick = { fontSize: 11, fill: theme.tickFill };
   const tooltip = { contentStyle: theme.tooltipContentStyle, labelStyle: theme.tooltipLabelStyle,
-    itemStyle: theme.tooltipItemStyle, labelFormatter: (day: string) => formatChartDate(day) };
+    itemStyle: theme.tooltipItemStyle, labelFormatter: (day: unknown) => formatChartDate(day) };
   const formatNumber = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 2 });
 
   return <div id="reliability-trends" className="grid scroll-mt-6 grid-cols-1 gap-6 xl:grid-cols-2">
@@ -70,7 +71,9 @@ function ReliabilityTrends({ daily }: { daily: DeepInsightSections["reliability"
             tickFormatter={(day: string) => formatChartDate(day)} />
           <YAxis width={64} tick={tick} stroke={theme.axisStroke} tickFormatter={(value: number) => `${formatNumber(value)} ms`} />
           <Tooltip {...tooltip} formatter={(value) => typeof value === "number" ? `${formatNumber(value)} ms` : value}
-            labelFormatter={(day: string) => `${formatChartDate(day)} · ${byDay.get(day)?.timed_requests.toLocaleString() ?? "0"} timed requests`} />
+            labelFormatter={(day) => typeof day === "string"
+              ? `${formatChartDate(day)} · ${byDay.get(day)?.timed_requests.toLocaleString() ?? "0"} timed requests`
+              : formatChartDate(day)} />
           <Line dataKey="p50_ms" name="P50" stroke={theme.series.sky} dot={{ r: 2 }} strokeWidth={2} />
           <Line dataKey="p95_ms" name="P95" stroke={theme.series.indigo} dot={{ r: 2 }} strokeWidth={2} />
         </LineChart>

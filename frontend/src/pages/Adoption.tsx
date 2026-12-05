@@ -11,7 +11,8 @@ import {
   YAxis,
 } from "recharts";
 import { AlertTriangle, Clock, Terminal, TrendingUp } from "lucide-react";
-import { ChartCard, DataTable, InfoTooltip, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { DataTable, InfoTooltip, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { ChartCard } from "../components/ui/ChartCard";
 import { api, formatActiveTimeSource, type AdoptionInterval, type AdoptionResponse } from "../lib/api";
 import { useLocalization } from "../lib/localization";
 import { useChartTheme } from "../lib/chartTheme";

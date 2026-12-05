@@ -27,7 +27,8 @@ import {
   Plus,
   Trash2,
 } from "lucide-react";
-import { AlertBanner, ChartCard, DataTable, InfoTooltip, KpiCard, type Column } from "./ui";
+import { AlertBanner, DataTable, InfoTooltip, KpiCard, type Column } from "./ui";
+import { ChartCard } from "./ui/ChartCard";
 import { useChartTheme } from "../lib/chartTheme";
 import {
   api,
