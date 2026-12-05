@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "metis"
 version = "0.5.0"
-description = "Open-source, privacy-first analytics dashboard for AI coding agents via OpenTelemetry"
+description = "Open-source analytics for AI coding agents via OpenTelemetry"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"

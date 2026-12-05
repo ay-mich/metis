@@ -205,8 +205,8 @@ export function HomePage({
         title={setup?.org_name ? `${setup.org_name} Overview` : "Metis Overview"}
         description={
           fullCaptureActive
-            ? "Unified telemetry and opt-in prompt analytics across all connected AI coding agents."
-            : "Unified, privacy-first analytics across all connected AI coding agents."
+            ? "Adoption, spend, reliability, and prompt analytics across connected AI coding agents."
+            : "Adoption, spend, and reliability across connected AI coding agents."
         }
         actions={<ReportExportLink />}
       />

@@ -1,10 +1,10 @@
 # Contributing to Metis
 
-Thank you for your interest in contributing to **Metis**! Metis is an open-source (AGPL-3.0), privacy-first by default analytics dashboard for AI coding agents.
+Thank you for your interest in contributing to **Metis**, an open-source (AGPL-3.0) analytics dashboard for AI coding agents.
 
 ## Core Principles
 
-1. **Privacy first.** The default mode drops prompts, responses, source code, file contents, and tool arguments at ingestion. Workspaces that enable Full Content Capture use the isolated capture pipeline and redact recognized credentials. Keep raw secrets out of logs and persisted data. Run `backend/tests/test_otlp_privacy.py` for ingestion changes.
+1. **Workspace content policy.** The default mode drops prompts, responses, source code, file contents, and tool arguments at ingestion. Workspaces that enable Full Content Capture use the isolated capture pipeline and redact recognized credentials. Keep raw secrets out of logs and persisted data. Run `backend/tests/test_otlp_privacy.py` for ingestion changes.
 2. **Full Product in Open Source**: Every analytics capability, account/workspace feature, and security control belongs in the open-source codebase. Optional hosted-cloud hooks (like public sign-up or billing) are strictly off by default.
 3. **Database & Security Hygiene**: Deliver schema changes via Alembic migrations in `backend/migrations/versions/`, keep SQL parameterized, and preserve `org_id` tenant boundaries.
 

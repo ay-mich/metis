@@ -44,6 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1), `.github/PULL_REQUEST_TEMPLATE.md`, CI version-sync, Caddyfile validation, and Docker Compose validation checks, and linked Git worktree support in `.github/security/scan-secrets.py`.
 
 ### Fixed
+- Clarify that workspace admins can opt in to capture prompts, responses, and tool arguments. The default collects usage metadata.
 - Update the container's Debian OpenSSL packages and enforce the image scan on the exact registry digest before publishing a release.
 - Refresh frontend and backend dependencies and lockfiles.
 - Isolate Copilot and Cline telemetry credentials to their launchers, and emit valid Copilot managed telemetry settings.

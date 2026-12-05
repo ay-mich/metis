@@ -114,7 +114,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Metis",
-    description="Open-source, privacy-first by default analytics dashboard for AI coding agents",
+    description="Open-source, self-hostable analytics for AI coding agents",
     version=__version__,
     lifespan=lifespan,
     docs_url="/docs" if settings.deployment_mode == "local" else None,

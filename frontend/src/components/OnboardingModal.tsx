@@ -220,10 +220,10 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
             <div className="space-y-4">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">
-                  How should Metis handle prompts and responses?
+                  Should this workspace capture agent content?
                 </h3>
                 <p className="mt-1 text-xs text-slate-500">
-                  Choose whether Metis strips prompt/response content in memory at the edge or captures it into an isolated stream and table. You can change this anytime in Workspace Settings.
+                  Choose whether to collect prompts, responses, and tool arguments sent by supported agents. You can change this anytime in Workspace Settings.
                 </p>
               </div>
 

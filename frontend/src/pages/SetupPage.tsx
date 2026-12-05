@@ -186,19 +186,18 @@ export function SetupPage({
 
       {isFullCapture ? (
         <AlertBanner variant="indigo" icon={<Eye className="h-4 w-4" />}>
-          <span className="font-semibold">Full Content Capture active:</span> Prompts, assistant
-          responses, and tool arguments are routed to the isolated{" "}
-          <code className="text-[11px]">metis.content.captures</code> topic with automatic{" "}
-          {data.content_retention_days}-day expiry. Running{" "}
+          <span className="font-semibold">Content capture is on.</span> When supported agents send
+          prompts, responses, or tool arguments, Metis routes them through the isolated{" "}
+          <code className="text-[11px]">metis.content.captures</code> topic. The workspace's database
+          retention is {data.content_retention_days} days. Running{" "}
           <code className="text-[11px]">install-metis.sh</code> enables client content logging
-          across all supported local agents automatically.
+          for supported local agents.
         </AlertBanner>
       ) : (
         <AlertBanner variant="emerald" icon={<ShieldCheck className="h-4 w-4" />}>
-          <span className="font-semibold">Privacy-first guarantee:</span> Metis enforces a strict
-          server-side attribute allowlist across every adapter. Raw prompts, assistant responses,
-          code snippets, and tool arguments are stripped in memory before anything touches Redpanda
-          or PostgreSQL.
+          <span className="font-semibold">Content capture is off.</span> Metis keeps allowlisted
+          usage metadata and drops prompts, responses, code snippets, and tool arguments at the
+          receiver before telemetry reaches Redpanda or PostgreSQL.
         </AlertBanner>
       )}
 

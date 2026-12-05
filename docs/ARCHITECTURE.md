@@ -1,13 +1,13 @@
 # Metis — System Architecture & Platform Design
 
-**Metis** is an open-source (AGPL-3.0), privacy-first by default, self-hostable analytics platform for AI coding agents across Claude Code, OpenAI Codex, Gemini CLI & Antigravity, GitHub Copilot, OpenCode, Cursor, Cline, and OpenRouter.
+**Metis** is an open-source (AGPL-3.0), self-hostable analytics platform for AI coding agents across Claude Code, OpenAI Codex, Gemini CLI & Antigravity, GitHub Copilot, OpenCode, Cursor, Cline, and OpenRouter.
 
 ---
 
 ## 1. Core Design Principles
 
 1. **Zero Proxy, Zero Friction**: Native OpenTelemetry (OTLP/HTTP) ingestion. Developers keep their existing provider accounts, credentials, and workflows—no API proxy, no MITM certs, no latency added to LLM calls.
-2. **Privacy-First by Default, Opt-In Full Content Capture**: Workspaces choose between two telemetry modes during onboarding (or later in Workspace Settings):
+2. **Workspace-controlled content capture.** Workspace admins choose the content policy during onboarding or later in Settings.
    - **Privacy-First (Default)**: Enforces a strict server-side attribute allowlist at the HTTP ingest edge and discards raw prompts, assistant responses, code snippets, and tool arguments in memory **before** anything touches Redpanda or PostgreSQL.
    - **Full Content Capture (Opt-In)**: Extracts bounded prompt, response, and tool-argument payloads for that workspace only and isolates them on a dedicated Redpanda topic (`metis.content.captures`) and RLS-protected PostgreSQL table (`content_captures`, 1–90d retention) to unlock Prompt Intelligence (`/captures`).
 3. **Opinionated Over Generic**: Built specifically for engineering leaders managing AI coding seats (seat utilization, dormant license reclamation, spend & token burn, prompt cache efficiency, and weekly adoption)—no PromQL, LogQL, or Grafana dashboard wrangling.
