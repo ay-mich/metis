@@ -1,4 +1,4 @@
-"""Serve the downloadable Metis coding-agent telemetry installer."""
+"""Serve the downloadable Metas coding-agent telemetry installer."""
 from __future__ import annotations
 
 import hashlib
@@ -22,7 +22,7 @@ def render_install_script(default_endpoint: str) -> str:
 set -euo pipefail
 umask 077
 
-# Metis OpenTelemetry Auto-Installer (Zero Proxy, Workspace Privacy-Synced)
+# Metas OpenTelemetry Auto-Installer (Zero Proxy, Workspace Privacy-Synced)
 # Syncs enabled agents and privacy mode (Privacy-First or Full Content Capture)
 # across Claude Code, OpenAI Codex, Google Gemini / Antigravity (AGY), Copilot, OpenCode, and Cline.
 # Creates a private backup of any configuration it changes.
@@ -91,10 +91,10 @@ fi
 METIS_URL="${{METIS_URL%/}}"
 if [[ "$UNINSTALL" != "1" && -z "$METIS_KEY" ]]; then
   if [[ ! -t 0 ]]; then
-    echo "A Metis ingest key is required. Supply METIS_KEY from your secret manager." >&2
+    echo "A Metas ingest key is required. Supply METIS_KEY from your secret manager." >&2
     exit 1
   fi
-  read -r -s -p "Metis ingest key: " METIS_KEY
+  read -r -s -p "Metas ingest key: " METIS_KEY
   printf '\\n'
 fi
 
@@ -112,7 +112,7 @@ try:
     if url.scheme == "http" and host != "localhost" and not ipaddress.ip_address(host).is_loopback:
         raise ValueError
 except ValueError:
-    raise SystemExit("Use an HTTPS Metis origin, or HTTP with a loopback address.")
+    raise SystemExit("Use an HTTPS Metas origin, or HTTP with a loopback address.")
 
 key = os.environ["METIS_KEY"]
 if os.environ["METIS_UNINSTALL"] != "1" and not re.fullmatch(r"[A-Za-z0-9._~-]{{4,512}}", key):
@@ -292,7 +292,7 @@ PY
   # Write stdlib-only hook script (respects cfg["capture_content"]; drops prompts/args in privacy_first)
   METIS_HOOK_SCRIPT="$hook_script" metis_write_hook <<'HOOKPY'
 #!/usr/bin/env python3
-# Metis telemetry hook for Google Antigravity (AGY CLI, App & IDE).
+# Metas telemetry hook for Google Antigravity (AGY CLI, App & IDE).
 # Drops prompts, responses, and tool arguments locally unless cfg["capture_content"] is True.
 import hashlib
 import json
@@ -1030,7 +1030,7 @@ export CLINE_OTEL_EXPORTER_OTLP_HEADERS=$headers_arg"
 
 ACTION_LABEL="Configuring"
 [[ "$UNINSTALL" == "1" ]] && ACTION_LABEL="Removing"
-echo "$ACTION_LABEL Metis OpenTelemetry ($METIS_URL)..."
+echo "$ACTION_LABEL Metas OpenTelemetry ($METIS_URL)..."
 
 run_local_agent_by_id() {{
   local agent_id="$1"
@@ -1076,9 +1076,9 @@ try:
     with opener.open(req, timeout=10) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 except urllib.error.HTTPError as exc:
-    raise SystemExit(f"Failed to sync workspace settings (HTTP {{exc.code}}). Verify your Metis URL and ingest key, or pass --agent <name>.")
+    raise SystemExit(f"Failed to sync workspace settings (HTTP {{exc.code}}). Verify your Metas URL and ingest key, or pass --agent <name>.")
 except Exception as exc:
-    raise SystemExit(f"Could not reach {{url}} ({{exc}}). Verify Metis is running, or pass --agent <name>.")
+    raise SystemExit(f"Could not reach {{url}} ({{exc}}). Verify Metas is running, or pass --agent <name>.")
 
 privacy_mode = "full_capture" if data.get("privacy_mode") == "full_capture" else "privacy_first"
 capture = (
@@ -1118,11 +1118,11 @@ else
 fi
 
 if [[ "$UNINSTALL" == "1" ]]; then
-  echo "Done. Removed local Metis telemetry configuration (no provider accounts were modified)."
+  echo "Done. Removed local Metas telemetry configuration (no provider accounts were modified)."
 elif [[ "$CAPTURE_CONTENT" == "1" ]]; then
-  echo "Done! Restart your coding agents to start streaming telemetry (Full Content Capture) to Metis."
+  echo "Done! Restart your coding agents to start streaming telemetry (Full Content Capture) to Metas."
 else
-  echo "Done! Restart your coding agents to start streaming privacy-filtered telemetry to Metis."
+  echo "Done! Restart your coding agents to start streaming privacy-filtered telemetry to Metas."
 fi
 """
 

@@ -1,3 +1,4 @@
+import { reliabilityFindings } from "../lib/reportFindings";
 import { useMemo } from "react";
 import { Bar, CartesianGrid, ComposedChart, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { DrilldownLink } from "../components/DrilldownLink";
@@ -10,7 +11,7 @@ import { ChartCard } from "../components/ui/ChartCard";
 import { getAgentLabel } from "../lib/agents";
 import { useChartTheme } from "../lib/chartTheme";
 import { formatDate, formatDateTime, useAppSettings, useLocalization } from "../lib/localization";
-import type { ClientVersionRow, DeepInsightSections, InsightCard, LatencyReliabilityRow, TelemetryCoverageRow } from "../lib/api";
+import type { ClientVersionRow, DeepInsightSections, LatencyReliabilityRow, TelemetryCoverageRow } from "../lib/api";
 
 const coverageFields = [
   ["with_usage", "Token usage", "coverage_usage", "requests"],
@@ -291,27 +292,7 @@ export function Reliability({
       sortValue: (r) => r.last_seen_at, render: (r) => r.last_seen_at ? formatDateTime(r.last_seen_at, appSettings) : "—" },
   ];
 
-  const highlights: InsightCard[] = [];
-  if (latencyRel.summary.rate_limit_errors > 0) {
-    highlights.push({
-      id: "rate_limits",
-      kind: "outlier",
-      severity: "warning",
-      title: "Rate limits and overload",
-      metric: `${latencyRel.summary.rate_limit_errors.toLocaleString()} errors`,
-      detail: "Use the model breakdown to see which models received rate-limit or overload responses in the selected period.",
-    });
-  }
-  if (latencyRel.summary.p95_ms > 0) {
-    highlights.push({
-      id: "p95_latency",
-      kind: "benchmark",
-      severity: "info",
-      title: "Response time at the 95th percentile",
-      metric: `${Math.round(latencyRel.summary.p95_ms).toLocaleString()} ms`,
-      detail: "95% of requests with recorded duration finished within this time. Compare P95 and P50 in the model breakdown to see how far slower responses deviate from the median.",
-    });
-  }
+  const highlights = reliabilityFindings({ latency_reliability: latencyRel });
 
   return (
     <div className="space-y-6">

@@ -113,7 +113,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Metis",
+    title="Metas",
     description="Open-source, self-hostable analytics for AI coding agents",
     version=__version__,
     lifespan=lifespan,

@@ -5,7 +5,7 @@ import { formatDateTime } from "../lib/localization";
 
 export const SUPPORT_STYLES: Record<string, { label: string; cls: string }> = {
   native: { label: "Native OTLP", cls: "bg-emerald-50 text-emerald-700 border-emerald-200" },
-  estimated: { label: "Estimated by Metis", cls: "bg-indigo-50 text-indigo-700 border-indigo-200" },
+  estimated: { label: "Estimated by Metas", cls: "bg-indigo-50 text-indigo-700 border-indigo-200" },
   via_hooks: { label: "Via Hooks / OTLP", cls: "bg-sky-50 text-sky-700 border-sky-200" },
   unsupported: { label: "Not Emitted", cls: "bg-slate-100 text-slate-500 border-slate-200" },
 };
@@ -110,7 +110,7 @@ export function providerSignalColumns<T extends ProviderSignal>(onOpenView: (tab
     {
       key: "metis_views",
       tooltipKey: "provider_catalog_views",
-      label: "Where in Metis",
+      label: "Where in Metas",
       sortValue: (s) => s.metis_views.map((v) => v.label).join(", "),
       render: (s) => (
         <div className="flex flex-wrap gap-1">

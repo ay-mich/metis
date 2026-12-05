@@ -1,7 +1,7 @@
 {
   "info": {
-    "name": "Metis API",
-    "description": "Metis API examples for a disposable local instance. See api/collections/README.md.",
+    "name": "Metas API",
+    "description": "Metas API examples for a disposable local instance. See api/collections/README.md.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -1778,7 +1778,7 @@
           "name": "Get Content Captures",
           "request": {
             "method": "GET",
-            "description": "GET /api/v1/content-captures\n\n- days: Range 1 through 365.\n- start_date: Use YYYY-MM-DD.\n- end_date: Use YYYY-MM-DD.\n- capture_type: Allowed values are prompt, response, tool_call, exchange.\n- limit: Range 1 through 200.\n- offset: Range 0 through 100000.",
+            "description": "GET /api/v1/content-captures\n\n- days: Range 1 through 365.\n- start_date: Use YYYY-MM-DD.\n- end_date: Use YYYY-MM-DD.\n- capture_type: Allowed values are prompt, response, tool_call, exchange.\n- limit: Range 0 through 200.\n- offset: Range 0 through 100000.",
             "header": [
               {
                 "key": "Accept",
@@ -1858,7 +1858,7 @@
                   "key": "limit",
                   "value": "100",
                   "disabled": false,
-                  "description": "Range 1 through 200."
+                  "description": "Range 0 through 200."
                 },
                 {
                   "key": "offset",

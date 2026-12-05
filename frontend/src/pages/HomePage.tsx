@@ -42,9 +42,15 @@ export function HomePage({
   const captureEnabled = canConfigure && setup?.privacy_mode === "full_capture";
   const seatHighlight = seats?.insights?.highlights.find((item) => item.id === "seat_reclamation" || item.id === "seat_stickiness");
   const activityHighlight = activity?.insights?.highlights[0];
-  const highlights = [
-    ...(seatHighlight ? [{ ...seatHighlight, action: "Review seat utilization", action_target: "seats" as const }] : []),
-    ...(activityHighlight ? [{ ...activityHighlight, action: "Review adoption", action_target: "adoption" as const }] : []),
+  const groups = [
+    ...(seatHighlight ? [{
+      storageKey: "seats",
+      highlights: [{ ...seatHighlight, action: "Review seat utilization", action_target: "seats" as const }],
+    }] : []),
+    ...(activityHighlight ? [{
+      storageKey: "adoption",
+      highlights: [{ ...activityHighlight, action: "Review adoption", action_target: "adoption" as const }],
+    }] : []),
   ];
 
   return (
@@ -65,12 +71,11 @@ export function HomePage({
         <KpiCard label="Tool Calls" tooltipKey="tool_calls_count" value={activity ? formatNumber(activity.total_tool_calls) : "—"} accent="emerald" />
       </div>
 
-      {highlights.length > 0 && (
+      {groups.length > 0 && (
         <InsightsPanel
-          storageKey="home"
           title="Workspace Insights"
           headline={seats?.insights?.headline || activity?.insights?.headline || "Review activity and seat utilization."}
-          highlights={highlights}
+          groups={groups}
           onActionClick={(card) => {
             if (card.action_target === "seats" || card.action_target === "adoption") onNavigate(card.action_target);
           }}

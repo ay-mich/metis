@@ -1,5 +1,5 @@
 import { useReportRefresh } from "../lib/useAnalyticsData";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Check, CheckCircle2, LogOut, Monitor, Moon, Save, Sun } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { AnalyticsError } from "../components/AnalyticsError";
@@ -23,6 +23,7 @@ import { applyColorScheme, getStoredColorScheme, subscribeColorScheme } from "..
 interface Props {
   onLogout: () => void;
   onProfileUpdated?: (user: AuthUser) => void;
+  demoPreference?: ReactNode;
 }
 
 function getInitials(name: string): string {
@@ -32,7 +33,7 @@ function getInitials(name: string): string {
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
 
-export function ProfilePage({ onLogout, onProfileUpdated }: Props) {
+export function ProfilePage({ onLogout, onProfileUpdated, demoPreference }: Props) {
   const appSettings = useAppSettings();
   const [profile, setProfile] = useState<UserProfileResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -281,6 +282,8 @@ export function ProfilePage({ onLogout, onProfileUpdated }: Props) {
           </div>
         </SettingsSection>
       )}
+
+      {demoPreference}
 
       {/* Sessions & Security */}
       <SettingsSection title="Sessions & Security" tooltipKey="profile_sessions">

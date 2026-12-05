@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
 import {
   AlertTriangle,
   ArrowDownRight,
@@ -16,16 +16,25 @@ import {
 import { useTranslation } from "react-i18next";
 import { localizeCopy } from "../i18n";
 import { formatInsightMoney } from "../lib/money";
+import { isPlainLeftClick } from "../lib/router";
+import {
+  getInsightReviewRevision, readReviewedInsights, subscribeInsightReview, updateReviewedInsights,
+  type InsightGroup,
+} from "../lib/insightReview";
 import { InfoTooltip } from "./InfoTooltip";
 import { getApiWorkspace, getApiWorkspaceSlug, type InsightCard, type InsightSeverity } from "../lib/api";
 
-interface InsightsPanelProps {
-  storageKey: string;
+interface InsightPanelBase {
   title?: string;
   headline: string;
-  highlights: InsightCard[];
   onActionClick?: (card: InsightCard) => void;
+  onSourceClick?: (href: string) => void;
+  showAllByDefault?: boolean;
 }
+type InsightsPanelProps = InsightPanelBase & (
+  | { storageKey: string; highlights: InsightCard[]; groups?: never }
+  | { groups: readonly InsightGroup[]; storageKey?: never; highlights?: never }
+);
 
 const SEVERITY_META: Record<
   InsightSeverity,
@@ -74,143 +83,79 @@ const KIND_META: Record<
   benchmark: { label: "Benchmark", icon: Target },
 };
 
-function loadDoneIds(doneKey: string): Set<string> {
-  try {
-    const raw = window.localStorage.getItem(doneKey);
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return new Set(parsed.filter((v): v is string => typeof v === "string"));
-    }
-  } catch {
-    // Ignore storage parse/access errors
-  }
-  return new Set();
-}
-
-function saveDoneIds(doneKey: string, ids: Set<string>): void {
-  try {
-    window.localStorage.setItem(doneKey, JSON.stringify(Array.from(ids)));
-  } catch {
-    // Ignore storage access errors
-  }
-}
-
 export function InsightsPanel({
   storageKey,
   title = "Insights & Outliers",
   headline,
   highlights,
+  groups = storageKey ? [{ storageKey, highlights }] : [],
   onActionClick,
+  onSourceClick,
+  showAllByDefault = false,
 }: InsightsPanelProps) {
   const { i18n } = useTranslation();
   const loc = (text: string) => localizeCopy(formatInsightMoney(text), i18n.language);
-  const slug = getApiWorkspaceSlug();
-  const workspaceKey = getApiWorkspace() === "demo"
-    ? `demo_${storageKey}`
-    : slug
-      ? `ws_${slug}_${storageKey}`
-      : storageKey;
-  const doneKey = `metis_insights_done_${workspaceKey}`;
+  const scope = { workspace: getApiWorkspace(), slug: getApiWorkspaceSlug() };
+  useSyncExternalStore(subscribeInsightReview, getInsightReviewRevision);
 
   const titleId = useId();
   const tableId = useId();
-  const [showAll, setShowAll] = useState(false);
-
-  const [doneIds, setDoneIds] = useState<Set<string>>(() => loadDoneIds(doneKey));
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [showAll, setShowAll] = useState(showAllByDefault);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [showDone, setShowDone] = useState(false);
-  const [prevDoneKey, setPrevDoneKey] = useState(doneKey);
-  if (doneKey !== prevDoneKey) {
-    setPrevDoneKey(doneKey);
-    setDoneIds(loadDoneIds(doneKey));
-    setSelectedIds(new Set());
-    setShowDone(false);
-  }
-
   const selectAllRef = useRef<HTMLInputElement | null>(null);
 
-  const activeHighlights = useMemo(
-    () => highlights.filter((h) => !doneIds.has(h.id)),
-    [highlights, doneIds]
-  );
-  const doneHighlights = useMemo(
-    () => highlights.filter((h) => doneIds.has(h.id)),
-    [highlights, doneIds]
-  );
+  const findings = groups.flatMap(({ storageKey: report, highlights: cards, source }) => {
+    const reviewed = readReviewedInsights(scope, report);
+    return cards.map((card) => ({
+      card, report, source, key: JSON.stringify([report, card.id]), isDone: reviewed.has(card.id),
+    }));
+  });
+  const activeHighlights = findings.filter((row) => !row.isDone);
+  const doneHighlights = findings.filter((row) => row.isDone);
   const showingDone = showDone && doneHighlights.length > 0;
   const rows = showingDone ? doneHighlights : activeHighlights;
   const visibleRows = showAll ? rows : rows.slice(0, 3);
   const selectableRows = showingDone ? [] : visibleRows;
-  const activeSelectedIds = selectableRows.filter((row) => selectedIds.has(row.id)).map((row) => row.id);
+  const activeSelected = selectableRows.filter((row) => selectedIds.has(row.key));
 
   const allActiveSelected =
-    selectableRows.length > 0 && activeSelectedIds.length === selectableRows.length;
-  const someActiveSelected =
-    activeSelectedIds.length > 0 && activeSelectedIds.length < selectableRows.length;
+    selectableRows.length > 0 && activeSelected.length === selectableRows.length;
+  const someActiveSelected = activeSelected.length > 0 && !allActiveSelected;
 
   useEffect(() => {
-    if (selectAllRef.current) {
-      selectAllRef.current.indeterminate = someActiveSelected;
+    if (selectAllRef.current) selectAllRef.current.indeterminate = someActiveSelected;
+  }, [someActiveSelected, visibleRows.length]);
+
+  function setReviewed(items: typeof findings, reviewed: boolean) {
+    const changes = new Map<string, string[]>();
+    for (const { report, card } of items) {
+      const ids = changes.get(report);
+      if (ids) ids.push(card.id);
+      else changes.set(report, [card.id]);
     }
-  }, [someActiveSelected]);
+    if (reviewed || items.length === doneHighlights.length) setShowDone(false);
+    updateReviewedInsights(scope, changes, reviewed);
+    setSelectedIds(new Set());
+  }
 
-  const updateDone = (updater: (prev: Set<string>) => Set<string>) => {
-    setDoneIds((prev) => {
-      const next = updater(new Set(prev));
-      saveDoneIds(doneKey, next);
-      return next;
-    });
-  };
-
-  const markDone = (ids: string[]) => {
-    if (ids.length === 0) return;
-    setShowDone(false);
-    updateDone((next) => {
-      for (const id of ids) next.add(id);
-      return next;
-    });
+  function toggleSelect(key: string) {
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      for (const id of ids) next.delete(id);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
-  };
+  }
 
-  const restoreDone = (ids: string[]) => {
-    if (ids.length === 0) return;
-    const restoredSet = new Set(ids);
-    const remainingDone = doneHighlights.filter((h) => !restoredSet.has(h.id));
-    if (remainingDone.length === 0) {
-      setShowDone(false);
-    }
-    updateDone((next) => {
-      for (const id of ids) next.delete(id);
-      return next;
-    });
-  };
-
-  const toggleSelect = (id: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const toggleSelectAll = () => {
-    if (allActiveSelected) {
-      setSelectedIds(new Set());
-    } else {
-      setSelectedIds(new Set(selectableRows.map((row) => row.id)));
-    }
-  };
+  function toggleSelectAll() {
+    setSelectedIds(new Set(allActiveSelected ? [] : selectableRows.map((row) => row.key)));
+  }
 
   const hasHeaderActions =
-    activeSelectedIds.length > 0 ||
+    activeSelected.length > 0 ||
     doneHighlights.length > 0 ||
-    (showAll && !showingDone && activeHighlights.length > 3);
+    (showAll && !showingDone && activeHighlights.length > (showAllByDefault ? 1 : 3));
 
   return (
     <section
@@ -233,13 +178,13 @@ export function InsightsPanel({
 
         {hasHeaderActions && (
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            {activeSelectedIds.length > 0 && (
+            {activeSelected.length > 0 && (
               <button
                 type="button"
-                onClick={() => markDone(activeSelectedIds)}
+                onClick={() => setReviewed(activeSelected, true)}
                 className="rounded-md px-2.5 py-1 font-medium text-indigo-700 hover:bg-indigo-50"
               >
-                Mark {activeSelectedIds.length} selected done
+                Mark {activeSelected.length} selected done
               </button>
             )}
             {doneHighlights.length > 0 && (
@@ -248,7 +193,7 @@ export function InsightsPanel({
                 aria-pressed={showingDone}
                 onClick={() => {
                   setShowDone((previous) => !previous);
-                  setShowAll(false);
+                  setShowAll(showAllByDefault);
                   setSelectedIds(new Set());
                 }}
                 className="rounded-md px-2.5 py-1 font-medium text-indigo-700 hover:bg-indigo-50"
@@ -259,16 +204,16 @@ export function InsightsPanel({
             {showingDone && doneHighlights.length > 1 && (
               <button
                 type="button"
-                onClick={() => restoreDone(doneHighlights.map(({ id }) => id))}
+                onClick={() => setReviewed(doneHighlights, false)}
                 className="rounded-md px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50"
               >
                 Restore all
               </button>
             )}
-            {!showingDone && showAll && activeHighlights.length > 3 && (
+            {!showingDone && showAll && activeHighlights.length > (showAllByDefault ? 1 : 3) && (
               <button
                 type="button"
-                onClick={() => markDone(activeHighlights.map(({ id }) => id))}
+                onClick={() => setReviewed(activeHighlights, true)}
                 className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-50"
               >
                 <CheckCheck className="h-3.5 w-3.5" aria-hidden="true" />
@@ -282,7 +227,7 @@ export function InsightsPanel({
       <div id={tableId}>
         {visibleRows.length === 0 ? (
           <p className="px-5 py-6 text-xs text-slate-500" role="status">
-            {highlights.length === 0
+            {findings.length === 0
               ? "No findings for the current filters."
               : "All findings are marked as done."}
           </p>
@@ -301,26 +246,28 @@ export function InsightsPanel({
                     className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 disabled:opacity-40"
                   />
                 </th>
-                <th scope="col" className="py-3 pr-3 font-medium">Finding</th>
+                <th scope="col" className="py-3 pr-3 font-medium">
+                  Finding {onSourceClick && <span className="font-normal">/ Report</span>}
+                </th>
                 <th scope="col" className="w-16 py-3 pr-5 text-center font-medium">Done</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {visibleRows.map((card) => {
+              {visibleRows.map((row) => {
+                const { card, isDone, key, source } = row;
                 const sev = SEVERITY_META[card.severity];
                 const SevIcon = sev.icon;
                 const kind = KIND_META[card.kind];
                 const KindIcon = kind.icon;
-                const isDone = doneIds.has(card.id);
                 return (
-                  <tr key={card.id} className="hover:bg-slate-50/70">
+                  <tr key={key} className="hover:bg-slate-50/70">
                     <td className="py-3.5 pl-5 align-top">
                       <input
                         type="checkbox"
                         aria-label={`Select ${card.title}`}
                         disabled={isDone}
-                        checked={!isDone && selectedIds.has(card.id)}
-                        onChange={() => toggleSelect(card.id)}
+                        checked={!isDone && selectedIds.has(key)}
+                        onChange={() => toggleSelect(key)}
                         className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 disabled:opacity-40"
                       />
                     </td>
@@ -348,6 +295,20 @@ export function InsightsPanel({
                           {kind.label}
                         </span>
                       </div>
+                      {source && (
+                        <a
+                          href={source.href}
+                          className="mt-2 inline-flex items-center gap-1 rounded font-medium text-indigo-700 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                          onClick={(event) => {
+                            if (!onSourceClick || !isPlainLeftClick(event)) return;
+                            event.preventDefault();
+                            onSourceClick(source.href);
+                          }}
+                        >
+                          {source.label}
+                          <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                        </a>
+                      )}
                       {card.action &&
                         (onActionClick && card.action_target ? (
                           <button
@@ -367,7 +328,7 @@ export function InsightsPanel({
                     <td className="py-3 pr-5 text-center align-top">
                       <button
                         type="button"
-                        onClick={() => (isDone ? restoreDone([card.id]) : markDone([card.id]))}
+                        onClick={() => setReviewed([row], !isDone)}
                         title={isDone ? "Restore insight" : "Mark as done"}
                         aria-label={isDone ? `Restore ${card.title}` : `Mark ${card.title} as done`}
                         className="inline-flex h-8 w-8 items-center justify-center rounded-md text-slate-500 hover:bg-indigo-50 hover:text-indigo-700 focus-visible:outline-2 focus-visible:outline-indigo-600"
@@ -387,7 +348,7 @@ export function InsightsPanel({
         )}
       </div>
 
-      {rows.length > 3 && (
+      {!showAllByDefault && rows.length > 3 && (
         <div className="border-t border-slate-200 px-5 py-2.5">
           <button
             type="button"

@@ -8,15 +8,19 @@ interface SettingsLink {
   href: string;
 }
 
-export function SettingsLayout({ children, links, current, onNavigate }: {
+export function SettingsLayout({ children, links, current, onNavigate, demo = false }: {
   children: ReactNode;
   links: SettingsLink[];
   current: SettingsLink["id"];
+  demo?: boolean;
   onNavigate: (section: SettingsLink["id"]) => void;
 }) {
   return (
     <div className="mx-auto max-w-4xl space-y-6">
-      <PageHeading title="Application Settings" description="Manage workspace access, reporting, display preferences, and data." />
+      <PageHeading
+        title={demo ? "Demo Settings" : "Application Settings"}
+        description={demo ? "Manage Demo visibility and export sample reports." : "Manage workspace access, reporting, display preferences, and data."}
+      />
       <nav aria-label="Application settings" className="flex flex-wrap gap-1 border-b border-slate-200">
         {links.map(({ id, label, href }) => (
           <a key={id} href={href} aria-current={current === id ? "page" : undefined}

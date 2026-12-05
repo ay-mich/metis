@@ -13,6 +13,7 @@ import {
   Server,
   Settings,
   Shield,
+  Sparkles,
   SlidersHorizontal,
   Users,
   X,
@@ -21,6 +22,7 @@ import { AnalyticsError } from "./components/AnalyticsError";
 import { AlertBanner, Button } from "./components/ui";
 import { ReportExportLink } from "./components/ReportExportLink";
 import { SettingsLayout } from "./components/SettingsLayout";
+import { DemoWorkspacePreference } from "./components/DemoWorkspacePreference";
 import { DateRangePicker } from "./components/DateRangePicker";
 import { InfoTooltip } from "./components/InfoTooltip";
 import { InsightHeading } from "./components/InsightHeading";
@@ -34,6 +36,7 @@ import { AGENT_BY_ID, AGENT_CATALOG, isAgentId } from "./lib/agents";
 import { api, ApiError, getApiWorkspace, getApiWorkspaceSlug, onSessionExpired, setApiWorkspace, setApiWorkspaceSlug, type AppSettingsResponse, type AuthUser, type DashboardRole, type ReportSection, type SetupResponse, type WorkspaceMode, type WorkspaceSummary } from "./lib/api";
 import { DEFAULT_APP_SETTINGS, setAppSettings, useAppSettings } from "./lib/localization";
 import { getMoneyDisplay } from "./lib/money";
+import { isDemoHidden, setDemoHidden } from "./lib/demoVisibility";
 import { PRODUCT_NAME } from "./lib/brand";
 import { getTooltip } from "./lib/tooltips";
 import { ReportRefreshContext } from "./lib/useAnalyticsData";
@@ -53,6 +56,7 @@ const sourceUrl: string | undefined = import.meta.env.VITE_METIS_SOURCE_URL;
 
 const ApiKeysSettings = lazy(() => import("./components/ApiKeysSettings").then((module) => ({ default: module.ApiKeysSettings })));
 const WorkspaceAccessSettings = lazy(() => import("./components/WorkspaceAccessSettings").then((module) => ({ default: module.WorkspaceAccessSettings })));
+const AllInsightsPage = lazy(() => import("./pages/AllInsightsPage").then((module) => ({ default: module.AllInsightsPage })));
 const HomePage = lazy(() => import("./pages/HomePage").then((module) => ({ default: module.HomePage })));
 const ChangesPage = lazy(() => import("./pages/ChangesPage").then((module) => ({ default: module.ChangesPage })));
 const SeatUtilization = lazy(() => import("./pages/SeatUtilization").then((module) => ({ default: module.SeatUtilization })));
@@ -83,6 +87,7 @@ interface NavItem {
 
 const OVERVIEW_NAV_ITEMS: NavItem[] = [
   { id: "home", label: "Home", icon: Home },
+  { id: "all-insights", label: "All Insights", icon: Sparkles },
   { id: "changes", label: "Changes", icon: History },
 ];
 
@@ -167,7 +172,7 @@ export default function App() {
   } = route;
 
   const teamParam = selectedTeams.join(",");
-  const settingsTab = tab === "exports" ? "exports" : route.settingsSection ?? "preferences";
+  const settingsTab = tab === "exports" ? "exports" : workspace === "demo" ? "workspace" : route.settingsSection ?? "preferences";
   const agentParam = selectedAgents.join(",");
   const analyticsFilters = { days, startDate, endDate, team: teamParam, agent: agentParam };
 
@@ -207,6 +212,7 @@ export default function App() {
   const [authenticated, setAuthenticated] = useState(false);
   const [role, setRole] = useState<DashboardRole | null>(null);
   const isAdmin = role === "admin" && workspace === "live";
+  const [demoAvailable, setDemoAvailable] = useState(false);
   const [demoMode, setDemoMode] = useState(false);
   const [appVersion, setAppVersion] = useState("0.5.0");
   const [password, setPassword] = useState("");
@@ -293,7 +299,7 @@ export default function App() {
         "live"
       );
       if (authenticated && next.workspace === "demo" && !demoModeRef.current) {
-        next = { ...next, workspace: "live", agents: [], teams: [] };
+        next = { ...next, ...routeForTab("home"), workspace: "live", agents: [], teams: [] };
         window.history.replaceState(null, "", buildUrlFromRoute(next));
       }
       const wsChanged = next.workspace !== workspaceRef.current;
@@ -525,7 +531,7 @@ export default function App() {
     return ordered;
   }, [setupData?.enabled_agents, setupData?.observed_agents]);
 
-  const handleWorkspaceChange = (next: WorkspaceMode) => {
+  const handleWorkspaceChange = (next: WorkspaceMode, destination?: Tab) => {
     if (next === workspace) return;
     setTeams([]);
     setSetupData(null);
@@ -547,12 +553,21 @@ export default function App() {
         selectedClient: null,
         selectedProvider: null,
         selectedKeyId: null,
+        ...(destination ? routeForTab(destination) : {}),
       },
       { replace: true }
     );
+    if (next === "live" && authUser && !activeWorkspace) return;
     loadTeams();
     loadSetup(next === "demo" || role !== "admin");
     loadSettings();
+  };
+
+  const changeDemoVisibility = (visible: boolean) => {
+    setDemoHidden(authUser?.id ?? null, role, !visible);
+    demoModeRef.current = visible;
+    setDemoMode(visible);
+    if (!visible && workspace === "demo") handleWorkspaceChange("live", "profile");
   };
 
   const checkAuth = useCallback(() => {
@@ -561,7 +576,10 @@ export default function App() {
     api
       .authStatus()
       .then(async (res) => {
-        const isDemo = Boolean(res.demo_mode);
+        const available = Boolean(res.demo_mode);
+        const isDemo = available && !isDemoHidden(res.user?.id ?? null, res.role);
+        setDemoAvailable(available);
+        demoModeRef.current = isDemo;
         setAuthMode(res.auth_mode);
         setOidcEnabled(Boolean(res.oidc_enabled));
         setOidcProviderName(res.oidc_provider_name || "Google");
@@ -580,7 +598,7 @@ export default function App() {
           workspaceRef.current = activeMode;
           setApiWorkspace(activeMode);
           window.localStorage.setItem("metis_workspace", activeMode);
-          navigate({ workspace: activeMode, agents: [], teams: [] }, { replace: true });
+          navigate({ ...routeForTab("home"), workspace: activeMode, agents: [], teams: [] }, { replace: true });
         }
         if (res.version) setAppVersion(res.version);
         if (res.authenticated && res.user) {
@@ -697,6 +715,8 @@ export default function App() {
     window.localStorage.removeItem("metis_workspace_slug");
     setRole(null);
     setAuthenticated(false);
+    setDemoAvailable(false);
+    setDemoMode(false);
     navigateTab("home");
   }, [navigateTab]);
 
@@ -717,9 +737,10 @@ export default function App() {
       return;
     }
     const current = NAV_ITEMS.find((n) => n.id === tab);
-    const title = tab === "exports" ? "Data Exports" : current?.label;
+    const title = tab === "exports" ? "Data Exports"
+      : tab === "settings" && workspace === "demo" ? "Demo Settings" : current?.label;
     document.title = title ? `${title} | ${PRODUCT_NAME}` : PRODUCT_NAME;
-  }, [authenticated, tab, selectedUser, selectedProvider]);
+  }, [authenticated, tab, selectedUser, selectedProvider, workspace]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -758,7 +779,7 @@ export default function App() {
   if (!authChecked) {
     return (
       <div className="flex min-h-screen items-center justify-center text-sm text-slate-500">
-        Loading Metis…
+        Loading {PRODUCT_NAME}…
       </div>
     );
   }
@@ -899,7 +920,8 @@ export default function App() {
     if (usesReportCalendar || tab === "exports") loadTeams();
     if (tab === "settings") loadSettings();
   };
-  const adminRoute = !selectedProvider && (
+  const demoSettings = tab === "settings" && workspace === "demo";
+  const adminRoute = !selectedProvider && !demoSettings && (
     (tab === "exports" && !canExportReports) || tab === "changes" || tab === "captures" || tab === "system"
     || ADMIN_NAV_ITEMS.some((item) => item.id === tab)
   );
@@ -1023,10 +1045,25 @@ export default function App() {
           </div>
           {renderNavList(ADMIN_NAV_ITEMS, `nav-group-admin-${surface}`)}
         </div>}
+        {workspace === "demo" && (
+          <a
+            href={buildUrlFromRoute(settingsTabRoute("workspace"))}
+            aria-current={demoSettings ? "page" : undefined}
+            onClick={(event) => {
+              if (!isPlainLeftClick(event)) return;
+              event.preventDefault();
+              navigate(settingsTabRoute("workspace"));
+            }}
+            className="mt-auto flex items-center gap-2 rounded-lg border-t border-slate-800 px-3 py-2 text-sm text-slate-300 hover:bg-slate-800 hover:text-white focus-visible:outline-2 focus-visible:outline-indigo-400"
+          >
+            <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
+            Demo Settings
+          </a>
+        )}
       </nav>
 
       {/* Account & Workspace Switcher Group */}
-      {(authUser || authMode !== "none" || demoMode || workspaces.length > 0) && (
+      {(authUser || authMode !== "none" || demoAvailable || workspaces.length > 0) && (
         <div className="border-t border-slate-800 px-3 py-3 text-[11px] text-slate-400 space-y-2.5">
           {(demoMode || workspaces.length > 1) ? (
             <div className="px-1">
@@ -1080,7 +1117,7 @@ export default function App() {
             })()
           ) : null}
 
-          {(authUser || authMode !== "none") && (
+          {(authUser || authMode !== "none" || demoAvailable) && (
             <div className="flex items-center gap-1.5">
               <a
                 href={buildUrlFromRoute({ ...route, ...routeForTab("profile") })}
@@ -1116,7 +1153,7 @@ export default function App() {
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-xs font-medium leading-tight">
-                    {authUser?.display_name || (isAdmin ? "Administrator" : "Viewer")}
+                    {authUser?.display_name || (authMode === "none" ? "Local Profile" : isAdmin ? "Administrator" : "Viewer")}
                   </span>
                   {authUser?.email && (
                     <span
@@ -1332,7 +1369,7 @@ export default function App() {
           >
           <Suspense fallback={<p role="status" className="text-sm text-slate-500">Loading page…</p>}>
           <ReportRefreshContext.Provider value={reportRefresh}>
-          {authUser && workspace === "live" && workspaces.length === 0 ? (
+          {authUser && workspace === "live" && workspaces.length === 0 && tab !== "profile" ? (
             publicSignupEnabled ? (
               <WorkspaceAccessSettings
                 authUser={authUser}
@@ -1448,6 +1485,22 @@ export default function App() {
                   canConfigure={isAdmin}
                   onNavigate={(nextTab) => navigateTab(nextTab)}
                   onRedoOnboarding={() => setShowOnboarding(true)}
+                />
+              )}
+              {tab === "all-insights" && (
+                <AllInsightsPage
+                  {...analyticsFilters}
+                  includeCaptures={isAdmin && setupData?.privacy_mode === "full_capture"}
+                  includeSystemHealth={isAdmin}
+                  getReportHref={(reportTab) => buildUrlFromRoute({
+                    ...route,
+                    ...routeForTab(reportTab),
+                    adoptionInterval: reportTab === "adoption" ? "week" : undefined,
+                  })}
+                  onNavigate={(href) => {
+                    const destination = new URL(href, window.location.origin);
+                    navigate(parseRouteFromLocation(destination.pathname, destination.search, workspace));
+                  }}
                 />
               )}
               {tab === "changes" && (
@@ -1588,18 +1641,23 @@ export default function App() {
                 <ProfilePage
                   onLogout={handleLogout}
                   onProfileUpdated={(updated) => setAuthUser(updated)}
+                  demoPreference={demoAvailable ? <DemoWorkspacePreference visible={demoMode} onChange={changeDemoVisibility} /> : undefined}
                 />
               )}
               {(tab === "settings" || tab === "exports") && (
                 <SettingsLayout
                   current={settingsTab}
-                  links={SETTINGS_TABS.filter(({ id }) => isAdmin || id === "exports")
+                  demo={workspace === "demo"}
+                  links={SETTINGS_TABS.filter(({ id }) => isAdmin || id === "exports" || (workspace === "demo" && id === "workspace"))
                     .map(({ id, label }) => ({ id, label, href: buildUrlFromRoute(settingsTabRoute(id)) }))}
                   onNavigate={(section) => navigate(settingsTabRoute(section))}
                 >
                   <ReportErrorBoundary key={settingsTab}>
                   <Suspense fallback={<p role="status" className="text-sm text-slate-500">Loading settings…</p>}>
-                  {tab === "settings" && settingsData && (
+                  {demoSettings && (
+                    <DemoWorkspacePreference visible={demoMode} onChange={changeDemoVisibility} />
+                  )}
+                  {tab === "settings" && !demoSettings && settingsData && (
                     <AppSettingsPage
                       section={settingsTab}
                       initial={settingsData}
@@ -1632,7 +1690,7 @@ export default function App() {
                       route={route}
                     />
                   )}
-                  {tab === "settings" && !settingsData && (settingsFailed ? (
+                  {tab === "settings" && !demoSettings && !settingsData && (settingsFailed ? (
                     <AnalyticsError retry={loadSettings}>Could not load application settings.</AnalyticsError>
                   ) : (
                     <p role="status" className="text-sm text-slate-500">Loading application settings…</p>

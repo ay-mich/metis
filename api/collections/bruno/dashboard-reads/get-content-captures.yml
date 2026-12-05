@@ -70,5 +70,5 @@ docs: |-
   - start_date: Use YYYY-MM-DD.
   - end_date: Use YYYY-MM-DD.
   - capture_type: Allowed values are prompt, response, tool_call, exchange.
-  - limit: Range 1 through 200.
+  - limit: Range 0 through 200.
   - offset: Range 0 through 100000.

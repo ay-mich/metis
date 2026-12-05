@@ -77,7 +77,7 @@ export function AgentInstallCard({ agent, publicUrl, privacyMode = "privacy_firs
       try {
         setInstaller(await loadVerifiedInstaller());
       } catch {
-        setScriptError("Could not verify the installer. Open Metis over HTTPS or on localhost.");
+        setScriptError("Could not verify the installer. Open Metas over HTTPS or on localhost.");
       } finally {
         setLoadingScript(false);
       }
@@ -93,7 +93,7 @@ export function AgentInstallCard({ agent, publicUrl, privacyMode = "privacy_firs
         verified = await loadVerifiedInstaller();
         setInstaller(verified);
       } catch {
-        setScriptError("Could not verify the installer. Open Metis over HTTPS or on localhost.");
+        setScriptError("Could not verify the installer. Open Metas over HTTPS or on localhost.");
         return;
       } finally {
         setDownloadingScript(false);
@@ -258,7 +258,7 @@ export function AgentInstallCard({ agent, publicUrl, privacyMode = "privacy_firs
           </pre>
           <p className="text-[11px] text-slate-500">
             Re-run anytime with <code className="rounded bg-slate-100 px-1">--uninstall</code> to
-            cleanly remove Metis telemetry.
+            cleanly remove Metas telemetry.
           </p>
         </div>
       ) : (
@@ -392,7 +392,7 @@ export function AgentInstallCard({ agent, publicUrl, privacyMode = "privacy_firs
           <AlertBanner variant="rose" className="p-3.5">
             <div className="mb-1.5 flex items-center justify-between gap-2">
               <span className="text-xs font-semibold">
-                Run this to remove {agent.name} Metis telemetry{" "}
+                Run this to remove {agent.name} Metas telemetry{" "}
                 {mode === "mdm" ? "(MDM / system-wide)" : "(this machine)"}
               </span>
               <button
@@ -412,7 +412,7 @@ export function AgentInstallCard({ agent, publicUrl, privacyMode = "privacy_firs
               {uninstallCmd}
             </pre>
             <p className="mt-2 text-[11px] opacity-85">
-              Cleanly strips only Metis&apos;s telemetry keys/hooks and leaves your other settings
+              Cleanly strips only Metas&apos;s telemetry keys/hooks and leaves your other settings
               untouched. No ingest key required.
             </p>
           </AlertBanner>

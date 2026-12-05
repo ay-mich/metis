@@ -1,3 +1,4 @@
+import { mcpFindings } from "../lib/reportFindings";
 import { useMemo } from "react";
 import { DrilldownLink } from "../components/DrilldownLink";
 import { ExporterMetricsTable } from "../components/ExporterMetricsTable";
@@ -6,7 +7,7 @@ import { InsightBars } from "../components/InsightBars";
 import { ToolEventCount, useToolEventDrilldown, type ToolEventReportFilters } from "../components/ToolEventDrilldown";
 import { Blocks, Users, Wrench } from "lucide-react";
 import { DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
-import { formatNumber, type DeepInsightSections, type InsightCard, type McpServerRow, type ToolHotspotRow } from "../lib/api";
+import { formatNumber, type DeepInsightSections, type McpServerRow, type ToolHotspotRow } from "../lib/api";
 
 export function Mcp({
   mcp,
@@ -170,31 +171,9 @@ export function Mcp({
     [getToolHref, onSelectTool, openToolEvents]
   );
 
-  const highlights: InsightCard[] = [];
   const exporterCallRows = exporterMetrics.filter((row) => row.metric_name === "mcp_calls");
   const exporterCalls = exporterCallRows.reduce((total, row) => total + row.total, 0);
-  const busiestServer = mcp.servers[0];
-  if (busiestServer) {
-    highlights.push({
-      id: `mcp_usage:${busiestServer.server_name}`,
-      kind: "benchmark",
-      severity: "info",
-      title: "Most-used MCP server",
-      metric: busiestServer.server_name,
-      detail: `${busiestServer.unique_users.toLocaleString()} developers made ${busiestServer.calls.toLocaleString()} calls to this server in the selected period.`,
-    });
-  }
-  const mostFailures = toolHotspots[0];
-  if (mostFailures && mostFailures.failure_count > 0) {
-    highlights.push({
-      id: `tool_failures:${mostFailures.tool_name}`,
-      kind: "outlier",
-      severity: "warning",
-      title: "Most recorded tool failures",
-      metric: mostFailures.tool_name,
-      detail: `${mostFailures.failure_count.toLocaleString()} executions failed. The failure rate was ${mostFailures.failure_rate_pct}% among calls with a known outcome.`,
-    });
-  }
+  const highlights = mcpFindings({ mcp, tool_hotspots: toolHotspots });
 
   return (
     <div className="space-y-6">

@@ -141,3 +141,16 @@ test("canonical live URLs without ?workspace= parse as live when fallbackWorkspa
     assert.equal(route.workspace, "live");
   }
 });
+
+test("All Insights is a separate overview route with workspace and report filters", () => {
+  const query = "?workspace=demo&days=14&team=Platform&agent=codex";
+  const route = parseRouteFromLocation("/overview/insights", query);
+  assert.equal(route.tab, "all-insights");
+  const output = new URL(buildUrlFromRoute(route), "http://localhost");
+  assert.equal(output.pathname, "/overview/insights");
+  assert.equal(output.searchParams.get("workspace"), "demo");
+  assert.equal(output.searchParams.get("days"), "14");
+  assert.equal(output.searchParams.get("team"), "Platform");
+  assert.equal(output.searchParams.get("agent"), "codex");
+  assert.equal(parseRouteFromLocation("/insights", "").tab, "productivity");
+});

@@ -4,6 +4,7 @@ import type { InsightTab } from "./insightPages";
 
 export type Tab =
   | "home"
+  | "all-insights"
   | "changes"
   | InsightTab
   | "captures"
@@ -55,6 +56,7 @@ export function routeForTab(tab: Tab) {
 
 const TAB_PATHS: Record<Tab, string> = {
   home: "/",
+  "all-insights": "/overview/insights",
   changes: "/changes",
   seats: "/seats",
   spend: "/spend",

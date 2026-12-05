@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to **Metis** are documented in this file.
+All notable changes to **Metas** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
@@ -34,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `@stripe_webhook` IP allowlisting (`METIS_STRIPE_WEBHOOK_CIDRS`) and `@agent_config` (`GET /v1/agent-config`) routing to `Caddyfile` / `docker-compose.caddy.yml`, documented dual-stack `0.0.0.0/0 ::/0` public OIDC access, multi-replica `INGEST_KEY_CACHE_TTL_SECONDS=0`, WAF rate limiting, and GitHub Private Vulnerability Reporting in `docs/SECURITY.md`, raised CI `trivy config` to `HIGH,CRITICAL`, and added `caddy validate` in CI.
 
 ### Added
+- Review findings across reports in Overview → All Insights. Mark findings done individually or in bulk and restore reviewed findings from the same view.
+- Remove the read-only Demo workspace from your browser’s workspace list and restore it from Profile.
 - Add a workspace-scoped tool-event drill-down from tool, developer, Adoption, and MCP reports, plus a metadata-only Prompt Captures export in the server-driven report catalog.
 - Include the project license and dependency notices in container builds, and link official images to the exact commit used to build them.
 - **Shared Table Pagination & Unified Feed Components**: Added shared `TablePagination` (`25` default with `25 / 50 / 100` selector, `Page X of Y`, auto-hidden on single-page tables ≤ 25 rows), `useServerPagination` hook, and `CaptureFeedCard` components, upgraded `DataTable` with client-side and controlled server-side pagination/search/sorting plus keyboard row activation, and migrated Developer Detail (`Tool Usage & Accept Rates`, `Prompt & Capture Profile`, `Recent Activity Log`), Workspace Changes, and Prompt Captures onto them.
@@ -45,7 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1), `.github/PULL_REQUEST_TEMPLATE.md`, CI version-sync, Caddyfile validation, and Docker Compose validation checks, and linked Git worktree support in `.github/security/scan-secrets.py`.
 
 ### Fixed
-- Give the dashboard a shared refresh control, compact report exports, clearer workspace and Health navigation, and a home page focused on agent activity. Apply the Metis Lantern name and make content-capture labels explicit.
+- Give the dashboard a shared refresh control, compact report exports, clearer workspace and Health navigation, and a home page focused on agent activity. Make content-capture labels explicit.
 - Load Reliability exporter timing faster and align metric cards, insights, and charts across the dashboard. Give the correlated capture tables their own rows and simplify developer table headers.
 - Clarify that workspace admins can opt in to capture prompts, responses, and tool arguments. The default collects usage metadata.
 - Update the container's Debian OpenSSL packages and enforce the image scan on the exact registry digest before publishing a release.
@@ -107,6 +109,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **OpenCode Prompt Capture (`capturePromptInLogs` & OTLP Body Fallback)**: Wired `--capture-content` in `install-metis.sh` into `@devtheops/opencode-plugin-otel`'s `"capturePromptInLogs"` plugin option, added `"input.value"` / `"output.value"` attribute support, and stopped `_extract_content_capture()` from falling back to literal event-name log bodies such as `"user_prompt"`.
 
 ### Changed
+- Rename the product to **Metas** in the dashboard, API documentation, and installer copy.
 - **Adoption Page Layout**: Restored **Adoption Insights** directly beneath the top 4 KPI tiles on `/adoption`, reunited **Adoption Maturity Cohorts** with **Team Cohort Distribution**, and grouped the page into a consistent flow (KPIs → Insights → Usage Trends → Activity Patterns → Maturity Cohorts → First-Use Retention → Tool Usage).
 - **License Updated to `AGPL-3.0-only`**: Replaced `Apache-2.0` with the official GNU Affero General Public License v3.0 in `LICENSE`, package manifests (`backend/pyproject.toml`, `frontend/package.json`), and documentation.
 - **PostgreSQL Performance Indexes (`0021_perf_indexes`) & IaC Engine Tuning**: Added composite indexes on `content_captures (org_id, user_identifier, occurred_at DESC)`, `content_captures (org_id, agent_type, occurred_at DESC)`, and `tool_events (org_id, user_identifier, occurred_at DESC)`, and codified PostgreSQL 16 engine tuning (`work_mem`, `random_page_cost`, `effective_io_concurrency`, `checkpoint_completion_target`, tuned `autovacuum` scale factors, slow-query logging, and idle-in-transaction timeouts) across `docker-compose.yml`, `infra/terraform/environments/local`, and AWS RDS Terraform (`gp3` storage + Performance Insights).

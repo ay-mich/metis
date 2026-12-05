@@ -326,6 +326,39 @@ async def test_repository_get_content_captures_populated_and_empty() -> None:
     assert empty_res["insights"]["highlights"] == []
 
 
+async def test_content_capture_summary_skips_the_payload_query() -> None:
+    org_id = uuid4()
+    conn = _FakeConn(
+        [
+            {"privacy_mode": "full_capture", "content_retention_days": 21},
+            {
+                "total_captures": 1,
+                "unique_sessions": 0,
+                "unique_users": 1,
+                "total_bytes": 45,
+                "prompt_count": 0,
+                "avg_prompt_chars": 0.0,
+                "median_prompt_chars": 0.0,
+                "p95_prompt_chars": 0.0,
+            },
+            [],  # Types
+            [],  # Daily totals
+            [],  # Models
+            [],  # Sessions
+            [],  # Developers
+            [],  # Prompt samples
+        ]
+    )
+    repo = AnalyticsRepository(_FakePool(conn))  # type: ignore[arg-type]
+    result = await repo.get_content_captures(org_id, limit=0)
+
+    assert result["captures"] == []
+    assert result["total_count"] == 1
+    assert result["insights"]["headline"]
+    assert len(conn.queries) == 8
+    assert all(q_args[0] == org_id for _sql, q_args in conn.queries)
+
+
 async def test_router_get_content_captures_forwards_filters_and_org_scope() -> None:
     org_id = uuid4()
     mock_repo = SimpleNamespace(

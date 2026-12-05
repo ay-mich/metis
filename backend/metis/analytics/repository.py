@@ -6198,33 +6198,35 @@ class AnalyticsRepository:
                     *params,
                 )
 
-            capture_rows = await conn.fetch(
-                f"""
-                SELECT
-                    cc.id,
-                    cc.occurred_at,
-                    cc.session_id,
-                    cc.user_identifier,
-                    COALESCE(NULLIF(s.display_name, ''), cc.user_identifier) AS display_name,
-                    {team_expr} AS team_name,
-                    cc.agent_type,
-                    cc.model,
-                    cc.tool_name,
-                    cc.capture_type,
-                    cc.prompt_text,
-                    cc.response_text,
-                    cc.tool_arguments,
-                    cc.content_bytes
-                {base_from}
-                WHERE {where_sql}
-                ORDER BY cc.occurred_at DESC, cc.id DESC
-                LIMIT ${len(params) + 1}
-                OFFSET ${len(params) + 2}
-                """,
-                *params,
-                limit,
-                offset,
-            )
+            capture_rows = []
+            if limit:
+                capture_rows = await conn.fetch(
+                    f"""
+                    SELECT
+                        cc.id,
+                        cc.occurred_at,
+                        cc.session_id,
+                        cc.user_identifier,
+                        COALESCE(NULLIF(s.display_name, ''), cc.user_identifier) AS display_name,
+                        {team_expr} AS team_name,
+                        cc.agent_type,
+                        cc.model,
+                        cc.tool_name,
+                        cc.capture_type,
+                        cc.prompt_text,
+                        cc.response_text,
+                        cc.tool_arguments,
+                        cc.content_bytes
+                    {base_from}
+                    WHERE {where_sql}
+                    ORDER BY cc.occurred_at DESC, cc.id DESC
+                    LIMIT ${len(params) + 1}
+                    OFFSET ${len(params) + 2}
+                    """,
+                    *params,
+                    limit,
+                    offset,
+                )
 
         session_stats_map: dict[tuple[str, str, str], dict[str, Any]] = {}
         correlated_requests = 0

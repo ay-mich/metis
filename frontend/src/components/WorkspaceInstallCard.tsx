@@ -67,7 +67,7 @@ export function WorkspaceInstallCard({
       try {
         setInstaller(await loadVerifiedInstaller());
       } catch {
-        setScriptError("Could not verify the installer. Open Metis over HTTPS or on localhost.");
+        setScriptError("Could not verify the installer. Open Metas over HTTPS or on localhost.");
       } finally {
         setLoadingScript(false);
       }
@@ -83,7 +83,7 @@ export function WorkspaceInstallCard({
         verified = await loadVerifiedInstaller();
         setInstaller(verified);
       } catch {
-        setScriptError("Could not verify the installer. Open Metis over HTTPS or on localhost.");
+        setScriptError("Could not verify the installer. Open Metas over HTTPS or on localhost.");
         return;
       } finally {
         setDownloadingScript(false);
@@ -179,7 +179,7 @@ export function WorkspaceInstallCard({
               <p className="text-xs text-slate-500">
                 Download <code className="rounded bg-slate-100 px-1">install-metis.sh</code> once and
                 paste your ingest key once. It fetches your workspace&apos;s active agents and privacy
-                mode automatically, and clears Metis config from unchecked agents.
+                mode automatically, and clears Metas config from unchecked agents.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -326,7 +326,7 @@ export function WorkspaceInstallCard({
               <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
             )}
             <Trash2 className="h-3 w-3" aria-hidden="true" />
-            Uninstall all local Metis config
+            Uninstall all local Metas config
           </button>
           <InfoTooltip tooltipKey="setup_unified_uninstall" />
         </div>
@@ -335,7 +335,7 @@ export function WorkspaceInstallCard({
           <AlertBanner variant="rose" className="p-3.5">
             <div className="mb-1.5 flex items-center justify-between gap-2">
               <span className="text-xs font-semibold">
-                Remove local Metis telemetry across all coding agents{" "}
+                Remove local Metas telemetry across all coding agents{" "}
                 {mode === "mdm" ? "(MDM / system-wide)" : "(this machine)"}
               </span>
               <button
@@ -355,7 +355,7 @@ export function WorkspaceInstallCard({
               {uninstallCmd}
             </pre>
             <p className="mt-2 text-[11px] opacity-85">
-              Strips only Metis keys, hooks, and shell blocks from local config files while keeping
+              Strips only Metas keys, hooks, and shell blocks from local config files while keeping
               your provider settings and Orca hooks intact. No ingest key or cloud changes needed.
             </p>
           </AlertBanner>

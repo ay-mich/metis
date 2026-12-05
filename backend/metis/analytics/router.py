@@ -1297,7 +1297,7 @@ async def get_content_captures(
     search: str | None = Query(None, max_length=200),
     user_identifier: str | None = Query(None, max_length=255),
     session_id: str | None = Query(None, max_length=255),
-    limit: int = Query(100, ge=1, le=200),
+    limit: int = Query(100, ge=0, le=200, description="Use 0 to return the report without individual captures."),
     offset: int = Query(0, ge=0, le=100000),
 ) -> dict:
     repo, org_id, preferences = await _report_scope(request, start_date, end_date)

@@ -1,3 +1,4 @@
+import { productivityFindings } from "../lib/reportFindings";
 import { useMemo } from "react";
 import {
   Area,
@@ -17,7 +18,7 @@ import { DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui
 import { ChartCard } from "../components/ui/ChartCard";
 import { useChartTheme } from "../lib/chartTheme";
 import { useLocalization } from "../lib/localization";
-import { formatNumber, formatMoney, type DeepInsightSections, type InsightCard, type TeamProductivityRow } from "../lib/api";
+import { formatNumber, formatMoney, type DeepInsightSections, type TeamProductivityRow } from "../lib/api";
 
 function DailyProductivity({ rows, kind }: {
   rows: Array<{ day: string; primary: number; secondary: number }>;
@@ -113,27 +114,7 @@ export function Productivity({ productivity, session_depth: sess, exporter_produ
     []
   );
 
-  const highlights: InsightCard[] = [];
-  if (sess.summary.total_sessions > 0) {
-    highlights.push({
-      id: "session_depth",
-      kind: "benchmark",
-      severity: "info",
-      title: "Session depth",
-      metric: `${sess.summary.median_turns} turns at the median`,
-      detail: `Across ${sess.summary.total_sessions.toLocaleString()} recorded sessions, 90% had ${sess.summary.p90_turns} request turns or fewer. The distribution below shows how much activity comes from shorter sessions.`,
-    });
-  }
-  if (productivity.by_team.length > 0) {
-    highlights.push({
-      id: "code_change_mix",
-      kind: "benchmark",
-      severity: "info",
-      title: "Reported code changes",
-      metric: `${formatNumber(productivity.summary.loc_added + productivity.summary.loc_removed)} lines changed`,
-      detail: `Agents reported ${formatNumber(productivity.summary.loc_added)} lines added and ${formatNumber(productivity.summary.loc_removed)} removed. The team breakdown shows where those changes were reported.`,
-    });
-  }
+  const highlights = productivityFindings({ session_depth: sess, productivity });
 
   const modelObservedSessions = sess.summary.model_observed_sessions ?? 0;
   const multiModelSessions = sess.summary.multi_model_sessions ?? 0;
