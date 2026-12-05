@@ -51,21 +51,6 @@ export function applyColorScheme(override: ColorSchemeOverride): void {
   notifyListeners();
 }
 
-/**
- * Two-state toggle following modern web guidance:
- * - Target = opposite of currently rendered scheme.
- * - If target differs from system preference, store it literally.
- * - If target matches system preference, remove stored override so it follows system again.
- */
-export function toggleColorScheme(): ResolvedColorScheme {
-  const current = getResolvedColorScheme();
-  const target: ResolvedColorScheme = current === "dark" ? "light" : "dark";
-  const system = getSystemColorScheme();
-  const nextOverride: ColorSchemeOverride = target === system ? null : target;
-  applyColorScheme(nextOverride);
-  return target;
-}
-
 export function subscribeColorScheme(onChange: (resolved: ResolvedColorScheme) => void): () => void {
   listeners.add(onChange);
   const handleSystem = () => {

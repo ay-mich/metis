@@ -27,7 +27,7 @@ interface RowSelection<T> {
   selectAllLabel?: string;
 }
 
-export interface ServerPagination {
+interface ServerPagination {
   total: number;
   offset: number;
   pageSize: number;

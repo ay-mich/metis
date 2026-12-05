@@ -130,9 +130,9 @@ interface SeatSummary {
   total_monthly_seat_spend_usd?: number;
 }
 
-export type SeatCostSource = "provider_subscription" | "custom_override" | "workspace_default";
+type SeatCostSource = "provider_subscription" | "custom_override" | "workspace_default";
 
-export interface SeatProviderBreakdown {
+interface SeatProviderBreakdown {
   agent_type: string;
   plan_name: string;
   monthly_seat_cost_usd: number;
@@ -570,7 +570,7 @@ export interface ContentCaptureRow {
   session_cost_usd: number;
 }
 
-export interface ContentCaptureSummary {
+interface ContentCaptureSummary {
   total_captures: number;
   unique_sessions: number;
   unique_users: number;
@@ -590,7 +590,7 @@ export interface ContentCaptureSummary {
   correlated_cost_usd: number;
 }
 
-export interface ContentCaptureDailyPoint {
+interface ContentCaptureDailyPoint {
   day: string;
   captures: number;
   unique_sessions: number;
@@ -598,7 +598,7 @@ export interface ContentCaptureDailyPoint {
   total_bytes: number;
 }
 
-export interface ContentCaptureIntentRow {
+interface ContentCaptureIntentRow {
   intent: string;
   label: string;
   captures: number;
@@ -609,7 +609,7 @@ export interface ContentCaptureIntentRow {
   avg_session_cost_usd: number;
 }
 
-export interface ContentCaptureLengthBucket {
+interface ContentCaptureLengthBucket {
   bucket: string;
   label: string;
   captures: number;
@@ -649,7 +649,7 @@ export interface ContentCaptureUserRow {
   cost_usd: number;
 }
 
-export interface ContentCaptureModelRow {
+interface ContentCaptureModelRow {
   agent_type: string;
   model: string;
   captures: number;
@@ -657,7 +657,7 @@ export interface ContentCaptureModelRow {
   total_bytes: number;
 }
 
-export interface ContentCaptureInsights {
+interface ContentCaptureInsights {
   headline: string;
   highlights: InsightCard[];
   metrics: {
