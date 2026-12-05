@@ -13,21 +13,30 @@ mkdir -p "$workdir"
 scanner=(docker run --rm -v "$workdir:/work" "$trivy" --cache-dir /work/cache)
 
 "${scanner[@]}" image --download-db-only --no-progress
-service_images=$(docker compose --profile diagnostics config --images | sort -u)
-services=()
-while IFS= read -r service; do
-  if [[ -n "$service" ]]; then
-    services+=("$service")
-  fi
-done < <(awk '$1 == "image:" {print $2}' docker-compose.caddy.yml)
-while IFS= read -r service; do
-  if [[ -n "$service" && "$service" != metis-app:latest ]]; then
-    services+=("$service")
-  fi
-done <<< "$service_images"
+images=("$app_image")
+case ${2:-} in
+  --app-only) ;;
+  "")
+    service_images=$(docker compose --profile diagnostics config --images | sort -u)
+    while IFS= read -r service; do
+      if [[ -n "$service" ]]; then
+        images+=("$service")
+      fi
+    done < <(awk '$1 == "image:" {print $2}' docker-compose.caddy.yml)
+    while IFS= read -r service; do
+      if [[ -n "$service" && "$service" != metis-app:latest && "$service" != "$app_image" ]]; then
+        images+=("$service")
+      fi
+    done <<< "$service_images"
+    ;;
+  *)
+    echo 'Usage: scan-images.sh WORKDIR [--app-only]' >&2
+    exit 2
+    ;;
+esac
 
 scan_failed=0
-for image in "$app_image" "${services[@]}"; do
+for image in "${images[@]}"; do
   if [[ "$image" != "$app_image" ]]; then
     docker pull "$image"
   fi

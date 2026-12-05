@@ -106,7 +106,9 @@ jobs:
         env:
           METIS_TEST_DATABASE_URL: postgresql://metis:metis-test@127.0.0.1:5432/metis_test
           METIS_TEST_KAFKA_BOOTSTRAP: 127.0.0.1:19092
-        run: uv run pytest -v tests/test_reliability_hardening.py
+        run: >-
+          uv run pytest -v tests/test_reliability_hardening.py
+          tests/test_telemetry_integrity_pg.py::test_recreated_topic_cannot_reuse_postgres_replay_ledger
       - name: Cleanup disposable Redpanda
         if: always()
         run: docker rm -f metis-ci-redpanda || true
@@ -297,14 +299,14 @@ jobs:
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: metis-*
+          name: metis-scanned-image
           path: ${{ runner.temp }}/metis-release
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish the scanned image digest
+      - name: Resolve the registry candidate
         id: image
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
@@ -323,7 +325,7 @@ jobs:
           if result=$(docker buildx imagetools inspect "$ref" 2>&1); then
             digest=$(awk '/^Digest:/ {print $2; exit}' <<<"$result")
           elif [[ "$result" == *"manifest unknown"* || "$result" == *"not found"* ]]; then
-            docker image load -i "$RUNNER_TEMP/metis-release/metis-scanned-image/metis.tar"
+            docker image load -i "$RUNNER_TEMP/metis-release/metis.tar"
             docker image tag metis:ci "$ref"
             docker push "$ref"
             result=$(docker buildx imagetools inspect "$ref")
@@ -335,6 +337,28 @@ jobs:
           fi
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
           printf 'name=%s\ndigest=%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
+      - name: Enforce release policy on the exact registry digest
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+          METIS_ENFORCE_IMAGE_POLICY: app
+        run: |
+          # A commit tag may already point at an older build. Pull and scan the
+          # immutable digest that the release tag and attestations will reference.
+          candidate="$IMAGE@$DIGEST"
+          # This job scans one platform. An index may also contain attestations,
+          # but it must contain exactly one runnable manifest.
+          docker buildx imagetools inspect --raw "$candidate" | jq -e '
+            if has("manifests") then
+              [.manifests[] | select(
+                .platform.os != "unknown" or .platform.architecture != "unknown" or
+                .annotations["vnd.docker.reference.type"] != "attestation-manifest"
+              )] | length == 1
+            else has("config") end
+          ' > /dev/null
+          docker pull --platform linux/amd64 "$candidate"
+          METIS_IMAGE_UNDER_TEST="$candidate" \
+            bash .github/security/scan-images.sh "$RUNNER_TEMP/metis-release/verified" --app-only
       - name: Attest build provenance
         if: steps.image.outputs.new_image == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
@@ -348,7 +372,7 @@ jobs:
         with:
           subject-name: ${{ steps.image.outputs.name }}
           subject-digest: ${{ steps.image.outputs.digest }}
-          sbom-path: ${{ runner.temp }}/metis-release/metis-sbom/metis.cdx.json
+          sbom-path: ${{ runner.temp }}/metis-release/verified/metis.cdx.json
           push-to-registry: true
       - name: Publish the immutable release reference
         if: github.ref_type == 'tag'

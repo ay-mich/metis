@@ -42,6 +42,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1), `.github/PULL_REQUEST_TEMPLATE.md`, CI version-sync, Caddyfile validation, and Docker Compose validation checks, and linked Git worktree support in `.github/security/scan-secrets.py`.
 
 ### Fixed
+- Update the container's Debian OpenSSL packages and enforce the image scan on the exact registry digest before publishing a release.
+- Refresh frontend and backend dependencies and lockfiles.
+- Isolate Copilot and Cline telemetry credentials to their launchers, and emit valid Copilot managed telemetry settings.
+- Keep pipeline and dead-letter metrics for surviving workspaces when another workspace is deleted during a flush.
+- Show deployment-wide health totals to instance operators and keep workspace health scoped to the selected workspace.
+- Resume open Stripe Checkout sessions after the configured price changes.
+- Keep workspace deletion blocked until Stripe resolves the pending checkout. Match expiry events to the original session or attempt, and return owners to the workspace that started checkout.
+- Serialize managed installer config updates so overlapping runs preserve the original settings for uninstall.
+- Show captures discarded under workspace privacy or retention policy in System Health separately from duplicate telemetry.
+- Serialize workspace deletion with Stripe checkout reservations, reconcile overlapping webhook deliveries, and let owners cancel pending checkout from Workspace Settings.
+- Enforce capture retention when processing delayed telemetry and serving reports. Keep installer settings restorable after an interrupted update.
+- Run the broker topic-recreation regression in CI with Redpanda and PostgreSQL.
 - Release failed or expired Stripe Checkout reservations after confirmation. Match expiration events to their own attempts so delayed deliveries preserve newer checkouts.
 - Allow password viewers to export Demo reports, and accept only valid HTTPS avatar URLs from OIDC.
 - Give new MDM configuration directories their configured group permissions, keep installer state private, and handle null telemetry settings during install and uninstall.

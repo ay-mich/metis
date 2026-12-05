@@ -22,10 +22,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH="/app/.venv/bin:$PATH" \
     STATIC_DIR=/app/static
-# Apply the Debian security update for libzstd1 until the pinned base includes it.
+# Apply Debian security updates for zstd and OpenSSL while using the pinned base.
 RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
     && apt-get -o APT::Update::Error-Mode=any update \
-    && apt-get install -y --no-install-recommends --only-upgrade libzstd1 \
+    && apt-get install -y --no-install-recommends --only-upgrade libzstd1 openssl libssl3t64 openssl-provider-legacy \
     && rm -rf /var/lib/apt/lists/*
 RUN groupadd --gid 10001 appuser \
     && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin appuser \
