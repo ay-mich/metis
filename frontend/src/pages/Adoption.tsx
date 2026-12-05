@@ -1,5 +1,6 @@
 import { useCallback, useMemo, type ReactNode } from "react";
 import { DrilldownLink } from "../components/DrilldownLink";
+import { ToolEventCount, useToolEventDrilldown } from "../components/ToolEventDrilldown";
 import {
   Bar,
   CartesianGrid,
@@ -77,6 +78,7 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval, onSel
   );
   const { data, failed, retry } = useAnalyticsData(load);
 
+  const { openToolEvents, toolEventsDialog } = useToolEventDrilldown({ days, startDate, endDate, team, agent });
   const totalToolCalls = data?.total_tool_calls ?? 0;
 
   const periods = useMemo(() => {
@@ -116,7 +118,13 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval, onSel
         align: "right",
         sortValue: (t) => t.calls,
         cellClassName: "tabular-nums",
-        render: (t) => t.calls.toLocaleString(),
+        render: (t) => (
+          <ToolEventCount
+            count={t.calls}
+            label={`View ${t.calls} calls for ${t.tool_name}`}
+            onOpen={() => openToolEvents({ tool_name: t.tool_name, outcome: "all" })}
+          />
+        ),
       },
       {
         key: "share_pct",
@@ -135,7 +143,13 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval, onSel
         align: "right",
         sortValue: (t) => t.accepted,
         cellClassName: "tabular-nums text-emerald-700",
-        render: (t) => t.accepted.toLocaleString(),
+        render: (t) => (
+          <ToolEventCount
+            count={t.accepted}
+            label={`View ${t.accepted} accepted calls for ${t.tool_name}`}
+            onOpen={() => openToolEvents({ tool_name: t.tool_name, outcome: "accepted" })}
+          />
+        ),
       },
       {
         key: "rejected",
@@ -144,7 +158,13 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval, onSel
         align: "right",
         sortValue: (t) => t.rejected,
         cellClassName: "tabular-nums text-amber-700",
-        render: (t) => t.rejected.toLocaleString(),
+        render: (t) => (
+          <ToolEventCount
+            count={t.rejected}
+            label={`View ${t.rejected} rejected calls for ${t.tool_name}`}
+            onOpen={() => openToolEvents({ tool_name: t.tool_name, outcome: "rejected" })}
+          />
+        ),
       },
       {
         key: "accept_rate",
@@ -196,7 +216,7 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval, onSel
         render: (t) => t.avg_duration_ms > 0 ? `${t.avg_duration_ms.toLocaleString()} ms` : "—",
       },
     ],
-    [totalToolCalls, getToolHref, onSelectTool]
+    [totalToolCalls, getToolHref, onSelectTool, openToolEvents]
   );
 
   if (!data) {
@@ -457,6 +477,7 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval, onSel
           onRowClick={(t) => onSelectTool(t.tool_name)}
         />
       </section>
+      {toolEventsDialog}
     </div>
   );
 }
