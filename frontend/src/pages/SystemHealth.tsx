@@ -518,7 +518,7 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
         <KpiCard
           label="Messages Processed"
           value={formatNumber(summary.messages_consumed)}
-          subtext={`${formatNumber(summary.messages_deduplicated)} deduplicated · Avg flush ${summary.avg_flush_ms} ms`}
+          subtext={`${formatNumber(summary.messages_deduplicated)} deduplicated · ${formatNumber(summary.captures_policy_discarded ?? 0)} captures discarded by policy · Avg flush ${summary.avg_flush_ms} ms`}
           accent={summary.flush_errors > 0 ? "amber" : "emerald"}
           tooltipKey="sys_messages_processed"
           icon={<Server className="h-4 w-4" />}
@@ -640,6 +640,7 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
                 />
                 <Bar yAxisId="left" dataKey="messages_consumed" name="Consumed messages" stackId="msgs" fill={chartTheme.series.indigo} radius={[2, 2, 0, 0]} />
                 <Bar yAxisId="left" dataKey="messages_deduplicated" name="Deduplicated messages" stackId="msgs" fill={chartTheme.series.slate} radius={[2, 2, 0, 0]} />
+                <Bar yAxisId="left" dataKey="captures_policy_discarded" name="Captures discarded by policy" stackId="msgs" fill={chartTheme.series.amber} radius={[2, 2, 0, 0]} />
                 <Line
                   yAxisId="right"
                   type="monotone"
@@ -789,7 +790,7 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
         </p>
       )}
       <DataTable
-        title="Dead-Letter Queue (DLQ) Events"
+        title="Workspace Dead-Letter Queue (DLQ) Events"
         titleTooltipKey="sys_dlq_table"
         rows={dlq_events}
         columns={dlqColumns}
@@ -802,7 +803,7 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
 
       {/* Admin Login Activity (Full Width) */}
       <DataTable
-        title="Admin Login & Auth Activity"
+        title="Workspace Admin Login & Auth Activity"
         titleTooltipKey="sys_auth_table"
         rows={auth_events}
         columns={authColumns}

@@ -1078,7 +1078,7 @@ const TOOLTIPS = {
   },
   sys_messages_processed: {
     title: "Messages Processed",
-    text: "Telemetry events written to PostgreSQL by the ingest pipeline, alongside deduplicated retries and average batch flush latency.",
+    text: "Telemetry events written to PostgreSQL by the ingest pipeline, alongside deduplicated retries, captures discarded under workspace privacy or retention settings, and average batch flush latency.",
   },
   sys_dlq_events: {
     title: "Dead-Letter Queue (DLQ)",
@@ -1098,7 +1098,7 @@ const TOOLTIPS = {
   },
   sys_pipeline_chart: {
     title: "Message Pipeline & DLQ",
-    text: "Daily telemetry messages ingested into PostgreSQL, duplicate retries skipped, and payloads quarantined to the Dead-Letter Queue.",
+    text: "Daily telemetry messages ingested into PostgreSQL, duplicate retries skipped, captures discarded under workspace policy, and payloads quarantined to the Dead-Letter Queue.",
   },
   sys_http_latency_chart: {
     title: "HTTP Traffic & Avg Latency",
@@ -1231,6 +1231,10 @@ const TOOLTIPS = {
   workspace_billing: {
     title: "Hosted Plan & Billing",
     text: "Manage your hosted Metis Cloud subscription and seat tier via Stripe. Self-hosted deployments do not use billing or plan limits.",
+  },
+  workspace_cancel_checkout: {
+    title: "Cancel pending checkout",
+    text: "Close the pending Stripe Checkout Session so you can choose a different plan or delete this workspace.",
   },
   workspace_seat_limit: {
     title: "Licensed Seats & Plan Limit",

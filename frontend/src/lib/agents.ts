@@ -275,13 +275,14 @@ Privacy Mode:     ON (Metis also strips prompts & completions server-side)`,
       mimeType: "application/json",
       macPath: "/Library/Application Support/GitHubCopilot/managed-settings.json",
       linuxPath: "/etc/github-copilot/managed-settings.json",
-      windowsPath: "C:\\ProgramData\\GitHubCopilot\\managed-settings.json",
+      windowsPath: "%ProgramFiles%\\GitHubCopilot\\managed-settings.json",
       content: JSON.stringify(
         {
           telemetry: {
-            otlpEndpoint: publicUrl,
-            otlpProtocol: "otlp-http",
-            otlpHeaders: { Authorization: `Bearer ${INGEST_KEY_PLACEHOLDER}` },
+            enabled: true,
+            endpoint: publicUrl,
+            protocol: "http/protobuf",
+            headers: { Authorization: `Bearer ${INGEST_KEY_PLACEHOLDER}` },
             captureContent: false,
             capture: { identity: true },
           },
@@ -426,15 +427,15 @@ Header:           Authorization: Bearer ${INGEST_KEY_PLACEHOLDER}`,
     getManagedConfig: (publicUrl) => ({
       filename: "cline-otel.env",
       mimeType: "text/plain",
-      macPath: "~/.zshrc (or MDM launchd env)",
-      linuxPath: "/etc/profile.d/metis-cline.sh",
-      windowsPath: "System Environment Variables",
+      macPath: "Cline launcher environment",
+      linuxPath: "Cline launcher environment",
+      windowsPath: "Cline launcher environment",
       content: `export CLINE_OTEL_TELEMETRY_ENABLED=true
 export CLINE_OTEL_METRICS_EXPORTER=otlp
 export CLINE_OTEL_LOGS_EXPORTER=otlp
 export CLINE_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
-export OTEL_EXPORTER_OTLP_ENDPOINT=${publicUrl}
-export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${INGEST_KEY_PLACEHOLDER}"
+export CLINE_OTEL_EXPORTER_OTLP_ENDPOINT=${publicUrl}
+export CLINE_OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${INGEST_KEY_PLACEHOLDER}"
 `,
     }),
     getSnippets: (publicUrl) => [
@@ -445,9 +446,9 @@ export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${INGEST_KEY_PLACEHOLDER
 export CLINE_OTEL_METRICS_EXPORTER=otlp
 export CLINE_OTEL_LOGS_EXPORTER=otlp
 export CLINE_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
-export OTEL_EXPORTER_OTLP_ENDPOINT=${publicUrl}
-export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${INGEST_KEY_PLACEHOLDER}"`,
-        note: "Restart VS Code / JetBrains from the updated shell environment so Cline picks up the OTLP settings.",
+export CLINE_OTEL_EXPORTER_OTLP_ENDPOINT=${publicUrl}
+export CLINE_OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer ${INGEST_KEY_PLACEHOLDER}"`,
+        note: "Set these variables in the process that launches Cline or its editor. With the installer, run metis-cline for CLI or metis-cline code after fully quitting VS Code.",
       },
     ],
   },

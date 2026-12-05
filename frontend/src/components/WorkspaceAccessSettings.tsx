@@ -17,6 +17,7 @@ interface Props {
   isDemo: boolean;
   activeWorkspace: WorkspaceSummary | null;
   billingBanner?: "success" | "canceled" | null;
+  billingWorkspaceId?: string | null;
   onDismissBillingBanner?: () => void;
   onWorkspacesChanged?: (workspaces: WorkspaceSummary[], selectSlug?: string) => void;
   onWorkspaceDeleted?: (id: string) => void;
@@ -29,6 +30,7 @@ export function WorkspaceAccessSettings({
   isDemo,
   activeWorkspace,
   billingBanner = null,
+  billingWorkspaceId,
   onDismissBillingBanner,
   onWorkspacesChanged,
   onWorkspaceDeleted,
@@ -91,7 +93,7 @@ export function WorkspaceAccessSettings({
     setBillingLoading(true);
     setBillingError(null);
     api
-      .billingStatus()
+      .billingStatus(activeWorkspace?.id ?? "live")
       .then((res) => {
         if (!cancelled) setBilling(res);
       })
@@ -233,6 +235,21 @@ export function WorkspaceAccessSettings({
     }
   }
 
+  async function handleCancelCheckout(attempt: string) {
+    const workspaceId = activeWorkspace?.id ?? "live";
+    setBillingBusy(true);
+    setBillingError(null);
+    try {
+      await api.cancelCheckout(workspaceId, attempt);
+      setBilling(await api.billingStatus(workspaceId));
+      onDismissBillingBanner?.();
+    } catch (err) {
+      setBillingError(err instanceof ApiError ? err.message : "Could not cancel the pending checkout.");
+    } finally {
+      setBillingBusy(false);
+    }
+  }
+
   async function handlePortal() {
     setBillingBusy(true);
     setBillingError(null);
@@ -245,6 +262,7 @@ export function WorkspaceAccessSettings({
     }
   }
 
+  const checkoutAttempt = billing?.checkout_attempt;
   const createWorkspaceSection = (
     <SettingsSection title="Create a workspace" tooltipKey="workspace_create"
       description="Start a separate workspace with its own telemetry, members, and settings.">
@@ -468,7 +486,7 @@ export function WorkspaceAccessSettings({
           description="Manage your Metis Cloud subscription and Stripe billing details for this workspace."
         >
           <div className="space-y-3 text-xs">
-            {billingBanner && (
+            {billingBanner && (!billingWorkspaceId || billingWorkspaceId === (activeWorkspace?.id ?? billing?.workspace_id)) && (
               <AlertBanner
                 variant={billingBanner === "success" ? "emerald" : "amber"}
                 action={
@@ -487,7 +505,7 @@ export function WorkspaceAccessSettings({
                 <span role="status">
                   {billingBanner === "success"
                     ? "Stripe checkout completed. Your workspace plan and seat limits will reflect the latest subscription status."
-                    : "Stripe checkout was canceled. No changes were made to your workspace plan."}
+                    : "You returned from Stripe. You can resume the pending checkout or cancel it below."}
                 </span>
               </AlertBanner>
             )}
@@ -551,6 +569,14 @@ export function WorkspaceAccessSettings({
                           Upgrade to Team
                         </Button>
                       </>
+                    )}
+                    {checkoutAttempt && (
+                      <div className="flex items-center gap-1">
+                        <Button disabled={billingBusy} onClick={() => void handleCancelCheckout(checkoutAttempt)}>
+                          Cancel pending checkout
+                        </Button>
+                        <InfoTooltip tooltipKey="workspace_cancel_checkout" />
+                      </div>
                     )}
                     {billing.has_customer && (
                       <Button disabled={billingBusy} onClick={() => void handlePortal()}>

@@ -19,3 +19,22 @@ test("provider configuration and copyable setup material use only an ingest-key 
     if (portal) assert.ok(portal.some((field) => field.includes(placeholder)), agent.id);
   }
 });
+
+test("managed Copilot policy and Cline snippets use the provider-specific exporter settings", () => {
+  const origin = "https://metis.example.test";
+  const copilot = AGENT_CATALOG.find(({ id }) => id === "github_copilot");
+  const cline = AGENT_CATALOG.find(({ id }) => id === "cline");
+  assert.deepEqual(JSON.parse(copilot.getManagedConfig(origin).content).telemetry, {
+    enabled: true,
+    endpoint: origin,
+    protocol: "http/protobuf",
+    headers: { Authorization: "Bearer <YOUR_METIS_INGEST_KEY>" },
+    captureContent: false,
+    capture: { identity: true },
+  });
+  for (const content of [cline.getManagedConfig(origin).content, ...cline.getSnippets(origin).map(({ code }) => code)]) {
+    assert.match(content, /^export CLINE_OTEL_EXPORTER_OTLP_ENDPOINT=/m);
+    assert.match(content, /^export CLINE_OTEL_EXPORTER_OTLP_HEADERS=/m);
+    assert.doesNotMatch(content, /^export OTEL_EXPORTER_OTLP_/m);
+  }
+});

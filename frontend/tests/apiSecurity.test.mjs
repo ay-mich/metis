@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { api, formatRelativeTime, onSessionExpired, setApiWorkspace } from "../src/lib/api.ts";
+import { api, formatRelativeTime, onSessionExpired, setApiWorkspace, setApiWorkspaceSlug } from "../src/lib/api.ts";
 
 test("dashboard writes send a CSRF marker and keep credentials same-origin", async (t) => {
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ authenticated: true, role: "admin" }));
@@ -59,4 +59,14 @@ test("cancelling a report forwards its signal and ignores a concurrent unauthori
 test("relative time handles an invalid timestamp", () => {
   assert.equal(formatRelativeTime("invalid"), "Unknown");
   assert.equal(formatRelativeTime(null), "Never");
+});
+
+test("checkout cancellation sends the displayed workspace and attempt even after navigation", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ canceled: true }));
+  setApiWorkspaceSlug("other-workspace");
+  t.after(() => setApiWorkspaceSlug(null));
+  await api.cancelCheckout("original-workspace", "observed-attempt");
+  const [url, options] = fetch.mock.calls[0].arguments;
+  assert.equal(url, "/api/v1/billing/checkout?attempt=observed-attempt");
+  assert.equal(options.headers.get("X-Metis-Workspace"), "original-workspace");
 });

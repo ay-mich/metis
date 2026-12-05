@@ -32,6 +32,7 @@ interface Props {
   isDemo?: boolean;
   activeWorkspace?: WorkspaceSummary | null;
   billingBanner?: "success" | "canceled" | null;
+  billingWorkspaceId?: string | null;
   onDismissBillingBanner?: () => void;
   onWorkspacesChanged?: (workspaces: WorkspaceSummary[], selectSlug?: string) => void;
   onWorkspaceDeleted?: (id: string) => void;
@@ -53,6 +54,7 @@ export function AppSettingsPage({
   isDemo = false,
   activeWorkspace = null,
   billingBanner = null,
+  billingWorkspaceId,
   onDismissBillingBanner,
   onWorkspacesChanged,
   onWorkspaceDeleted,
@@ -285,11 +287,13 @@ export function AppSettingsPage({
       )}
       {section === "workspace" && (
         <WorkspaceAccessSettings
+          key={activeWorkspace?.id ?? "live"}
           authUser={authUser}
           billingEnabled={billingEnabled}
           isDemo={isDemo}
           activeWorkspace={activeWorkspace}
           billingBanner={billingBanner}
+          billingWorkspaceId={billingWorkspaceId}
           onDismissBillingBanner={onDismissBillingBanner}
           onWorkspacesChanged={onWorkspacesChanged}
           onWorkspaceDeleted={onWorkspaceDeleted}

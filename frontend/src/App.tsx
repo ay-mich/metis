@@ -1,3 +1,4 @@
+import { checkoutReturnWorkspace, parseBillingReturn } from "./lib/billingReturn";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -107,11 +108,6 @@ const SETTINGS_TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: "exports", label: "Data Exports" },
 ];
 
-function parseBillingParam(search: string): "success" | "canceled" | null {
-  const billing = new URLSearchParams(search).get("billing");
-  return billing === "success" || billing === "canceled" ? billing : null;
-}
-
 function parseOidcErrorParam(search: string): string | null {
   const params = new URLSearchParams(search);
   const err = params.get("error")?.trim();
@@ -129,8 +125,8 @@ function getInitialRoute(): RouteState {
     window.location.search,
     fallbackWs
   );
-  if (initial.tab === "settings" && parseBillingParam(window.location.search)) {
-    initial = { ...initial, settingsSection: "workspace" };
+  if (initial.tab === "settings" && parseBillingReturn(window.location.search)) {
+    initial = { ...initial, workspace: "live", settingsSection: "workspace" };
   }
   setApiWorkspace(initial.workspace);
   window.localStorage.setItem("metis_workspace", initial.workspace);
@@ -180,9 +176,11 @@ export default function App() {
   const [passwordEnabled, setPasswordEnabled] = useState(true);
   const [publicSignupEnabled, setPublicSignupEnabled] = useState(false);
   const [billingEnabled, setBillingEnabled] = useState(false);
-  const [billingBanner, setBillingBanner] = useState<"success" | "canceled" | null>(() =>
-    parseBillingParam(window.location.search)
+  const [billingReturn, setBillingReturn] = useState(() =>
+    parseBillingReturn(window.location.search)
   );
+  const billingReturnRef = useRef(billingReturn);
+  billingReturnRef.current = billingReturn;
   const [oidcError, setOidcError] = useState<string | null>(() =>
     parseOidcErrorParam(window.location.search)
   );
@@ -191,6 +189,9 @@ export default function App() {
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
   const [activeWorkspaceSlug, setActiveWorkspaceSlug] = useState<string | null>(null);
   const activeWorkspace = workspaces.find((item) => item.slug === activeWorkspaceSlug) ?? null;
+  const billingBanner = billingReturn && (
+    !authUser || (activeWorkspace?.id === billingReturn.workspaceId && activeWorkspace.role === "owner")
+  ) ? billingReturn.result : null;
   const [authenticated, setAuthenticated] = useState(false);
   const [role, setRole] = useState<DashboardRole | null>(null);
   const isAdmin = role === "admin" && workspace === "live";
@@ -393,6 +394,7 @@ export default function App() {
     setShowOnboarding(false);
     setAppSettings(DEFAULT_APP_SETTINGS);
     if (!preserveRoute) {
+      setBillingReturn((current) => current?.workspaceId === workspace.id ? current : null);
       setApiWorkspace("live");
       window.localStorage.setItem("metis_workspace", "live");
       navigate({
@@ -610,7 +612,13 @@ export default function App() {
           const result = await api.workspaces();
           setWorkspaces(result.workspaces);
           const saved = invitation?.workspace.slug ?? window.localStorage.getItem("metis_workspace_slug");
-          const chosen = result.workspaces.find((workspace) => workspace.slug === saved) ?? result.workspaces[0];
+          const checkoutWorkspace = checkoutReturnWorkspace(result.workspaces, billingReturnRef.current?.workspaceId);
+          const chosen = checkoutWorkspace ?? result.workspaces.find((workspace) => workspace.slug === saved)
+            ?? result.workspaces[0];
+          if (billingReturnRef.current && !checkoutWorkspace) {
+            setBillingReturn(null);
+            navigate({ tab: "settings", settingsSection: undefined }, { replace: true });
+          }
           if (chosen) selectNamedWorkspace(chosen, !invitation);
           else {
             setApiWorkspaceSlug(null);
@@ -688,6 +696,7 @@ export default function App() {
     setAppSettings(DEFAULT_APP_SETTINGS);
     setPassword("");
     setAuthUser(null);
+    setBillingReturn(null);
     setWorkspaces([]);
     setActiveWorkspaceSlug(null);
     setApiWorkspaceSlug(null);
@@ -803,7 +812,12 @@ export default function App() {
           )}
           {oidcEnabled && (
             <a
-              href={`/api/v1/auth/oidc/start?redirect_to=${encodeURIComponent(buildUrlFromRoute(route))}`}
+              href={`/api/v1/auth/oidc/start?redirect_to=${encodeURIComponent(
+                billingReturn ? `/settings/workspace?${new URLSearchParams({
+                  billing: billingReturn.result,
+                  ...(billingReturn.workspaceId ? { billing_workspace: billingReturn.workspaceId } : {}),
+                })}` : buildUrlFromRoute(route)
+              )}`}
               onClick={() => {
                 setOidcError(null);
                 const invite = new URLSearchParams(window.location.search).get("invite");
@@ -1599,7 +1613,8 @@ export default function App() {
                       isDemo={workspace === "demo"}
                       activeWorkspace={activeWorkspace}
                       billingBanner={billingBanner}
-                      onDismissBillingBanner={() => setBillingBanner(null)}
+                      billingWorkspaceId={billingReturn?.workspaceId}
+                      onDismissBillingBanner={() => setBillingReturn(null)}
                       onWorkspacesChanged={handleWorkspacesChanged}
                       onWorkspaceDeleted={handleWorkspaceDeleted}
                       onCurrentUserAccessChanged={refreshCurrentUserAccess}

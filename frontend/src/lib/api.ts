@@ -1218,12 +1218,12 @@ export function getApiWorkspace(): WorkspaceMode {
   return currentWorkspace;
 }
 
-async function fetchResponse(url: string, init?: RequestInit): Promise<Response> {
+async function fetchResponse(url: string, init?: RequestInit, workspace?: string): Promise<Response> {
   const requestSession = sessionGeneration;
   const headers = new Headers(init?.headers);
   headers.set(
     "X-Metis-Workspace",
-    currentWorkspace === "demo" ? "demo" : currentWorkspaceSlug || "live"
+    workspace ?? (currentWorkspace === "demo" ? "demo" : currentWorkspaceSlug || "live")
   );
   if (init?.method && !["GET", "HEAD", "OPTIONS"].includes(init.method.toUpperCase())) {
     headers.set("X-Metis-CSRF", "1");
@@ -1248,8 +1248,8 @@ async function fetchResponse(url: string, init?: RequestInit): Promise<Response>
   return res;
 }
 
-async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  return (await fetchResponse(url, init)).json() as Promise<T>;
+async function fetchJson<T>(url: string, init?: RequestInit, workspace?: string): Promise<T> {
+  return (await fetchResponse(url, init, workspace)).json() as Promise<T>;
 }
 
 function buildQuery(params: Record<string, string | number | undefined | null>): string {
@@ -1320,7 +1320,9 @@ export const api = {
       `/api/v1/workspaces/members/${encodeURIComponent(userId)}`,
       { method: "DELETE" }
     ),
-  billingStatus: () => fetchJson<BillingStatusResponse>("/api/v1/billing/status"),
+  billingStatus: (workspace: string) => fetchJson<BillingStatusResponse>("/api/v1/billing/status", undefined, workspace),
+  cancelCheckout: (workspace: string, attempt: string) =>
+    fetchJson<{ canceled: boolean }>(`/api/v1/billing/checkout${buildQuery({ attempt })}`, { method: "DELETE" }, workspace),
   createCheckout: (plan: "pro" | "team") =>
     fetchJson<{ checkout_url: string }>("/api/v1/billing/checkout", {
       method: "POST",
@@ -2011,12 +2013,15 @@ export interface WorkspaceInvitation {
 
 export interface BillingStatusResponse {
   billing_enabled: boolean;
+  workspace_id?: string;
   plan: string;
   status: string;
   seat_limit: number | null;
   licensed_seats?: number;
   current_period_end: string | null;
   has_customer?: boolean;
+  checkout_pending?: boolean;
+  checkout_attempt?: string | null;
 }
 
 interface PlatformHealthSummary {
@@ -2035,6 +2040,7 @@ interface PlatformHealthSummary {
   messages_published: number;
   messages_consumed: number;
   messages_deduplicated: number;
+  captures_policy_discarded?: number;
   dlq_count: number;
   publish_timeouts: number;
   offset_commit_failures: number;
@@ -2062,6 +2068,7 @@ interface PlatformDailyPoint {
   messages_received: number;
   messages_consumed: number;
   messages_deduplicated: number;
+  captures_policy_discarded?: number;
   dlq_count: number;
   max_queue_depth: number;
   login_success: number;
