@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useReportRefresh } from "../lib/useAnalyticsData";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Check, CheckCircle2, LogOut, Monitor, Moon, Save, Sun } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { AnalyticsError } from "../components/AnalyticsError";
@@ -43,22 +44,30 @@ export function ProfilePage({ onLogout, onProfileUpdated }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [signingOutAll, setSigningOutAll] = useState(false);
 
+  const reportRefresh = useReportRefresh();
+  const loadRequest = useRef(0);
+  const loadedDisplayName = useRef("");
   const load = useCallback(() => {
+    const request = ++loadRequest.current;
     setLoading(true);
     setFailed(false);
     api
       .myProfile()
       .then((res) => {
+        if (request !== loadRequest.current) return;
+        const previousName = loadedDisplayName.current;
+        const nextName = res.user?.display_name ?? "";
+        loadedDisplayName.current = nextName;
         setProfile(res);
-        setDisplayName(res.user?.display_name ?? "");
+        setDisplayName((value) => value === previousName ? nextName : value);
       })
-      .catch(() => setFailed(true))
-      .finally(() => setLoading(false));
+      .catch(() => { if (request === loadRequest.current) setFailed(true); })
+      .finally(() => { if (request === loadRequest.current) setLoading(false); });
   }, []);
 
   useEffect(() => {
     load();
-  }, [load]);
+  }, [load, reportRefresh]);
 
   const handleSaveName = async (e: FormEvent) => {
     e.preventDefault();
@@ -72,8 +81,13 @@ export function ProfilePage({ onLogout, onProfileUpdated }: Props) {
     setError(null);
     try {
       const updated = await api.updateMyProfile(cleaned);
+      ++loadRequest.current;
+      const savedName = updated.user?.display_name ?? cleaned;
+      loadedDisplayName.current = savedName;
+      setLoading(false);
+      setFailed(false);
       setProfile(updated);
-      setDisplayName(updated.user?.display_name ?? cleaned);
+      setDisplayName(savedName);
       if (updated.user) {
         onProfileUpdated?.({
           id: updated.user.id,
@@ -106,8 +120,8 @@ export function ProfilePage({ onLogout, onProfileUpdated }: Props) {
     return <AnalyticsError retry={load}>Could not load your profile.</AnalyticsError>;
   }
 
-  if (loading || !profile) {
-    return <div className="p-8 text-sm text-slate-500">Loading profile…</div>;
+  if (!profile) {
+    return <div className="p-8 text-sm text-slate-500" role="status">{loading ? "Loading profile…" : "Profile unavailable."}</div>;
   }
 
   const user = profile.user;

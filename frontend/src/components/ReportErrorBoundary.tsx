@@ -13,7 +13,7 @@ export class ReportErrorBoundary extends Component<{ children: ReactNode }, { fa
       // React.lazy and the browser can cache a failed import for this document.
       return (
         <AnalyticsError retry={() => window.location.reload()}>
-          This page could not load. Retry to reload Metis.
+          This page could not load. Retry to reload the dashboard.
         </AnalyticsError>
       );
     }

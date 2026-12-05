@@ -5,7 +5,7 @@ import type { TooltipKey } from "../lib/tooltips";
 interface KpiCardProps {
   label: string;
   value: string;
-  subtext?: string;
+  subtext?: ReactNode;
   accent?: "default" | "emerald" | "amber" | "indigo";
   icon?: ReactNode;
   tooltipKey?: TooltipKey;

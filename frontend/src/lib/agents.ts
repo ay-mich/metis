@@ -257,7 +257,7 @@ Destination:      OpenTelemetry Collector (NOT Webhook)
 Endpoint URL:     ${publicUrl}/v1/traces
 Header:           Authorization: Bearer ${INGEST_KEY_PLACEHOLDER}
 Metadata toggles: Cost = ON, Identity = ON, Request context = ON
-Privacy Mode:     ON (Metis also strips prompts & completions server-side)`,
+Privacy Mode:     ON (recommended for metadata-only telemetry)`,
         note: "Requires a publicly reachable HTTPS URL (for local testing, expose port 8000 with cloudflared or ngrok).",
       },
     ],

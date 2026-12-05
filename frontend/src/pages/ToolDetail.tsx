@@ -13,6 +13,7 @@ import {
 import { Activity, ArrowLeft, CheckCircle2, Clock, ShieldAlert } from "lucide-react";
 import { AnalyticsError } from "../components/AnalyticsError";
 import { DeveloperLink, type DeveloperNavigation } from "../components/DeveloperLink";
+import { ToolEventCount, useToolEventDrilldown } from "../components/ToolEventDrilldown";
 import { DataTable, KpiCard, type Column } from "../components/ui";
 import { ChartCard } from "../components/ui/ChartCard";
 import { getAgentLabel } from "../lib/agents";
@@ -56,6 +57,7 @@ export function ToolDetail({
     [toolName, days, team, agent, startDate, endDate]
   );
   const { data, failed, retry } = useAnalyticsData(load);
+  const { openToolEvents, toolEventsDialog } = useToolEventDrilldown({ days, startDate, endDate, team, agent });
 
   const userColumns = useMemo<Column<ToolDetailUserRow>[]>(
     () => [
@@ -85,7 +87,13 @@ export function ToolDetail({
         align: "right",
         sortValue: (u) => u.calls,
         cellClassName: "tabular-nums font-medium text-slate-900",
-        render: (u) => u.calls.toLocaleString(),
+        render: (u) => (
+          <ToolEventCount
+            count={u.calls}
+            label={`View ${u.calls} calls for ${u.display_name} in ${u.team_name}`}
+            onOpen={() => openToolEvents({ tool_name: toolName, outcome: "all", user_identifier: u.user_identifier, team_name: u.team_name })}
+          />
+        ),
       },
       {
         key: "accept_rate_pct",
@@ -103,7 +111,13 @@ export function ToolDetail({
         align: "right",
         sortValue: (u) => u.failed,
         cellClassName: "tabular-nums text-rose-600",
-        render: (u) => u.failed.toLocaleString(),
+        render: (u) => (
+          <ToolEventCount
+            count={u.failed}
+            label={`View ${u.failed} failures for ${u.display_name} in ${u.team_name}`}
+            onOpen={() => openToolEvents({ tool_name: toolName, outcome: "failed", user_identifier: u.user_identifier, team_name: u.team_name })}
+          />
+        ),
       },
       {
         key: "avg_duration_ms",
@@ -115,7 +129,7 @@ export function ToolDetail({
         render: (u) => (u.avg_duration_ms > 0 ? `${Math.round(u.avg_duration_ms).toLocaleString()} ms` : "—"),
       },
     ],
-    [getUserHref, onSelectUser]
+    [getUserHref, onSelectUser, openToolEvents, toolName]
   );
 
   const providerColumns = useMemo<Column<ToolDetailProviderRow>[]>(
@@ -153,7 +167,13 @@ export function ToolDetail({
         align: "right",
         sortValue: (p) => p.calls,
         cellClassName: "tabular-nums font-medium text-slate-900",
-        render: (p) => p.calls.toLocaleString(),
+        render: (p) => (
+          <ToolEventCount
+            count={p.calls}
+            label={`View ${p.calls} calls for ${getAgentLabel(p.agent_type)} in ${p.team_name}`}
+            onOpen={() => openToolEvents({ tool_name: toolName, outcome: "all", agent_type: p.agent_type, team_name: p.team_name })}
+          />
+        ),
       },
       {
         key: "accept_rate_pct",
@@ -171,7 +191,13 @@ export function ToolDetail({
         align: "right",
         sortValue: (p) => p.failed,
         cellClassName: "tabular-nums text-rose-600",
-        render: (p) => p.failed.toLocaleString(),
+        render: (p) => (
+          <ToolEventCount
+            count={p.failed}
+            label={`View ${p.failed} failures for ${getAgentLabel(p.agent_type)} in ${p.team_name}`}
+            onOpen={() => openToolEvents({ tool_name: toolName, outcome: "failed", agent_type: p.agent_type, team_name: p.team_name })}
+          />
+        ),
       },
       {
         key: "avg_duration_ms",
@@ -183,7 +209,7 @@ export function ToolDetail({
         render: (p) => (p.avg_duration_ms > 0 ? `${Math.round(p.avg_duration_ms).toLocaleString()} ms` : "—"),
       },
     ],
-    []
+    [openToolEvents, toolName]
   );
 
   if (failed) {
@@ -235,7 +261,12 @@ export function ToolDetail({
           label="Success Rate"
           tooltipKey="tool_detail_success_rate"
           value={summary.success_rate_pct !== null ? `${summary.success_rate_pct}%` : "—"}
-          subtext={`${summary.failed.toLocaleString()} failures recorded`}
+          subtext={
+            <>
+              <ToolEventCount count={summary.failed} label={`View ${summary.failed} failures for ${toolName}`}
+                onOpen={() => openToolEvents({ tool_name: toolName, outcome: "failed" })} />{" failures recorded"}
+            </>
+          }
           accent={summary.failure_rate_pct !== null && summary.failure_rate_pct >= 10 ? "amber" : "default"}
           icon={<ShieldAlert className="h-4 w-4" />}
         />
@@ -355,7 +386,7 @@ export function ToolDetail({
         titleTooltipKey="tool_detail_by_user"
         rows={data.by_user}
         columns={userColumns}
-        rowKey={(u) => u.user_identifier}
+        rowKey={(u) => JSON.stringify([u.user_identifier, u.team_name])}
         defaultSortKey="calls"
         defaultSortDir="desc"
         searchPlaceholder="Search developers or teams…"
@@ -374,6 +405,7 @@ export function ToolDetail({
         searchPlaceholder="Search providers or teams…"
         emptyMessage="No provider breakdown available for this tool."
       />
+      {toolEventsDialog}
     </div>
   );
 }

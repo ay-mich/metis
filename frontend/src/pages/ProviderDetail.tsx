@@ -14,7 +14,6 @@ import {
 } from "lucide-react";
 import { AnalyticsError } from "../components/AnalyticsError";
 import { useAnalyticsData } from "../lib/useAnalyticsData";
-import { DrilldownLink } from "../components/DrilldownLink";
 import { ProviderObservationsTable, providerObservationKey, providerSignalColumns, providerSignalKey, SUPPORT_STYLES } from "../components/ProviderSignals";
 import { AgentInstallCard } from "../components/AgentInstallCard";
 import { AlertBanner, DataTable, KpiCard, type Column } from "../components/ui";
@@ -37,8 +36,6 @@ interface Props {
   setup: SetupResponse | null;
   onBack: () => void;
   onOpenView: (tab: ProviderReportTab, agentId: string) => void;
-  overviewHref: string;
-  onOverview: () => void;
   canManage: boolean;
 }
 
@@ -66,7 +63,7 @@ const surfaceColumns: Column<ProviderRequestSurface>[] = [
     render: (row) => formatDateTime(row.last_request_at) },
 ];
 
-export function ProviderDetail({ providerId, setup, onBack, onOpenView, overviewHref, onOverview, canManage }: Props) {
+export function ProviderDetail({ providerId, setup, onBack, onOpenView, canManage }: Props) {
   const load = useCallback((signal: AbortSignal) => api.providerDetail(providerId, signal), [providerId]);
   const { data, failed, retry } = useAnalyticsData(load);
   const [testFailed, setTestFailed] = useState(false);
@@ -91,7 +88,6 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView, overview
   };
 
   const columns = useMemo(() => providerSignalColumns((tab) => onOpenView(tab, providerId)), [onOpenView, providerId]);
-  const backLabel = canManage ? "Back to Agent Setup" : "Back to Telemetry Coverage";
 
   if (failed) {
     return (
@@ -102,7 +98,7 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView, overview
           className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
-          {backLabel}
+          Back to Telemetry Coverage
         </button>
         <AnalyticsError retry={retry}>Could not load provider details.</AnalyticsError>
       </div>
@@ -128,7 +124,7 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView, overview
             className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-900"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-            {backLabel}
+            Back to Telemetry Coverage
           </button>
           <div className="flex flex-wrap items-center gap-2.5 pt-1">
             <h1 className="text-xl font-semibold text-slate-900">{data.name}</h1>
@@ -167,7 +163,6 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView, overview
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <DrilldownLink href={overviewHref} onNavigate={onOverview}>All-provider telemetry</DrilldownLink>
           {canManage && <button
             type="button"
             onClick={handleRunTest}

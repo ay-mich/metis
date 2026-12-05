@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `@stripe_webhook` IP allowlisting (`METIS_STRIPE_WEBHOOK_CIDRS`) and `@agent_config` (`GET /v1/agent-config`) routing to `Caddyfile` / `docker-compose.caddy.yml`, documented dual-stack `0.0.0.0/0 ::/0` public OIDC access, multi-replica `INGEST_KEY_CACHE_TTL_SECONDS=0`, WAF rate limiting, and GitHub Private Vulnerability Reporting in `docs/SECURITY.md`, raised CI `trivy config` to `HIGH,CRITICAL`, and added `caddy validate` in CI.
 
 ### Added
+- Add a workspace-scoped tool-event drill-down from tool, developer, Adoption, and MCP reports, plus a metadata-only Prompt Captures export in the server-driven report catalog.
 - Include the project license and dependency notices in container builds, and link official images to the exact commit used to build them.
 - **Shared Table Pagination & Unified Feed Components**: Added shared `TablePagination` (`25` default with `25 / 50 / 100` selector, `Page X of Y`, auto-hidden on single-page tables ≤ 25 rows), `useServerPagination` hook, and `CaptureFeedCard` components, upgraded `DataTable` with client-side and controlled server-side pagination/search/sorting plus keyboard row activation, and migrated Developer Detail (`Tool Usage & Accept Rates`, `Prompt & Capture Profile`, `Recent Activity Log`), Workspace Changes, and Prompt Captures onto them.
 - **Provider-Level Subscription Seat Pricing**: Moved per-seat subscription configuration out of per-developer editing into **Settings → Analytics** (`workspace_provider_subscriptions` via Alembic `0023_provider_subscriptions`). Workspaces can set monthly or annual per-seat fees per provider (e.g., Google Pro, Claude Team, OpenAI Codex) with an `"Include all models from this provider in subscription"` toggle, automatically calculate each developer's monthly seat fee across subscribed providers on Seat Utilization and Developer Detail, optionally set or clear per-seat overrides (including in bulk edit), include `total_monthly_seat_spend_usd` in `seat-summary.csv`, and audit every change.
@@ -44,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1), `.github/PULL_REQUEST_TEMPLATE.md`, CI version-sync, Caddyfile validation, and Docker Compose validation checks, and linked Git worktree support in `.github/security/scan-secrets.py`.
 
 ### Fixed
+- Give the dashboard a shared refresh control, compact report exports, clearer workspace and Health navigation, and a home page focused on agent activity. Apply the Metis Lantern name and make content-capture labels explicit.
+- Load Reliability exporter timing faster and align metric cards, insights, and charts across the dashboard. Give the correlated capture tables their own rows and simplify developer table headers.
 - Clarify that workspace admins can opt in to capture prompts, responses, and tool arguments. The default collects usage metadata.
 - Update the container's Debian OpenSSL packages and enforce the image scan on the exact registry digest before publishing a release.
 - Refresh frontend and backend dependencies and lockfiles.

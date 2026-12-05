@@ -1,4 +1,3 @@
-import type { InsightTab } from "./insightPages";
 import { formatMoney } from "./money.ts";
 
 export type InsightSeverity = "positive" | "info" | "warning" | "critical";
@@ -380,6 +379,7 @@ export interface UserDetailResponse {
     calls: number;
     accepted: number;
     rejected: number;
+    failed?: number;
     accept_rate_pct: number | null;
     avg_duration_ms: number;
   }>;
@@ -1154,7 +1154,16 @@ export interface DeepInsightSections {
     "latency_reliability" | "client_versions" | "exporter_latency" | "exporter_reliability_activity" | "telemetry_coverage">;
 }
 
-export type ReportSection = InsightTab | "changes" | "developer";
+export type ReportSection = string;
+
+interface ReportExportCatalog {
+  reports: Array<{
+    id: ReportSection;
+    label: string;
+    requires_developer: boolean;
+    description: string | null;
+  }>;
+}
 
 export interface ReportExportRequest {
   sections: ReportSection[];
@@ -1456,6 +1465,8 @@ export const api = {
       })}`,
       { signal }
     ),
+  toolEvents: (filters: ToolEventSelection, signal?: AbortSignal) =>
+    fetchJson<ToolEventPage>(`/api/v1/tool-events${buildQuery({ ...filters })}`, { signal }),
   modelDetail: (
     modelName: string,
     days: number,
@@ -1680,6 +1691,8 @@ export const api = {
       })}`,
       { signal }
     ),
+  reportExportCatalog: (signal?: AbortSignal) =>
+    fetchJson<ReportExportCatalog>("/api/v1/exports/catalog", { signal }),
   exportReports: async (payload: ReportExportRequest) =>
     (await fetchResponse("/api/v1/exports", {
       method: "POST",
@@ -1793,6 +1806,36 @@ interface PlatformRuntime {
   content_topic?: string | null;
   dlq_topic?: string | null;
   table_storage: PlatformTableStorage[];
+}
+
+export interface ToolEventSelection {
+  tool_name: string;
+  days?: number;
+  team?: string;
+  agent?: string;
+  user_identifier?: string;
+  team_name?: string;
+  agent_type?: string;
+  start_date?: string;
+  end_date?: string;
+  outcome: "all" | "failed" | "accepted" | "rejected";
+  limit?: number;
+  offset?: number;
+}
+
+export interface ToolEventRow {
+  occurred_at: string;
+  user_identifier: string;
+  team_name: string;
+  agent_type: string;
+  success: boolean | null;
+  decision: string | null;
+  duration_ms: number;
+}
+
+interface ToolEventPage {
+  events: ToolEventRow[];
+  has_more: boolean;
 }
 
 export interface ToolDetailUserRow {

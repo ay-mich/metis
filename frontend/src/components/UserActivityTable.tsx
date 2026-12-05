@@ -3,6 +3,7 @@ import { ShieldCheck } from "lucide-react";
 import { AGENT_BY_ID, isAgentId } from "../lib/agents";
 import { api, formatMoney, formatNumber, type UserEventsResponse } from "../lib/api";
 import { formatDate, formatDateTime } from "../lib/localization";
+import { useReportRefresh } from "../lib/useAnalyticsData";
 import { useServerPagination } from "../lib/useServerPagination";
 import { DataTable, type Column } from "./ui";
 
@@ -42,6 +43,7 @@ function formatAgent(agentType: string): string {
 }
 
 export function UserActivityTable({ userIdentifier, days, startDate, endDate, agent }: Props) {
+  const reportRefresh = useReportRefresh();
   const [kind, setKind] = useState<EventKind>("all");
   const [sortBy, setSortBy] = useState<SortCol>("occurred_at");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
@@ -112,7 +114,7 @@ export function UserActivityTable({ userIdentifier, days, startDate, endDate, ag
     return () => {
       controller.abort();
     };
-  }, [userIdentifier, days, startDate, endDate, agent, kind, debouncedSearch, sortBy, sortDir, pageSize, offset, retryTick]);
+  }, [userIdentifier, days, startDate, endDate, agent, kind, debouncedSearch, sortBy, sortDir, pageSize, offset, retryTick, reportRefresh]);
 
   const handleKindChange = (nextKind: EventKind) => {
     setKind(nextKind);

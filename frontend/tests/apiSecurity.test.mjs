@@ -70,3 +70,24 @@ test("checkout cancellation sends the displayed workspace and attempt even after
   assert.equal(url, "/api/v1/billing/checkout?attempt=observed-attempt");
   assert.equal(options.headers.get("X-Metis-Workspace"), "original-workspace");
 });
+
+test("tool event drill-down preserves the workspace and exact breakdown filters", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ events: [], has_more: false }));
+  setApiWorkspaceSlug("fixture-workspace");
+  t.after(() => setApiWorkspaceSlug(null));
+  const signal = new AbortController().signal;
+  const filters = {
+    tool_name: "mcp/server/tool", user_identifier: "developer@example.test", team: "Core,Platform",
+    team_name: "Platform", agent: "codex,claude_code", agent_type: "codex",
+    start_date: "2026-12-05", end_date: "2026-12-05", outcome: "failed", limit: 25, offset: 0,
+  };
+  await api.toolEvents(filters, signal);
+  const [url, options] = fetch.mock.calls[0].arguments;
+  const parsed = new URL(url, "http://example.test");
+  assert.equal(parsed.pathname, "/api/v1/tool-events");
+  assert.deepEqual(Object.fromEntries(parsed.searchParams), Object.fromEntries(
+    Object.entries(filters).map(([key, value]) => [key, String(value)]),
+  ));
+  assert.equal(options.headers.get("X-Metis-Workspace"), "fixture-workspace");
+  assert.equal(options.signal, signal);
+});

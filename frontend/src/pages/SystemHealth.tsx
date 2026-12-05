@@ -19,7 +19,6 @@ import {
   Database,
   LogIn,
   MailWarning,
-  RefreshCw,
   Server,
   ShieldAlert,
   ShieldCheck,
@@ -102,7 +101,7 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
     (signal: AbortSignal) => api.systemHealth(days, startDate, endDate, signal),
     [days, startDate, endDate]
   );
-  const { data, failed, refreshing, retry } = useAnalyticsData(load);
+  const { data, failed, retry } = useAnalyticsData(load);
 
   const handleUpdateDlqStatus = useCallback(
     async (eventId: number, nextStatus: DlqEventStatus) => {
@@ -433,10 +432,10 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
   );
 
   if (failed) {
-    return <AnalyticsError retry={retry}>Could not load Metis instance health telemetry.</AnalyticsError>;
+    return <AnalyticsError retry={retry}>Could not load system health.</AnalyticsError>;
   }
   if (!data) {
-    return <p role="status" className="py-4 text-sm text-slate-500">Loading instance health…</p>;
+    return <p role="status" className="py-4 text-sm text-slate-500">Loading system health…</p>;
   }
 
   const { runtime, summary, daily, by_route, dlq_summary, dlq_events, auth_events, snapshots, insights } = data;
@@ -453,11 +452,11 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <PageHeading
-          title="Instance Health"
+          title={isInstanceScope ? "Instance Health" : "Workspace Health"}
           description={
             isInstanceScope
-              ? "Monitor Metis server performance, inbound/outbound bandwidth, message pipeline, DLQ, and admin logins."
-              : "Monitor workspace ingest bandwidth, message pipeline, DLQ, and auth activity."
+              ? "Check the server, ingest pipeline, database, and sign-in activity."
+              : "Check this workspace’s ingest pipeline, traffic, and sign-in activity."
           }
         />
         <div className="flex flex-wrap items-center gap-2">
@@ -479,24 +478,8 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
               ? ` · up ${formatUptime(runtime.process_uptime_sec)}`
               : ""}
           </span>
-          <button
-            type="button"
-            onClick={retry}
-            disabled={refreshing}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 shadow-xs hover:bg-slate-50 disabled:opacity-60"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} aria-hidden="true" />
-            {refreshing ? "Refreshing…" : "Refresh"}
-          </button>
         </div>
       </div>
-
-      <InsightsPanel
-        storageKey="system_health"
-        title="Instance Health Insights"
-        headline={insights.headline}
-        highlights={insights.highlights}
-      />
 
       {/* Primary KPI Grid */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -552,6 +535,13 @@ export function SystemHealth({ days, startDate, endDate }: SystemHealthProps) {
           />
         )}
       </div>
+
+      <InsightsPanel
+        storageKey="system_health"
+        title={isInstanceScope ? "Instance Health Insights" : "Workspace Health Insights"}
+        headline={insights.headline}
+        highlights={insights.highlights}
+      />
 
       {/* Charts Row 1: Bandwidth & Message Pipeline */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">

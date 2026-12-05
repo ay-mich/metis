@@ -1,3 +1,4 @@
+import { useReportRefresh } from "../lib/useAnalyticsData";
 import { useEffect, useState, type FormEvent } from "react";
 import { RotateCcw, Save, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -337,6 +338,7 @@ function PrivacyCaptureSettings({
   const [setup, setSetup] = useState<SetupResponse | null>(null);
   const [privacyMode, setPrivacyMode] = useState<PrivacyMode>("privacy_first");
   const [retentionDays, setRetentionDays] = useState<number | "">(14);
+  const reportRefresh = useReportRefresh();
   const [captureCount, setCaptureCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -356,13 +358,13 @@ function PrivacyCaptureSettings({
       .then(([setupRes, capturesRes]) => {
         if (controller.signal.aborted) return;
         setSetup(setupRes);
-        setPrivacyMode(setupRes.privacy_mode);
-        setRetentionDays(setupRes.content_retention_days);
+        setPrivacyMode((value) => !setup || value === setup.privacy_mode ? setupRes.privacy_mode : value);
+        setRetentionDays((value) => !setup || value === setup.content_retention_days ? setupRes.content_retention_days : value);
         setCaptureCount(capturesRes ? capturesRes.total_count : null);
       })
       .catch(() => {
         if (!controller.signal.aborted) {
-          setStatus({ kind: "error", message: "Could not load workspace privacy settings." });
+          setStatus({ kind: "error", message: "Could not load content capture settings." });
         }
       })
       .finally(() => {
@@ -371,7 +373,7 @@ function PrivacyCaptureSettings({
     return () => {
       controller.abort();
     };
-  }, [workspaceKey]);
+  }, [workspaceKey, reportRefresh]);
 
   const validRetention = retentionDays !== "" && Number.isInteger(retentionDays) && retentionDays >= 1 && retentionDays <= 90;
   const hasChanges =
@@ -397,10 +399,10 @@ function PrivacyCaptureSettings({
       });
       setPrivacyMode(updated.privacy_mode);
       setRetentionDays(updated.content_retention_days);
-      setStatus({ kind: "saved", message: "Telemetry privacy settings saved." });
+      setStatus({ kind: "saved", message: "Content capture settings saved." });
       onPrivacyChanged?.();
     } catch {
-      setStatus({ kind: "error", message: "Could not save telemetry privacy settings." });
+      setStatus({ kind: "error", message: "Could not save content capture settings." });
     } finally {
       setSaving(false);
     }
@@ -427,12 +429,12 @@ function PrivacyCaptureSettings({
 
   return (
     <form onSubmit={handleSave} className="space-y-4">
-      <SettingsSection title="Telemetry Privacy & Content Capture" tooltipKey="privacy_mode">
+      <SettingsSection title="Telemetry Content Capture" tooltipKey="privacy_mode">
         {loading ? (
-          <p className="text-xs text-slate-500">Loading privacy configuration…</p>
+          <p className="text-xs text-slate-500">Loading content capture settings…</p>
         ) : (
           <div className="divide-y divide-slate-100">
-            <SettingsRow label="Privacy Mode" htmlFor="settings-privacy-mode" tooltipKey="privacy_mode">
+            <SettingsRow label="Content policy" htmlFor="settings-privacy-mode" tooltipKey="privacy_mode">
               <select
                 id="settings-privacy-mode"
                 className={settingsControlClass}
@@ -442,8 +444,8 @@ function PrivacyCaptureSettings({
                   setStatus(null);
                 }}
               >
-                <option value="privacy_first">Privacy-First (strip prompts &amp; responses at edge)</option>
-                <option value="full_capture">Full Content Capture (route to metis.content.captures)</option>
+                <option value="privacy_first">Metadata only</option>
+                <option value="full_capture">Content capture</option>
               </select>
             </SettingsRow>
             <SettingsRow

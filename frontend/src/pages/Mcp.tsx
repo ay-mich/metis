@@ -3,6 +3,7 @@ import { DrilldownLink } from "../components/DrilldownLink";
 import { ExporterMetricsTable } from "../components/ExporterMetricsTable";
 import { ExporterTimingChart } from "../components/ExporterTimingChart";
 import { InsightBars } from "../components/InsightBars";
+import { ToolEventCount, useToolEventDrilldown, type ToolEventReportFilters } from "../components/ToolEventDrilldown";
 import { Blocks, Users, Wrench } from "lucide-react";
 import { DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
 import { formatNumber, type DeepInsightSections, type InsightCard, type McpServerRow, type ToolHotspotRow } from "../lib/api";
@@ -14,10 +15,13 @@ export function Mcp({
   exporter_mcp_latency: exporterLatency = [],
   onSelectTool,
   getToolHref,
+  analyticsFilters,
 }: DeepInsightSections["mcp"] & {
   onSelectTool: (toolName: string) => void;
   getToolHref: (toolName: string) => string;
+  analyticsFilters: ToolEventReportFilters;
 }) {
+  const { openToolEvents, toolEventsDialog } = useToolEventDrilldown(analyticsFilters);
   const mcpColumns = useMemo<Column<McpServerRow>[]>(
     () => [
       {
@@ -98,7 +102,10 @@ export function Mcp({
         align: "right",
         sortValue: (r) => r.calls,
         cellClassName: "tabular-nums text-slate-800",
-        render: (r) => r.calls.toLocaleString(),
+        render: (r) => (
+          <ToolEventCount count={r.calls} label={`View ${r.calls} calls for ${r.tool_name}`}
+            onOpen={() => openToolEvents({ tool_name: r.tool_name, outcome: "all" })} />
+        ),
       },
       {
         key: "failure_rate_pct",
@@ -109,7 +116,8 @@ export function Mcp({
         cellClassName: "tabular-nums",
         render: (r) => r.failure_rate_pct === null ? "—" : (
           <span className={r.failure_rate_pct >= 10 ? "font-medium text-rose-600" : "text-slate-700"}>
-            {r.failure_rate_pct}% ({r.failure_count})
+            {r.failure_rate_pct}% (<ToolEventCount count={r.failure_count} label={`View ${r.failure_count} failures for ${r.tool_name}`}
+              onOpen={() => openToolEvents({ tool_name: r.tool_name, outcome: "failed" })} />)
           </span>
         ),
       },
@@ -159,7 +167,7 @@ export function Mcp({
         </> : "—",
       },
     ],
-    [getToolHref, onSelectTool]
+    [getToolHref, onSelectTool, openToolEvents]
   );
 
   const highlights: InsightCard[] = [];
@@ -219,6 +227,13 @@ export function Mcp({
         />
       </div>
 
+      <InsightsPanel
+        storageKey="mcp"
+        title="MCP Insights"
+        headline={mcp.summary.total_tool_calls > 0 ? `${mcp.summary.mcp_share_pct}% of individual tool events were tagged as MCP.` : "No individual tool events in this date range."}
+        highlights={highlights}
+      />
+
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
         <InsightBars id="mcp-recovery" className="scroll-mt-6"
             title="Same-Tool Follow-Up Outcomes" tooltipKey="mcp_recovery_chart"
@@ -237,13 +252,6 @@ export function Mcp({
             ]} />
         <ExporterTimingChart id="mcp-exporter-timing" rows={exporterLatency} title="MCP Exporter Timing" />
       </div>
-
-      <InsightsPanel
-        storageKey="mcp"
-        title="MCP Insights"
-        headline={mcp.summary.total_tool_calls > 0 ? `${mcp.summary.mcp_share_pct}% of individual tool events were tagged as MCP.` : "No individual tool events in this date range."}
-        highlights={highlights}
-      />
 
       <DataTable
         title="MCP Server Analytics"
@@ -272,6 +280,7 @@ export function Mcp({
 
       <ExporterMetricsTable rows={exporterMetrics} kind="mcp" />
       <ExporterMetricsTable rows={exporterLatency} kind="mcpLatency" />
+      {toolEventsDialog}
     </div>
   );
 }

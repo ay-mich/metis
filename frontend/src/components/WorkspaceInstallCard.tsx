@@ -137,7 +137,7 @@ export function WorkspaceInstallCard({
           ) : (
             <ShieldCheck className="h-3 w-3" aria-hidden="true" />
           )}
-          {isFullCapture ? "Syncs Full Content Capture" : "Syncs Privacy-First Mode"}
+          {isFullCapture ? "Syncs content capture" : "Syncs metadata-only mode"}
         </span>
       </div>
 

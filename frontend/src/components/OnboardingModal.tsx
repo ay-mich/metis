@@ -242,7 +242,7 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
                           <span className="text-[11px] font-medium uppercase tracking-wide text-emerald-700">
                             Recommended
                           </span>
-                          <div className="text-sm font-semibold text-slate-900">Privacy-First</div>
+                          <div className="text-sm font-semibold text-slate-900">Metadata only</div>
                         </div>
                       </div>
                       <span
@@ -273,9 +273,9 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
                         <Eye className="h-4 w-4 text-indigo-600" aria-hidden="true" />
                         <div>
                           <span className="text-[11px] font-medium uppercase tracking-wide text-indigo-600">
-                            Opt-in Inspection
+                            Optional
                           </span>
-                          <div className="text-sm font-semibold text-slate-900">Full Content Capture</div>
+                          <div className="text-sm font-semibold text-slate-900">Content capture</div>
                         </div>
                       </div>
                       <span

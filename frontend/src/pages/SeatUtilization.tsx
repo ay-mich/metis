@@ -232,7 +232,6 @@ export function SeatUtilization({
     <div className="space-y-6">
       <InsightHeading
         page="seats"
-        sections={[{ id: "developer-roster", label: "Find a developer" }]}
         actions={canEdit && (
           <div className="flex items-center gap-2">
             <input

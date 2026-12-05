@@ -334,11 +334,6 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
     <div className="space-y-6">
       <InsightHeading
         page="spend"
-        sections={[
-          { id: "model-costs", label: "Model optimization" },
-          { id: "spend-exporters", label: "Exporter usage and billing" },
-          { id: "developer-spend", label: "Developer spend" },
-        ]}
       />
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">

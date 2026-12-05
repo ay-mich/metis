@@ -1,3 +1,4 @@
+import { useReportRefresh } from "../lib/useAnalyticsData";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Check, Copy, CreditCard, Plus, Trash2, UserPlus, X } from "lucide-react";
 import { AlertBanner, Button, InfoTooltip, SettingsSection, settingsControlClass } from "./ui";
@@ -62,24 +63,30 @@ export function WorkspaceAccessSettings({
   const [billingBusy, setBillingBusy] = useState(false);
   const [billingError, setBillingError] = useState<string | null>(null);
 
+  const reportRefresh = useReportRefresh();
+  const membersRequest = useRef(0);
   const loadMembers = useCallback(async () => {
     if (!authUser || !activeWorkspace || isDemo) return;
+    const request = ++membersRequest.current;
     setMembersLoading(true);
     setMembersError(null);
     try {
       const res = await api.workspaceMembers();
+      if (request !== membersRequest.current) return;
       setMembers(res.members);
       setInvitations(res.invitations);
     } catch (err) {
-      setMembersError(err instanceof ApiError ? err.message : "Could not load workspace members.");
+      if (request === membersRequest.current) {
+        setMembersError(err instanceof ApiError ? err.message : "Could not load workspace members.");
+      }
     } finally {
-      setMembersLoading(false);
+      if (request === membersRequest.current) setMembersLoading(false);
     }
   }, [activeWorkspace, authUser, isDemo]);
 
   useEffect(() => {
     void loadMembers();
-  }, [loadMembers]);
+  }, [loadMembers, reportRefresh]);
 
   useEffect(() => {
     if (!billingEnabled || (authUser && !activeWorkspace) || isDemo) {
@@ -106,7 +113,7 @@ export function WorkspaceAccessSettings({
     return () => {
       cancelled = true;
     };
-  }, [activeWorkspace, authUser, billingEnabled, isDemo]);
+  }, [activeWorkspace, authUser, billingEnabled, isDemo, reportRefresh]);
 
   if (isDemo) return null;
   if (!authUser && !billingEnabled) return null;
@@ -483,7 +490,7 @@ export function WorkspaceAccessSettings({
         <SettingsSection
           title="Hosted Plan & Billing"
           tooltipKey="workspace_billing"
-          description="Manage your Metis Cloud subscription and Stripe billing details for this workspace."
+          description="Manage the hosted subscription and Stripe billing details for this workspace."
         >
           <div className="space-y-3 text-xs">
             {billingBanner && (!billingWorkspaceId || billingWorkspaceId === (activeWorkspace?.id ?? billing?.workspace_id)) && (

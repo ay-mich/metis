@@ -9,6 +9,7 @@ import {
   LogOut,
   Menu,
   MessageSquareText,
+  RefreshCw,
   Server,
   Settings,
   Shield,
@@ -18,7 +19,7 @@ import {
 } from "lucide-react";
 import { AnalyticsError } from "./components/AnalyticsError";
 import { AlertBanner, Button } from "./components/ui";
-import { ReportExportContext } from "./components/ReportExportLink";
+import { ReportExportLink } from "./components/ReportExportLink";
 import { SettingsLayout } from "./components/SettingsLayout";
 import { DateRangePicker } from "./components/DateRangePicker";
 import { InfoTooltip } from "./components/InfoTooltip";
@@ -30,15 +31,19 @@ import { ProviderMultiSelect, type ProviderOption } from "./components/ProviderM
 import { ReportErrorBoundary } from "./components/ReportErrorBoundary";
 import { TeamMultiSelect } from "./components/TeamMultiSelect";
 import { AGENT_BY_ID, AGENT_CATALOG, isAgentId } from "./lib/agents";
-import { api, ApiError, getApiWorkspace, getApiWorkspaceSlug, onSessionExpired, setApiWorkspace, setApiWorkspaceSlug, type AdoptionInterval, type AppSettingsResponse, type AuthUser, type DashboardRole, type ReportSection, type SetupResponse, type WorkspaceMode, type WorkspaceSummary } from "./lib/api";
+import { api, ApiError, getApiWorkspace, getApiWorkspaceSlug, onSessionExpired, setApiWorkspace, setApiWorkspaceSlug, type AppSettingsResponse, type AuthUser, type DashboardRole, type ReportSection, type SetupResponse, type WorkspaceMode, type WorkspaceSummary } from "./lib/api";
 import { DEFAULT_APP_SETTINGS, setAppSettings, useAppSettings } from "./lib/localization";
 import { getMoneyDisplay } from "./lib/money";
+import { PRODUCT_NAME } from "./lib/brand";
+import { getTooltip } from "./lib/tooltips";
+import { ReportRefreshContext } from "./lib/useAnalyticsData";
 import { useReportToday } from "./lib/useReportToday";
 import { INSIGHT_PAGES } from "./lib/insightPages";
 import {
   buildUrlFromRoute,
   isPlainLeftClick,
   parseRouteFromLocation,
+  routeForTab,
   type RouteState,
   type SettingsTab,
   type Tab,
@@ -79,14 +84,17 @@ interface NavItem {
 const OVERVIEW_NAV_ITEMS: NavItem[] = [
   { id: "home", label: "Home", icon: Home },
   { id: "changes", label: "Changes", icon: History },
-  { id: "telemetry", label: "Telemetry Coverage", icon: Activity },
 ];
 
 const ADMIN_NAV_ITEMS: NavItem[] = [
   { id: "setup", label: "Agent Setup", icon: Settings },
   { id: "keys", label: "API Keys", icon: KeyRound },
   { id: "settings", label: "Application Settings", icon: SlidersHorizontal },
-  { id: "system", label: "Instance Health", icon: Server },
+];
+
+const HEALTH_NAV_ITEMS: NavItem[] = [
+  { id: "telemetry", label: "Telemetry Coverage", icon: Activity },
+  { id: "system", label: "System Health", icon: Server },
 ];
 
 const CAPTURES_NAV_ITEM: NavItem = {
@@ -99,13 +107,14 @@ const NAV_ITEMS: NavItem[] = [
   ...OVERVIEW_NAV_ITEMS,
   ...INSIGHT_PAGES,
   CAPTURES_NAV_ITEM,
+  ...HEALTH_NAV_ITEMS,
   ...ADMIN_NAV_ITEMS,
 ];
 
 const SETTINGS_TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: "preferences", label: "Preferences" },
   { id: "workspace", label: "Workspace" },
-  { id: "analytics", label: "Analytics" },
+  { id: "analytics", label: "Costs & Reporting" },
   { id: "imports", label: "Data Imports" },
   { id: "exports", label: "Data Exports" },
 ];
@@ -162,6 +171,7 @@ export default function App() {
   const agentParam = selectedAgents.join(",");
   const analyticsFilters = { days, startDate, endDate, team: teamParam, agent: agentParam };
 
+  const [reportRefresh, setReportRefresh] = useState(0);
   const [teams, setTeams] = useState<string[]>([]);
   const [settingsData, setSettingsData] = useState<AppSettingsResponse | null>(null);
   const [settingsFailed, setSettingsFailed] = useState(false);
@@ -222,14 +232,14 @@ export default function App() {
       .catch(() => {});
   }, []);
 
-  const loadSetup = useCallback((isDemo: boolean) => {
+  const loadSetup = useCallback((isDemo: boolean, offerOnboarding = true) => {
     const request = ++setupRequest.current;
     api
       .setup()
       .then((res) => {
         if (request !== setupRequest.current) return;
         setSetupData(res);
-        if (!res.onboarding_completed && !isDemo && res.observed_agents.length === 0) {
+        if (offerOnboarding && !res.onboarding_completed && !isDemo && res.observed_agents.length === 0) {
           setShowOnboarding(true);
         }
       })
@@ -357,31 +367,13 @@ export default function App() {
     []
   );
 
-  const navigateTab = useCallback(
-    (nextTab: Tab) => {
-      navigate({
-        tab: nextTab,
-        settingsSection: undefined,
-        selectedUser: null,
-        selectedTool: null,
-        selectedModel: null,
-        selectedClient: null,
-        selectedProvider: null,
-        selectedKeyId: null,
-        exportReport: undefined,
-        exportDeveloper: undefined,
-      });
-    },
-    [navigate]
-  );
+  const navigateTab = useCallback((nextTab: Tab) => navigate(routeForTab(nextTab)), [navigate]);
 
   function settingsTabRoute(section: SettingsTab): RouteState {
     return {
       ...route,
-      tab: section === "exports" ? "exports" : "settings",
+      ...routeForTab(section === "exports" ? "exports" : "settings"),
       settingsSection: section === "exports" || section === "preferences" ? undefined : section,
-      exportReport: undefined,
-      exportDeveloper: undefined,
     };
   }
 
@@ -713,7 +705,7 @@ export default function App() {
   // Keep document.title in sync with every route
   useEffect(() => {
     if (!authenticated) {
-      document.title = "Metis";
+      document.title = PRODUCT_NAME;
       return;
     }
     if (selectedUser) return; // UserDetail updates title with the developer's display name
@@ -721,11 +713,12 @@ export default function App() {
       const label = isAgentId(selectedProvider)
         ? AGENT_BY_ID[selectedProvider].name
         : selectedProvider;
-      document.title = `${label} | Metis`;
+      document.title = `${label} | ${PRODUCT_NAME}`;
       return;
     }
     const current = NAV_ITEMS.find((n) => n.id === tab);
-    document.title = tab === "exports" ? "Data Exports | Metis" : tab === "telemetry" ? "All-provider telemetry | Metis" : current ? `${current.label} | Metis` : "Metis";
+    const title = tab === "exports" ? "Data Exports" : current?.label;
+    document.title = title ? `${title} | ${PRODUCT_NAME}` : PRODUCT_NAME;
   }, [authenticated, tab, selectedUser, selectedProvider]);
 
   const handleLogin = async (e: React.FormEvent) => {
@@ -776,10 +769,10 @@ export default function App() {
         <div className="w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-900 p-6 text-center shadow-xl">
           <div className="flex items-center justify-center gap-2 text-white">
             <Shield className="h-5 w-5 text-indigo-400" aria-hidden="true" />
-            <h1 className="text-lg font-semibold">Unable to reach Metis</h1>
+            <h1 className="text-lg font-semibold">Unable to reach {PRODUCT_NAME}</h1>
           </div>
           <p className="mt-2 text-xs text-slate-400" role="alert">
-            Could not connect to the Metis backend. Check that the server is running and try again.
+            Could not connect to the application server. Check that the server is running and try again.
           </p>
           <button
             type="button"
@@ -799,7 +792,7 @@ export default function App() {
         <div className="w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-xl">
           <div className="flex items-center gap-2 text-white">
             <Shield className="h-5 w-5 text-indigo-400" aria-hidden="true" />
-            <h1 className="text-lg font-semibold">Metis</h1>
+            <h1 className="text-lg font-semibold">{PRODUCT_NAME}</h1>
           </div>
           <p className="mt-1 text-xs text-slate-400">
             Sign in to view AI coding agent analytics.
@@ -872,7 +865,7 @@ export default function App() {
           )}
           {logoutFailed && (
             <p role="alert" className="mt-3 text-xs text-rose-400">
-              Metis could not confirm sign-out.{" "}
+              Sign-out could not be confirmed.{" "}
               <button type="button" onClick={handleLogout} className="underline">Retry sign out</button>
             </p>
           )}
@@ -883,26 +876,31 @@ export default function App() {
 
   const exportReport: ReportSection | undefined = selectedUser
     ? "developer"
-    : tab === "changes" ? "changes" : INSIGHT_PAGES.find((item) => item.id === tab)?.id;
+    : selectedTool || selectedModel || selectedClient || selectedProvider ? undefined
+    : tab === "changes" || tab === "captures" ? tab : INSIGHT_PAGES.find((item) => item.id === tab)?.id;
   const exportRoute: RouteState = {
     ...route,
-    tab: "exports",
-    selectedUser: null,
-    selectedProvider: null,
-    selectedKeyId: null,
+    ...routeForTab("exports"),
     exportReport,
     exportDeveloper: selectedUser ?? undefined,
   };
   const canExportReports = isAdmin || workspace === "demo";
-  const exportLink = canExportReports && (exportReport || tab === "home") ? {
-    href: buildUrlFromRoute(exportRoute),
-    buildHref: (adoptionInterval?: AdoptionInterval) =>
-      buildUrlFromRoute(adoptionInterval ? { ...exportRoute, adoptionInterval } : exportRoute),
-    open: (adoptionInterval?: AdoptionInterval) =>
-      navigate(adoptionInterval ? { ...exportRoute, adoptionInterval } : exportRoute),
-  } : null;
+  const hasWorkspace = !(authUser && workspace === "live" && workspaces.length === 0);
+  const workspaceName = workspace === "demo"
+    ? setupData?.org_name || "Demo workspace"
+    : activeWorkspace?.name || setupData?.org_name || settingsData?.org_name || "Live workspace";
+  const refreshPage = () => {
+    if (!hasWorkspace) {
+      checkAuth();
+      return;
+    }
+    setReportRefresh((value) => value + 1);
+    if (tab !== "setup") loadSetup(workspace === "demo" || !isAdmin, false);
+    if (usesReportCalendar || tab === "exports") loadTeams();
+    if (tab === "settings") loadSettings();
+  };
   const adminRoute = !selectedProvider && (
-    (tab === "exports" && !canExportReports) || tab === "changes" || tab === "captures"
+    (tab === "exports" && !canExportReports) || tab === "changes" || tab === "captures" || tab === "system"
     || ADMIN_NAV_ITEMS.some((item) => item.id === tab)
   );
   const usesReportCalendar = !["setup", "telemetry", "keys", "settings", "profile", "exports"].includes(tab)
@@ -912,22 +910,10 @@ export default function App() {
   const renderNavList = (items: readonly NavItem[], labelId: string) => (
     <ul aria-labelledby={labelId} className="space-y-1">
       {items.map(({ id, label, icon: Icon }) => {
-        const isExactPage =
-          tab === id && !selectedUser && !selectedProvider && !(id === "keys" && selectedKeyId);
-        const isParentSection =
-          (id === "setup" && (Boolean(selectedProvider) || tab === "telemetry")) ||
-          (id === "keys" && tab === "keys" && Boolean(selectedKeyId)) ||
-          (id === tab && Boolean(selectedUser)) ||
-          (id === "settings" && tab === "exports");
-        const highlighted = isExactPage || isParentSection;
-        const href = buildUrlFromRoute({
-          ...route,
-          tab: id,
-          settingsSection: undefined,
-          selectedUser: null,
-          selectedProvider: null,
-          selectedKeyId: null,
-        });
+        const isDetail = Boolean(selectedUser || selectedTool || selectedModel || selectedClient || selectedProvider || selectedKeyId);
+        const isExactPage = tab === id && !isDetail;
+        const highlighted = tab === id || (id === "settings" && tab === "exports");
+        const href = buildUrlFromRoute({ ...route, ...routeForTab(id) });
         return (
           <li key={id}>
             <a
@@ -964,13 +950,7 @@ export default function App() {
     <>
       <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
         <a
-          href={buildUrlFromRoute({
-            ...route,
-            tab: "home",
-            selectedUser: null,
-            selectedProvider: null,
-            selectedKeyId: null,
-          })}
+          href={buildUrlFromRoute({ ...route, ...routeForTab("home") })}
           onClick={(e) => {
             if (isPlainLeftClick(e)) {
               e.preventDefault();
@@ -983,7 +963,7 @@ export default function App() {
             <Shield className="h-4 w-4" aria-hidden="true" />
           </div>
           <div>
-            <div className="text-sm font-semibold text-white">Metis</div>
+            <div className="text-sm font-semibold text-white">{PRODUCT_NAME}</div>
             <div className="text-[11px] text-slate-400">AI Coding Agent Analytics</div>
           </div>
         </a>
@@ -1022,6 +1002,15 @@ export default function App() {
                 : INSIGHT_PAGES,
               `nav-group-insights-${surface}`
             )}
+          </div>
+          <div>
+            <div
+              id={`nav-group-health-${surface}`}
+              className="mb-1.5 px-3 text-[10px] font-semibold uppercase tracking-wider text-slate-500"
+            >
+              Health
+            </div>
+            {renderNavList(isAdmin ? HEALTH_NAV_ITEMS : HEALTH_NAV_ITEMS.filter(({ id }) => id !== "system"), `nav-group-health-${surface}`)}
           </div>
         </div>
 
@@ -1094,13 +1083,7 @@ export default function App() {
           {(authUser || authMode !== "none") && (
             <div className="flex items-center gap-1.5">
               <a
-                href={buildUrlFromRoute({
-                  ...route,
-                  tab: "profile",
-                  selectedUser: null,
-                  selectedProvider: null,
-                  selectedKeyId: null,
-                })}
+                href={buildUrlFromRoute({ ...route, ...routeForTab("profile") })}
                 aria-current={tab === "profile" ? "page" : undefined}
                 onClick={(e) => {
                   if (isPlainLeftClick(e)) {
@@ -1171,9 +1154,9 @@ export default function App() {
             v{appVersion}
           </span>
         </div>
-        <div className={setupData?.privacy_mode === "full_capture" ? "text-indigo-400" : "text-emerald-400"}>
-          {setupData?.privacy_mode === "full_capture" ? "Full content capture active" : "Privacy-first active"}
-        </div>
+        {setupData && <div className={setupData.privacy_mode === "full_capture" ? "text-indigo-400" : "text-emerald-400"}>
+          {setupData.privacy_mode === "full_capture" ? "Content capture on" : "Metadata only"}
+        </div>}
         {sourceUrl && (
           <a href={sourceUrl} className="mt-1 inline-block underline underline-offset-2 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400">
             Source code
@@ -1217,7 +1200,7 @@ export default function App() {
       {/* Main Content */}
       <div className="metis-main-shell flex min-w-0 flex-1 flex-col overflow-x-hidden">
         <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3 sm:px-6">
-          <div className="flex items-center gap-3">
+          <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
               ref={mobileNavTriggerRef}
@@ -1230,9 +1213,10 @@ export default function App() {
               <Menu className="h-4 w-4" aria-hidden="true" />
             </button>
 
+            {hasWorkspace && <span className="truncate text-sm font-semibold text-slate-900" title={workspaceName}>{workspaceName}</span>}
             {workspace === "demo" && (
-              <span className="rounded-md bg-indigo-50 px-2 py-1 text-xs font-medium text-indigo-700">
-                Demo workspace · Sample data
+              <span className="shrink-0 rounded-md bg-indigo-50 px-2 py-1 text-xs font-medium text-indigo-700">
+                Sample data
               </span>
             )}
           </div>
@@ -1291,6 +1275,23 @@ export default function App() {
                 )}
               </>
             )}
+            {hasWorkspace && (
+              <div className="flex shrink-0 items-center gap-1.5">
+                {canExportReports && exportReport && tab !== "exports" && (
+                  <ReportExportLink href={buildUrlFromRoute(exportRoute)} onNavigate={() => navigate(exportRoute)} />
+                )}
+                <button
+                  type="button"
+                  onClick={refreshPage}
+                  title={getTooltip("report_refresh").text}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Refresh
+                </button>
+                <span className="sr-only" role="status">{reportRefresh > 0 ? `Refresh requested (${reportRefresh})` : ""}</span>
+              </div>
+            )}
           </div>
         </header>
 
@@ -1330,7 +1331,7 @@ export default function App() {
             key={JSON.stringify([tab, selectedUser, selectedTool, selectedModel, selectedClient, selectedProvider, selectedKeyId])}
           >
           <Suspense fallback={<p role="status" className="text-sm text-slate-500">Loading page…</p>}>
-          <ReportExportContext.Provider value={exportLink}>
+          <ReportRefreshContext.Provider value={reportRefresh}>
           {authUser && workspace === "live" && workspaces.length === 0 ? (
             publicSignupEnabled ? (
               <WorkspaceAccessSettings
@@ -1420,9 +1421,7 @@ export default function App() {
               providerId={selectedProvider}
               setup={setupData}
               canManage={isAdmin}
-              onBack={isAdmin ? () => navigate({ selectedProvider: null }) : () => navigateTab("telemetry")}
-              overviewHref={buildUrlFromRoute({ ...route, tab: "telemetry", selectedProvider: null })}
-              onOverview={() => navigateTab("telemetry")}
+              onBack={() => navigateTab("telemetry")}
               onOpenView={(nextTab, nextAgent) =>
                 navigate({
                   tab: nextTab,
@@ -1518,26 +1517,15 @@ export default function App() {
               )}
               {tab === "mcp" && (
                 <div className="space-y-6">
-                  <InsightHeading page="mcp" sections={[
-                    { id: "mcp-recovery", label: "Tool recovery" },
-                    { id: "mcp-exporter-timing", label: "Exporter timing" },
-                    { id: "mcp-hotspots", label: "Tool hotspots" },
-                  ]} />
+                  <InsightHeading page="mcp" />
                   <InsightSection section="mcp" label="MCP and tool metrics" {...analyticsFilters}>
-                    {(data) => <Mcp {...data} onSelectTool={selectTool} getToolHref={getToolHref} />}
+                    {(data) => <Mcp {...data} analyticsFilters={analyticsFilters} onSelectTool={selectTool} getToolHref={getToolHref} />}
                   </InsightSection>
                 </div>
               )}
               {tab === "reliability" && (
                 <div className="space-y-6">
-                  <InsightHeading page="reliability" sections={[
-                    { id: "reliability-trends", label: "Daily trends" },
-                    { id: "reliability-exporter-timing", label: "Exporter timing" },
-                    { id: "reliability-coverage", label: "Telemetry coverage" },
-                    { id: "reliability-models", label: "Models" },
-                    { id: "reliability-clients", label: "Client versions" },
-                    { id: "reliability-exporters", label: "Exporter details" },
-                  ]} />
+                  <InsightHeading page="reliability" />
                   <InsightSection section="reliability" label="reliability metrics" {...analyticsFilters}>
                     {(data) => (
                       <Reliability
@@ -1582,7 +1570,7 @@ export default function App() {
                   onSetupChanged={setSetupData}
                   onRedoOnboarding={() => setShowOnboarding(true)}
                   onOpenApiKeys={() => navigateTab("keys")}
-                  onInspectProvider={(providerId) => navigate({ selectedProvider: providerId })}
+                  onInspectProvider={(providerId) => navigate({ tab: "telemetry", selectedProvider: providerId })}
                   telemetryHref={buildUrlFromRoute({ ...route, tab: "telemetry" })}
                   onTelemetry={() => navigateTab("telemetry")}
                 />
@@ -1591,8 +1579,8 @@ export default function App() {
                 <ProviderOverview
                   setupHref={isAdmin ? buildUrlFromRoute({ ...route, tab: "setup" }) : undefined}
                   onSetup={() => navigateTab("setup")}
-                  providerHref={(id) => buildUrlFromRoute({ ...route, tab: "setup", selectedProvider: id })}
-                  onProvider={(id) => navigate({ tab: "setup", selectedProvider: id })}
+                  providerHref={(id) => buildUrlFromRoute({ ...route, tab: "telemetry", selectedProvider: id })}
+                  onProvider={(id) => navigate({ tab: "telemetry", selectedProvider: id })}
                   onOpenView={(nextTab, id) => navigate({ tab: nextTab, agents: [id] })}
                 />
               )}
@@ -1655,7 +1643,7 @@ export default function App() {
               )}
             </>
           )}
-          </ReportExportContext.Provider>
+          </ReportRefreshContext.Provider>
           </Suspense>
           </ReportErrorBoundary>
         </main>

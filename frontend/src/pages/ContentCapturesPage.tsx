@@ -14,7 +14,6 @@ import {
   DollarSign,
   Eye,
   FileText,
-  RefreshCw,
   Repeat,
   ShieldCheck,
   SlidersHorizontal,
@@ -46,6 +45,7 @@ import {
 } from "../lib/api";
 import { useChartTheme } from "../lib/chartTheme";
 import { useLocalization } from "../lib/localization";
+import { useReportRefresh } from "../lib/useAnalyticsData";
 import { useServerPagination } from "../lib/useServerPagination";
 
 interface ContentCapturesPageProps {
@@ -79,6 +79,7 @@ export function ContentCapturesPage({
   getUserHref,
 }: ContentCapturesPageProps) {
   const chartTheme = useChartTheme();
+  const reportRefresh = useReportRefresh();
   const { formatChartDate } = useLocalization();
   const [captureType, setCaptureType] = useState<CaptureTypeFilter>("");
   const reportScope = JSON.stringify([days, startDate, endDate, provider, team]);
@@ -96,6 +97,7 @@ export function ContentCapturesPage({
   const [data, setData] = useState<ContentCapturesResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [failed, setFailed] = useState(false);
+  const [retryTick, setRetryTick] = useState(0);
 
   const {
     pageSize,
@@ -142,7 +144,7 @@ export function ContentCapturesPage({
     };
   }, [days, startDate, endDate, provider, team, captureType, debouncedSearch, selectedSession, pageSize, offset]);
 
-  useEffect(() => load(), [load]);
+  useEffect(() => load(), [load, reportRefresh, retryTick]);
 
   const typeCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -302,7 +304,7 @@ export function ContentCapturesPage({
 
   if (failed && !data) {
     return (
-      <AnalyticsError retry={load}>
+      <AnalyticsError retry={() => setRetryTick((value) => value + 1)}>
         Could not load captured prompt and response payloads.
       </AnalyticsError>
     );
@@ -316,7 +318,7 @@ export function ContentCapturesPage({
       <div className="space-y-6">
         <PageHeading
           title="Prompt & Content Captures"
-          description="Inspect opt-in prompts, intent workflows, session cost correlations, and tool arguments routed through metis.content.captures."
+          description="Review captured prompts, responses, and tool arguments."
         />
         <div className="rounded-xl border border-emerald-200 bg-white p-6 shadow-xs">
           <div className="flex items-start gap-3">
@@ -325,18 +327,17 @@ export function ContentCapturesPage({
             </div>
             <div className="space-y-2">
               <h2 className="text-sm font-semibold text-slate-900">
-                Privacy-First mode is active
+                Content capture is off
               </h2>
               <p className="max-w-2xl text-xs leading-relaxed text-slate-600">
                 This workspace strips prompts, assistant responses, code snippets, and tool arguments
-                in memory at the HTTP edge before anything touches Redpanda or PostgreSQL. Switch to{" "}
-                <strong>Full Content Capture</strong> in Workspace Settings to start collecting
-                content payloads and prompt intelligence.
+                at the receiver. Enable <strong>Content Capture</strong> in Workspace Settings to collect
+                content sent by supported coding agents.
               </p>
               <div className="pt-1">
                 <Button variant="primary" onClick={onOpenWorkspaceSettings}>
                   <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-                  Open Workspace Privacy Settings
+                  Open Workspace Settings
                 </Button>
               </div>
             </div>
@@ -356,7 +357,7 @@ export function ContentCapturesPage({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <PageHeading
           title="Prompt & Content Captures"
-          description="Analyze opt-in prompts, intent workflows, session cost correlations, and raw payloads routed through metis.content.captures."
+          description="Review captured prompts, responses, and tool arguments, along with usage and session cost patterns."
         />
         <div className="flex flex-wrap items-center gap-2">
           <span
@@ -371,27 +372,14 @@ export function ContentCapturesPage({
             ) : (
               <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
             )}
-            {isFullCapture ? "Full Content Capture" : "Privacy-First (archived captures)"}
+            {isFullCapture ? "Content Capture" : "Metadata only · Archived data"}
           </span>
-          <Button onClick={load} disabled={loading}>
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
-            Refresh
-          </Button>
           <Button onClick={onOpenWorkspaceSettings}>
             <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-            Privacy Settings
+            Content Capture Settings
           </Button>
         </div>
       </div>
-
-      {data.insights.highlights.length > 0 && (
-        <InsightsPanel
-          storageKey="captures"
-          title="Prompt Intelligence — Automated Insights"
-          headline={data.insights.headline}
-          highlights={data.insights.highlights}
-        />
-      )}
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
         <KpiCard
@@ -451,6 +439,15 @@ export function ContentCapturesPage({
           icon={<ShieldCheck className="h-4 w-4" />}
         />
       </div>
+
+      {data.insights.highlights.length > 0 && (
+        <InsightsPanel
+          storageKey="captures"
+          title="Prompt Intelligence"
+          headline={data.insights.headline}
+          highlights={data.insights.highlights}
+        />
+      )}
 
       {/* Charts Row */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
@@ -601,7 +598,7 @@ export function ContentCapturesPage({
       )}
 
       {/* Breakdown Tables */}
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+      <div className="space-y-6">
         <DataTable
           title="Top Correlated Sessions"
           titleTooltipKey="captures_top_sessions"

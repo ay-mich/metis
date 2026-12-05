@@ -1,3 +1,4 @@
+import { useReportRefresh } from "../lib/useAnalyticsData";
 import { useEffect, useId, useRef, useState } from "react";
 import {
   Area,
@@ -146,6 +147,7 @@ export function ApiKeysSettings({
   const editDialogVersion = useRef(0);
   const editTitleId = useId();
 
+  const reportRefresh = useReportRefresh();
   const overviewRequest = useRef(0);
   const detailRequest = useRef(0);
   const prevSelectedKeyId = useRef<string | null>(selectedKeyId);
@@ -195,7 +197,7 @@ export function ApiKeysSettings({
 
   useEffect(() => {
     loadOverview();
-  }, [days, includeRevoked]);
+  }, [days, includeRevoked, reportRefresh]);
 
   useEffect(() => {
     if (selectedKeyId !== prevSelectedKeyId.current) {
@@ -210,7 +212,7 @@ export function ApiKeysSettings({
       setDetail(null);
       setDetailError(null);
     }
-  }, [selectedKeyId, days]);
+  }, [selectedKeyId, days, reportRefresh]);
 
   // Open/close native revoke <dialog>
   useEffect(() => {

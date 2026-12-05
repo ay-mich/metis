@@ -1,4 +1,4 @@
-# Metis
+# Metis Lantern
 
 **Open-source, self-hostable analytics for AI coding agents.** Track adoption, cost, and reliability across Claude Code, OpenAI Codex, Gemini CLI & Antigravity, GitHub Copilot, OpenCode, Cursor, Cline, and OpenRouter.
 
@@ -73,9 +73,9 @@ The workspace time zone applies to displayed timestamps, report date filters, ca
 
 Costs are stored and exported in USD. Automatic display uses AUD for Australian timezones, with an optional USD override. AUD amounts are indicative conversions using the quoted date’s [ECB reference rates](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html) throughout the selected report. USD totals include provider-reported amounts, model-catalog estimates, and known historical amounts. Requests with unavailable pricing are counted separately. Older telemetry may have a known amount without a recorded pricing source. Retries are deduplicated for spans with valid trace and span IDs and for logs with a stable `log.record.uid`.
 
-Use **Export data** on a report to open **Application Settings → Data Exports** with the current workspace and filters selected. Pick more reports to download their CSV files in the same ZIP.
+Use the download icon in the report header to open **Application Settings → Data Exports** with the current workspace and filters selected. Pick more reports to download their CSV files in the same ZIP. Administrators can include Prompt Captures metadata. Captured text and tool arguments stay in the Prompt Captures view.
 
-**Agent Setup → All-provider telemetry** compares adapter coverage, registered metric names, and observed signals across the workspace. Provider details show the same core coverage, with request counts broken down by client surface and token usage. Spend, Reliability, MCP, and Productivity chart exporter measurements alongside request and tool event reports. Overlapping exporters and event counters keep their own values and sources.
+**Health → Telemetry Coverage** compares adapter coverage, registered metric names, and observed signals across the workspace. **Health → System Health** shows receiver and pipeline diagnostics to administrators within their access scope. Provider details break down request counts by client surface and token usage. Spend, Reliability, MCP, and Productivity show exporter measurements alongside request and tool event reports.
 
 Codex setup enables a trace timing exporter alongside logs and metrics. OpenCode setup collects log events (enabling `capturePromptInLogs` only when the workspace uses Full Content Capture) and flushes aggregate metrics every 15 seconds. For VS Code's separate [Copilot Agent Host exporter](https://code.visualstudio.com/docs/agents/guides/monitoring-agents#configure-dynamic-headers), configure the Metis endpoint and an ingest authorization header through the managed headers provider; client content capture follows the workspace's privacy mode (`captureContent` in VS Code / `logPrompts` in Gemini CLI / `OTEL_LOG_USER_PROMPTS` in Claude Code).
 

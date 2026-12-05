@@ -49,12 +49,6 @@ export function Adoption({ interval: activeInterval = "week", ...filters }: Prop
     <div className="space-y-6">
       <InsightHeading
         page="adoption"
-        sections={[
-          { id: "adoption-patterns", label: "Activity patterns" },
-          { id: "adoption-cohorts", label: "Maturity cohorts" },
-          { id: "adoption-retention", label: "First-use retention" },
-          { id: "adoption-tools", label: "Tool usage" },
-        ]}
       />
       <AdoptionReport
         {...filters}

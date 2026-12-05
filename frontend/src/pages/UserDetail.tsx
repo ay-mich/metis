@@ -1,5 +1,5 @@
-import { ReportExportLink } from "../components/ReportExportLink";
 import { InsightBars } from "../components/InsightBars";
+import { ToolEventCount, useToolEventDrilldown } from "../components/ToolEventDrilldown";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Area,
@@ -41,8 +41,9 @@ import {
 } from "../lib/api";
 import { AnalyticsError } from "../components/AnalyticsError";
 import { getAgentLabel } from "../lib/agents";
+import { PRODUCT_NAME } from "../lib/brand";
 import { formatDate, useAppSettings, useLocalization } from "../lib/localization";
-import { useAnalyticsData } from "../lib/useAnalyticsData";
+import { useAnalyticsData, useReportRefresh } from "../lib/useAnalyticsData";
 import { useServerPagination } from "../lib/useServerPagination";
 import { formatMoneyAxis } from "../lib/money";
 import { useChartTheme } from "../lib/chartTheme";
@@ -100,6 +101,8 @@ export function UserDetail({
     [userIdentifier, days, agent, startDate, endDate, appSettings.default_dormant_days]
   );
   const { data, failed, retry } = useAnalyticsData(load);
+  const { openToolEvents, toolEventsDialog } = useToolEventDrilldown({ days, startDate, endDate, agent });
+  const reportRefresh = useReportRefresh();
 
   const [editing, setEditing] = useState(false);
   const [editDisplayName, setEditDisplayName] = useState("");
@@ -186,6 +189,7 @@ export function UserDetail({
     debouncedCaptureSearch,
     capturePageSize,
     captureOffset,
+    reportRefresh,
   ]);
 
   const formId = useId();
@@ -212,7 +216,7 @@ export function UserDetail({
 
   useEffect(() => {
     if (data?.profile) {
-      document.title = `${data.profile.display_name} | Metis`;
+      document.title = `${data.profile.display_name} | ${PRODUCT_NAME}`;
     }
   }, [data?.profile]);
 
@@ -232,7 +236,10 @@ export function UserDetail({
         align: "right",
         sortValue: (t) => t.calls,
         cellClassName: "tabular-nums",
-        render: (t) => t.calls.toLocaleString(),
+        render: (t) => (
+          <ToolEventCount count={t.calls} label={`View ${t.calls} calls for ${t.tool_name}`}
+            onOpen={() => openToolEvents({ tool_name: t.tool_name, outcome: "all", user_identifier: userIdentifier })} />
+        ),
       },
       {
         key: "accepted",
@@ -241,7 +248,10 @@ export function UserDetail({
         align: "right",
         sortValue: (t) => t.accepted,
         cellClassName: "tabular-nums text-emerald-700",
-        render: (t) => t.accepted.toLocaleString(),
+        render: (t) => (
+          <ToolEventCount count={t.accepted} label={`View ${t.accepted} accepted calls for ${t.tool_name}`}
+            onOpen={() => openToolEvents({ tool_name: t.tool_name, outcome: "accepted", user_identifier: userIdentifier })} />
+        ),
       },
       {
         key: "rejected",
@@ -250,7 +260,22 @@ export function UserDetail({
         align: "right",
         sortValue: (t) => t.rejected,
         cellClassName: "tabular-nums text-amber-700",
-        render: (t) => t.rejected.toLocaleString(),
+        render: (t) => (
+          <ToolEventCount count={t.rejected} label={`View ${t.rejected} rejected calls for ${t.tool_name}`}
+            onOpen={() => openToolEvents({ tool_name: t.tool_name, outcome: "rejected", user_identifier: userIdentifier })} />
+        ),
+      },
+      {
+        key: "failed",
+        label: "Failures",
+        tooltipKey: "tool_detail_failures",
+        align: "right",
+        sortValue: (t) => t.failed,
+        cellClassName: "tabular-nums text-rose-600",
+        render: (t) => t.failed === undefined ? "—" : (
+          <ToolEventCount count={t.failed} label={`View ${t.failed} failures for ${t.tool_name}`}
+            onOpen={() => openToolEvents({ tool_name: t.tool_name, outcome: "failed", user_identifier: userIdentifier })} />
+        ),
       },
       {
         key: "accept_rate_pct",
@@ -271,7 +296,7 @@ export function UserDetail({
         render: (t) => `${t.avg_duration_ms.toLocaleString()} ms`,
       },
     ],
-    []
+    [openToolEvents, userIdentifier]
   );
 
   const captureTypeCounts = useMemo(() => {
@@ -485,7 +510,6 @@ export function UserDetail({
               </>
             )}
           </button>}
-          <ReportExportLink />
         </div>
       </div>
 
@@ -598,10 +622,10 @@ export function UserDetail({
                     {(profile.provider_subscriptions?.length ?? 0) > 0
                       ? `Calculated from ${profile.provider_subscriptions!
                           .map((sub) => `${getAgentLabel(sub.agent_type)} (${formatMoney(sub.monthly_seat_cost_usd)}/mo)`)
-                          .join(" + ")}. Manage rates in Settings → Analytics.`
+                          .join(" + ")}. Manage rates in Settings → Costs & Reporting.`
                       : profile.seat_cost_source === "provider_subscription"
                         ? "USD 0.00/mo (no subscribed provider telemetry matched for this developer)."
-                        : "Calculated from workspace fallback seat rate. Configure provider plans in Settings → Analytics."}
+                        : "Calculated from workspace fallback seat rate. Configure provider plans in Settings → Costs & Reporting."}
                   </p>
                 )}
               </div>
@@ -1065,7 +1089,7 @@ export function UserDetail({
             const acceptRatePct =
               totalDecisions > 0 ? Number(((totalAccepted / totalDecisions) * 100).toFixed(1)) : null;
             return (
-              <div className="flex flex-wrap items-center gap-4 border-b border-slate-100 bg-slate-50/50 px-5 py-2 text-xs tabular-nums text-slate-600">
+              <div className="flex flex-wrap items-center gap-4 border-b border-slate-100 px-5 py-2 text-xs tabular-nums text-slate-600">
                 <span>
                   <strong className="text-slate-900">{data.top_tools.length.toLocaleString()}</strong> distinct tools
                 </span>
@@ -1135,7 +1159,7 @@ export function UserDetail({
                 <div className="flex flex-wrap items-center gap-3 text-xs tabular-nums text-slate-600">
                   {(userCaptures.privacy_mode ?? privacyMode) === "privacy_first" && (
                     <span className="inline-flex items-center rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700">
-                      Privacy-First (archived captures)
+                      Metadata only · Archived captures
                     </span>
                   )}
                   {userCaptures.summary.avg_prompt_chars > 0 && (
@@ -1178,6 +1202,7 @@ export function UserDetail({
         endDate={endDate}
         agent={agent}
       />
+      {toolEventsDialog}
     </div>
   );
 }

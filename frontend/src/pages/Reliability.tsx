@@ -347,6 +347,13 @@ export function Reliability({
         />
       </div>
 
+      <InsightsPanel
+        storageKey="reliability"
+        title="Reliability Insights"
+        headline={latencyRel.summary.total_requests + latencyRel.summary.total_errors > 0 ? `API error rate of ${latencyRel.summary.error_rate_pct}% for this date range.` : "No API request or error telemetry in this date range."}
+        highlights={highlights}
+      />
+
       <ReliabilityTrends daily={latencyRel.daily ?? []} />
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
         <ExporterTimingChart id="reliability-exporter-timing" rows={exporterLatency} title="Exporter Timing by Model" />
@@ -364,13 +371,6 @@ export function Reliability({
               { key: "with_cost", label: "Known cost", color: "amber" },
             ]} />
       </div>
-
-      <InsightsPanel
-        storageKey="reliability"
-        title="Reliability Insights"
-        headline={latencyRel.summary.total_requests + latencyRel.summary.total_errors > 0 ? `API error rate of ${latencyRel.summary.error_rate_pct}% for this date range.` : "No API request or error telemetry in this date range."}
-        highlights={highlights}
-      />
 
       <div id="reliability-models" className="scroll-mt-6"><DataTable
         title="Model Latency and API Errors"

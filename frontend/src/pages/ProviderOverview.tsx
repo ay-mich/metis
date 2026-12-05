@@ -73,8 +73,8 @@ export function ProviderOverview({ setupHref, onSetup, providerHref, onProvider,
   return <div className="space-y-6">
     <div className="space-y-2">
       {setupHref && <DrilldownLink href={setupHref} onNavigate={onSetup}>Agent Setup</DrilldownLink>}
-      <h1 className="text-xl font-semibold text-slate-900">All-provider telemetry</h1>
-      <p className="max-w-3xl text-sm text-slate-500">Compare available adapters and check what Metis has received and stored in this workspace.</p>
+      <h1 className="text-xl font-semibold text-slate-900">Telemetry Coverage</h1>
+      <p className="max-w-3xl text-sm text-slate-500">Check which agents are reporting and which signals have reached this workspace.</p>
     </div>
     <DataTable title="Provider Coverage" titleTooltipKey="provider_overview" rows={data.providers} columns={columns}
       rowKey={(row) => row.id} defaultSortKey="enabled" defaultSortDir="desc" searchPlaceholder="Search providers…" />

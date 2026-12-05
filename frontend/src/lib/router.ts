@@ -38,6 +38,21 @@ export interface RouteState {
   workspace: WorkspaceMode;
 }
 
+export function routeForTab(tab: Tab) {
+  return {
+    tab,
+    settingsSection: undefined,
+    selectedUser: null,
+    selectedTool: null,
+    selectedModel: null,
+    selectedClient: null,
+    selectedProvider: null,
+    selectedKeyId: null,
+    exportReport: undefined,
+    exportDeveloper: undefined,
+  };
+}
+
 const TAB_PATHS: Record<Tab, string> = {
   home: "/",
   changes: "/changes",
@@ -52,7 +67,7 @@ const TAB_PATHS: Record<Tab, string> = {
   system: "/system",
   keys: "/keys",
   setup: "/setup",
-  telemetry: "/setup/telemetry",
+  telemetry: "/health/telemetry",
   settings: "/settings",
   exports: "/settings/exports",
   profile: "/profile",
@@ -63,6 +78,7 @@ const PATH_TO_TAB = new Map<string, Tab>([
   ["/home", "home"],
   ["/insights", "productivity"],
   ["/deep-insights", "productivity"],
+  ["/setup/telemetry", "telemetry"],
 ]);
 
 const SETTINGS_SECTIONS = new Map<string, NonNullable<RouteState["settingsSection"]>>([
@@ -244,11 +260,12 @@ export function parseRouteFromLocation(
     }
   }
 
-  if (normPath.startsWith("/setup/providers/")) {
-    const providerId = safeDecode(normPath.slice("/setup/providers/".length)).trim();
+  const providerPath = /^\/(?:setup\/providers|health\/telemetry)\/(.+)$/.exec(normPath);
+  if (providerPath) {
+    const providerId = safeDecode(providerPath[1]).trim();
     if (providerId) {
       return {
-        tab: "setup",
+        tab: "telemetry",
         selectedUser: null,
         selectedTool: null,
         selectedModel: null,
@@ -295,9 +312,8 @@ export function parseRouteFromLocation(
   const rawReport = params.get("report");
   const exportDeveloper = tab === "exports" ? params.get("developer")?.trim() || undefined : undefined;
   const exportReport =
-    tab === "exports" && rawReport &&
-    (["seats", "spend", "cache", "adoption", "productivity", "mcp", "reliability", "changes"].includes(rawReport)
-      || (rawReport === "developer" && exportDeveloper))
+    tab === "exports" && rawReport && /^[a-z][a-z0-9_-]{0,63}$/.test(rawReport) &&
+    (rawReport !== "developer" || exportDeveloper)
       ? rawReport as ReportSection : undefined;
   return {
     tab,
@@ -353,7 +369,7 @@ export function buildUrlFromRoute(state: RouteState): string {
       params.set("from", state.tab);
     }
   } else if (state.selectedProvider) {
-    pathname = `/setup/providers/${encodeURIComponent(state.selectedProvider)}`;
+    pathname = `/health/telemetry/${encodeURIComponent(state.selectedProvider)}`;
   } else if (state.tab === "keys" && state.selectedKeyId) {
     pathname = `/keys/${encodeURIComponent(state.selectedKeyId)}`;
   } else if (state.tab === "settings" && state.settingsSection) {

@@ -170,7 +170,7 @@ export function SetupPage({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <DrilldownLink href={telemetryHref} onNavigate={onTelemetry}>All-provider telemetry</DrilldownLink>
+          <DrilldownLink href={telemetryHref} onNavigate={onTelemetry}>Telemetry Coverage</DrilldownLink>
           {onRedoOnboarding && (
           <button
             type="button"
@@ -187,7 +187,7 @@ export function SetupPage({
       {isFullCapture ? (
         <AlertBanner variant="indigo" icon={<Eye className="h-4 w-4" />}>
           <span className="font-semibold">Content capture is on.</span> When supported agents send
-          prompts, responses, or tool arguments, Metis routes them through the isolated{" "}
+          prompts, responses, or tool arguments, the receiver routes them through the isolated{" "}
           <code className="text-[11px]">metis.content.captures</code> topic. The workspace's database
           retention is {data.content_retention_days} days. Running{" "}
           <code className="text-[11px]">install-metis.sh</code> enables client content logging
@@ -195,7 +195,7 @@ export function SetupPage({
         </AlertBanner>
       ) : (
         <AlertBanner variant="emerald" icon={<ShieldCheck className="h-4 w-4" />}>
-          <span className="font-semibold">Content capture is off.</span> Metis keeps allowlisted
+          <span className="font-semibold">Content capture is off.</span> The receiver keeps allowlisted
           usage metadata and drops prompts, responses, code snippets, and tool arguments at the
           receiver before telemetry reaches Redpanda or PostgreSQL.
         </AlertBanner>

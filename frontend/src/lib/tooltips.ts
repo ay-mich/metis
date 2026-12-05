@@ -229,9 +229,21 @@ const TOOLTIPS = {
     title: "Export report data",
     text: "Opens Data Exports in Application Settings with the current report and filters prefilled.",
   },
+  report_refresh: {
+    title: "Refresh report data",
+    text: "Fetch the latest data for this workspace and keep the current filters.",
+  },
+  overview_active_developers: {
+    title: "Daily active developers",
+    text: "Distinct developers with observed coding-agent activity on each workspace calendar day.",
+  },
+  overview_daily_requests: {
+    title: "Daily API requests",
+    text: "API requests reported by connected agents on each workspace calendar day, including subscription activity when the exporter reports requests.",
+  },
   report_exports: {
     title: "Data exports",
-    text: "Download CSV tables from selected reports in this workspace. Exports contain aggregate report data and use the same ranking limits as the dashboard.",
+    text: "Download CSV tables from selected reports in this workspace. The selected filters apply where the report supports them. Prompt Captures includes retained metadata only.",
   },
   report_export_selection: {
     title: "Select all reports",
@@ -268,10 +280,6 @@ const TOOLTIPS = {
   monthly_seat_fee: {
     title: "Monthly seat fee",
     text: "Effective monthly license cost per developer, automatically summed from configured provider subscriptions they use or overridden per seat.",
-  },
-  insight_section_links: {
-    title: "On this page",
-    text: "Jump directly to a section while keeping your workspace and filters.",
   },
   developer_profile_link: {
     title: "Developer profile",
@@ -500,7 +508,7 @@ const TOOLTIPS = {
   },
   user_recent_activity: {
     title: "Recent Activity Log",
-    text: "Chronological metadata for individual API requests and tool calls. Raw prompts and tool arguments stay omitted in Privacy-First mode and are isolated under Prompt Captures when Full Content Capture is enabled.",
+    text: "Chronological metadata for individual API requests and tool calls. Prompt and tool payloads can be viewed in Prompt Captures when a workspace enables content capture.",
   },
   activity_timestamp: {
     title: "Timestamp",
@@ -784,9 +792,15 @@ const TOOLTIPS = {
   detail_api_errors: { title: "API errors", text: "Number of failed API calls recorded during the selected period." },
   tool_detail_accept_rate: { title: "Accept rate", text: "Share of tool calls with a recorded approval or rejection that were approved." },
   tool_detail_success_rate: { title: "Success rate", text: "Share of tool calls with a reported execution outcome that succeeded." },
-  tool_detail_failures: { title: "Tool failures", text: "Number of tool calls with a recorded failed execution." },
+  tool_detail_failures: { title: "Tool failures", text: "Number of tool calls with a recorded failed execution. Select a nonzero count to see the matching events." },
   tool_detail_developers: { title: "Active developers", text: "Distinct developers who called this tool in the selected period." },
   tool_detail_duration: { title: "Average and P95 duration", text: "Mean tool execution time and the duration at or below which 95% of timed calls completed." },
+  tool_event_rows: { title: "Tool event details", text: "Individual events behind the selected count, ordered newest first. Each row shows the metadata reported for that call." },
+  tool_event_time: { title: "Event time", text: "Time reported by the agent for this tool event, displayed in the workspace time zone." },
+  tool_event_developer: { title: "Developer", text: "Developer identifier attributed to this tool event." },
+  tool_event_decision: { title: "Developer decision", text: "Whether the developer accepted or rejected the call when the agent reported a decision." },
+  tool_event_outcome: { title: "Execution outcome", text: "Whether the agent reported the execution as successful or failed. A missing result appears as Not reported." },
+  tool_event_duration: { title: "Execution duration", text: "Elapsed time reported by the agent for this individual call." },
   model_detail_request_errors: { title: "Requests and errors", text: "Model API requests, failed calls, and reported rate-limit or overload responses." },
   model_detail_cache_reasoning: { title: "Cache and reasoning", text: "Cache hits are a share of prompt tokens. Reasoning is a share of output tokens." },
   client_detail_duration: { title: "Average and P95 latency", text: "Mean request duration and the duration at or below which 95% of timed requests completed on this client version." },
@@ -1242,7 +1256,7 @@ const TOOLTIPS = {
   },
   privacy_mode: {
     title: "Telemetry Privacy Mode",
-    text: "Privacy-First strips prompts, responses, and tool arguments in memory at the edge. Full Content Capture routes them to the isolated metis.content.captures Redpanda topic and database table.",
+    text: "Metadata-only mode drops prompts, responses, and tool arguments before the broker. Content capture routes supported payloads to an isolated topic and database table.",
   },
   content_retention_days: {
     title: "Content Capture Retention",
@@ -1254,7 +1268,7 @@ const TOOLTIPS = {
   },
   content_captures_table: {
     title: "Captured Content Payloads",
-    text: "Recent prompt, response, and tool-argument payloads stored when Full Content Capture is enabled for this workspace.",
+    text: "Recent prompt, response, and tool-argument payloads stored when content capture is enabled for this workspace.",
   },
   captures_total: {
     title: "Captured Payloads",
@@ -1334,7 +1348,7 @@ const TOOLTIPS = {
   },
   home_prompt_intelligence: {
     title: "Prompt Intelligence Summary",
-    text: "High-level summary of opt-in captured prompts, leading developer workflow, and retry signals in this Full Content Capture workspace.",
+    text: "High-level summary of opt-in captured prompts, leading developer workflow, and retry signals while content capture is enabled.",
   },
   user_prompt_profile: {
     title: "Developer Prompt & Capture Profile",

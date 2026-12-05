@@ -1,4 +1,3 @@
-import { ReportExportLink } from "../components/ReportExportLink";
 import { useEffect, useMemo, useState } from "react";
 import {
   Bot,
@@ -7,7 +6,6 @@ import {
   History,
   KeyRound,
   Layers,
-  RefreshCw,
   User,
   Users,
 } from "lucide-react";
@@ -20,6 +18,7 @@ import {
   type ChangesResponse,
 } from "../lib/api";
 import { formatDateTime, useAppSettings } from "../lib/localization";
+import { useReportRefresh } from "../lib/useAnalyticsData";
 import { useServerPagination } from "../lib/useServerPagination";
 
 type ChangesSortBy = "occurred_at" | "actor" | "category" | "action";
@@ -212,6 +211,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
   const [actor, setActor] = useState("");
   const [sortBy, setSortBy] = useState<ChangesSortBy>("occurred_at");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
+  const reportRefresh = useReportRefresh();
   const [refreshTick, setRefreshTick] = useState(0);
 
   const {
@@ -260,7 +260,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
     return () => {
       controller.abort();
     };
-  }, [days, startDate, endDate, category, actor, debouncedSearch, pageSize, offset, sortBy, sortDir, refreshTick]);
+  }, [days, startDate, endDate, category, actor, debouncedSearch, pageSize, offset, sortBy, sortDir, refreshTick, reportRefresh]);
 
   const columns = useMemo<Column<AuditChangeEntry>[]>(
     () => [
@@ -382,17 +382,6 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
           <p className="mt-0.5 text-xs text-slate-500">
             Audit trail of accounts, team labels, providers, seat costs, and API keys changed in this workspace.
           </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setRefreshTick((t) => t + 1)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
-            Refresh
-          </button>
-          <ReportExportLink />
         </div>
       </div>
 

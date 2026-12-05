@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildUrlFromRoute, parseRouteFromLocation } from "../src/lib/router.ts";
+import { buildUrlFromRoute, parseRouteFromLocation, routeForTab } from "../src/lib/router.ts";
 
 test("/deep-insights maps to the productivity tab", () => {
   const route = parseRouteFromLocation("/deep-insights", "");
@@ -8,13 +8,39 @@ test("/deep-insights maps to the productivity tab", () => {
   assert.equal(buildUrlFromRoute(route), "/productivity");
 });
 
-test("telemetry overview and provider drilldowns preserve the demo workspace", () => {
-  const overview = parseRouteFromLocation("/setup/telemetry", "?workspace=demo");
-  assert.equal(overview.tab, "telemetry");
-  assert.equal(buildUrlFromRoute(overview), "/setup/telemetry?workspace=demo");
-  const provider = parseRouteFromLocation("/setup/providers/gemini_cli", "?workspace=demo");
-  assert.equal(provider.selectedProvider, "gemini_cli");
-  assert.equal(buildUrlFromRoute(provider), "/setup/providers/gemini_cli?workspace=demo");
+test("telemetry bookmarks and provider drilldowns open under Health with the same workspace", () => {
+  for (const path of ["/setup/telemetry", "/health/telemetry"]) {
+    const overview = parseRouteFromLocation(path, "?workspace=demo");
+    assert.equal(overview.tab, "telemetry");
+    assert.equal(buildUrlFromRoute(overview), "/health/telemetry?workspace=demo");
+  }
+  for (const path of ["/setup/providers/gemini_cli", "/health/telemetry/gemini_cli"]) {
+    const provider = parseRouteFromLocation(path, "?workspace=demo");
+    assert.equal(provider.tab, "telemetry");
+    assert.equal(provider.selectedProvider, "gemini_cli");
+    assert.equal(buildUrlFromRoute(provider), "/health/telemetry/gemini_cli?workspace=demo");
+  }
+});
+
+test("exports preserve capture and future catalog hints in the current report scope", () => {
+  const query = "?report=captures&agent=codex&team=Core&days=14";
+  const route = parseRouteFromLocation("/settings/exports", query);
+  assert.equal(route.exportReport, "captures");
+  assert.equal(route.days, 14);
+  assert.deepEqual(route.teams, ["Core"]);
+  assert.deepEqual(route.agents, ["codex"]);
+  assert.equal(parseRouteFromLocation("/settings/exports", "?report=future_report").exportReport, "future_report");
+  assert.equal(parseRouteFromLocation("/settings/exports", "?report=developer").exportReport, undefined);
+  assert.equal(parseRouteFromLocation("/settings/exports", "?report=%3Cinvalid%3E").exportReport, undefined);
+});
+
+test("top-level sidebar URLs leave the current drill-down and keep workspace and filters", () => {
+  const detail = parseRouteFromLocation("/tools/exec_command", "?workspace=demo&days=14&agent=codex");
+  const destination = new URL(buildUrlFromRoute({ ...detail, ...routeForTab("home") }), "http://localhost");
+  assert.equal(destination.pathname, "/");
+  assert.equal(destination.searchParams.get("workspace"), "demo");
+  assert.equal(destination.searchParams.get("days"), "14");
+  assert.equal(destination.searchParams.get("agent"), "codex");
 });
 
 test("application settings tabs deep-link and preserve existing export links", () => {

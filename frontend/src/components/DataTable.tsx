@@ -48,6 +48,7 @@ interface DataTableProps<T> {
   defaultSortKey?: string;
   defaultSortDir?: "asc" | "desc";
   searchPlaceholder?: string;
+  searchable?: boolean;
   emptyMessage?: string;
   toolbarLeft?: ReactNode;
   toolbarRight?: ReactNode;
@@ -82,6 +83,7 @@ export function DataTable<T>({
   defaultSortKey,
   defaultSortDir = "desc",
   searchPlaceholder = "Search all columns…",
+  searchable = true,
   emptyMessage = "No matching records.",
   toolbarLeft,
   toolbarRight,
@@ -241,7 +243,7 @@ export function DataTable<T>({
 
         <div className="flex flex-wrap items-center gap-2.5">
           {toolbarRight}
-          <div className="relative">
+          {searchable && <div className="relative">
             <Search
               className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
               aria-hidden="true"
@@ -264,7 +266,7 @@ export function DataTable<T>({
                 <X className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
             )}
-          </div>
+          </div>}
           <span className="text-[11px] tabular-nums text-slate-400">
             {serverPagination
               ? `${serverPagination.total.toLocaleString()} ${itemLabel}`
