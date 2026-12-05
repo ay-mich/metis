@@ -2,7 +2,7 @@
 info:
   name: Accept Workspace Invitation
   type: http
-  seq: 23
+  seq: 24
 http:
   method: POST
   url: '{{base_url}}/api/v1/workspaces/invitations/accept'

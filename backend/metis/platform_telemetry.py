@@ -59,6 +59,21 @@ def _truncate_hour(ts: datetime) -> datetime:
     return utc.replace(minute=0, second=0, microsecond=0)
 
 
+async def _live_workspace_records(
+    conn: asyncpg.Connection, records: list[tuple],
+) -> list[tuple]:
+    if not records:
+        return records
+    # Hold key-share locks through the write so a concurrent delete cannot
+    # invalidate another workspace's buffered telemetry through the foreign key.
+    parents = await conn.fetch(
+        "SELECT id FROM lock_platform_telemetry_orgs($1::uuid[]) AS orgs(id)",
+        sorted({record[0] for record in records}),
+    )
+    live_orgs = {row["id"] for row in parents}
+    return [record for record in records if record[0] in live_orgs]
+
+
 def get_process_resource_usage() -> dict[str, float]:
     """Return current process uptime, RSS memory (MB), and CPU times using stdlib only."""
     usage = resource.getrusage(resource.RUSAGE_SELF)
@@ -132,6 +147,7 @@ class PipelineMetricSample:
     messages_published: int = 0
     messages_consumed: int = 0
     messages_deduplicated: int = 0
+    captures_policy_discarded: int = 0
     dlq_count: int = 0
     publish_timeouts: int = 0
     offset_commit_failures: int = 0
@@ -215,6 +231,7 @@ class PlatformTelemetryCollector:
         messages_published: int = 0,
         messages_consumed: int = 0,
         messages_deduplicated: int = 0,
+        captures_policy_discarded: int = 0,
         dlq_count: int = 0,
         publish_timeouts: int = 0,
         offset_commit_failures: int = 0,
@@ -237,6 +254,7 @@ class PlatformTelemetryCollector:
                 messages_published=max(0, int(messages_published)),
                 messages_consumed=max(0, int(messages_consumed)),
                 messages_deduplicated=max(0, int(messages_deduplicated)),
+                captures_policy_discarded=max(0, int(captures_policy_discarded)),
                 dlq_count=max(0, int(dlq_count)),
                 publish_timeouts=max(0, int(publish_timeouts)),
                 offset_commit_failures=max(0, int(offset_commit_failures)),
@@ -412,15 +430,7 @@ class PlatformTelemetryCollector:
             records = workspace_records if org_id is not None else instance_records
             records.append((org_id or self.default_org_id, hour, route_group, *vals))
         async with control_connection(self.pool, transaction=True) as conn:
-            if workspace_records:
-                # A buffered sample can outlive its workspace. Lock surviving parents
-                # until the rollup commits so a concurrent delete cannot race the FK.
-                parents = await conn.fetch(
-                    "SELECT id FROM organizations WHERE id = ANY($1::uuid[]) ORDER BY id FOR KEY SHARE",
-                    sorted({record[0] for record in workspace_records}),
-                )
-                live_orgs = {row["id"] for row in parents}
-                workspace_records = [record for record in workspace_records if record[0] in live_orgs]
+            workspace_records = await _live_workspace_records(conn, workspace_records)
             for table, records in (
                 ("platform_http_hourly", instance_records),
                 ("platform_workspace_http_hourly", workspace_records),
@@ -470,6 +480,7 @@ class PlatformTelemetryCollector:
                     s.flush_duration_ms,
                     s.queue_depth,
                     s.lag_sec,
+                    s.captures_policy_discarded,
                 ]
             else:
                 cur[0] += s.messages_received
@@ -485,12 +496,16 @@ class PlatformTelemetryCollector:
                 cur[10] = max(cur[10], s.flush_duration_ms)
                 cur[11] = max(cur[11], s.queue_depth)
                 cur[12] = max(cur[12], s.lag_sec)
+                cur[13] += s.captures_policy_discarded
 
         records = [
             (org_id, hour, backend, *vals)
             for (org_id, hour, backend), vals in buckets.items()
         ]
         async with control_connection(self.pool, transaction=True) as conn:
+            records = await _live_workspace_records(conn, records)
+            if not records:
+                return
             await conn.executemany(
                 """
                 INSERT INTO platform_pipeline_hourly (
@@ -498,9 +513,9 @@ class PlatformTelemetryCollector:
                     messages_received, messages_published, messages_consumed,
                     messages_deduplicated, dlq_count, publish_timeouts,
                     offset_commit_failures, flush_batches, flush_errors,
-                    total_flush_ms, max_flush_ms, max_queue_depth, max_lag_sec
+                    total_flush_ms, max_flush_ms, max_queue_depth, max_lag_sec, captures_policy_discarded
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
                 ON CONFLICT (org_id, bucket_hour, ingest_backend) DO UPDATE SET
                     messages_received      = platform_pipeline_hourly.messages_received + EXCLUDED.messages_received,
                     messages_published     = platform_pipeline_hourly.messages_published + EXCLUDED.messages_published,
@@ -514,7 +529,9 @@ class PlatformTelemetryCollector:
                     total_flush_ms         = platform_pipeline_hourly.total_flush_ms + EXCLUDED.total_flush_ms,
                     max_flush_ms           = GREATEST(platform_pipeline_hourly.max_flush_ms, EXCLUDED.max_flush_ms),
                     max_queue_depth        = GREATEST(platform_pipeline_hourly.max_queue_depth, EXCLUDED.max_queue_depth),
-                    max_lag_sec            = GREATEST(platform_pipeline_hourly.max_lag_sec, EXCLUDED.max_lag_sec)
+                    max_lag_sec            = GREATEST(platform_pipeline_hourly.max_lag_sec, EXCLUDED.max_lag_sec),
+                    captures_policy_discarded = platform_pipeline_hourly.captures_policy_discarded
+                                                + EXCLUDED.captures_policy_discarded
                 """,
                 records,
             )
@@ -535,6 +552,9 @@ class PlatformTelemetryCollector:
             for s in samples
         ]
         async with control_connection(self.pool, transaction=True) as conn:
+            records = await _live_workspace_records(conn, records)
+            if not records:
+                return
             await conn.executemany(
                 """
                 INSERT INTO platform_dlq_events (

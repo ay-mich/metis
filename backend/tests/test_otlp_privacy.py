@@ -1507,7 +1507,10 @@ async def test_worker_skips_queued_content_captures_after_opt_out() -> None:
         async def fetch(self, sql: str, *args):
             if "lock_capture_policies" in sql:
                 requested = set(args[0])
-                return [{"org_id": oid, "capture_generation": 2} for oid in (org_opted_in,) if oid in requested]
+                return [
+                    {"org_id": oid, "capture_generation": 2, "content_retention_days": 14}
+                    for oid in (org_opted_in,) if oid in requested
+                ]
             return []
 
         async def executemany(self, sql: str, rows) -> None:

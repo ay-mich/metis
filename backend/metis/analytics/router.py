@@ -156,11 +156,11 @@ def _validate_date_range(start_date: date | None, end_date: date | None) -> None
 
 
 async def _report_scope(
-    request: Request, start_date: date | None, end_date: date | None,
+    request: Request, start_date: date | None, end_date: date | None, *, settings_org_id: UUID | None = None,
 ) -> tuple[AnalyticsRepository, UUID, dict[str, Any]]:
     _validate_date_range(start_date, end_date)
     repo, org_id = _get_repo(request), _get_org_id(request)
-    preferences = (await repo.get_app_settings(org_id))["settings"]
+    preferences = (await repo.get_app_settings(settings_org_id or org_id))["settings"]
     timezone = report_zone(str(preferences.get("timezone") or "UTC")).key
     if start_date is not None and end_date is None:
         today = datetime.now(report_zone(timezone)).date()
@@ -1894,25 +1894,17 @@ class UpdateDlqStatusRequest(BaseModel):
     status: Literal["quarantined", "acknowledged", "resolved"]
 
 
-def _is_operator_health_context(request: Request, org_id: UUID) -> bool:
+def _is_operator_health_context(request: Request) -> bool:
     """Return True when the caller is authorized to view instance-wide runtime metrics."""
-    if settings.deployment_mode == "local":
-        return True
     principal = get_current_principal(request)
-    if settings.auth_mode == "none" or principal is None or principal.auth_method == "password":
+    if settings.auth_mode == "none" or (principal is not None and principal.auth_method == "password"):
         return True
     operator_emails = {
         email.strip().lower()
         for email in settings.operator_emails.split(",")
         if email.strip()
     }
-    if (principal.email or "").lower() in operator_emails:
-        return True
-    return (
-        not settings.public_signup_enabled
-        and not settings.billing_enabled
-        and org_id == getattr(request.app.state, "default_org_id", None)
-    )
+    return principal is not None and (principal.email or "").lower() in operator_emails
 
 
 @router.get("/system/health")
@@ -1922,10 +1914,11 @@ async def get_system_health(
     start_date: Annotated[date | None, Query()] = None,
     end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
-    repo, org_id, preferences = await _report_scope(request, start_date, end_date)
-
+    org_id = _get_org_id(request)
     is_demo = org_id == getattr(request.app.state, "demo_org_id", None)
-    operator_context = (not is_demo) and _is_operator_health_context(request, org_id)
+    operator_context = not is_demo and _is_operator_health_context(request)
+    instance_org_id = request.app.state.default_org_id if operator_context else None
+    repo, _, preferences = await _report_scope(request, start_date, end_date, settings_org_id=instance_org_id)
     if is_demo:
         from metis.demo import demo_runtime_snapshot
 
@@ -1944,6 +1937,7 @@ async def get_system_health(
         end_date=end_date,
         timezone=preferences["timezone"],
         runtime=runtime,
+        instance_org_id=instance_org_id,
         include_snapshots=is_operator,
         include_dlq_internals=is_operator,
     )

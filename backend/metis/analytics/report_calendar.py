@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import asyncpg
 
-from metis.tenant import tenant_connection
+from metis.tenant import control_connection, tenant_connection
 
 SQL_ZONE = "COALESCE(NULLIF(current_setting('metis.report_timezone', true), ''), 'UTC')"
 
@@ -29,14 +29,18 @@ def report_midnight(day: date, timezone: str) -> datetime:
 
 
 @asynccontextmanager
-async def report_connection(pool: asyncpg.Pool, org_id: UUID, timezone: str) -> AsyncIterator[asyncpg.Connection]:
-    if timezone == "UTC":
-        async with tenant_connection(pool, org_id) as conn:
-            yield conn
-    else:
-        async with tenant_connection(pool, org_id, transaction=True) as conn:
+async def report_connection(
+    pool: asyncpg.Pool, org_id: UUID, timezone: str, *, instance_wide: bool = False,
+) -> AsyncIterator[asyncpg.Connection]:
+    local_timezone = timezone != "UTC"
+    connection = (
+        control_connection(pool, transaction=local_timezone) if instance_wide
+        else tenant_connection(pool, org_id, transaction=local_timezone)
+    )
+    async with connection as conn:
+        if local_timezone:
             await conn.execute("SELECT set_config('metis.report_timezone', $1, true)", report_zone(timezone).key)
-            yield conn
+        yield conn
 
 
 def report_rollup(

@@ -2,7 +2,7 @@
 info:
   name: Delete Provider Subscription
   type: http
-  seq: 10
+  seq: 11
 http:
   method: DELETE
   url: '{{base_url}}/api/v1/pricing/subscriptions/:agent_type'

@@ -2,7 +2,7 @@
 info:
   name: Create Checkout Session
   type: http
-  seq: 16
+  seq: 17
 http:
   method: POST
   url: '{{base_url}}/api/v1/billing/checkout'

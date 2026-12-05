@@ -2,7 +2,7 @@
 info:
   name: Upsert Provider Subscription
   type: http
-  seq: 25
+  seq: 26
 http:
   method: PUT
   url: '{{base_url}}/api/v1/pricing/subscriptions'

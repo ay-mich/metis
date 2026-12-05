@@ -8,6 +8,7 @@ import json
 import os
 import re
 import runpy
+import shutil
 import stat
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from starlette.requests import Request
 
 from metis import __version__
 from metis.auth import ResolvedKey
+from metis.ingest import install_files
 from metis.ingest.install_files import update_managed_settings
 from metis.ingest.installer import get_install_script, render_install_script
 from metis.ingest.router import get_agent_config
@@ -516,3 +518,168 @@ def test_installer_handles_null_sections_and_restores_them(tmp_path, agent, path
     removed = _run_installer(tmp_path, "--agent", agent, "--uninstall", key="")
     assert removed.returncode == 0, removed.stderr
     assert json.loads(target.read_text()) == config
+
+
+
+def test_interrupted_installer_rotation_can_still_be_uninstalled(tmp_path, monkeypatch):
+    path = tmp_path / "settings.json"
+    original = {"telemetry": {"enabled": False}}
+    first = {("telemetry", "enabled"): True, ("telemetry", "otlpEndpoint"): "https://previous.example.test"}
+    second = {**first, ("telemetry", "otlpEndpoint"): "https://updated.example.test"}
+    update_managed_settings(path, original, "fixture", first, uninstall=False, legacy_owned=False)
+    real_write = install_files.write_config
+
+    def interrupted_write(target, *args, **kwargs):
+        if target == path:
+            raise OSError("interrupted right before replacing the active configuration")
+        real_write(target, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(install_files, "write_config", interrupted_write)
+        with pytest.raises(OSError, match="interrupted"):
+            update_managed_settings(
+                path, json.loads(path.read_text()), "fixture", second, uninstall=False, legacy_owned=False,
+            )
+
+    update_managed_settings(
+        path, json.loads(path.read_text()), "fixture", second, uninstall=True, legacy_owned=False,
+    )
+    assert json.loads(path.read_text()) == {"telemetry": {"enabled": False}}
+    assert not path.with_name("settings.json.metis-fixture.json").exists()
+
+
+def test_managed_installer_serializes_config_reads_and_state_updates(tmp_path, monkeypatch):
+    path = tmp_path / "settings.json"
+    original = {"telemetry": {"enabled": False}}
+    path.write_text(json.dumps(original))
+    first_waiting = threading.Event()
+    allow_first = threading.Event()
+    second_attempted = threading.Event()
+    second_read = threading.Event()
+    errors = []
+    old_write = install_files.write_config
+    old_flock = install_files.fcntl.flock
+
+    def write(target, *args, **kwargs):
+        if target == path and threading.current_thread().name == "first-rotation":
+            first_waiting.set()
+            assert allow_first.wait(timeout=5)
+        return old_write(target, *args, **kwargs)
+
+    def flock(fd, flags):
+        if threading.current_thread().name == "second-rotation":
+            second_attempted.set()
+        return old_flock(fd, flags)
+
+    def rotate(endpoint, *, uninstall=False):
+        with install_files.lock_managed_config(path, create=not uninstall):
+            config = json.loads(install_files.read_config(path))
+            if threading.current_thread().name == "second-rotation":
+                second_read.set()
+            update_managed_settings(
+                path, config, "fixture", {("telemetry", "otlpEndpoint"): endpoint},
+                uninstall=uninstall, legacy_owned=False,
+            )
+
+    def run(endpoint):
+        try:
+            rotate(endpoint)
+        except (AssertionError, OSError, ValueError, TypeError, KeyError) as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(install_files, "write_config", write)
+    monkeypatch.setattr(install_files.fcntl, "flock", flock)
+    first = threading.Thread(target=run, args=("https://first.example.test",), name="first-rotation")
+    second = threading.Thread(target=run, args=("https://second.example.test",), name="second-rotation")
+    first.start()
+    try:
+        assert first_waiting.wait(timeout=5)
+        second.start()
+        assert second_attempted.wait(timeout=5)
+        assert not second_read.is_set()
+    finally:
+        allow_first.set()
+        first.join(timeout=5)
+        if second.ident is not None:
+            second.join(timeout=5)
+    assert not first.is_alive() and not second.is_alive() and not errors
+    assert second_read.is_set()
+    assert json.loads(path.read_text())["telemetry"]["otlpEndpoint"] == "https://second.example.test"
+    rotate("", uninstall=True)
+    assert json.loads(path.read_text()) == original
+
+
+def test_shell_agent_launchers_isolate_credentials_and_upgrade_existing_blocks(tmp_path):
+    rc = tmp_path / ".zshrc"
+    rc.write_text(
+        'export UNRELATED=keep\n'
+        '# >>> metis-copilot >>>\n'
+        'export COPILOT_OTEL_ENABLED=true\n'
+        'export OTEL_EXPORTER_OTLP_ENDPOINT=https://copilot.example.test\n'
+        'export OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer fixture_copilot"\n'
+        '# <<< metis-copilot <<<\n'
+    )
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for agent in ("copilot", "cline"):
+        binary = bindir / agent
+        binary.write_text(
+            '#!/bin/bash\n'
+            'printf "%s\\n" "$1" "${OTEL_EXPORTER_OTLP_ENDPOINT:-unset}" '
+            '"${OTEL_EXPORTER_OTLP_HEADERS:-unset}" "${CLINE_OTEL_EXPORTER_OTLP_ENDPOINT:-unset}" '
+            '"${CLINE_OTEL_EXPORTER_OTLP_HEADERS:-unset}"\n'
+        )
+        binary.chmod(0o700)
+
+    result = _run_installer(tmp_path, "--agent", "cline", "--endpoint", "https://cline.example.test", key="fixture_cline")
+    assert result.returncode == 0, result.stderr
+
+    command = (
+        'source "$1" && '
+        'test "$UNRELATED" = keep && test -z "${OTEL_EXPORTER_OTLP_ENDPOINT+x}" && '
+        'test -z "${OTEL_EXPORTER_OTLP_HEADERS+x}" && test -z "${CLINE_OTEL_EXPORTER_OTLP_HEADERS+x}" && '
+        'alias copilot >/dev/null && alias cline >/dev/null && '
+        'metis-copilot "arg with spaces" && metis-cline cline "another arg"'
+    )
+    for shell in ("bash", "zsh"):
+        if shutil.which(shell) is None:
+            continue
+        session = subprocess.run(
+            [shell, "-c", command, shell, str(rc)], env={"PATH": f"{bindir}:{os.defpath}"},
+            capture_output=True, text=True, check=True,
+        )
+        assert session.stdout.splitlines() == [
+            "arg with spaces", "https://copilot.example.test", "Authorization=Bearer fixture_copilot", "unset", "unset",
+            "another arg", "unset", "unset", "https://cline.example.test", "Authorization=Bearer fixture_cline",
+        ]
+
+    removed = _run_installer(tmp_path, "--agent", "cline", "--uninstall")
+    assert removed.returncode == 0, removed.stderr
+    assert "metis-cline" not in rc.read_text()
+    assert "metis-copilot()" in rc.read_text()
+
+
+def test_copilot_mdm_writes_supported_schema_and_upgrades_legacy_config(tmp_path):
+    target = tmp_path / "managed-settings.json"
+    origin = "https://metis.example.test"
+    script = render_install_script(origin).replace(
+        "/Library/Application Support/GitHubCopilot/managed-settings.json", str(target),
+    ).replace("/etc/github-copilot/managed-settings.json", str(target))
+    existing = {"telemetry": {"headers": {"X-Existing": "keep"}, "protocol": "http/json"}}
+    target.write_text(json.dumps(existing))
+    install_files.update_managed_settings(
+        target, json.loads(target.read_text()), "copilot-mdm",
+        {("telemetry", "otlpEndpoint"): origin, ("telemetry", "otlpProtocol"): "otlp-http",
+         ("telemetry", "otlpHeaders", "Authorization"): "Bearer fixture_legacy"},
+        uninstall=False, legacy_owned=False,
+    )
+    env = {**os.environ, "HOME": str(tmp_path), "METIS_KEY": "fixture_mdm", "METIS_URL": origin}
+    args = ["bash", "-s", "--", "--agent", "copilot", "--mdm"]
+    subprocess.run(args, input=script, text=True, capture_output=True, env=env, check=True)
+    assert json.loads(target.read_text())["telemetry"] == {
+        "enabled": True, "endpoint": origin, "protocol": "http/protobuf",
+        "headers": {"X-Existing": "keep", "Authorization": "Bearer fixture_mdm"},
+        "captureContent": False, "capture": {"identity": True},
+    }
+    subprocess.run([*args, "--uninstall"], input=script, text=True, capture_output=True, env=env, check=True)
+    assert json.loads(target.read_text()) == existing

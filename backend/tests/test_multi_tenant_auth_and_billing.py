@@ -61,7 +61,6 @@ class _MultiTenantPool:
         self.oidc_states: dict[str, dict] = {}
         self.seats: dict[tuple[UUID, str], bool] = {}
         self.active_connections = 0
-        self.now_override: datetime | None = None
 
     @asynccontextmanager
     async def acquire(self):
@@ -106,6 +105,8 @@ class _MultiTenantPool:
         return token
 
     async def fetchval(self, sql: str, *args):
+        if "SELECT id FROM organizations" in sql and "FOR KEY SHARE" in sql:
+            return args[0] if args[0] in self.orgs or args[0] == self.default_org else None
         if "SELECT COUNT(*) FROM seats" in sql and "is_licensed = TRUE" in sql:
             return sum(
                 1 for (oid, _), is_lic in self.seats.items() if oid == args[0] and is_lic
@@ -151,19 +152,20 @@ class _MultiTenantPool:
                 if uid == user_id:
                     return {"org_id": oid, "role": role, "slug": self.orgs[oid]["slug"]}
             return None
-        if "NOW() AS fetch_started_at" in sql and "FROM org_subscriptions" in sql:
+        if "SELECT org_id, updated_at" in sql and "FROM org_subscriptions" in sql:
             for org_id, row in self.subscriptions.items():
                 if row["stripe_customer_id"] == args[0]:
                     return {
                         "org_id": org_id,
-                        "fetch_started_at": self.now_override or datetime.now(UTC),
+                        "updated_at": row["updated_at"],
                         **{key: row.get(key) for key in (
-                            "checkout_attempt", "checkout_correlated_attempt", "checkout_expires_at",
+                            "checkout_attempt", "checkout_session_attempt", "checkout_session_id",
                         )},
                     }
             return None
         if "FROM org_subscriptions" in sql:
-            return self.subscriptions.get(args[0])
+            row = self.subscriptions.get(args[0])
+            return {"org_id": args[0], **row} if row is not None else None
         return None
 
     async def fetch(self, sql: str, *args):
@@ -193,7 +195,7 @@ class _MultiTenantPool:
             self.subscriptions.setdefault(args[0], {
                 "plan": "free", "status": "active", "stripe_customer_id": None,
                 "stripe_subscription_id": None, "seat_limit": seat_limit, "current_period_end": None,
-                "has_customer": False, "checkout_attempt": None, "checkout_plan": None,
+                "has_customer": False, "checkout_attempt": None, "checkout_plan": None, "checkout_session_attempt": None,
                 "checkout_expires_at": None, "checkout_correlated_attempt": None, "updated_at": datetime.now(UTC),
             })
         elif "SET stripe_customer_id" in sql:
@@ -203,6 +205,7 @@ class _MultiTenantPool:
             sub = self.subscriptions.get(args[0])
             if (
                 sub and sub.get("checkout_attempt") == args[1] and sub["stripe_customer_id"] == args[2]
+                and (not args[3] or sub.get("checkout_session_attempt") != args[1])
                 and (sub["stripe_subscription_id"] is None or sub["status"] == "canceled")
             ):
                 sub.update(
@@ -212,8 +215,18 @@ class _MultiTenantPool:
         elif "SET checkout_attempt" in sql:
             self.subscriptions[args[0]].update(
                 checkout_attempt=args[1], checkout_plan=args[2], checkout_expires_at=args[3],
-                checkout_correlated_attempt=args[1],
+                checkout_correlated_attempt=args[1], checkout_scoped_attempt=args[1],
             )
+        elif "SET checkout_scoped_attempt = $4" in sql:
+            org_id, attempt, customer, scoped, correlated, session_id = args
+            sub = self.subscriptions[org_id]
+            if sub["checkout_attempt"] == attempt and sub["stripe_customer_id"] == customer:
+                sub.update(
+                    checkout_scoped_attempt=scoped, checkout_correlated_attempt=correlated,
+                    checkout_session_attempt=attempt, checkout_session_id=session_id,
+                )
+                return "UPDATE 1"
+            return "UPDATE 0"
         elif "SET plan = $2" in sql:
             org_id, plan, status, seat_limit, period_end, sub_id, clear_checkout = args
             self.subscriptions[org_id].update(
@@ -666,22 +679,23 @@ async def test_billing_webhook_rate_limiting_and_stale_ordering_guard(
         "checkout_expires_at": None,
         "updated_at": t_new,
     }
-    pool.now_override = t_old
+    pool.subscriptions[org_a]["updated_at"] = t_old
+    stripe_calls = 0
     app = _make_app(pool, _RepoStub(), default_org)
 
     async def stale_stripe(method, path, data, *, idempotency_key=None):
+        nonlocal stripe_calls
+        stripe_calls += 1
         assert pool.active_connections == 0
         assert path == "/subscriptions"
-        # Simulate slower stale webhook seeing an older subscription state
-        return {
-            "data": [
-                {
-                    "id": "sub_older",
-                    "status": "active",
-                    "items": {"data": [{"price": {"id": "price_pro_fixture"}}]},
-                }
-            ]
-        }
+        if stripe_calls == 1:
+            # A second webhook commits while the first Stripe read is in flight.
+            pool.subscriptions[org_a]["updated_at"] = t_new
+        return {"data": [{
+            "id": "sub_older" if stripe_calls == 1 else "sub_newer",
+            "status": "active",
+            "items": {"data": [{"price": {"id": "price_pro_fixture" if stripe_calls == 1 else "price_team_fixture"}}]},
+        }]}
 
     monkeypatch.setattr(billing, "_stripe_request", stale_stripe)
 
@@ -700,6 +714,7 @@ async def test_billing_webhook_rate_limiting_and_stale_ordering_guard(
         r1 = await client.post("/api/v1/billing/webhook", content=raw, headers=headers)
         assert r1.status_code == 200
         assert r1.json() == {"received": True}
+        assert stripe_calls == 2
         assert pool.subscriptions[org_a]["plan"] == "team"
         assert pool.subscriptions[org_a]["stripe_subscription_id"] == "sub_newer"
 
@@ -1069,7 +1084,7 @@ async def test_create_checkout_preserves_attempt_on_stripe_failure_or_missing_ur
 
     mode = "raise_502"
     checkout_keys = []
-    stripe_has_open_session = True
+    stripe_checkout_status = "open"
 
     async def fake_stripe(method, path, data, *, idempotency_key=None):
         if path == "/customers":
@@ -1078,8 +1093,11 @@ async def test_create_checkout_preserves_attempt_on_stripe_failure_or_missing_ur
             return {"data": []}
         assert path == "/checkout/sessions"
         if method == "GET":
-            assert data["status"] == "open"
-            return {"data": [{"id": "cs_open"}] if stripe_has_open_session else []}
+            assert data["customer"] == "cus_retry_1"
+            return {"data": [{
+                "id": "cs_fixture", "mode": "subscription", "client_reference_id": str(org_a),
+                "status": stripe_checkout_status,
+            }] if stripe_checkout_status else []}
         checkout_keys.append(idempotency_key)
         assert data["metadata[metis_checkout_attempt]"] == str(pool.subscriptions[org_a]["checkout_attempt"])
         if mode == "rejected":
@@ -1089,7 +1107,7 @@ async def test_create_checkout_preserves_attempt_on_stripe_failure_or_missing_ur
 
             raise HTTPException(status_code=502, detail="Stripe billing request failed")
         if mode == "no_url":
-            return {"id": "cs_no_url"}
+            return {}
         return {"url": "https://checkout.example.test/pro"}
 
     monkeypatch.setattr(billing, "_stripe_request", fake_stripe)
@@ -1140,7 +1158,15 @@ async def test_create_checkout_preserves_attempt_on_stripe_failure_or_missing_ur
         assert rejected.status_code == 502
         assert pool.subscriptions[org_a]["checkout_attempt"] == attempt
 
-        stripe_has_open_session = False
+        stripe_checkout_status = "complete"
+        completed = await client.post(
+            "/api/v1/billing/checkout", headers=CSRF_HEADER,
+            cookies={"metis_session": alice_token}, json={"plan": "pro"},
+        )
+        assert completed.status_code == 502
+        assert pool.subscriptions[org_a]["checkout_attempt"] == attempt
+
+        stripe_checkout_status = None
         rejected = await client.post(
             "/api/v1/billing/checkout", headers=CSRF_HEADER,
             cookies={"metis_session": alice_token}, json={"plan": "pro"},

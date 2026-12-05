@@ -2,7 +2,7 @@
 info:
   name: Import Provider Report
   type: http
-  seq: 20
+  seq: 21
 http:
   method: POST
   url: '{{base_url}}/api/v1/report-import/:dataset'

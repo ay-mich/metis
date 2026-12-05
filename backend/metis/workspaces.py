@@ -340,7 +340,7 @@ async def delete_workspace(request: Request, workspace_id: UUID) -> dict:
             SELECT EXISTS (
                 SELECT 1 FROM org_subscriptions WHERE org_id = $1
                   AND ((stripe_subscription_id IS NOT NULL AND status <> 'canceled')
-                       OR checkout_expires_at > NOW())
+                       OR checkout_attempt IS NOT NULL)
             )
             """,
             workspace_id,
@@ -348,7 +348,7 @@ async def delete_workspace(request: Request, workspace_id: UUID) -> dict:
         if billing_pending:
             raise HTTPException(
                 status_code=409,
-                detail="Cancel this workspace’s subscription or wait for its pending checkout to expire before deleting it.",
+                detail="Cancel this workspace’s subscription or resolve its pending checkout in Workspace Settings before deleting it.",
             )
         deleted = await conn.fetchrow(
             "DELETE FROM organizations WHERE id = $1 RETURNING id, slug",

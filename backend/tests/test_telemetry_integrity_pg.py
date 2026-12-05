@@ -1229,6 +1229,13 @@ async def test_workspace_http_rollups_isolate_verified_attribution_and_ignore_49
                 await conn.execute("SET LOCAL ROLE metis_edge_runtime")
                 yield conn
 
+    class WorkerPool:
+        @asynccontextmanager
+        async def acquire(self):
+            async with pool.acquire() as conn, conn.transaction():
+                await conn.execute("SET LOCAL ROLE metis_worker_runtime")
+                yield conn
+
     edge = FastAPI()
     edge_pool = EdgePool()
     collector = PlatformTelemetryCollector(edge_pool, default_org)
@@ -1254,22 +1261,38 @@ async def test_workspace_http_rollups_isolate_verified_attribution_and_ignore_49
     await sample(400, org_id=default_org)
     await sample(200, org_id=deleted_org)
     await sample(401)  # Unauthenticated traffic is instance-only.
+    worker_collector = PlatformTelemetryCollector(WorkerPool(), default_org)
+    for org_id, count in [(default_org, 3), (other_org, 4), (deleted_org, 8)]:
+        worker_collector.record_pipeline(org_id=org_id, ingest_backend="redpanda", captures_policy_discarded=count)
+        worker_collector.record_dlq_event(org_id=org_id, error_type="Fixture", signal="logs", payload_bytes=0)
+
     await pool.execute("DELETE FROM organizations WHERE id = $1", deleted_org)
     await collector.flush_all()
+    await worker_collector.flush_all()
     repo = AnalyticsRepository(edge_pool)
 
-    async def totals(org_id, scope):
-        report = await repo.get_platform_health(
+    async def report(org_id, scope):
+        return await repo.get_platform_health(
             org_id, runtime={"scope": scope}, include_snapshots=False, include_dlq_internals=False,
+            instance_org_id=default_org if scope == "instance" else None,
         )
-        return report["summary"]
 
-    default = await totals(default_org, "workspace")
-    other = await totals(other_org, "workspace")
-    instance = await totals(default_org, "instance")
-    assert (default["total_requests"], default["error_4xx"]) == (1, 1)
-    assert (other["total_requests"], other["error_4xx"], other["bytes_out"]) == (2, 0, 14)
-    assert (instance["total_requests"], instance["error_4xx"]) == (5, 2)
+    default = (await report(default_org, "workspace"))["summary"]
+    other = (await report(other_org, "workspace"))["summary"]
+    instance = await report(default_org, "instance")
+    other_instance = await report(other_org, "instance")
+    assert (default["total_requests"], default["error_4xx"], default["captures_policy_discarded"]) == (1, 1, 3)
+    assert (other["total_requests"], other["bytes_out"], other["captures_policy_discarded"]) == (2, 14, 4)
+    assert instance["summary"]["total_requests"] == 5
+    assert instance["summary"]["error_4xx"] == 2
+    assert instance["summary"]["captures_policy_discarded"] == 7
+    assert instance["summary"] == other_instance["summary"]
+    assert instance["daily"] == other_instance["daily"]
+    assert sum(day["captures_policy_discarded"] for day in instance["daily"]) == 7
+    assert instance["by_route"] == other_instance["by_route"]
+    assert instance["dlq_summary"]["total"] == other_instance["dlq_summary"]["total"] == 2
+    assert len(instance["dlq_events"]) == len(other_instance["dlq_events"]) == 1
+    assert instance["dlq_events"][0]["id"] != other_instance["dlq_events"][0]["id"]
     assert not await pool.fetchval(
         "SELECT EXISTS (SELECT 1 FROM platform_workspace_http_hourly WHERE org_id = $1)", deleted_org,
     )
@@ -1569,12 +1592,18 @@ async def test_stripe_checkout_expiry_releases_only_its_own_reservation(pg, monk
     has_subscription = False
     stripe_requests = []
     legacy_key = None
+    list_sessions = []
 
     async def stripe(method, path, data, *, idempotency_key=None):
         if path == "/customers":
             return {"id": customer}
         if path == "/subscriptions":
             return {"data": [{"id": "sub_fixture", "status": "active"}] if has_subscription else []}
+        if method == "GET" and path == "/checkout/sessions":
+            assert data["customer"] == customer
+            return {"data": list_sessions}
+        if method == "POST" and path == "/checkout/sessions/cs_fixture/expire":
+            return {"status": "expired"}
         if method == "GET" and path == "/checkout/sessions/cs_fixture":
             return {
                 "status": session_status,
@@ -1595,9 +1624,9 @@ async def test_stripe_checkout_expiry_releases_only_its_own_reservation(pg, monk
             workspace,
         )
 
-    async def expire(client, *, attempt=None, expires=None):
+    async def expire(client, *, attempt=None, expires=None, session_id=None):
         obj = {
-            "customer": customer, "mode": "subscription", "status": "expired",
+            "id": session_id, "customer": customer, "mode": "subscription", "status": "expired",
             "client_reference_id": str(workspace), "expires_at": expires,
             "metadata": {"metis_checkout_attempt": str(attempt)} if attempt else {},
         }
@@ -1620,9 +1649,27 @@ async def test_stripe_checkout_expiry_releases_only_its_own_reservation(pg, monk
         assert first.status_code == 200
         attempt = (await reservation())["checkout_attempt"]
         assert stripe_requests[-1][0]["metadata[metis_checkout_attempt]"] == str(attempt)
+        assert stripe_requests[-1][0]["cancel_url"] == (
+            f"https://metis.example.test/settings/workspace?billing=canceled&billing_workspace={workspace}"
+        )
         assert (await client.delete(delete, headers=headers)).status_code == 409
 
+        first_price = settings.stripe_price_id_pro
+        for price in ("price_replacement_fixture", ""):
+            monkeypatch.setattr(settings, "stripe_price_id_pro", price)
+            resumed = await client.post(checkout, headers=headers, json={"plan": "pro"})
+            assert resumed.status_code == 200
+            assert resumed.json() == first.json()
+            assert len(stripe_requests) == 1
+            assert (await reservation())["checkout_attempt"] == attempt
+        monkeypatch.setattr(settings, "stripe_price_id_pro", first_price)
+
+        await pool.execute(
+            "UPDATE org_subscriptions SET checkout_expires_at = NOW() - INTERVAL '1 hour' WHERE org_id = $1", workspace,
+        )
         has_subscription = True
+        assert (await client.delete(delete, headers=headers)).status_code == 409
+        assert (await client.get("/api/v1/billing/status", headers=headers)).json()["checkout_attempt"] == str(attempt)
         await expire(client, attempt=attempt)
         assert (await reservation())["checkout_attempt"] == attempt
 
@@ -1654,6 +1701,8 @@ async def test_stripe_checkout_expiry_releases_only_its_own_reservation(pg, monk
             workspace, legacy_attempt, legacy_expires, legacy_attempt if previous_edge_won else None,
         )
         session_status = "open"
+        await expire(client, expires=int(legacy_expires.timestamp()), session_id="cs_other")
+        assert (await reservation())["checkout_attempt"] == legacy_attempt
         assert (await client.post(checkout, headers=headers, json={"plan": "pro"})).status_code == 200
         # The retry uses the original key and parameter format.
         assert stripe_requests[-1][1] == legacy_key
@@ -1662,6 +1711,107 @@ async def test_stripe_checkout_expiry_releases_only_its_own_reservation(pg, monk
             assert stripe_requests[-2][1] == legacy_key
             assert stripe_requests[-2][0]["metadata[metis_checkout_attempt]"] == str(legacy_attempt)
         assert (await reservation())["checkout_correlated_attempt"] is None
-        await expire(client, expires=int(legacy_expires.timestamp()))
+        await expire(client, expires=int(legacy_expires.timestamp()), session_id="cs_other")
+        assert (await reservation())["checkout_attempt"] == legacy_attempt
+        await expire(client, expires=int(legacy_expires.timestamp()), session_id="cs_fixture")
         assert tuple(await reservation()) == (None, None, None, None)
+        assert (await client.post(checkout, headers=headers, json={"plan": "pro"})).status_code == 200
+        pending = await reservation()
+        assert (await client.get("/api/v1/billing/status", headers=headers)).json()["checkout_pending"] is True
+        assert (await client.delete(checkout, headers=headers)).status_code == 409
+        assert await reservation() == pending
+
+        list_sessions.extend([
+            {"id": "cs_unrelated", "status": "open", "mode": "subscription",
+             "client_reference_id": str(workspace), "metadata": {"metis_checkout_attempt": str(attempt)}},
+            {"id": "cs_fixture", "status": "open", "mode": "subscription",
+             "client_reference_id": str(workspace), "metadata": {"metis_checkout_attempt": str(pending["checkout_attempt"])}},
+        ])
+        stale = await client.delete(checkout, params={"attempt": str(attempt)}, headers=headers)
+        assert stale.status_code == 409 and await reservation() == pending
+        canceled = await client.delete(checkout, params={"attempt": str(pending["checkout_attempt"])}, headers=headers)
+        assert canceled.status_code == 200 and canceled.json() == {"canceled": True}
+        assert tuple(await reservation()) == (None, None, None, None)
+        assert await pool.fetchval(
+            "SELECT COUNT(*) FROM audit_logs WHERE org_id = $1 AND action = 'billing.checkout_canceled'", workspace,
+        ) == 1
+        if not previous_edge_won:
+            async def wait_for_lock(query_fragment):
+                async with asyncio.timeout(2):
+                    while not await pool.fetchval(
+                        """
+                        SELECT EXISTS (
+                            SELECT 1 FROM pg_stat_activity
+                            WHERE wait_event_type = 'Lock' AND query LIKE $1 AND pid != pg_backend_pid()
+                        )
+                        """, query_fragment,
+                    ):
+                        await asyncio.sleep(0.01)
+
+            async with pool.acquire() as blocker, blocker.transaction():
+                await blocker.fetchval(
+                    "SELECT org_id FROM org_subscriptions WHERE org_id = $1 FOR UPDATE", workspace,
+                )
+                reservation_request = asyncio.create_task(client.post(checkout, headers=headers, json={"plan": "pro"}))
+                await wait_for_lock("%SET stripe_customer_id = COALESCE%")
+                delete_request = asyncio.create_task(client.delete(delete, headers=headers))
+                await wait_for_lock("SELECT slug FROM organizations%")
+            assert (await reservation_request).status_code == 200
+            assert (await delete_request).status_code == 409
+            await expire(client, attempt=(await reservation())["checkout_attempt"])
+        # An unbound attempt remains protected through its deadline, and can
+        # then be released once Stripe reports no payable session or subscription.
+        list_sessions.clear()
+        await pool.execute(
+            """
+            UPDATE org_subscriptions
+            SET checkout_attempt = $2, checkout_plan = 'pro', checkout_expires_at = NOW() - INTERVAL '1 hour'
+            WHERE org_id = $1
+            """,
+            workspace, uuid4(),
+        )
+        assert (await client.delete(delete, headers=headers)).status_code == 409
+        assert (await client.post(checkout, headers=headers, json={"plan": "pro"})).status_code == 409
+        assert (await client.delete(checkout, headers=headers)).json() == {"canceled": True}
         assert (await client.delete(delete, headers=headers)).status_code == 200
+
+
+async def test_capture_retention_hides_legacy_rows_and_rejects_late_deliveries(pg):
+    from metis.platform_telemetry import PlatformTelemetryCollector
+
+    pool, org = pg
+    generation = await pool.fetchval(
+        """
+        UPDATE organizations SET privacy_mode = 'full_capture', content_retention_days = 1
+        WHERE id = $1 RETURNING capture_generation
+        """, org,
+    )
+    old = datetime.now(UTC) - timedelta(hours=48)
+    await pool.execute(
+        """
+        INSERT INTO content_captures (org_id, occurred_at, capture_type, prompt_text)
+        VALUES ($1, $2, 'prompt', 'historical fixture')
+        """, org, old,
+    )
+    telemetry = PlatformTelemetryCollector(pool, org)
+    worker = IngestWorker(pool, telemetry=telemetry)
+    captures = [
+        ContentCapture(
+            org_id=org, occurred_at=stamp, session_id=session, user_identifier="fixture",
+            team_name="Core", agent_type="codex", model="fixture", capture_type="prompt",
+            prompt_text="synthetic retention fixture", capture_generation=generation,
+        )
+        for stamp, session in ((old, "expired"), (datetime.now(UTC), "recent"))
+    ]
+    await worker.flush_batch(captures)
+    assert await pool.fetchval("SELECT COUNT(*) FROM content_captures WHERE org_id = $1", org) == 2
+    report = await AnalyticsRepository(pool).get_content_captures(org, days=14)
+    assert report["total_count"] == 1
+    assert {row["session_id"] for row in report["captures"]} == {"recent"}
+
+    await telemetry.flush_all()
+    health = await AnalyticsRepository(pool).get_platform_health(org, days=2)
+    assert health["summary"]["messages_consumed"] == 1
+    assert health["summary"]["messages_deduplicated"] == 0
+    assert health["summary"]["captures_policy_discarded"] == 1
+    assert sum(day["captures_policy_discarded"] for day in health["daily"]) == 1

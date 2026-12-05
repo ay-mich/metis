@@ -2,7 +2,7 @@
 info:
   name: Purge Content Captures
   type: http
-  seq: 9
+  seq: 10
 http:
   method: DELETE
   url: '{{base_url}}/api/v1/content-captures'

@@ -129,6 +129,8 @@ class _StubPool:
         return None
 
     async def fetch(self, sql: str, *args):
+        if "lock_platform_telemetry_orgs" in sql:
+            return [{"id": org_id} for org_id in args[0]]
         if "pg_stat_user_tables" in sql:
             return [{"table_name": "api_events", "total_bytes": 4096, "approx_rows": 12}]
         return []
@@ -171,12 +173,14 @@ class _StubAnalyticsRepo:
         end_date=None,
         timezone: str = "UTC",
         runtime: dict | None = None,
+        instance_org_id: UUID | None = None,
         include_snapshots: bool = True,
         include_dlq_internals: bool = True,
     ) -> dict:
         self.last_health_kwargs = {
             "org_id": org_id,
             "days": days,
+            "instance_org_id": instance_org_id,
             "include_snapshots": include_snapshots,
             "include_dlq_internals": include_dlq_internals,
         }
@@ -314,6 +318,7 @@ async def test_system_health_scoping_for_tenant_vs_operator(monkeypatch) -> None
         for field in REDACTED_RUNTIME_FIELDS:
             assert tenant_data["runtime"][field] is None
         assert tenant_data["snapshots"] == []
+        assert repo.last_health_kwargs["instance_org_id"] is None
         assert repo.last_health_kwargs["include_snapshots"] is False
         assert repo.last_health_kwargs["include_dlq_internals"] is False
         assert tenant_data["dlq_events"][0]["source_topic"] is None
@@ -330,6 +335,7 @@ async def test_system_health_scoping_for_tenant_vs_operator(monkeypatch) -> None
         assert op_data["runtime"]["scope"] == "instance"
         assert op_data["runtime"]["db_size_bytes"] == 1024 * 1024
         assert len(op_data["snapshots"]) == 1
+        assert repo.last_health_kwargs["instance_org_id"] == default_org
         assert repo.last_health_kwargs["include_snapshots"] is True
         assert repo.last_health_kwargs["include_dlq_internals"] is True
         assert op_data["dlq_events"][0]["source_topic"] == "metis.ingest.usage"
@@ -344,7 +350,7 @@ async def test_system_health_scoping_for_tenant_vs_operator(monkeypatch) -> None
         assert pw_resp.status_code == 200
         assert pw_resp.json()["runtime"]["scope"] == "instance"
 
-        # 4. Single-tenant OIDC default org gets full instance scope
+        # 4. Owning the default workspace does not authorize cross-workspace reads
         default_admin_token = pool.add_oidc_session(
             uuid4(), "solo@company.dev", default_org, "default", "owner"
         )
@@ -355,7 +361,8 @@ async def test_system_health_scoping_for_tenant_vs_operator(monkeypatch) -> None
             headers={"Cookie": f"{DASHBOARD_SESSION_COOKIE}={default_admin_token}"},
         )
         assert solo_resp.status_code == 200
-        assert solo_resp.json()["runtime"]["scope"] == "instance"
+        assert solo_resp.json()["runtime"]["scope"] == "workspace"
+        assert repo.last_health_kwargs["instance_org_id"] is None
 
         # 5. Local deployment mode gets full instance scope
         monkeypatch.setattr(settings, "deployment_mode", "local")

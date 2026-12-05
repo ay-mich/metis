@@ -116,8 +116,8 @@ def test_classify_route_group_and_sanitizers() -> None:
 
 @pytest.mark.asyncio
 async def test_collector_flushes_hourly_http_pipeline_and_dlq() -> None:
-    pool = _RecordingPool()
     org_id = uuid4()
+    pool = _RecordingPool(fetch_results=[[{"id": org_id}], [{"id": org_id}]])
     collector = PlatformTelemetryCollector(pool, org_id)  # type: ignore[arg-type]
 
     ts = datetime(2026, 11, 29, 10, 15, tzinfo=UTC)
@@ -274,6 +274,7 @@ async def test_repository_get_platform_health_scopes_by_org_id() -> None:
                 "messages_published": 400,
                 "messages_consumed": 395,
                 "messages_deduplicated": 5,
+                "captures_policy_discarded": 3,
                 "dlq_count": 0,
                 "publish_timeouts": 0,
                 "offset_commit_failures": 0,
@@ -306,6 +307,7 @@ async def test_repository_get_platform_health_scopes_by_org_id() -> None:
                     "messages_received": 400,
                     "messages_consumed": 395,
                     "messages_deduplicated": 5,
+                    "captures_policy_discarded": 3,
                     "dlq_count": 0,
                     "max_queue_depth": 12,
                     "login_success": 3,

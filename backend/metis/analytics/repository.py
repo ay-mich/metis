@@ -4378,6 +4378,7 @@ class AnalyticsRepository:
         end_date: date | None = None,
         timezone: str = "UTC",
         runtime: dict[str, Any] | None = None,
+        instance_org_id: UUID | None = None,
         include_snapshots: bool = True,
         include_dlq_internals: bool = True,
     ) -> dict[str, Any]:
@@ -4386,11 +4387,13 @@ class AnalyticsRepository:
             "platform_workspace_http_hourly" if (runtime or {}).get("scope") == "workspace"
             else "platform_http_hourly"
         )
+        metrics_org_id = org_id if instance_org_id is None else None
+        http_org_id = instance_org_id or org_id
         since_day, until_day, since_ts, until_ts, window_days = _resolve_date_window(
             days, start_date, end_date, timezone
         )
 
-        async with report_connection(self.pool, org_id, timezone) as conn:
+        async with report_connection(self.pool, org_id, timezone, instance_wide=instance_org_id is not None) as conn:
             http_summary_row = await conn.fetchrow(
                 f"""
                 SELECT
@@ -4406,7 +4409,7 @@ class AnalyticsRepository:
                 FROM {http_table}
                 WHERE org_id = $1 AND bucket_hour >= $2 AND bucket_hour < $3
                 """,
-                org_id,
+                http_org_id,
                 since_ts,
                 until_ts,
             )
@@ -4418,6 +4421,7 @@ class AnalyticsRepository:
                     COALESCE(SUM(messages_published), 0)::bigint AS messages_published,
                     COALESCE(SUM(messages_consumed), 0)::bigint AS messages_consumed,
                     COALESCE(SUM(messages_deduplicated), 0)::bigint AS messages_deduplicated,
+                    COALESCE(SUM(captures_policy_discarded), 0)::bigint AS captures_policy_discarded,
                     COALESCE(SUM(dlq_count), 0)::bigint AS dlq_count,
                     COALESCE(SUM(publish_timeouts), 0)::bigint AS publish_timeouts,
                     COALESCE(SUM(offset_commit_failures), 0)::bigint AS offset_commit_failures,
@@ -4428,9 +4432,9 @@ class AnalyticsRepository:
                     COALESCE(MAX(max_queue_depth), 0)::int AS max_queue_depth,
                     COALESCE(MAX(max_lag_sec), 0)::double precision AS max_lag_sec
                 FROM platform_pipeline_hourly
-                WHERE org_id = $1 AND bucket_hour >= $2 AND bucket_hour < $3
+                WHERE ($1::uuid IS NULL OR org_id = $1) AND bucket_hour >= $2 AND bucket_hour < $3
                 """,
-                org_id,
+                metrics_org_id,
                 since_ts,
                 until_ts,
             )
@@ -4443,9 +4447,9 @@ class AnalyticsRepository:
                     COUNT(*) FILTER (WHERE event_type = 'logout')::bigint AS logout_count,
                     COUNT(DISTINCT client_ip) FILTER (WHERE event_type IN ('login_success', 'login_failure'))::bigint AS unique_login_ips
                 FROM platform_auth_events
-                WHERE org_id = $1 AND occurred_at >= $2 AND occurred_at < $3
+                WHERE ($1::uuid IS NULL OR org_id = $1) AND occurred_at >= $2 AND occurred_at < $3
                 """,
-                org_id,
+                metrics_org_id,
                 since_ts,
                 until_ts,
             )
@@ -4466,7 +4470,7 @@ class AnalyticsRepository:
                         SUM(total_duration_ms)::bigint AS total_duration_ms,
                         SUM(rate_limited_count)::bigint AS rate_limited
                     FROM {http_table}
-                    WHERE org_id = $1 AND bucket_hour >= $4 AND bucket_hour < $5
+                    WHERE org_id = $6 AND bucket_hour >= $4 AND bucket_hour < $5
                     GROUP BY 1
                 ),
                 p AS (
@@ -4475,10 +4479,11 @@ class AnalyticsRepository:
                         SUM(messages_received)::bigint AS messages_received,
                         SUM(messages_consumed)::bigint AS messages_consumed,
                         SUM(messages_deduplicated)::bigint AS messages_deduplicated,
+                        SUM(captures_policy_discarded)::bigint AS captures_policy_discarded,
                         SUM(dlq_count)::bigint AS dlq_count,
                         MAX(max_queue_depth)::int AS max_queue_depth
                     FROM platform_pipeline_hourly
-                    WHERE org_id = $1 AND bucket_hour >= $4 AND bucket_hour < $5
+                    WHERE ($1::uuid IS NULL OR org_id = $1) AND bucket_hour >= $4 AND bucket_hour < $5
                     GROUP BY 1
                 ),
                 a AS (
@@ -4487,7 +4492,7 @@ class AnalyticsRepository:
                         COUNT(*) FILTER (WHERE event_type = 'login_success')::bigint AS login_success,
                         COUNT(*) FILTER (WHERE event_type = 'login_failure')::bigint AS login_failure
                     FROM platform_auth_events
-                    WHERE org_id = $1 AND occurred_at >= $4 AND occurred_at < $5
+                    WHERE ($1::uuid IS NULL OR org_id = $1) AND occurred_at >= $4 AND occurred_at < $5
                     GROUP BY 1
                 )
                 SELECT
@@ -4502,6 +4507,7 @@ class AnalyticsRepository:
                     COALESCE(p.messages_received, 0)::bigint AS messages_received,
                     COALESCE(p.messages_consumed, 0)::bigint AS messages_consumed,
                     COALESCE(p.messages_deduplicated, 0)::bigint AS messages_deduplicated,
+                    COALESCE(p.captures_policy_discarded, 0)::bigint AS captures_policy_discarded,
                     COALESCE(p.dlq_count, 0)::bigint AS dlq_count,
                     COALESCE(p.max_queue_depth, 0)::int AS max_queue_depth,
                     COALESCE(a.login_success, 0)::bigint AS login_success,
@@ -4512,11 +4518,12 @@ class AnalyticsRepository:
                 LEFT JOIN a ON a.day = d.day
                 ORDER BY d.day ASC
                 """,
-                org_id,
+                metrics_org_id,
                 since_day,
                 until_day,
                 since_ts,
                 until_ts,
+                http_org_id,
             )
 
             route_rows = await conn.fetch(
@@ -4537,7 +4544,7 @@ class AnalyticsRepository:
                 GROUP BY route_group
                 ORDER BY requests DESC
                 """,
-                org_id,
+                http_org_id,
                 since_ts,
                 until_ts,
             )
@@ -4550,9 +4557,9 @@ class AnalyticsRepository:
                     COUNT(*) FILTER (WHERE status = 'acknowledged')::bigint AS acknowledged,
                     COUNT(*) FILTER (WHERE status = 'resolved')::bigint AS resolved
                 FROM platform_dlq_events
-                WHERE org_id = $1 AND occurred_at >= $2 AND occurred_at < $3
+                WHERE ($1::uuid IS NULL OR org_id = $1) AND occurred_at >= $2 AND occurred_at < $3
                 """,
-                org_id,
+                metrics_org_id,
                 since_ts,
                 until_ts,
             )
@@ -4561,12 +4568,12 @@ class AnalyticsRepository:
                 """
                 SELECT error_type, signal, COUNT(*)::bigint AS count
                 FROM platform_dlq_events
-                WHERE org_id = $1 AND occurred_at >= $2 AND occurred_at < $3
+                WHERE ($1::uuid IS NULL OR org_id = $1) AND occurred_at >= $2 AND occurred_at < $3
                 GROUP BY error_type, signal
                 ORDER BY count DESC
                 LIMIT 20
                 """,
-                org_id,
+                metrics_org_id,
                 since_ts,
                 until_ts,
             )
@@ -4618,7 +4625,7 @@ class AnalyticsRepository:
                     ) sub
                     ORDER BY captured_at ASC
                     """,
-                    org_id,
+                    http_org_id,
                     since_ts,
                     until_ts,
                 )
@@ -4655,6 +4662,7 @@ class AnalyticsRepository:
             "messages_published": int(pipeline_summary_row["messages_published"] or 0),
             "messages_consumed": int(pipeline_summary_row["messages_consumed"] or 0),
             "messages_deduplicated": int(pipeline_summary_row["messages_deduplicated"] or 0),
+            "captures_policy_discarded": int(pipeline_summary_row["captures_policy_discarded"] or 0),
             "dlq_count": int(pipeline_summary_row["dlq_count"] or 0),
             "publish_timeouts": int(pipeline_summary_row["publish_timeouts"] or 0),
             "offset_commit_failures": int(pipeline_summary_row["offset_commit_failures"] or 0),
@@ -4687,6 +4695,7 @@ class AnalyticsRepository:
                     "messages_received": int(r["messages_received"] or 0),
                     "messages_consumed": int(r["messages_consumed"] or 0),
                     "messages_deduplicated": int(r["messages_deduplicated"] or 0),
+                    "captures_policy_discarded": int(r["captures_policy_discarded"] or 0),
                     "dlq_count": int(r["dlq_count"] or 0),
                     "max_queue_depth": int(r["max_queue_depth"] or 0),
                     "login_success": int(r["login_success"] or 0),
@@ -5771,7 +5780,6 @@ class AnalyticsRepository:
                 f"OR cc.session_id ILIKE {sp})"
             )
 
-        where_sql = " AND ".join(filters)
         base_from = (
             "FROM content_captures cc "
             "LEFT JOIN seats s ON s.org_id = cc.org_id AND s.user_identifier = cc.user_identifier"
@@ -5798,6 +5806,10 @@ class AnalyticsRepository:
                 and org_row["content_retention_days"] is not None
                 else 14
             )
+
+            params.append(datetime.now(UTC) - timedelta(days=content_retention_days))
+            filters.append(f"cc.occurred_at >= ${len(params)}")
+            where_sql = " AND ".join(filters)
 
             summary_row = await conn.fetchrow(
                 f"""

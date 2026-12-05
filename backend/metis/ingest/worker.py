@@ -5,7 +5,7 @@ import logging
 import math
 import time
 from collections import Counter, defaultdict
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from uuid import UUID
@@ -626,7 +626,7 @@ class IngestWorker:
         t0 = time.perf_counter()
         initial_counts = Counter(item.org_id for item in batch) if self._telemetry is not None else None
         accepted_counts: Counter[UUID] = Counter()
-        consent_discarded: Counter[UUID] = Counter()
+        policy_discarded: Counter[UUID] = Counter()
         async with self.pool.acquire() as conn, conn.transaction():
             # 1. Claim Kafka/Redpanda stream offsets atomically in the same DB transaction
             #    so replays after a pre-commit crash never double-apply logs, metrics, seats, or audits.
@@ -670,21 +670,29 @@ class IngestWorker:
                         unseen_batch.append(item)
                 batch = unseen_batch
 
-            # Check capture consent before claiming item identities. The policy lookup
-            # holds share locks until this transaction commits.
+            # Check capture consent and retention before claiming item identities.
+            # The policy lookup holds share locks until the inserts commit.
             capture_orgs = {item.org_id for item in batch if isinstance(item, ContentCapture)}
             if capture_orgs:
                 policies = await conn.fetch(
-                    "SELECT org_id, capture_generation FROM lock_capture_policies($1::uuid[])",
+                    "SELECT org_id, capture_generation, content_retention_days FROM lock_capture_policies($1::uuid[])",
                     sorted(capture_orgs),
                 )
-                generations = {row["org_id"]: row["capture_generation"] for row in policies}
+                now = datetime.now(UTC)
+                capture_policies = {
+                    row["org_id"]: (
+                        row["capture_generation"], now - timedelta(days=row["content_retention_days"]),
+                    )
+                    for row in policies
+                }
                 allowed_batch: list[IngestItem] = []
                 for item in batch:
-                    if isinstance(item, ContentCapture) and generations.get(item.org_id) != (item.capture_generation or 0):
-                        consent_discarded[item.org_id] += 1
-                    else:
-                        allowed_batch.append(item)
+                    if isinstance(item, ContentCapture):
+                        policy = capture_policies.get(item.org_id)
+                        if policy is None or policy[0] != (item.capture_generation or 0) or item.occurred_at < policy[1]:
+                            policy_discarded[item.org_id] += 1
+                            continue
+                    allowed_batch.append(item)
                 batch = allowed_batch
 
             # 2. Preserve provider-level event_id deduplication (covers exporter retries at new offsets).
@@ -733,7 +741,8 @@ class IngestWorker:
                     org_id=org_id,
                     ingest_backend=self._backend,
                     messages_consumed=accepted_count,
-                    messages_deduplicated=count - accepted_count - consent_discarded[org_id],
+                    messages_deduplicated=count - accepted_count - policy_discarded[org_id],
+                    captures_policy_discarded=policy_discarded[org_id],
                     flush_batches=1,
                     flush_duration_ms=flush_ms,
                     queue_depth=self.queue.qsize(),

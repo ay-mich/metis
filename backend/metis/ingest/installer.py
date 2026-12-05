@@ -172,56 +172,61 @@ email = os.environ.get("METIS_EMAIL", "").strip()
 capture_content = os.environ.get("METIS_CAPTURE_CONTENT") == "1"
 uninstall = os.environ.get("METIS_UNINSTALL") == "1"
 
-raw = read_config(path)
-if raw is None and uninstall:
-    raise SystemExit(0)
-data = json.loads(raw) if raw and raw.strip() else {{}}
+try:
+    with lock_managed_config(path, create=not uninstall):
+        raw = read_config(path)
+        if raw is None and uninstall:
+            raise SystemExit(0)
+        data = json.loads(raw) if raw and raw.strip() else {{}}
 
-if mode == "claude_code":
-    env = json_object(data.get("env"))
-    owned = metis_authorization(str(env.get("OTEL_EXPORTER_OTLP_HEADERS", "")).removeprefix("Authorization="))
-    attrs = dict(
-        part.split("=", 1) for part in str(env.get("OTEL_RESOURCE_ATTRIBUTES", "")).split(",")
-        if "=" in part
-    )
-    if team:
-        attrs["team.name"] = team
-    if email:
-        attrs["user.email"] = email
-    settings = {{
-        "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
-        "OTEL_METRICS_EXPORTER": "otlp",
-        "OTEL_LOGS_EXPORTER": "otlp",
-        "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
-        "OTEL_EXPORTER_OTLP_ENDPOINT": url,
-        "OTEL_EXPORTER_OTLP_HEADERS": f"Authorization=Bearer {{key}}",
-        "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE": "delta",
-        "OTEL_LOG_USER_PROMPTS": "1" if capture_content else "0",
-    }}
-    if attrs or uninstall:
-        settings["OTEL_RESOURCE_ATTRIBUTES"] = ",".join(f"{{k}}={{v}}" for k, v in attrs.items())
-    # Old installers replaced the attribute string. Keep any unrelated attributes
-    # a user added after that installation.
-    if owned and uninstall and read_config(path.with_name(path.name + ".metis-claude_code.json")) is None:
-        attrs.pop("team.name", None)
-        attrs.pop("user.email", None)
-        if attrs:
-            env["OTEL_RESOURCE_ATTRIBUTES"] = ",".join(f"{{k}}={{v}}" for k, v in attrs.items())
-            settings.pop("OTEL_RESOURCE_ATTRIBUTES", None)
-    updates = {{("env", name): value for name, value in settings.items()}}
-elif mode == "gemini_cli":
-    telemetry = json_object(data.get("telemetry"))
-    owned = metis_authorization(json_object(telemetry.get("otlpHeaders")).get("Authorization"))
-    updates = {{
-        ("telemetry", "enabled"): True,
-        ("telemetry", "target"): "local",
-        ("telemetry", "otlpEndpoint"): url,
-        ("telemetry", "otlpProtocol"): "http",
-        ("telemetry", "otlpHeaders", "Authorization"): f"Bearer {{key}}",
-        ("telemetry", "logPrompts"): capture_content,
-    }}
+        if mode == "claude_code":
+            env = json_object(data.get("env"))
+            owned = metis_authorization(str(env.get("OTEL_EXPORTER_OTLP_HEADERS", "")).removeprefix("Authorization="))
+            attrs = dict(
+                part.split("=", 1) for part in str(env.get("OTEL_RESOURCE_ATTRIBUTES", "")).split(",")
+                if "=" in part
+            )
+            if team:
+                attrs["team.name"] = team
+            if email:
+                attrs["user.email"] = email
+            settings = {{
+                "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+                "OTEL_METRICS_EXPORTER": "otlp",
+                "OTEL_LOGS_EXPORTER": "otlp",
+                "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+                "OTEL_EXPORTER_OTLP_ENDPOINT": url,
+                "OTEL_EXPORTER_OTLP_HEADERS": f"Authorization=Bearer {{key}}",
+                "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE": "delta",
+                "OTEL_LOG_USER_PROMPTS": "1" if capture_content else "0",
+            }}
+            if attrs or uninstall:
+                settings["OTEL_RESOURCE_ATTRIBUTES"] = ",".join(f"{{k}}={{v}}" for k, v in attrs.items())
+            # Old installers replaced the attribute string. Keep any unrelated attributes
+            # a user added after that installation.
+            if owned and uninstall and read_config(path.with_name(path.name + ".metis-claude_code.json")) is None:
+                attrs.pop("team.name", None)
+                attrs.pop("user.email", None)
+                if attrs:
+                    env["OTEL_RESOURCE_ATTRIBUTES"] = ",".join(f"{{k}}={{v}}" for k, v in attrs.items())
+                    settings.pop("OTEL_RESOURCE_ATTRIBUTES", None)
+            updates = {{("env", name): value for name, value in settings.items()}}
+        elif mode == "gemini_cli":
+            telemetry = json_object(data.get("telemetry"))
+            owned = metis_authorization(json_object(telemetry.get("otlpHeaders")).get("Authorization"))
+            updates = {{
+                ("telemetry", "enabled"): True,
+                ("telemetry", "target"): "local",
+                ("telemetry", "otlpEndpoint"): url,
+                ("telemetry", "otlpProtocol"): "http",
+                ("telemetry", "otlpHeaders", "Authorization"): f"Bearer {{key}}",
+                ("telemetry", "logPrompts"): capture_content,
+            }}
 
-update_managed_settings(path, data, mode, updates, uninstall=uninstall, legacy_owned=owned)
+        update_managed_settings(path, data, mode, updates, uninstall=uninstall, legacy_owned=owned)
+except FileNotFoundError:
+    if not uninstall or path.parent.exists():
+        raise
 PY
 }}
 
@@ -758,24 +763,44 @@ marker = os.environ["METIS_MARKER"]
 body = os.environ["METIS_BODY"]
 uninstall = os.environ.get("METIS_UNINSTALL") == "1"
 
-start = f"# >>> {{marker}} >>>"
-end = f"# <<< {{marker}} <<<"
-previous = read_config(p)
-if previous is None and uninstall:
-    raise SystemExit(0)
-content = previous or ""
-if uninstall and start not in content:
-    raise SystemExit(0)
-pattern = re.compile(re.escape(start) + r".*?" + re.escape(end) + r"\\n?", re.S)
-content = pattern.sub("", content).rstrip()
+launchers = {{
+    "metis-copilot": ("copilot", "metis-copilot", 'command "copilot" "$@"'),
+    "metis-cline": ("cline", "metis-cline cline", '[[ $# -ne 0 ]] || set -- cline\\n  command "$@"'),
+}}
 
-if not uninstall:
-    block = f"{{start}}\\n{{body}}\\n{{end}}"
-    content = (content + "\\n\\n" + block + "\\n") if content else (block + "\\n")
-else:
-    content = (content + "\\n") if content else ""
+def marker_pattern(name):
+    start = re.escape(f"# >>> {{name}} >>>")
+    end = re.escape(f"# <<< {{name}} <<<")
+    return re.compile(start + r"\\n(.*?)" + end + r"\\n?", re.S)
 
-write_config(p, content)
+def shell_block(name, exports):
+    if name == "metis-cline":
+        exports = re.sub(r"(?m)^export OTEL_EXPORTER_OTLP_", "export CLINE_OTEL_EXPORTER_OTLP_", exports)
+    body = "\\n".join("  " + line for line in exports.rstrip().splitlines())
+    command_name, alias_body, launch = launchers[name]
+    return (
+        f'# >>> {{name}} >>>\\n{{name}}() (\\n{{body}}\\n  {{launch}}\\n)\\n'
+        f'if ! alias {{command_name}} >/dev/null 2>&1 && ! typeset -f {{command_name}} >/dev/null 2>&1; then\\n'
+        f"  alias {{command_name}}='{{alias_body}}'\\n"
+        f'fi\\n# <<< {{name}} <<<\\n'
+    )
+
+with lock_managed_config(p, create=not uninstall):
+    previous = read_config(p) or ""
+    content = marker_pattern(marker).sub("", previous)
+    # An older install of the other agent may still export shared variables.
+    # Wrap those existing settings too, without changing its endpoint or key.
+    for name in launchers.keys() - {{marker}}:
+        content = marker_pattern(name).sub(
+            lambda match: shell_block(name, match[1]) if match[1].startswith("export ") else match[0],
+            content,
+        )
+    if not uninstall:
+        content = (content.rstrip() + "\\n\\n" if content.strip() else "") + shell_block(marker, body)
+    elif content == previous:
+        raise SystemExit(0)
+
+    write_config(p, content)
 PY
   if [[ "$SYNC_QUIET" != "1" ]]; then
     echo "  [OK] Shell env -> $rc_file"
@@ -812,37 +837,52 @@ mdm = os.environ.get("METIS_MDM") == "1"
 capture_content = os.environ.get("METIS_CAPTURE_CONTENT") == "1"
 uninstall = os.environ.get("METIS_UNINSTALL") == "1"
 
-raw = read_config(p)
-if raw is None and uninstall:
-    raise SystemExit(0)
-data = json.loads(raw) if raw and raw.strip() else {{}}
+try:
+    with lock_managed_config(p, create=not uninstall):
+        raw = read_config(p)
+        if raw is None and uninstall:
+            raise SystemExit(0)
+        data = json.loads(raw) if raw and raw.strip() else {{}}
 
-if mdm:
-    telemetry = json_object(data.get("telemetry"))
-    owned = metis_authorization(json_object(telemetry.get("otlpHeaders")).get("Authorization"))
-    updates = {{
-        ("telemetry", "otlpEndpoint"): url,
-        ("telemetry", "otlpProtocol"): "otlp-http",
-        ("telemetry", "otlpHeaders", "Authorization"): f"Bearer {{key}}",
-        ("telemetry", "captureContent"): capture_content,
-        ("telemetry", "capture", "identity"): True,
-    }}
-else:
-    prefix = "github.copilot.chat.otel."
-    owned = metis_authorization(json_object(data.get(prefix + "headers")).get("authorization"))
-    updates = {{
-        (prefix + "enabled",): True,
-        (prefix + "exporterType",): "otlp-http",
-        (prefix + "protocol",): "http/protobuf",
-        (prefix + "otlpEndpoint",): url,
-        (prefix + "headers", "authorization"): f"Bearer {{key}}",
-        (prefix + "serviceName",): "copilot-chat",
-        (prefix + "captureContent",): capture_content,
-    }}
+        retired = ()
+        legacy_retired_owned = False
+        if mdm:
+            telemetry = json_object(data.get("telemetry"))
+            owned = metis_authorization(json_object(telemetry.get("headers")).get("Authorization"))
+            legacy_retired_owned = metis_authorization(json_object(telemetry.get("otlpHeaders")).get("Authorization"))
+            retired = (
+                ("telemetry", "otlpEndpoint"),
+                ("telemetry", "otlpProtocol"),
+                ("telemetry", "otlpHeaders", "Authorization"),
+            )
+            updates = {{
+                ("telemetry", "enabled"): True,
+                ("telemetry", "endpoint"): url,
+                ("telemetry", "protocol"): "http/protobuf",
+                ("telemetry", "headers", "Authorization"): f"Bearer {{key}}",
+                ("telemetry", "captureContent"): capture_content,
+                ("telemetry", "capture", "identity"): True,
+            }}
+        else:
+            prefix = "github.copilot.chat.otel."
+            owned = metis_authorization(json_object(data.get(prefix + "headers")).get("authorization"))
+            updates = {{
+                (prefix + "enabled",): True,
+                (prefix + "exporterType",): "otlp-http",
+                (prefix + "protocol",): "http/protobuf",
+                (prefix + "otlpEndpoint",): url,
+                (prefix + "headers", "authorization"): f"Bearer {{key}}",
+                (prefix + "serviceName",): "copilot-chat",
+                (prefix + "captureContent",): capture_content,
+            }}
 
-update_managed_settings(
-    p, data, "copilot-mdm" if mdm else "copilot", updates, uninstall=uninstall, legacy_owned=owned,
-)
+        update_managed_settings(
+            p, data, "copilot-mdm" if mdm else "copilot", updates, uninstall=uninstall, legacy_owned=owned,
+            retired=retired, legacy_retired_owned=legacy_retired_owned,
+        )
+except FileNotFoundError:
+    if not uninstall or p.parent.exists():
+        raise
 PY
   if [[ "$MDM_MODE" != "1" ]]; then
     local cp_email="$METIS_EMAIL"
@@ -865,6 +905,9 @@ export OTEL_RESOURCE_ATTRIBUTES=$identity_arg"
       echo "  [OK] VS Code (GitHub Copilot) removed -> $target"
     else
       echo "  [OK] VS Code (GitHub Copilot & Agent Host) -> $target (fully quit Cmd+Q and reopen VS Code)"
+      if [[ "$MDM_MODE" != "1" ]]; then
+        echo "  [OK] Copilot CLI: open a fresh terminal and run metis-copilot"
+      fi
     fi
   fi
 }}
@@ -974,13 +1017,13 @@ run_cline() {{
 export CLINE_OTEL_METRICS_EXPORTER=otlp
 export CLINE_OTEL_LOGS_EXPORTER=otlp
 export CLINE_OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
-export OTEL_EXPORTER_OTLP_ENDPOINT=$endpoint_arg
-export OTEL_EXPORTER_OTLP_HEADERS=$headers_arg"
+export CLINE_OTEL_EXPORTER_OTLP_ENDPOINT=$endpoint_arg
+export CLINE_OTEL_EXPORTER_OTLP_HEADERS=$headers_arg"
   if [[ "$SYNC_QUIET" != "1" ]]; then
     if [[ "$UNINSTALL" == "1" ]]; then
       echo "  [OK] Cline OTLP environment removed"
     else
-      echo "  [OK] Cline OTLP environment configured"
+      echo "  [OK] Cline: open a fresh terminal and run metis-cline (CLI) or metis-cline code (VS Code)"
     fi
   fi
 }}

@@ -2,7 +2,7 @@
 info:
   name: Recalculate Pricing
   type: http
-  seq: 19
+  seq: 20
 http:
   method: POST
   url: '{{base_url}}/api/v1/pricing/recalculate'
