@@ -25,7 +25,7 @@ export function productivityFindings({ session_depth: sess, productivity }: Pick
   return highlights;
 }
 
-export function reliabilityFindings({ latency_reliability: latencyRel }: Pick<DeepInsightSections["reliability"], "latency_reliability">): InsightCard[] {
+export function reliabilityFindings({ latency_reliability: latencyRel }: Pick<DeepInsightSections["reliability_overview"], "latency_reliability">): InsightCard[] {
   const highlights: InsightCard[] = [];
   if (latencyRel.summary.rate_limit_errors > 0) {
     highlights.push({

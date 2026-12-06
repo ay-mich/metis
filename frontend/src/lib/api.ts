@@ -1150,8 +1150,8 @@ export interface DeepInsightSections {
   adoption: Pick<DeepInsightsResponse, "heatmap" | "cohorts" | "adoption_retention" | "adoption_mix" | "imported_adoption">;
   productivity: Pick<DeepInsightsResponse, "productivity" | "session_depth" | "exporter_productivity" | "delivery_outcomes">;
   mcp: Pick<DeepInsightsResponse, "mcp" | "tool_hotspots" | "exporter_mcp" | "exporter_mcp_latency">;
-  reliability: Pick<DeepInsightsResponse,
-    "latency_reliability" | "client_versions" | "exporter_latency" | "exporter_reliability_activity" | "telemetry_coverage">;
+  reliability_overview: Pick<DeepInsightsResponse, "latency_reliability" | "client_versions" | "telemetry_coverage">;
+  reliability_exporter: Pick<DeepInsightsResponse, "exporter_latency" | "exporter_reliability_activity">;
 }
 
 export type ReportSection = string;

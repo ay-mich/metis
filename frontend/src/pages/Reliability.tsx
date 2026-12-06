@@ -4,6 +4,7 @@ import { Bar, CartesianGrid, ComposedChart, Line, LineChart, ResponsiveContainer
 import { DrilldownLink } from "../components/DrilldownLink";
 import { ExporterMetricsTable } from "../components/ExporterMetricsTable";
 import { ExporterTimingChart } from "../components/ExporterTimingChart";
+import { InsightSection } from "../components/InsightSection";
 import { InsightBars } from "../components/InsightBars";
 import { Activity, Clock } from "lucide-react";
 import { DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
@@ -11,7 +12,7 @@ import { ChartCard } from "../components/ui/ChartCard";
 import { getAgentLabel } from "../lib/agents";
 import { useChartTheme } from "../lib/chartTheme";
 import { formatDate, formatDateTime, useAppSettings, useLocalization } from "../lib/localization";
-import type { ClientVersionRow, DeepInsightSections, LatencyReliabilityRow, TelemetryCoverageRow } from "../lib/api";
+import type { AnalyticsFilters, ClientVersionRow, DeepInsightSections, LatencyReliabilityRow, TelemetryCoverageRow } from "../lib/api";
 
 const coverageFields = [
   ["with_usage", "Token usage", "coverage_usage", "requests"],
@@ -22,7 +23,7 @@ const coverageFields = [
   ["with_tool_duration", "Tool timing", "coverage_tool_timing", "tool_events"],
 ] as const;
 
-function ReliabilityTrends({ daily }: { daily: DeepInsightSections["reliability"]["latency_reliability"]["daily"] }) {
+function ReliabilityTrends({ daily }: { daily: DeepInsightSections["reliability_overview"]["latency_reliability"]["daily"] }) {
   const theme = useChartTheme();
   const { formatChartDate } = useLocalization();
   const byDay = new Map(daily.map((row) => [row.day, row]));
@@ -86,14 +87,14 @@ function ReliabilityTrends({ daily }: { daily: DeepInsightSections["reliability"
 export function Reliability({
   latency_reliability: latencyRel,
   client_versions: clientVersions,
-  exporter_latency: exporterLatency = [],
-  exporter_reliability_activity: exporterActivity = [],
+  analyticsFilters,
   telemetry_coverage: coverage = [],
   onSelectModel,
   getModelHref,
   onSelectClient,
   getClientHref,
-}: DeepInsightSections["reliability"] & {
+}: DeepInsightSections["reliability_overview"] & {
+  analyticsFilters: AnalyticsFilters;
   onSelectModel: (modelName: string) => void;
   getModelHref: (modelName: string) => string;
   onSelectClient: (agentType: string, clientVersion: string) => void;
@@ -336,22 +337,19 @@ export function Reliability({
       />
 
       <ReliabilityTrends daily={latencyRel.daily ?? []} />
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
-        <ExporterTimingChart id="reliability-exporter-timing" rows={exporterLatency} title="Exporter Timing by Model" />
-        <InsightBars id="reliability-coverage" className="scroll-mt-6"
-            title="Request Telemetry Coverage" tooltipKey="request_coverage_chart" unit="%"
-            emptyMessage="No API requests to measure coverage in this date range."
-            rows={coverage.filter((row) => row.requests > 0).map((row) => ({
-              label: getAgentLabel(row.agent_type),
-              ...Object.fromEntries(coverageFields.slice(0, 4).map(([key]) => [key, 100 * row[key] / row.requests])),
-            }))}
-            series={[
-              { key: "with_usage", label: "Token usage", color: "indigo" },
-              { key: "with_duration", label: "Request timing", color: "sky" },
-              { key: "with_version", label: "Client version", color: "emerald" },
-              { key: "with_cost", label: "Known cost", color: "amber" },
-            ]} />
-      </div>
+      <InsightBars id="reliability-coverage" className="scroll-mt-6"
+        title="Request Telemetry Coverage" tooltipKey="request_coverage_chart" unit="%"
+        emptyMessage="No API requests to measure coverage in this date range."
+        rows={coverage.filter((row) => row.requests > 0).map((row) => ({
+          label: getAgentLabel(row.agent_type),
+          ...Object.fromEntries(coverageFields.slice(0, 4).map(([key]) => [key, 100 * row[key] / row.requests])),
+        }))}
+        series={[
+          { key: "with_usage", label: "Token usage", color: "indigo" },
+          { key: "with_duration", label: "Request timing", color: "sky" },
+          { key: "with_version", label: "Client version", color: "emerald" },
+          { key: "with_cost", label: "Known cost", color: "amber" },
+        ]} />
 
       <div id="reliability-models" className="scroll-mt-6"><DataTable
         title="Model Latency and API Errors"
@@ -379,13 +377,19 @@ export function Reliability({
         onRowClick={(r) => onSelectClient(r.agent_type, r.client_version)}
       /></div>
 
-      <div id="reliability-exporters" className="scroll-mt-6 space-y-6">
-        <ExporterMetricsTable rows={exporterLatency} kind="latency" />
-        <ExporterMetricsTable rows={exporterActivity} kind="reliability" />
-      </div>
       <DataTable title="Telemetry Coverage & Freshness" titleTooltipKey="coverage_table" rows={coverage}
         columns={coverageColumns} rowKey={(r) => r.agent_type} defaultSortKey="agent_type"
         searchPlaceholder="Search providers…" emptyMessage="No request, tool, or exporter data in this date range." />
+
+      <InsightSection section="reliability_exporter" label="exporter timing and activity" {...analyticsFilters}>
+        {({ exporter_latency = [], exporter_reliability_activity = [] }) => (
+          <div id="reliability-exporters" className="scroll-mt-6 space-y-6">
+            <ExporterTimingChart id="reliability-exporter-timing" rows={exporter_latency} title="Exporter Timing by Model" />
+            <ExporterMetricsTable rows={exporter_latency} kind="latency" />
+            <ExporterMetricsTable rows={exporter_reliability_activity} kind="reliability" />
+          </div>
+        )}
+      </InsightSection>
     </div>
   );
 }

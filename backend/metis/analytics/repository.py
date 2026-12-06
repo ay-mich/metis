@@ -55,7 +55,9 @@ def _active_time_source(measured: float, estimated: float) -> str:
     return "estimated" if estimated else "unavailable"
 
 AdoptionInterval = Literal["day", "week", "month"]
-InsightSection = Literal["spend", "adoption", "productivity", "mcp", "reliability"]
+InsightSection = Literal[
+    "spend", "adoption", "productivity", "mcp", "reliability", "reliability_overview", "reliability_exporter",
+]
 ToolEventOutcome = Literal["all", "failed", "accepted", "rejected"]
 
 _TOOL_EVENT_TEAM = "COALESCE(NULLIF(s.team_name, ''), NULLIF(e.team_name, ''), 'Unassigned')"
@@ -3260,13 +3262,15 @@ class AnalyticsRepository:
 
         result: dict[str, Any] = {"days": span_days}
         async with report_connection(self.pool, org_id, timezone) as conn:
-            groups = tuple(EXPORTER_METRIC_GROUPS) if section is None else {
+            exporter_section = "reliability" if section == "reliability_exporter" else section
+            groups = tuple(EXPORTER_METRIC_GROUPS) if exporter_section is None else {
                 "spend": ("exporter_tokens", "exporter_cost"),
                 "reliability": ("exporter_latency", "exporter_reliability_activity"),
                 "productivity": ("exporter_productivity",),
                 "mcp": ("exporter_mcp", "exporter_mcp_latency"),
                 "adoption": (),
-            }[section]
+                "reliability_overview": (),
+            }[exporter_section]
             if groups:
                 result.update(await self._exporter_metrics(
                     conn, org_id, since_ts, until_ts, team_vals, agent_vals, groups=groups,
@@ -3841,7 +3845,7 @@ class AnalyticsRepository:
                     "by_model": reasoning_by_model,
                 }
 
-            if section in (None, "reliability"):
+            if section in (None, "reliability", "reliability_overview"):
                 # 7. Client Version Drift (IT Fleet Hygiene)
                 version_rows = await conn.fetch(
                     f"""
@@ -3885,7 +3889,7 @@ class AnalyticsRepository:
                 ]
                 result["client_versions"] = client_versions
 
-            if section in (None, "reliability"):
+            if section in (None, "reliability", "reliability_overview"):
                 # 8. Model Latency Percentiles (P50 / P95 / P99) & Rate-Limit Reliability
                 latency_summary_row = await conn.fetchrow(
                     f"""
@@ -4214,7 +4218,7 @@ class AnalyticsRepository:
                     )
                 result["tool_hotspots"] = tool_hotspots
 
-            if section in (None, "reliability"):
+            if section in (None, "reliability", "reliability_overview"):
                 metric_team_f = _sql_in_expr("e.team_name", team_vals, 3)
                 coverage_rows = await conn.fetch(
                     f"""

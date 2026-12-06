@@ -1579,10 +1579,11 @@ export default function App() {
               {tab === "reliability" && (
                 <div className="space-y-6">
                   <InsightHeading page="reliability" />
-                  <InsightSection section="reliability" label="reliability metrics" {...analyticsFilters}>
+                  <InsightSection section="reliability_overview" label="reliability metrics" {...analyticsFilters}>
                     {(data) => (
                       <Reliability
                         {...data}
+                        analyticsFilters={analyticsFilters}
                         onSelectModel={selectModel}
                         getModelHref={getModelHref}
                         onSelectClient={selectClient}

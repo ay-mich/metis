@@ -323,6 +323,13 @@ async def test_exporter_histograms_and_counters_use_deltas_and_existing_filters(
     assert reliability["latency_reliability"]["summary"]["timed_requests"] == 0
     assert reliability["telemetry_coverage"][0]["exporter_metrics"] == 2
     assert reliability["telemetry_coverage"][0]["last_seen_at"] == start + timedelta(hours=4)
+
+    overview = await repo.get_deep_insights(org, section="reliability_overview", **flt)
+    exporter = await repo.get_deep_insights(org, section="reliability_exporter", **flt)
+    assert set(overview) == {"days", "latency_reliability", "client_versions", "telemetry_coverage"}
+    assert set(exporter) == {"days", "exporter_latency", "exporter_reliability_activity"}
+    assert {**overview, **exporter} == reliability
+
     spend = await repo.get_deep_insights(org, section="spend", **flt)
     assert spend["exporter_tokens"][0]["total"] == 480
     assert (await repo.get_spend_and_tokens(org, **flt))["summary"]["total_tokens"] == 0

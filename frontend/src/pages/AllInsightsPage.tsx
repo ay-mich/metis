@@ -39,7 +39,7 @@ export function AllInsightsPage({
       { tab: "spend", load: async () => (await api.spend(days, team, agent, startDate, endDate, signal)).insights?.highlights },
       { tab: "cache", load: async () => (await api.cache(days, team, agent, startDate, endDate, signal)).insights?.highlights },
       { tab: "productivity", load: async () => productivityFindings(await api.deepInsights("productivity", filters, signal)) },
-      { tab: "reliability", load: async () => reliabilityFindings(await api.deepInsights("reliability", filters, signal)) },
+      { tab: "reliability", load: async () => reliabilityFindings(await api.deepInsights("reliability_overview", filters, signal)) },
       { tab: "mcp", load: async () => mcpFindings(await api.deepInsights("mcp", filters, signal)) },
     ];
     if (includeCaptures) {

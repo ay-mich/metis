@@ -49,4 +49,4 @@ docs: |-
   - days: Range 1 through 365.
   - start_date: Use YYYY-MM-DD.
   - end_date: Use YYYY-MM-DD.
-  - section: Allowed values are spend, adoption, productivity, mcp, reliability.
+  - section: Allowed values are spend, adoption, productivity, mcp, reliability, reliability_overview, reliability_exporter.
