@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
   CartesianGrid,
   Line,
@@ -10,7 +10,7 @@ import {
   YAxis,
 } from "recharts";
 import { Database, Gauge, PiggyBank, Sparkles } from "lucide-react";
-import { DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { Button, DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
 import { ChartCard } from "../components/ui/ChartCard";
 import { api, formatCacheSavings, formatNumber, formatMoney, type CacheResponse } from "../lib/api";
 import { useChartTheme } from "../lib/chartTheme";
@@ -19,6 +19,7 @@ import { useAppSettings, useLocalization } from "../lib/localization";
 import { AnalyticsError } from "../components/AnalyticsError";
 import { InsightHeading } from "../components/InsightHeading";
 import { InsightBars } from "../components/InsightBars";
+import { getTooltip } from "../lib/tooltips";
 import { useAnalyticsData } from "../lib/useAnalyticsData";
 import { DeveloperLink, type DeveloperNavigation } from "../components/DeveloperLink";
 
@@ -54,6 +55,7 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
   );
   const { data, failed, retry } = useAnalyticsData(load);
 
+  const [fullCacheScale, setFullCacheScale] = useState(false);
   const orgHitRatio = data?.summary.cache_hit_ratio_pct ?? 0;
   const targetHitPct = appSettings.cache_hit_target_pct || data?.insights?.metrics.target_hit_ratio_pct || 70;
 
@@ -167,6 +169,10 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
       anomaly_hit_ratio: anomSet.has(d.day) ? d.cache_hit_ratio_pct : null,
     }));
   }, [data]);
+  const lowestRatio = dailySeries.reduce((min, day) => Math.min(min, day.cache_hit_ratio_pct), 100);
+  const canFocusScale = dailySeries.length > 0 && lowestRatio >= 85;
+  const hitRatioFloor = canFocusScale && !fullCacheScale ? Math.min(95, Math.floor(lowestRatio) - 1) : 0;
+  const targetInView = targetHitPct >= hitRatioFloor;
 
   if (!data) {
     return (
@@ -242,6 +248,15 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
       <ChartCard
         title={`Daily Cache Hit Ratio (%) vs. ${targetHitPct}% Target`}
         tooltipKey="daily_cache_hit_ratio"
+        subtitle={hitRatioFloor > 0
+          ? `Focused scale ${hitRatioFloor}–100%.${targetInView ? "" : ` The ${targetHitPct}% target is below this range.`}`
+          : undefined}
+        headerRight={canFocusScale && (
+          <Button type="button" variant="secondary" aria-pressed={fullCacheScale}
+            title={getTooltip("cache_ratio_scale").text} onClick={() => setFullCacheScale((full) => !full)}>
+            Full scale
+          </Button>
+        )}
         isEmpty={dailySeries.length === 0}
         emptyMessage="No prompt cache telemetry in the selected period."
       >
@@ -256,7 +271,9 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
                 tickFormatter={(v) => formatChartDate(v)}
               />
               <YAxis
-                domain={[0, 100]}
+                domain={[hitRatioFloor, 100]}
+                scale="linear"
+                allowDataOverflow
                 tick={{ fontSize: 11, fill: chartTheme.tickFill }}
                 stroke={chartTheme.axisStroke}
                 tickFormatter={(v) => `${v}%`}
@@ -266,9 +283,9 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
                 labelStyle={chartTheme.tooltipLabelStyle}
                 itemStyle={chartTheme.tooltipItemStyle}
                 labelFormatter={(label) => formatChartDate(label)}
-                formatter={(val) => typeof val === "number" ? `${val}%` : val}
+                formatter={(val) => typeof val === "number" ? `${val.toFixed(1)}%` : val}
               />
-              <ReferenceLine
+              {targetInView && <ReferenceLine
                 y={targetHitPct}
                 stroke={chartTheme.series.emerald}
                 strokeDasharray="4 4"
@@ -278,14 +295,14 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
                   fontSize: 10,
                   fill: chartTheme.series.emerald,
                 }}
-              />
+              />}
               <Line
                 type="monotone"
                 dataKey="cache_hit_ratio_pct"
                 name="Cache hit ratio"
                 stroke={chartTheme.series.emerald}
                 strokeWidth={2}
-                dot={false}
+                dot={{ r: 3 }}
               />
               {dailySeries.some((day) => day.anomaly_hit_ratio !== null) && <Line
                 type="monotone"

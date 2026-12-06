@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to **Metas** are documented in this file.
+All notable changes to **Metis** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html):
@@ -47,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1), `.github/PULL_REQUEST_TEMPLATE.md`, CI version-sync, Caddyfile validation, and Docker Compose validation checks, and linked Git worktree support in `.github/security/scan-secrets.py`.
 
 ### Fixed
+- Keep one Prompt & Capture Profile when changing filters or paging on Developer Detail.
 - Give the dashboard a shared refresh control, compact report exports, clearer workspace and Health navigation, and a home page focused on agent activity. Make content-capture labels explicit.
 - Load Reliability exporter timing faster and align metric cards, insights, and charts across the dashboard. Give the correlated capture tables their own rows and simplify developer table headers.
 - Clarify that workspace admins can opt in to capture prompts, responses, and tool arguments. The default collects usage metadata.
@@ -109,7 +110,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **OpenCode Prompt Capture (`capturePromptInLogs` & OTLP Body Fallback)**: Wired `--capture-content` in `install-metis.sh` into `@devtheops/opencode-plugin-otel`'s `"capturePromptInLogs"` plugin option, added `"input.value"` / `"output.value"` attribute support, and stopped `_extract_content_capture()` from falling back to literal event-name log bodies such as `"user_prompt"`.
 
 ### Changed
-- Rename the product to **Metas** in the dashboard, API documentation, and installer copy.
+- Use **Metis** as the dashboard product name.
+- Load the Reliability overview before exporter timing and show close cache-hit ratios on a focused axis.
+- Fit four Productivity metrics in a desktop row and show available session and delivery data.
 - **Adoption Page Layout**: Restored **Adoption Insights** directly beneath the top 4 KPI tiles on `/adoption`, reunited **Adoption Maturity Cohorts** with **Team Cohort Distribution**, and grouped the page into a consistent flow (KPIs → Insights → Usage Trends → Activity Patterns → Maturity Cohorts → First-Use Retention → Tool Usage).
 - **License Updated to `AGPL-3.0-only`**: Replaced `Apache-2.0` with the official GNU Affero General Public License v3.0 in `LICENSE`, package manifests (`backend/pyproject.toml`, `frontend/package.json`), and documentation.
 - **PostgreSQL Performance Indexes (`0021_perf_indexes`) & IaC Engine Tuning**: Added composite indexes on `content_captures (org_id, user_identifier, occurred_at DESC)`, `content_captures (org_id, agent_type, occurred_at DESC)`, and `tool_events (org_id, user_identifier, occurred_at DESC)`, and codified PostgreSQL 16 engine tuning (`work_mem`, `random_page_cost`, `effective_io_concurrency`, `checkpoint_completion_target`, tuned `autovacuum` scale factors, slow-query logging, and idle-in-transaction timeouts) across `docker-compose.yml`, `infra/terraform/environments/local`, and AWS RDS Terraform (`gp3` storage + Performance Insights).

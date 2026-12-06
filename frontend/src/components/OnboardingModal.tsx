@@ -140,7 +140,7 @@ export function OnboardingModal({ setup, onComplete, onClose }: Props) {
             </div>
             <div>
               <h2 id="onboarding-title" className="text-sm font-semibold text-slate-900">
-                Welcome to Metas
+                Welcome to Metis
               </h2>
               <p className="text-xs text-slate-500">
                 Step {step} of 3 ·{" "}

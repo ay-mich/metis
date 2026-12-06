@@ -55,6 +55,8 @@ export function Productivity({ productivity, session_depth: sess, exporter_produ
   DeepInsightSections["productivity"]) {
   const chartTheme = useChartTheme();
   const hasCodeOutput = productivity.summary.loc_added > 0 || productivity.summary.loc_removed > 0;
+  const hasDeliveryCounts = productivity.summary.commits > 0 || productivity.summary.prs > 0;
+  const importedPullRequests = delivery.reduce((total, row) => total + row.pull_requests, 0);
   const teamProdColumns = useMemo<Column<TeamProductivityRow>[]>(
     () => [
       {
@@ -120,7 +122,7 @@ export function Productivity({ productivity, session_depth: sess, exporter_produ
   const multiModelSessions = sess.summary.multi_model_sessions ?? 0;
   return (
     <div className="space-y-6">
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <KpiCard
           label={hasCodeOutput ? "Net Code Output" : "Observed Tool Activity"}
           value={
@@ -131,29 +133,38 @@ export function Productivity({ productivity, session_depth: sess, exporter_produ
           subtext={
             hasCodeOutput
               ? `+${formatNumber(productivity.summary.loc_added)} / -${formatNumber(productivity.summary.loc_removed)}`
-              : "No lines-of-code telemetry"
+              : "Recorded tool executions"
           }
           accent="emerald"
           tooltipKey={hasCodeOutput ? "productivity_net_loc" : "productivity_tool_activity"}
           icon={<Code2 className="h-4 w-4" />}
         />
-        <KpiCard
-          label="Commits & PRs"
-          value={
-            productivity.summary.commits > 0 || productivity.summary.prs > 0
-              ? `${productivity.summary.commits ? productivity.summary.commits.toLocaleString() : "—"} / ${productivity.summary.prs ? productivity.summary.prs.toLocaleString() : "—"}`
-              : "—"
-          }
-          subtext={
-            productivity.summary.loc_per_commit > 0
-              ? `Avg ${productivity.summary.loc_per_commit} LOC / commit`
-              : productivity.summary.commits + productivity.summary.prs > 0
-                ? "Reported commits / pull requests" : "No commit or pull request telemetry"
-          }
-          accent="indigo"
-          tooltipKey="productivity_commits_prs"
-          icon={<GitCommitHorizontal className="h-4 w-4" />}
-        />
+        {hasDeliveryCounts ? (
+          <KpiCard
+            label="Reported Commits & PRs"
+            value={`${productivity.summary.commits ? productivity.summary.commits.toLocaleString() : "—"} / ${productivity.summary.prs ? productivity.summary.prs.toLocaleString() : "—"}`}
+            subtext="Agent-reported commits / pull requests"
+            accent="indigo"
+            tooltipKey="productivity_commits_prs"
+            icon={<GitCommitHorizontal className="h-4 w-4" />}
+          />
+        ) : importedPullRequests > 0 ? (
+          <KpiCard
+            label="Imported Pull Requests"
+            value={formatNumber(importedPullRequests)}
+            subtext="From delivery reports"
+            accent="indigo"
+            tooltipKey="delivery_pr_count"
+          />
+        ) : (
+          <KpiCard
+            label="Recorded Sessions"
+            value={formatNumber(sess.summary.total_sessions)}
+            subtext="Sessions with recorded API requests"
+            accent="indigo"
+            tooltipKey="productivity_recorded_sessions"
+          />
+        )}
         <KpiCard
           label="Median Session Depth"
           value={sess.summary.total_sessions > 0 ? `${sess.summary.median_turns} turns` : "—"}
@@ -225,24 +236,31 @@ export function Productivity({ productivity, session_depth: sess, exporter_produ
         </ChartCard>
       </div>
 
-      <DailyProductivity kind="code" rows={hasCodeOutput ? productivity.daily.map((row) => ({
-        day: row.day, primary: row.loc_added, secondary: row.loc_removed,
-      })) : []} />
+      {hasCodeOutput && (
+        <DailyProductivity kind="code" rows={productivity.daily.map((row) => ({
+          day: row.day, primary: row.loc_added, secondary: row.loc_removed,
+        }))} />
+      )}
 
       <ExporterMetricsTable rows={exporterMetrics} kind="productivity" />
       <DeliveryOutcomes rows={delivery} />
 
-      <DataTable
-        title="Productivity by Team"
-        titleTooltipKey="productivity_by_team"
-        rows={productivity.by_team}
-        columns={teamProdColumns}
-        rowKey={(r) => r.team_name}
-        defaultSortKey="loc_added"
-        defaultSortDir="desc"
-        searchPlaceholder="Search teams…"
-        emptyMessage="No team productivity metrics recorded in this window."
-      />
+      {productivity.by_team.length > 0 ? (
+        <DataTable
+          title="Productivity by Team"
+          titleTooltipKey="productivity_by_team"
+          rows={productivity.by_team}
+          columns={teamProdColumns}
+          rowKey={(r) => r.team_name}
+          defaultSortKey="loc_added"
+          defaultSortDir="desc"
+          searchPlaceholder="Search teams…"
+        />
+      ) : (
+        <p className="text-xs text-slate-600">
+          Line, commit, and pull request counts appear when a supported agent reports them.
+        </p>
+      )}
     </div>
   );
 }

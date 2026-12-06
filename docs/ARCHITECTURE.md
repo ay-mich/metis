@@ -1,6 +1,6 @@
-# Metas — System Architecture & Platform Design
+# Metis — System Architecture & Platform Design
 
-**Metas** is an open-source (AGPL-3.0), self-hostable analytics platform for AI coding agents across Claude Code, OpenAI Codex, Gemini CLI & Antigravity, GitHub Copilot, OpenCode, Cursor, Cline, and OpenRouter.
+**Metis** is an open-source (AGPL-3.0), self-hostable analytics platform for AI coding agents across Claude Code, OpenAI Codex, Gemini CLI & Antigravity, GitHub Copilot, OpenCode, Cursor, Cline, and OpenRouter.
 
 ---
 
@@ -43,7 +43,7 @@ flowchart LR
         Agents["Coding Agents<br/>(Claude Code, Codex, Gemini CLI,<br/>Copilot, OpenCode, Cursor, Cline)"]
     end
 
-    subgraph Edge["Metas Edge (FastAPI + Built React SPA)"]
+    subgraph Edge["Metis Edge (FastAPI + Built React SPA)"]
         direction TB
         OTLP["OTLP/HTTP Receiver<br/>POST /v1/logs, /v1/metrics, /v1/traces<br/>(protobuf & JSON, gzip)"]
         Auth["API Key Auth &<br/>Org / Privacy Mode Resolution"]
@@ -61,7 +61,7 @@ flowchart LR
         Console["Redpanda Console (:8080)<br/>Topics, Lag & DLQ Inspector"]
     end
 
-    subgraph Worker["Metas Ingest Worker (metis-worker)"]
+    subgraph Worker["Metis Ingest Worker (metis-worker)"]
         Consumer["RedpandaConsumerWorker<br/>(group: metis-ingest-workers)<br/>Batching + Retries + Manual Commit"]
         Writer["Async Batch Writer<br/>(asyncpg COPY + Daily Rollups)"]
     end
@@ -114,7 +114,7 @@ flowchart LR
   - Replaying the same Kafka offsets (for example, after a worker crash between DB commit and Kafka offset commit, or after a partition rebalance) is **exactly-once** for all event types—including logs without provider IDs and delta metric points—within the configured `STREAM_REPLAY_RETENTION_DAYS` window (default `30` days).
   - **Limits**:
     1. *Records applied before migration `0009_stream_replay_tracking`* do not have entries in `ingest_stream_offsets` (though records with 32-byte `event_id`s remain deduplicated via `ingest_event_identities`).
-    2. *Exporter retries at a new Kafka offset* (e.g., after an ambiguous publish timeout): Metas deduplicates stable span or log IDs. For supported logs and scalar metrics with a client timestamp, it hashes approved metadata and exporter resource and scope, then tracks repeated occurrences within the same export. A retry of the same export deduplicates even if records are reordered. A separately batched retry or an export sent across the fallback identity upgrade can receive new IDs. Two independent exports with identical approved metadata and no provider ID can still be indistinguishable.
+    2. *Exporter retries at a new Kafka offset* (e.g., after an ambiguous publish timeout): Metis deduplicates stable span or log IDs. For supported logs and scalar metrics with a client timestamp, it hashes approved metadata and exporter resource and scope, then tracks repeated occurrences within the same export. A retry of the same export deduplicates even if records are reordered. A separately batched retry or an export sent across the fallback identity upgrade can receive new IDs. Two independent exports with identical approved metadata and no provider ID can still be indistinguishable.
 - **Metric Temporality**:
   - `Sum` metrics with `AGGREGATION_TEMPORALITY_DELTA` and `Gauge` metrics are accepted.
   - Unsupported `AGGREGATION_TEMPORALITY_CUMULATIVE` (or unspecified) `Sum` data points are explicitly rejected via OTLP `ExportMetricsServiceResponse.partial_success` (`rejected_data_points` + `error_message`) while valid delta/gauge points in the same mixed request are still accepted.
@@ -305,7 +305,7 @@ export CLAUDE_CODE_ENABLE_TELEMETRY=1
 export OTEL_METRICS_EXPORTER=otlp
 export OTEL_LOGS_EXPORTER=otlp
 
-# 3. OTLP/HTTP endpoint (Metas supports both http/protobuf and http/json)
+# 3. OTLP/HTTP endpoint (Metis supports both http/protobuf and http/json)
 export OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:8000   # or https://metis.company.com
 
@@ -353,11 +353,11 @@ Putting the `env` block into `~/.claude/settings.json` (per developer) or deploy
 }
 ```
 
-### 5.3 Signal Mapping (Claude Code OTel → Metas)
+### 5.3 Signal Mapping (Claude Code OTel → Metis)
 
-To avoid double-counting between metrics and log events, Metas uses **structured log events** as the source of truth for per-request token/cost/tool/error analytics, and **metrics** for session & productivity counters:
+To avoid double-counting between metrics and log events, Metis uses **structured log events** as the source of truth for per-request token/cost/tool/error analytics, and **metrics** for session & productivity counters:
 
-| Claude Code Signal | Protocol | Metas Target | Fields Extracted (Allowlist Only) |
+| Claude Code Signal | Protocol | Metis Target | Fields Extracted (Allowlist Only) |
 |---|---|---|---|
 | `claude_code.api_request` | OTLP Logs | `api_events` + `daily_user_stats` | `model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `cost_usd`, `duration_ms`, `session.id`, `user.email` / `user.account_uuid`, `terminal.type` |
 | `claude_code.api_error` | OTLP Logs | `api_events` + `daily_user_stats` | `model`, `status_code`, `error` (mapped to safe enum), `duration_ms`, `session.id`, user ID |
@@ -374,7 +374,7 @@ To avoid double-counting between metrics and log events, Metas uses **structured
 
 ## 6. Opinionated Dashboard Views (MVP)
 
-Why Metas beats a DIY Grafana setup for engineering leaders:
+Why Metis beats a DIY Grafana setup for engineering leaders:
 
 1. **Seat Utilization (License ROI)**
    - Roster upload (CSV: `email,display_name,team_name,monthly_seat_cost`) + auto-discovery of active users.

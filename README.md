@@ -1,10 +1,10 @@
-# Metas
+# Metis
 
 **Open-source, self-hostable analytics for AI coding agents.** Track adoption, cost, and reliability across Claude Code, OpenAI Codex, Gemini CLI & Antigravity, GitHub Copilot, OpenCode, Cursor, Cline, and OpenRouter.
 
 - **Zero Proxy**: Native OpenTelemetry (OTLP/HTTP) receiver (`http/protobuf`, `http/json`, `gzip`) across every supported coding agent.
 - **Workspace-controlled content capture.** By default, the receiver drops prompts, responses, code snippets, and tool arguments before telemetry reaches Redpanda or PostgreSQL. Workspace admins can enable capture during onboarding or in Settings. Content sent by supported agents is kept in the isolated `metis.content.captures` stream and `content_captures` table for prompt analytics, with 1–90 days of configurable database retention.
-- **Unified Workspace Installer**: `install-metis.sh` syncs with `GET /v1/agent-config` using one ingest key to configure every active local agent with the workspace's privacy mode, prune disabled agents, and remove all local Metas config with `--uninstall`.
+- **Unified Workspace Installer**: `install-metis.sh` syncs with `GET /v1/agent-config` using one ingest key to configure every active local agent with the workspace's privacy mode, prune disabled agents, and remove all local Metis config with `--uninstall`.
 - **Resilient Domain-Split Streaming Ingest**: Stateless FastAPI OTLP Edge publishes UTF-8 JSON v2 batch envelopes (`gzip`-compressed on the wire) to 4 **Redpanda** topics (`metis.usage.events`, `metis.metrics.points`, `metis.content.captures`, `metis.ingest.dlq`), processed by dedicated consumer workers (`metis-worker`) with exponential-backoff retries, manual offset commits, and unified Edge + Stream DLQ metadata.
 - **Insights**: Seat Utilization with developer profiles, Spend, Cache Efficiency, Adoption, Productivity & MCP, Reasoning Tokens, Model Right-Sizing, Latency Percentiles, and Client Version Drift.
 - **Local and shared deployment**: `docker compose up` for loopback development, a shared HTTPS overlay, and local Docker and AWS ECS Fargate configurations under [infra/terraform/](./infra/terraform/README.md).
@@ -18,7 +18,7 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-On first boot, Metas runs migrations, maintains partitions, creates the Redpanda topics, and seeds the default organization. Create an ingest key under **API Keys**. New keys expire after 90 days by default. The first display is the only time the dashboard shows the credential.
+On first boot, Metis runs migrations, maintains partitions, creates the Redpanda topics, and seeds the default organization. Create an ingest key under **API Keys**. New keys expire after 90 days by default. The first display is the only time the dashboard shows the credential.
 
 - The dashboard and OTLP edge listen at **http://localhost:8000**.
 - Enable the optional local Redpanda Console with `docker compose --profile diagnostics up -d redpanda-console`.
@@ -27,14 +27,14 @@ For an existing installation, review the database retention rules and supported 
 
 ### Try the API in Bruno or Postman
 
-Open the [Metas API collections](./api/collections/README.md) for ready-to-run requests covering health, authentication, dashboard reads, workspace changes, and telemetry ingestion.
+Open the [Metis API collections](./api/collections/README.md) for ready-to-run requests covering health, authentication, dashboard reads, workspace changes, and telemetry ingestion.
 
 ### Deploy with Terraform
 See [infra/terraform/README.md](./infra/terraform/README.md) for both the local Docker Terraform environment (`infra/terraform/environments/local`) and the production AWS SaaS environment (`infra/terraform/environments/aws-saas`).
 
 ### Demo workspace
 
-Set `METIS_DEMO_MODE=true` and start Metas. Choose **Acme Corp (Demo)** under **Workspace** in the sidebar to explore the synthetic 120-seat sample. The workspace has its own PostgreSQL organization ID and is read-only in the dashboard. Metas rejects ingest keys belonging to the demo organization. Seeding code lives in `backend/metis/demo.py` and is loaded on startup only when demo mode is enabled.
+Set `METIS_DEMO_MODE=true` and start Metis. Choose **Acme Corp (Demo)** under **Workspace** in the sidebar to explore the synthetic 120-seat sample. The workspace has its own PostgreSQL organization ID and is read-only in the dashboard. Metis rejects ingest keys belonging to the demo organization. Seeding code lives in `backend/metis/demo.py` and is loaded on startup only when demo mode is enabled.
 
 To remove it from your workspace list in the current browser, open **Demo Settings** and choose **Remove Demo**. You can restore it from **Profile**.
 
@@ -71,7 +71,7 @@ npm run dev
 
 ## Reporting conventions
 
-The workspace time zone applies to displayed timestamps, report date filters, calendar buckets, and CSV exports. Relative ranges include the current workspace day, and custom ranges include both dates. Adoption can be grouped by day, week, or month. Week starts are configurable. Metas stores event timestamps in UTC. Historical aggregates without retained event timestamps keep their original stored date.
+The workspace time zone applies to displayed timestamps, report date filters, calendar buckets, and CSV exports. Relative ranges include the current workspace day, and custom ranges include both dates. Adoption can be grouped by day, week, or month. Week starts are configurable. Metis stores event timestamps in UTC. Historical aggregates without retained event timestamps keep their original stored date.
 
 Costs are stored and exported in USD. Automatic display uses AUD for Australian timezones, with an optional USD override. AUD amounts are indicative conversions using the quoted date’s [ECB reference rates](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html) throughout the selected report. USD totals include provider-reported amounts, model-catalog estimates, and known historical amounts. Requests with unavailable pricing are counted separately. Older telemetry may have a known amount without a recorded pricing source. Retries are deduplicated for spans with valid trace and span IDs and for logs with a stable `log.record.uid`.
 
@@ -81,7 +81,7 @@ Use the download icon in the report header to open **Application Settings → Da
 
 **Health → Telemetry Coverage** compares adapter coverage, registered metric names, and observed signals across the workspace. **Health → System Health** shows receiver and pipeline diagnostics to administrators within their access scope. Provider details break down request counts by client surface and token usage. Spend, Reliability, MCP, and Productivity show exporter measurements alongside request and tool event reports.
 
-Codex setup enables a trace timing exporter alongside logs and metrics. OpenCode setup collects log events (enabling `capturePromptInLogs` only when the workspace uses Full Content Capture) and flushes aggregate metrics every 15 seconds. For VS Code's separate [Copilot Agent Host exporter](https://code.visualstudio.com/docs/agents/guides/monitoring-agents#configure-dynamic-headers), configure the Metas endpoint and an ingest authorization header through the managed headers provider; client content capture follows the workspace's privacy mode (`captureContent` in VS Code / `logPrompts` in Gemini CLI / `OTEL_LOG_USER_PROMPTS` in Claude Code).
+Codex setup enables a trace timing exporter alongside logs and metrics. OpenCode setup collects log events (enabling `capturePromptInLogs` only when the workspace uses Full Content Capture) and flushes aggregate metrics every 15 seconds. For VS Code's separate [Copilot Agent Host exporter](https://code.visualstudio.com/docs/agents/guides/monitoring-agents#configure-dynamic-headers), configure the Metis endpoint and an ingest authorization header through the managed headers provider; client content capture follows the workspace's privacy mode (`captureContent` in VS Code / `logPrompts` in Gemini CLI / `OTEL_LOG_USER_PROMPTS` in Claude Code).
 
 Select rows in **Developer Spend** or the **Developer Roster** and choose **Edit selected** to update their team or USD monthly seat fee. Bulk edits apply to seats in the active workspace and are recorded in **Changes**.
 
@@ -95,13 +95,13 @@ Workspace administrators can upload a JSON array in **Application Settings → I
 | --- | --- |
 | Billing | One daily value per `day`, `source`, `measure`, `unit`, and optional `team_name`. Supply `amount` in the original currency, credits, or `aiu`. Use `billed` or `estimated` for currency and `consumed` for usage units. |
 | Adoption | One daily value per `day`, `source`, `measure`, and optional `team_name`. Supply the integer `amount` reported by the provider. |
-| Delivery | One snapshot per `kind` and stable `reference`. Supply `occurred_at` with an explicit offset, plus PR milestones and first CI outcome or production deployment milestones. Supply `agent_type` only when explicitly attributed. Metas hashes the reference before persistence. |
+| Delivery | One snapshot per `kind` and stable `reference`. Supply `occurred_at` with an explicit offset, plus PR milestones and first CI outcome or production deployment milestones. Supply `agent_type` only when explicitly attributed. Metis hashes the reference before persistence. |
 
 The UI includes a sample for each dataset. Aggregate provider exports to the documented grain before uploading. Reimport a complete row to update it. Leave `team_name` empty for a workspace-wide record. Billing sources and units remain individually visible alongside telemetry in Spend. Daily provider adoption appears in Adoption, and imported PR and deployment outcomes appear in Productivity. Use PR metadata, timestamps, counts, and outcomes for delivery imports.
 
 ## Upgrading & Backups
 
-Back up PostgreSQL before upgrading Metas or changing retention settings. Store backups in a private directory outside the checkout.
+Back up PostgreSQL before upgrading Metis or changing retention settings. Store backups in a private directory outside the checkout.
 
 ```bash
 # Create a private logical backup from a local Compose deployment
@@ -140,4 +140,4 @@ Schedule a brief maintenance window for shared deployments upgrading through mig
 
 ## License
 
-Metas is licensed under [AGPL-3.0-only](./LICENSE). Official images link to their exact source revision in the dashboard and list the source repository and commit in their OCI labels. Bundled dashboard dependency notices are available at `/assets/third-party-licenses.md`. Compose pulls the separately licensed Redpanda image from its upstream registry.
+Metis is licensed under [AGPL-3.0-only](./LICENSE). Official images link to their exact source revision in the dashboard and list the source repository and commit in their OCI labels. Bundled dashboard dependency notices are available at `/assets/third-party-licenses.md`. Compose pulls the separately licensed Redpanda image from its upstream registry.

@@ -246,7 +246,7 @@ headers = { Authorization = "Bearer ${INGEST_KEY_PLACEHOLDER}", "X-Metis-Codex-T
         },
       ],
       footerNote:
-        "OpenRouter pushes traces from its cloud servers, so localhost won't work—use your deployed Metas HTTPS URL (or a tunnel like ngrok / cloudflared for local testing). Click Test Connection before saving.",
+        "OpenRouter pushes traces from its cloud servers, so localhost won't work—use your deployed Metis HTTPS URL (or a tunnel like ngrok / cloudflared for local testing). Click Test Connection before saving.",
     }),
     getSnippets: (publicUrl) => [
       {

@@ -1,4 +1,4 @@
-"""Generate the tracked Bruno and Postman collections from the Metas API."""
+"""Generate the tracked Bruno and Postman collections from the Metis API."""
 
 import argparse
 import json
@@ -23,9 +23,9 @@ from examples import (
 from metis.main import app
 
 ROOT = Path(__file__).resolve().parent
-COLLECTION_NAME = "Metas API"
+COLLECTION_NAME = "Metis API"
 COLLECTION_DESCRIPTION = (
-    "Metas API examples for a disposable local instance. See api/collections/README.md."
+    "Metis API examples for a disposable local instance. See api/collections/README.md."
 )
 VARIABLES = {
     "base_url": "http://localhost:8000",

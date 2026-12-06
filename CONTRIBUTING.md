@@ -1,6 +1,6 @@
-# Contributing to Metas
+# Contributing to Metis
 
-Thank you for your interest in contributing to **Metas**, an open-source (AGPL-3.0) analytics dashboard for AI coding agents.
+Thank you for your interest in contributing to **Metis**, an open-source (AGPL-3.0) analytics dashboard for AI coding agents.
 
 ## Core Principles
 

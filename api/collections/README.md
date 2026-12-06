@@ -1,4 +1,4 @@
-# Metas API collections
+# Metis API collections
 
 Both collections are generated from FastAPI's OpenAPI schema. You can also import `http://localhost:8000/openapi.json` directly in Bruno or Postman for basic requests. The repo collections include the local environment, login flow, sample CSV, and synthetic OTLP payloads.
 

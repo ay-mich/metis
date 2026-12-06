@@ -104,7 +104,7 @@ const TOOLTIPS = {
   },
   provider_import_dataset: { title: "Report type", text: "Billing appears in Spend, provider adoption appears in Adoption, and PR and deployment outcomes appear in Productivity." },
   provider_import_file: { title: "Normalized JSON file", text: "Choose a JSON array of up to 2,000 records or 1 MiB. Importing the same record updates its prior value." },
-  imported_billing: { title: "Imported billing and credits", text: "Totals from external reports in the selected date range. Sources, billing measures and units remain distinct from Metas request costs." },
+  imported_billing: { title: "Imported billing and credits", text: "Totals from external reports in the selected date range. Sources, billing measures and units remain distinct from Metis request costs." },
   imported_adoption: { title: "Imported provider adoption", text: "Provider-reported daily adoption records. Daily active user counts may include the same people on multiple days." },
   imported_source: { title: "Report source", text: "Provider system or billing scope named in the import." },
   imported_team: { title: "Team attribution", text: "The existing team specified in the import, or workspace-wide when the source has no team attribution." },
@@ -275,7 +275,7 @@ const TOOLTIPS = {
   },
   pricing_coverage: {
     title: "Pricing coverage",
-    text: "Reported costs come from telemetry and estimated costs use Metas's model rates. Historical amounts lack source attribution. Unavailable requests have no reliable price.",
+    text: "Reported costs come from telemetry and estimated costs use Metis's model rates. Historical amounts lack source attribution. Unavailable requests have no reliable price.",
   },
   monthly_seat_fee: {
     title: "Monthly seat fee",
@@ -430,6 +430,10 @@ const TOOLTIPS = {
     title: "Daily Cache Hit Ratio",
     text: "Tracks day-by-day cache reuse percentage. Sudden drops often point to short sessions, frequent context resets, or changing system prompts.",
   },
+  cache_ratio_scale: {
+    title: "Full cache ratio scale",
+    text: "Switch between the full 0–100% axis and a closer view of high cache hit ratios.",
+  },
   per_user_cache_efficiency: {
     title: "Per-User Cache Efficiency",
     text: "Ranks developers from lowest to highest cache hit ratio so you can spot workflows with low prompt reuse. Below 50% is highlighted in amber.",
@@ -492,7 +496,7 @@ const TOOLTIPS = {
   // ── User Detail ──────────────────────────────────────────────────────────
   user_sessions_active_time: {
     title: "Sessions & Active Time",
-    text: "Distinct sessions and active hours. Where a provider reports no measured time, Metas estimates hours from nearby events within known sessions.",
+    text: "Distinct sessions and active hours. Where a provider reports no measured time, Metis estimates hours from nearby events within known sessions.",
   },
   user_daily_spend_requests: {
     title: "Daily Spend & Requests",
@@ -554,7 +558,7 @@ const TOOLTIPS = {
   },
   key_expiry: {
     title: "Ingest Key Expiry",
-    text: "Metas rejects this key after its expiry. Rotate legacy keys without an expiry to set a lifetime.",
+    text: "Metis rejects this key after its expiry. Rotate legacy keys without an expiry to set a lifetime.",
   },
   key_events_payload: {
     title: "Events & Payload",
@@ -647,8 +651,12 @@ const TOOLTIPS = {
     text: "Lines of code added minus lines removed as emitted by OTLP productivity metrics (Claude Code and Gemini CLI).",
   },
   productivity_commits_prs: {
-    title: "AI-Assisted Commits & PRs",
-    text: "Count of git commits and pull requests created during agent sessions, alongside average lines added per commit.",
+    title: "Reported Commits & PRs",
+    text: "Git commit and pull request counts sent by supported agents. Delivery report imports are shown separately.",
+  },
+  productivity_recorded_sessions: {
+    title: "Recorded Sessions",
+    text: "Distinct agent sessions with recorded API requests in the selected period.",
   },
   mcp_share: {
     title: "MCP Server Share",
@@ -730,7 +738,7 @@ const TOOLTIPS = {
   },
   app_settings_timezone: {
     title: "Workspace time zone",
-    text: "An IANA time zone such as Australia/Sydney. Metas uses it for displayed timestamps and calendar-day report boundaries.",
+    text: "An IANA time zone such as Australia/Sydney. Metis uses it for displayed timestamps and calendar-day report boundaries.",
   },
   app_settings_locale: {
     title: "Language & Spelling",
@@ -750,7 +758,7 @@ const TOOLTIPS = {
   },
   app_settings_defaults: {
     title: "Reporting Defaults",
-    text: "Organization-wide default thresholds and reporting windows applied across Metas views.",
+    text: "Organization-wide default thresholds and reporting windows applied across Metis views.",
   },
   app_settings_org_name: {
     title: "Organization Name",
@@ -758,7 +766,7 @@ const TOOLTIPS = {
   },
   app_settings_default_range: {
     title: "Default Date Range",
-    text: "Initial lookback window used when opening Metas without an explicit date range in the URL.",
+    text: "Initial lookback window used when opening Metis without an explicit date range in the URL.",
   },
   app_settings_dormant_days: {
     title: "Seat Dormancy Threshold",
@@ -776,7 +784,7 @@ const TOOLTIPS = {
   // ── User Profile ──────────────────────────────────────────────────────────
   profile_account: {
     title: "Account Details",
-    text: "Your Metas account identity, sign-in provider, creation date, and most recent login timestamp.",
+    text: "Your Metis account identity, sign-in provider, creation date, and most recent login timestamp.",
   },
   demo_workspace_visibility: { title: "Demo workspace", text: "Shows or hides the shared sample workspace for your account in this browser." },
   profile_workspaces: {
@@ -1042,11 +1050,11 @@ const TOOLTIPS = {
   },
   provider_catalog: { title: "OpenTelemetry Signals & Endpoints", text: "Core adapter capabilities and corresponding retained data in this workspace." },
   provider_catalog_signal: { title: "OTLP signal or metric", text: "Registered event, metric, or trace operation linked to this core capability." },
-  provider_catalog_endpoint: { title: "Transport and endpoint", text: "How the client sends telemetry and the Metas receiver path it uses." },
+  provider_catalog_endpoint: { title: "Transport and endpoint", text: "How the client sends telemetry and the Metis receiver path it uses." },
   provider_catalog_category: { title: "Category", text: "The reporting capability associated with this signal." },
-  provider_catalog_support: { title: "Provider support", text: "Whether the adapter receives the signal natively, collects it through hooks, or derives it in Metas." },
+  provider_catalog_support: { title: "Provider support", text: "Whether the adapter receives the signal natively, collects it through hooks, or derives it in Metis." },
   provider_catalog_status: { title: "Capture status", text: "Shows whether matching data is retained. The count and timestamp describe that capability across all retained history." },
-  provider_catalog_views: { title: "Where in Metas", text: "Open the matching report filtered to this provider." },
+  provider_catalog_views: { title: "Where in Metis", text: "Open the matching report filtered to this provider." },
   provider_overview: { title: "Provider coverage", text: "Compares available adapters and their capture status in the selected workspace." },
   provider_overview_provider: { title: "Provider", text: "Open the provider’s setup and telemetry details." },
   provider_overview_enabled: { title: "Workspace status", text: "Enabled providers are selected in Agent Setup. All available adapters appear in this table." },
@@ -1082,10 +1090,10 @@ const TOOLTIPS = {
     text: "Average server-side OTLP processing latency alongside the HTTP error rate across all API keys.",
   },
 
-  // ── Instance Health / Metas Self-Observability ───────────────────────────
+  // ── Instance Health / Metis Self-Observability ───────────────────────────
   sys_http_requests: {
     title: "HTTP Requests",
-    text: "Total HTTP requests served by this Metas instance across OTLP ingest, dashboard API, auth, and health endpoints.",
+    text: "Total HTTP requests served by this Metis instance across OTLP ingest, dashboard API, auth, and health endpoints.",
   },
   sys_bandwidth: {
     title: "Bandwidth (Data In & Out)",
@@ -1105,7 +1113,7 @@ const TOOLTIPS = {
   },
   sys_instance_runtime: {
     title: "Instance Runtime",
-    text: "Live Metas process memory (RSS), PostgreSQL connection pool usage, database ping latency, and total database size.",
+    text: "Live Metis process memory (RSS), PostgreSQL connection pool usage, database ping latency, and total database size.",
   },
   sys_bandwidth_chart: {
     title: "Daily Bandwidth (In vs. Out)",
@@ -1121,15 +1129,15 @@ const TOOLTIPS = {
   },
   sys_resources_chart: {
     title: "Memory & Database Ping",
-    text: "Periodic runtime snapshots tracking Metas process RSS memory (MB) and PostgreSQL round-trip ping latency (ms).",
+    text: "Periodic runtime snapshots tracking Metis process RSS memory (MB) and PostgreSQL round-trip ping latency (ms).",
   },
   sys_storage_table: {
     title: "Database Table Storage",
-    text: "Largest PostgreSQL tables in this Metas database by total disk footprint (including indexes) and approximate live row counts.",
+    text: "Largest PostgreSQL tables in this Metis database by total disk footprint (including indexes) and approximate live row counts.",
   },
   sys_storage_table_name: {
     title: "Table Name",
-    text: "PostgreSQL relation name in the Metas schema.",
+    text: "PostgreSQL relation name in the Metis schema.",
   },
   sys_storage_rows: {
     title: "Approximate Rows",
@@ -1141,11 +1149,11 @@ const TOOLTIPS = {
   },
   sys_runtime_config: {
     title: "Runtime Configuration",
-    text: "Active Metas server version, ingest backend, authentication mode, stream queue state, and retention configuration.",
+    text: "Active Metis server version, ingest backend, authentication mode, stream queue state, and retention configuration.",
   },
   sys_routes_table: {
     title: "Traffic & Bandwidth by Endpoint Group",
-    text: "Aggregated HTTP volume, error rates, inbound/outbound bytes, and server latency grouped by Metas route family.",
+    text: "Aggregated HTTP volume, error rates, inbound/outbound bytes, and server latency grouped by Metis route family.",
   },
   sys_route_group: {
     title: "Endpoint Group",
@@ -1221,7 +1229,7 @@ const TOOLTIPS = {
   },
   sys_auth_ip: {
     title: "Client network",
-    text: "Metas shows approximate client networks, using IPv4 /24 or IPv6 /56.",
+    text: "Metis shows approximate client networks, using IPv4 /24 or IPv6 /56.",
   },
   sys_auth_details: {
     title: "Auth Mode & Details",
@@ -1237,7 +1245,7 @@ const TOOLTIPS = {
   },
   workspace_create: {
     title: "Create a workspace",
-    text: "Creates a separate workspace that you own. Metas switches to it when creation succeeds.",
+    text: "Creates a separate workspace that you own. Metis switches to it when creation succeeds.",
   },
   workspace_delete: {
     title: "Delete workspace",
@@ -1245,7 +1253,7 @@ const TOOLTIPS = {
   },
   workspace_billing: {
     title: "Hosted Plan & Billing",
-    text: "Manage your hosted Metas Cloud subscription and seat tier via Stripe. Self-hosted deployments do not use billing or plan limits.",
+    text: "Manage your hosted Metis Cloud subscription and seat tier via Stripe. Self-hosted deployments do not use billing or plan limits.",
   },
   workspace_cancel_checkout: {
     title: "Cancel pending checkout",
@@ -1361,7 +1369,7 @@ const TOOLTIPS = {
   },
   setup_unified_uninstall: {
     title: "Local Uninstall",
-    text: "Removes only Metas's telemetry keys, TOML blocks, hooks, and shell env markers from local config files. Provider accounts are never modified, and no API key is required.",
+    text: "Removes only Metis's telemetry keys, TOML blocks, hooks, and shell env markers from local config files. Provider accounts are never modified, and no API key is required.",
   },
   workspace_provider_subscriptions: {
     title: "Provider Subscriptions",

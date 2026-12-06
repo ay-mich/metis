@@ -1,7 +1,7 @@
 {
   "info": {
-    "name": "Metas API",
-    "description": "Metas API examples for a disposable local instance. See api/collections/README.md.",
+    "name": "Metis API",
+    "description": "Metis API examples for a disposable local instance. See api/collections/README.md.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
@@ -962,7 +962,7 @@
           "name": "Deep Insights",
           "request": {
             "method": "GET",
-            "description": "Enable section to fetch a single insights panel.\n\n- days: Range 1 through 365.\n- start_date: Use YYYY-MM-DD.\n- end_date: Use YYYY-MM-DD.\n- section: Allowed values are spend, adoption, productivity, mcp, reliability.",
+            "description": "Enable section to fetch a single insights panel.\n\n- days: Range 1 through 365.\n- start_date: Use YYYY-MM-DD.\n- end_date: Use YYYY-MM-DD.\n- section: Allowed values are spend, adoption, productivity, mcp, reliability, reliability_overview, reliability_exporter.",
             "header": [
               {
                 "key": "Accept",
@@ -1018,7 +1018,7 @@
                   "key": "section",
                   "value": "productivity",
                   "disabled": true,
-                  "description": "Allowed values are spend, adoption, productivity, mcp, reliability."
+                  "description": "Allowed values are spend, adoption, productivity, mcp, reliability, reliability_overview, reliability_exporter."
                 }
               ]
             }

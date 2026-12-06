@@ -1115,7 +1115,7 @@ export function UserDetail({
           captureType !== "" ||
           debouncedCaptureSearch !== "") && (
           <CaptureFeedCard
-            key={userIdentifier}
+            key={`captures:${captureScopeKey}`}
             title="Prompt & Capture Profile"
             titleTooltipKey="user_prompt_profile"
             icon={<Eye className="h-4 w-4 text-indigo-600" aria-hidden="true" />}
@@ -1195,7 +1195,7 @@ export function UserDetail({
 
       {/* Recent Activity Log (API Requests & Tool Calls) */}
       <UserActivityTable
-        key={userIdentifier}
+        key={`activity:${userIdentifier}`}
         userIdentifier={userIdentifier}
         days={days}
         startDate={startDate}
