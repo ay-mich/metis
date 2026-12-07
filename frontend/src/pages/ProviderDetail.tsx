@@ -4,7 +4,6 @@ import {
   ArrowLeft,
   ArrowUpRight,
   CheckCircle2,
-  Clock,
   Cpu,
   FlaskConical,
   Layers,
@@ -13,6 +12,8 @@ import {
   XCircle,
 } from "lucide-react";
 import { AnalyticsError } from "../components/AnalyticsError";
+import { formatDateRangeLabel, type DateRangeValue } from "../components/DateRangePicker";
+import { DrilldownLink } from "../components/DrilldownLink";
 import { useAnalyticsData } from "../lib/useAnalyticsData";
 import { ProviderObservationsTable, providerObservationKey, providerSignalColumns, providerSignalKey, SUPPORT_STYLES } from "../components/ProviderSignals";
 import { AgentInstallCard } from "../components/AgentInstallCard";
@@ -31,9 +32,11 @@ import {
   type SetupResponse,
 } from "../lib/api";
 
-interface Props {
+interface Props extends DateRangeValue {
   providerId: string;
   setup: SetupResponse | null;
+  setupHref?: string;
+  onSetup: () => void;
   onBack: () => void;
   onOpenView: (tab: ProviderReportTab, agentId: string) => void;
   canManage: boolean;
@@ -63,8 +66,13 @@ const surfaceColumns: Column<ProviderRequestSurface>[] = [
     render: (row) => formatDateTime(row.last_request_at) },
 ];
 
-export function ProviderDetail({ providerId, setup, onBack, onOpenView, canManage }: Props) {
-  const load = useCallback((signal: AbortSignal) => api.providerDetail(providerId, signal), [providerId]);
+export function ProviderDetail({
+  providerId, days, startDate, endDate, setup, setupHref, onSetup, onBack, onOpenView, canManage,
+}: Props) {
+  const load = useCallback(
+    (signal: AbortSignal) => api.providerDetail(providerId, { days, startDate, endDate }, signal),
+    [providerId, days, startDate, endDate],
+  );
   const { data, failed, retry } = useAnalyticsData(load);
   const [testFailed, setTestFailed] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -112,6 +120,8 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView, canManag
   const agentDef = isAgentId(providerId) ? AGENT_BY_ID[providerId] : null;
   const capturingCount = data.signals.filter((s) => s.status === "capturing").length;
   const supportedCount = data.signals.filter((s) => s.status !== "unsupported").length;
+  const hasTelemetry = Boolean(data.last_seen_in_range_at);
+  const rangeLabel = formatDateRangeLabel({ days, startDate, endDate });
 
   return (
     <div className="space-y-6">
@@ -156,9 +166,12 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView, canManag
               {data.enabled_since ? formatRelativeTime(data.enabled_since) : "—"}
             </span>
             <span>
-              <strong>Last event:</strong>{" "}
-              {data.last_seen_at ? formatRelativeTime(data.last_seen_at) : "Awaiting telemetry"}
+              <strong>Last seen:</strong>{" "}
+              {data.last_seen_at
+                ? <time dateTime={data.last_seen_at} title={formatDateTime(data.last_seen_at)}>{formatRelativeTime(data.last_seen_at)}</time>
+                : "Awaiting telemetry"}
             </span>
+            <span>{rangeLabel}</span>
           </div>
         </div>
 
@@ -172,14 +185,14 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView, canManag
             <FlaskConical className="h-3.5 w-3.5" />
             {testing ? "Running Dry-Run…" : "Dry-Run Parser & Privacy Test"}
           </button>}
-          <button
+          {data.stats.requests > 0 && <button
             type="button"
             onClick={() => onOpenView("spend", providerId)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
           >
             Open Spend
             <ArrowUpRight className="h-3.5 w-3.5" />
-          </button>
+          </button>}
         </div>
       </div>
 
@@ -221,43 +234,59 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView, canManag
         </AlertBanner>
       )}
 
-      {/* KPI Strip */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <KpiCard
-          label="Core Signals Seen"
-          value={`${capturingCount} / ${supportedCount}`}
-          subtext="Supported categories with retained data"
-          tooltipKey="provider_signals_capturing"
-          accent={capturingCount > 0 ? "emerald" : "amber"}
-          icon={<Activity className="h-4 w-4" />}
-        />
-        <KpiCard
-          label="API Requests"
-          value={formatNumber(data.stats.requests)}
-          subtext={
-            data.stats.errors > 0
-              ? `${data.stats.errors.toLocaleString()} errors recorded`
-              : "0 errors recorded"
-          }
-          tooltipKey="provider_api_requests"
-          icon={<Cpu className="h-4 w-4" />}
-        />
-        <KpiCard
-          label="Known API Spend"
-          value={formatKnownCost(data.stats.total_cost_usd, data.stats.cost_coverage)}
-          subtext={formatCostCoverage(data.stats.cost_coverage)}
-          tooltipKey="estimated_spend"
-          accent="indigo"
-          icon={<Layers className="h-4 w-4" />}
-        />
-        <KpiCard
-          label="Active Seats & Tools"
-          value={data.stats.active_seats.toLocaleString()}
-          subtext={`${formatNumber(data.stats.tool_calls)} tool calls captured`}
-          tooltipKey="provider_active_seats_tools"
-          icon={<Users className="h-4 w-4" />}
-        />
-      </div>
+      {hasTelemetry ? (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <KpiCard
+            label="Core Signals Seen"
+            value={`${capturingCount} / ${supportedCount}`}
+            subtext="Supported categories with retained data"
+            tooltipKey="provider_signals_capturing"
+            accent={capturingCount > 0 ? "emerald" : "amber"}
+            icon={<Activity className="h-4 w-4" />}
+          />
+          <KpiCard
+            label="API Requests"
+            value={formatNumber(data.stats.requests)}
+            subtext={
+              data.stats.errors > 0
+                ? `${data.stats.errors.toLocaleString()} errors recorded`
+                : "0 errors recorded"
+            }
+            tooltipKey="provider_api_requests"
+            icon={<Cpu className="h-4 w-4" />}
+          />
+          <KpiCard
+            label="Known API Spend"
+            value={formatKnownCost(data.stats.total_cost_usd, data.stats.cost_coverage)}
+            subtext={formatCostCoverage(data.stats.cost_coverage)}
+            tooltipKey="estimated_spend"
+            accent="indigo"
+            icon={<Layers className="h-4 w-4" />}
+          />
+          <KpiCard
+            label="Active Seats & Tools"
+            value={data.stats.active_seats.toLocaleString()}
+            subtext={`${formatNumber(data.stats.tool_calls)} tool calls captured`}
+            tooltipKey="provider_active_seats_tools"
+            icon={<Users className="h-4 w-4" />}
+          />
+        </div>
+      ) : (
+        <AlertBanner variant="slate" action={setupHref && !data.last_seen_at
+          ? <DrilldownLink href={setupHref} onNavigate={onSetup}>Open Agent Setup</DrilldownLink>
+          : undefined}>
+          <p className="font-semibold">
+            {data.last_seen_at ? "No telemetry in this date range" : data.enabled ? "Awaiting first telemetry" : "Available to set up"}
+          </p>
+          <p className="mt-0.5">
+            {data.last_seen_at
+              ? "Choose a different date range to see earlier or more recent activity."
+              : data.enabled
+                ? "Send a test request from a configured agent to see its telemetry here."
+                : "The capabilities and endpoints below show what this integration can collect."}
+          </p>
+        </AlertBanner>
+      )}
 
       {/* Capability Matrix Strip */}
       <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
@@ -301,9 +330,11 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView, canManag
         </div>
       </div>
 
-      <DataTable title="Request Coverage by Client Surface" titleTooltipKey="provider_request_surfaces"
-        rows={data.request_surfaces ?? []} columns={surfaceColumns} rowKey={(row) => row.client_surface}
-        defaultSortKey="requests" defaultSortDir="desc" emptyMessage="No requests have been recorded." />
+      {data.request_surfaces.length > 0 && (
+        <DataTable title="Request Coverage by Client Surface" titleTooltipKey="provider_request_surfaces"
+          rows={data.request_surfaces} columns={surfaceColumns} rowKey={(row) => row.client_surface}
+          defaultSortKey="requests" defaultSortDir="desc" />
+      )}
 
       {/* OTLP Signals & Endpoints Discovery Table */}
       <DataTable
@@ -317,25 +348,37 @@ export function ProviderDetail({ providerId, setup, onBack, onOpenView, canManag
         searchPlaceholder="Search signals, endpoints, or views…"
       />
 
-      <div className="space-y-4">
+      {data.exporter.instruments > 0 && (
         <KpiCard label="Stored Exporter Instruments" tooltipKey="provider_exporter_metrics"
-          value={formatNumber(data.exporter?.instruments ?? 0)}
-          subtext={data.exporter?.points ? `${data.exporter.points.toLocaleString()} retained points` : "Waiting for exporter measurements"} />
-        <ProviderObservationsTable rows={data.schema_observations ?? []} rowKey={providerObservationKey} />
-      </div>
-
-      {/* Setup / Install & Uninstall Card */}
-      {canManage && agentDef && (
-        <div className="space-y-2">
-          <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-            <Clock className="h-4 w-4 text-indigo-600" />
-            Install, MDM Rollout &amp; Uninstall for {data.name}
-          </div>
-          <AgentInstallCard
-            agent={agentDef}
-            publicUrl={setup?.public_url || window.location.origin}
-          />
+          value={formatNumber(data.exporter.instruments)}
+          subtext={`${data.exporter.points.toLocaleString()} points in range`} />
+      )}
+      <details className="rounded-xl border border-slate-200 bg-white p-4">
+        <summary className="cursor-pointer text-sm font-semibold text-slate-900">Receiver Diagnostics</summary>
+        <div className="mt-3 space-y-3">
+          <p className="text-xs text-slate-600">Receiver observations across retained history.</p>
+          <ProviderObservationsTable rows={data.schema_observations ?? []} rowKey={providerObservationKey} />
         </div>
+      </details>
+
+      {canManage && agentDef && setupHref && (
+        <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4" aria-label="Install telemetry">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">Install telemetry</h2>
+              <p className="mt-1 text-xs text-slate-600">Use the workspace installer for the agents selected in Agent Setup.</p>
+            </div>
+            <DrilldownLink href={setupHref} onNavigate={onSetup}>Open Agent Setup</DrilldownLink>
+          </div>
+          {setup && <details className="border-t border-slate-200 pt-3">
+            <summary className="cursor-pointer text-xs font-medium text-slate-700">
+              {agentDef.getDashboardSetup ? `Configure ${data.name} directly` : `Install ${data.name} only or configure manually`}
+            </summary>
+            <div className="mt-3">
+              <AgentInstallCard agent={agentDef} publicUrl={setup.public_url} privacyMode={setup.privacy_mode} />
+            </div>
+          </details>}
+        </section>
       )}
     </div>
   );

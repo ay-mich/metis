@@ -752,6 +752,7 @@ export interface ProviderDetailResponse {
   enabled_since: string | null;
   first_seen_at: string | null;
   last_seen_at: string | null;
+  last_seen_in_range_at: string | null;
   stats: {
     active_seats: number;
     requests: number;
@@ -778,7 +779,10 @@ export interface ProviderRequestSurface {
 }
 
 export type ProviderOverviewEntry = Pick<ProviderDetailResponse,
-  "id" | "name" | "enabled" | "transport" | "endpoints" | "signals" | "exporter" | "schema_observations">;
+  "id" | "name" | "enabled" | "transport" | "endpoints" | "signals" | "exporter" | "schema_observations" |
+  "last_seen_at" | "last_seen_in_range_at">;
+
+export type ProviderReportDates = Pick<AnalyticsFilters, "days" | "startDate" | "endDate">;
 
 export interface ProviderMetricRegistration {
   name: string;
@@ -1668,9 +1672,16 @@ export const api = {
       })}`,
       { signal }
     ),
-  providerOverview: (signal?: AbortSignal) => fetchJson<ProviderOverviewResponse>("/api/v1/providers/overview", { signal }),
-  providerDetail: (agentId: string, signal?: AbortSignal) =>
-    fetchJson<ProviderDetailResponse>(`/api/v1/providers/${encodeURIComponent(agentId)}`, { signal }),
+  providerOverview: ({ days, startDate, endDate }: ProviderReportDates, signal?: AbortSignal) =>
+    fetchJson<ProviderOverviewResponse>(
+      `/api/v1/providers/overview${buildQuery({ days, start_date: startDate, end_date: endDate })}`,
+      { signal }
+    ),
+  providerDetail: (agentId: string, { days, startDate, endDate }: ProviderReportDates, signal?: AbortSignal) =>
+    fetchJson<ProviderDetailResponse>(
+      `/api/v1/providers/${encodeURIComponent(agentId)}${buildQuery({ days, start_date: startDate, end_date: endDate })}`,
+      { signal }
+    ),
   testProvider: (agentId: string) =>
     fetchJson<ProviderTestResult>(`/api/v1/providers/${encodeURIComponent(agentId)}/test`, {
       method: "POST",

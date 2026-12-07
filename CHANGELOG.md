@@ -110,6 +110,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **OpenCode Prompt Capture (`capturePromptInLogs` & OTLP Body Fallback)**: Wired `--capture-content` in `install-metis.sh` into `@devtheops/opencode-plugin-otel`'s `"capturePromptInLogs"` plugin option, added `"input.value"` / `"output.value"` attribute support, and stopped `_extract_content_capture()` from falling back to literal event-name log bodies such as `"user_prompt"`.
 
 ### Changed
+- Show reporting agents first in Telemetry Coverage, honor the selected dates, and keep receiver diagnostics and the metric reference available on demand. Link provider installs to Agent Setup while retaining supported per-agent options.
 - Use **Metis** as the dashboard product name.
 - Load the Reliability overview before exporter timing and show close cache-hit ratios on a focused axis.
 - Fit four Productivity metrics in a desktop row and show available session and delivery data.

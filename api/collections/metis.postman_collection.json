@@ -1304,7 +1304,7 @@
           "name": "Provider Details",
           "request": {
             "method": "GET",
-            "description": "Set agent_id to a supported provider ID to see setup instructions and observed signals.",
+            "description": "Set agent_id to a supported provider ID to see setup instructions and observed signals.\n\n- days: Range 1 through 365.\n- start_date: Use YYYY-MM-DD.\n- end_date: Use YYYY-MM-DD.",
             "header": [
               {
                 "key": "Accept",
@@ -1325,6 +1325,26 @@
                 "v1",
                 "providers",
                 ":agent_id"
+              ],
+              "query": [
+                {
+                  "key": "days",
+                  "value": "30",
+                  "disabled": true,
+                  "description": "Range 1 through 365."
+                },
+                {
+                  "key": "start_date",
+                  "value": "2026-01-01",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                },
+                {
+                  "key": "end_date",
+                  "value": "2026-01-31",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                }
               ],
               "variable": [
                 {
@@ -2042,7 +2062,7 @@
           "name": "Get Provider Overview",
           "request": {
             "method": "GET",
-            "description": "GET /api/v1/providers/overview",
+            "description": "GET /api/v1/providers/overview\n\n- days: Range 1 through 365.\n- start_date: Use YYYY-MM-DD.\n- end_date: Use YYYY-MM-DD.",
             "header": [
               {
                 "key": "Accept",
@@ -2063,6 +2083,26 @@
                 "v1",
                 "providers",
                 "overview"
+              ],
+              "query": [
+                {
+                  "key": "days",
+                  "value": "30",
+                  "disabled": true,
+                  "description": "Range 1 through 365."
+                },
+                {
+                  "key": "start_date",
+                  "value": "2026-01-01",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                },
+                {
+                  "key": "end_date",
+                  "value": "2026-01-31",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                }
               ]
             }
           },

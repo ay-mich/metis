@@ -448,6 +448,59 @@ async def test_retained_otlp_metrics_reach_provider_views_and_exports(pg, monkey
             assert len(hotspots) == 31
 
 
+async def test_provider_coverage_separates_date_range_activity_from_retained_history(pg, monkeypatch):
+    pool, org = pg
+    other_org = await pool.fetchval("INSERT INTO organizations (name, slug) VALUES ('Other', 'other') RETURNING id")
+    await pool.execute(
+        """UPDATE organizations SET enabled_agents = '{}', app_settings = '{"timezone":"Australia/Sydney"}'
+           WHERE id = $1""",
+        org,
+    )
+    # Midnight Sydney time on 28 November is 13:00 UTC on the 27th.
+    at = datetime(2026, 11, 27, 13, tzinfo=UTC)
+    worker = IngestWorker(pool)
+    await worker.flush_batch([
+        ToolEvent(event_org, when, "test-session", "test-developer", None, "Core", "cli",
+                  "ExampleTool", None, True, 30, agent)
+        for event_org, when, agent in (
+            (org, at - timedelta(seconds=1), "claude_code"),
+            (org, at, "codex"),
+            (org, at + timedelta(days=1), "codex"),
+            (other_org, at, "opencode"),
+        )
+    ])
+    monkeypatch.setattr(settings, "deployment_mode", "local")
+    monkeypatch.setattr(settings, "auth_mode", "none")
+    monkeypatch.setattr(app.state, "analytics_repo", AnalyticsRepository(pool), raising=False)
+    monkeypatch.setattr(app.state, "pool", pool, raising=False)
+    monkeypatch.setattr(app.state, "default_org_id", org, raising=False)
+
+    bounds = dict.fromkeys(("start_date", "end_date"), "2026-11-28")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+        overview = await client.get("/api/v1/providers/overview", params=bounds)
+        assert overview.status_code == 200, overview.text
+        by_id = {row["id"]: row for row in overview.json()["providers"]}
+        assert by_id["claude_code"]["enabled"] is False
+        assert datetime.fromisoformat(by_id["claude_code"]["last_seen_at"]) == at - timedelta(seconds=1)
+        assert by_id["claude_code"]["last_seen_in_range_at"] is None
+        assert by_id["opencode"]["last_seen_at"] is None
+
+        codex = await client.get("/api/v1/providers/codex", params=bounds)
+        assert codex.status_code == 200, codex.text
+        assert codex.json()["stats"]["tool_calls"] == 1
+        for payload in (codex.json(), by_id["codex"]):
+            assert datetime.fromisoformat(payload["last_seen_in_range_at"]) == at
+            assert datetime.fromisoformat(payload["last_seen_at"]) == at + timedelta(days=1)
+        assert codex.json()["signals"] == by_id["codex"]["signals"]
+
+        legacy = await client.get("/api/v1/providers/codex")
+        assert legacy.status_code == 200, legacy.text
+        assert legacy.json()["stats"]["tool_calls"] == 2
+
+        invalid = await client.get("/api/v1/providers/overview", params={"end_date": "2026-11-28"})
+        assert invalid.status_code == 422
+
+
 async def test_demo_seed_and_removal_are_scoped_to_reserved_workspace(pg):
     pool, live = pg
     worker, repo = IngestWorker(pool), AnalyticsRepository(pool)

@@ -50,6 +50,7 @@ from metis.analytics.repository import (
     AnalyticsRepository,
     InsightSection,
     ToolEventOutcome,
+    _resolve_date_window,
     cost_coverage,
 )
 from metis.auth import (
@@ -1472,10 +1473,31 @@ async def update_app_settings(
     return await _settings_with_exchange_rate(after)
 
 
-async def _load_provider_telemetry(conn: asyncpg.Connection, org_id: UUID, agent_id: str | None = None) -> dict:
-    """Read one provider or the whole workspace with the same grouped aggregates."""
+_ProviderWindow = tuple[datetime, datetime]
+
+
+async def _provider_window(
+    request: Request, days: int | None, start_date: date | None, end_date: date | None,
+) -> _ProviderWindow | None:
+    if days is None and start_date is None and end_date is None:
+        return None  # Existing API callers without date filters get retained history.
+    _, _, preferences = await _report_scope(request, start_date, end_date)
+    _, _, start, end, _ = _resolve_date_window(days or 30, start_date, end_date, preferences["timezone"])
+    return start, end
+
+
+def _provider_time_filter(window: _ProviderWindow | None) -> str:
+    return "AND occurred_at >= $3 AND occurred_at < $4" if window else ""
+
+
+async def _load_provider_telemetry(
+    conn: asyncpg.Connection, org_id: UUID, agent_id: str | None = None, window: _ProviderWindow | None = None,
+) -> dict:
+    """Read grouped coverage in the selected window plus retained receiver diagnostics."""
+    bounds = _provider_time_filter(window)
+    scoped_args = (org_id, agent_id, *(window or ()))
     api_stats = await conn.fetch(
-        """
+        f"""
         SELECT agent_type,
             COUNT(*) FILTER (WHERE event_type = 'api_request') AS api_requests,
             COUNT(*) FILTER (WHERE event_type = 'api_error') AS api_errors,
@@ -1490,7 +1512,7 @@ async def _load_provider_telemetry(conn: asyncpg.Connection, org_id: UUID, agent
             COUNT(*) FILTER (
                 WHERE cost_source IN ('reported', 'estimated') OR cost_usd > 0
             ) AS cost_events,
-            COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_creation_tokens), 0) AS total_tokens,
+            COALESCE(SUM(input_tokens::bigint + output_tokens + cache_read_tokens + cache_creation_tokens), 0) AS total_tokens,
             COALESCE(SUM(cost_usd), 0) AS total_cost_usd,
             COUNT(DISTINCT user_identifier) AS active_seats,
             COUNT(DISTINCT session_id) AS distinct_sessions,
@@ -1501,31 +1523,28 @@ async def _load_provider_telemetry(conn: asyncpg.Connection, org_id: UUID, agent
             MAX(occurred_at) FILTER (WHERE cache_read_tokens > 0) AS last_cache_at,
             MAX(occurred_at) FILTER (WHERE cost_source IN ('reported', 'estimated') OR cost_usd > 0) AS last_cost_at
         FROM api_events
-        WHERE org_id = $1 AND ($2::text IS NULL OR agent_type = $2)
+        WHERE org_id = $1 AND ($2::text IS NULL OR agent_type = $2) {bounds}
         GROUP BY agent_type
         """,
-        org_id,
-        agent_id,
+        *scoped_args,
     )
     tool_stats = await conn.fetch(
-        """
+        f"""
         SELECT agent_type, COUNT(*) AS tool_calls, MAX(occurred_at) AS last_tool_at
         FROM tool_events
-        WHERE org_id = $1 AND ($2::text IS NULL OR agent_type = $2)
+        WHERE org_id = $1 AND ($2::text IS NULL OR agent_type = $2) {bounds}
         GROUP BY agent_type
         """,
-        org_id,
-        agent_id,
+        *scoped_args,
     )
     metric_rows = await conn.fetch(
-        """
+        f"""
         SELECT agent_type, metric_name, COUNT(*) AS cnt, MAX(occurred_at) AS last_at
         FROM activity_metrics
-        WHERE org_id = $1 AND ($2::text IS NULL OR agent_type = $2)
+        WHERE org_id = $1 AND ($2::text IS NULL OR agent_type = $2) {bounds}
         GROUP BY agent_type, metric_name
         """,
-        org_id,
-        agent_id,
+        *scoped_args,
     )
     schema_rows = await conn.fetch(
         """
@@ -1540,12 +1559,12 @@ async def _load_provider_telemetry(conn: asyncpg.Connection, org_id: UUID, agent
         org_id, agent_id, sorted(SCHEMA_OBSERVED_NAMES),
     )
     exporter = await conn.fetch(
-        """
+        f"""
         SELECT agent_type, COUNT(*) AS points, COUNT(DISTINCT source_metric) AS instruments, MAX(occurred_at) AS last_seen_at
-        FROM genai_metric_points WHERE org_id = $1 AND ($2::text IS NULL OR agent_type = $2)
+        FROM genai_metric_points WHERE org_id = $1 AND ($2::text IS NULL OR agent_type = $2) {bounds}
         GROUP BY agent_type
         """,
-        org_id, agent_id,
+        *scoped_args,
     )
     telemetry = {
         provider_id: {"api": {}, "tools": {}, "activity": {}, "exporter": {}, "schema": []}
@@ -1562,6 +1581,49 @@ async def _load_provider_telemetry(conn: asyncpg.Connection, org_id: UUID, agent
         if row["agent_type"] in telemetry:
             telemetry[row["agent_type"]]["schema"].append({key: value for key, value in dict(row).items() if key != "agent_type"})
     return telemetry
+
+
+def _last_provider_event(telemetry: dict) -> datetime | None:
+    return max(
+        filter(None, (
+            telemetry["api"].get("last_seen_at"),
+            telemetry["tools"].get("last_tool_at"),
+            telemetry["exporter"].get("last_seen_at"),
+            *(row["last_at"] for row in telemetry["activity"].values()),
+        )),
+        default=None,
+    )
+
+
+async def _retained_provider_activity(
+    conn: asyncpg.Connection, org_id: UUID, agent_id: str | None = None,
+) -> dict[str, datetime]:
+    rows = await conn.fetch(
+        """
+        WITH agents AS (SELECT unnest($2::text[]) AS agent_type),
+        activity AS (
+            SELECT agent_type, MAX(occurred_at) AS last_at
+            FROM activity_metrics WHERE org_id = $1 AND agent_type = ANY($2::text[])
+            GROUP BY agent_type
+        ), exporter AS (
+            SELECT agent_type, MAX(occurred_at) AS last_at
+            FROM genai_metric_points WHERE org_id = $1 AND agent_type = ANY($2::text[])
+            GROUP BY agent_type
+        )
+        SELECT a.agent_type, GREATEST(activity.last_at, exporter.last_at, (
+            SELECT occurred_at FROM api_events
+            WHERE org_id = $1 AND agent_type = a.agent_type ORDER BY occurred_at DESC LIMIT 1
+        ), (
+            SELECT occurred_at FROM tool_events
+            WHERE org_id = $1 AND agent_type = a.agent_type ORDER BY occurred_at DESC LIMIT 1
+        )) AS last_at
+        FROM agents a LEFT JOIN activity USING (agent_type) LEFT JOIN exporter USING (agent_type)
+        """,
+        org_id,
+        [agent_id] if agent_id else list(PROVIDER_SPECS),
+    )
+    return {row["agent_type"]: row["last_at"] for row in rows if row["last_at"] is not None}
+
 
 
 def _provider_signals(spec: dict, telemetry: dict) -> list[dict]:
@@ -1631,14 +1693,23 @@ def _provider_exporter(telemetry: dict) -> dict:
 
 
 @router.get("/providers/overview")
-async def get_provider_overview(request: Request) -> dict:
+async def get_provider_overview(
+    request: Request,
+    days: Annotated[int | None, Query(ge=1, le=365)] = None,
+    start_date: Annotated[date | None, Query()] = None,
+    end_date: Annotated[date | None, Query()] = None,
+) -> dict:
+    window = await _provider_window(request, days, start_date, end_date)
     org_id = _get_org_id(request)
     async with tenant_connection(request.app.state.pool, org_id) as conn:
         enabled = await conn.fetchval("SELECT enabled_agents FROM organizations WHERE id = $1", org_id)
-        telemetry = await _load_provider_telemetry(conn, org_id)
-    enabled_agents = set(enabled or ["claude_code"])
-    return {"metrics": registered_otlp_metrics(), "unattributed_observations": telemetry["unknown"]["schema"], "providers": [
-        {
+        telemetry = await _load_provider_telemetry(conn, org_id, window=window)
+        retained = await _retained_provider_activity(conn, org_id) if window else {}
+    enabled_agents = set(enabled or [])
+    providers = []
+    for agent_id, spec in PROVIDER_SPECS.items():
+        scoped_last_seen = _last_provider_event(telemetry[agent_id])
+        providers.append({
             "id": agent_id,
             "name": spec["name"],
             "enabled": agent_id in enabled_agents,
@@ -1647,18 +1718,32 @@ async def get_provider_overview(request: Request) -> dict:
             "signals": _provider_signals(spec, telemetry[agent_id]),
             "exporter": _provider_exporter(telemetry[agent_id]),
             "schema_observations": telemetry[agent_id]["schema"],
-        }
-        for agent_id, spec in PROVIDER_SPECS.items()
-    ]}
+            "last_seen_at": retained.get(agent_id) or scoped_last_seen,
+            "last_seen_in_range_at": scoped_last_seen,
+        })
+    return {
+        "metrics": registered_otlp_metrics(),
+        "unattributed_observations": telemetry["unknown"]["schema"],
+        "providers": providers,
+    }
 
 
 @router.get("/providers/{agent_id}")
-async def get_provider_detail(request: Request, agent_id: str) -> dict:
+async def get_provider_detail(
+    request: Request,
+    agent_id: str,
+    days: Annotated[int | None, Query(ge=1, le=365)] = None,
+    start_date: Annotated[date | None, Query()] = None,
+    end_date: Annotated[date | None, Query()] = None,
+) -> dict:
     if agent_id not in PROVIDER_SPECS:
         raise HTTPException(status_code=404, detail="Unknown provider")
 
     org_id = _get_org_id(request)
     spec = PROVIDER_SPECS[agent_id]
+    window = await _provider_window(request, days, start_date, end_date)
+    bounds = _provider_time_filter(window)
+    scoped_args = (org_id, agent_id, *(window or ()))
 
     async with tenant_connection(request.app.state.pool, org_id) as conn:
         org = await conn.fetchrow(
@@ -1675,48 +1760,44 @@ async def get_provider_detail(request: Request, agent_id: str) -> dict:
             agent_id,
         )
         model_rows = await conn.fetch(
-            """
+            f"""
             SELECT model, COUNT(*) AS requests
             FROM api_events
-            WHERE org_id = $1 AND agent_type = $2 AND event_type = 'api_request'
+            WHERE org_id = $1 AND agent_type = $2 AND event_type = 'api_request' {bounds}
             GROUP BY model
             ORDER BY requests DESC
             LIMIT 10
             """,
-            org_id,
-            agent_id,
+            *scoped_args,
         )
         surface_rows = await conn.fetch(
-            """
+            f"""
             SELECT client_surface,
                 COUNT(*) FILTER (WHERE event_type = 'api_request') AS requests,
-                COUNT(*) FILTER (WHERE event_type = 'api_request' AND input_tokens + output_tokens
+                COUNT(*) FILTER (WHERE event_type = 'api_request' AND input_tokens::bigint + output_tokens
                                  + cache_read_tokens + cache_creation_tokens + reasoning_tokens > 0) AS with_tokens,
                 COUNT(*) FILTER (WHERE event_type = 'api_request' AND cache_read_tokens > 0) AS with_cache,
                 MAX(occurred_at) FILTER (WHERE event_type = 'api_request') AS last_request_at
             FROM api_events
-            WHERE org_id = $1 AND agent_type = $2
+            WHERE org_id = $1 AND agent_type = $2 {bounds}
             GROUP BY client_surface
             ORDER BY client_surface
             """,
-            org_id,
-            agent_id,
+            *scoped_args,
         )
-        telemetry = (await _load_provider_telemetry(conn, org_id, agent_id))[agent_id]
+        telemetry = (await _load_provider_telemetry(conn, org_id, agent_id, window))[agent_id]
+        retained = await _retained_provider_activity(conn, org_id, agent_id) if window else {}
 
     api_stats, tool_stats = telemetry["api"], telemetry["tools"]
     exporter = _provider_exporter(telemetry)
 
-    enabled_agents = (
-        list(org["enabled_agents"]) if org and org["enabled_agents"] else ["claude_code"]
-    )
-    is_enabled = agent_id in enabled_agents
+    is_enabled = bool(org and agent_id in (org["enabled_agents"] or []))
     first_seen = api_stats.get("first_seen_at")
-    last_seen = max((seen for seen in (api_stats.get("last_seen_at"), tool_stats.get("last_tool_at"),
-                    exporter["last_seen_at"], *(row["last_at"] for row in telemetry["activity"].values())) if seen is not None), default=None)
+    scoped_last_seen = _last_provider_event(telemetry)
+    last_seen = retained.get(agent_id) or scoped_last_seen
     enabled_since = (
         (audit_added["enabled_at"] if audit_added and audit_added["enabled_at"] else None)
-        or first_seen
+        or (first_seen if window is None else None)
         or (org["created_at"] if org and is_enabled else None)
     )
 
@@ -1733,6 +1814,7 @@ async def get_provider_detail(request: Request, agent_id: str) -> dict:
         "enabled_since": enabled_since.isoformat() if enabled_since else None,
         "first_seen_at": first_seen.isoformat() if first_seen else None,
         "last_seen_at": last_seen.isoformat() if last_seen else None,
+        "last_seen_in_range_at": scoped_last_seen,
         "stats": {
             "active_seats": int(api_stats.get("active_seats") or 0),
             "requests": int(api_stats.get("api_requests") or 0),

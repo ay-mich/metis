@@ -102,7 +102,7 @@ export function providerSignalColumns<T extends ProviderSignal>(onOpenView: (tab
         return (
           <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-700">
             <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-            Not yet seen
+            No data in range
           </span>
         );
       },
@@ -115,15 +115,19 @@ export function providerSignalColumns<T extends ProviderSignal>(onOpenView: (tab
       render: (s) => (
         <div className="flex flex-wrap gap-1">
           {s.metis_views.map((v) => (
-            <button
+            s.status === "capturing" ? <button
               key={v.tab}
               type="button"
               onClick={() => onOpenView(v.tab, s)}
               className="inline-flex items-center gap-0.5 rounded-md border border-indigo-200 bg-indigo-50/60 px-2 py-0.5 text-[10px] font-medium text-indigo-700 hover:bg-indigo-100"
             >
               {v.label}
-              <ArrowUpRight className="h-2.5 w-2.5" />
-            </button>
+              <ArrowUpRight className="h-2.5 w-2.5" aria-hidden="true" />
+            </button> : (
+              <span key={v.tab} className="rounded-md border border-slate-200 px-2 py-0.5 text-[10px] text-slate-500">
+                {v.label}
+              </span>
+            )
           ))}
         </div>
       ),

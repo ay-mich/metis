@@ -917,7 +917,7 @@ export default function App() {
     }
     setReportRefresh((value) => value + 1);
     if (tab !== "setup") loadSetup(workspace === "demo" || !isAdmin, false);
-    if (usesReportCalendar || tab === "exports") loadTeams();
+    if ((usesReportCalendar && tab !== "telemetry") || tab === "exports") loadTeams();
     if (tab === "settings") loadSettings();
   };
   const demoSettings = tab === "settings" && workspace === "demo";
@@ -925,7 +925,7 @@ export default function App() {
     (tab === "exports" && !canExportReports) || tab === "changes" || tab === "captures" || tab === "system"
     || ADMIN_NAV_ITEMS.some((item) => item.id === tab)
   );
-  const usesReportCalendar = !["setup", "telemetry", "keys", "settings", "profile", "exports"].includes(tab)
+  const usesReportCalendar = !["setup", "keys", "settings", "profile", "exports"].includes(tab)
     || Boolean(selectedUser || selectedTool || selectedModel || selectedClient);
   const reportCalendarKey = usesReportCalendar ? `${appSettings.timezone}:${startDate ? "" : today}` : "";
 
@@ -1259,10 +1259,9 @@ export default function App() {
           </div>
           <div className="flex flex-wrap items-center gap-3">
             {!(authUser && workspace === "live" && workspaces.length === 0) &&
-              ((tab !== "setup" && tab !== "telemetry" && tab !== "keys" && tab !== "settings" && tab !== "profile") || selectedUser || selectedTool || selectedModel || selectedClient) &&
-              !selectedProvider && (
+              (usesReportCalendar || tab === "exports") && (
               <>
-                {(selectedUser || selectedTool || selectedModel || (tab !== "changes" && tab !== "system")) && !selectedClient && availableAgents.length > 0 && (
+                {tab !== "telemetry" && (selectedUser || selectedTool || selectedModel || (tab !== "changes" && tab !== "system")) && !selectedClient && availableAgents.length > 0 && (
                   <div className="inline-flex items-center gap-1">
                     <ProviderMultiSelect
                       options={availableAgents}
@@ -1272,7 +1271,7 @@ export default function App() {
                     <InfoTooltip tooltipKey="provider_filter" />
                   </div>
                 )}
-                {!selectedUser && tab !== "changes" && tab !== "system" && (
+                {!selectedUser && tab !== "changes" && tab !== "system" && tab !== "telemetry" && (
                   <div className="inline-flex items-center gap-1">
                     <TeamMultiSelect
                       teams={teams}
@@ -1456,13 +1455,19 @@ export default function App() {
           ) : selectedProvider ? (
             <ProviderDetail
               providerId={selectedProvider}
+              days={days}
+              startDate={startDate}
+              endDate={endDate}
               setup={setupData}
+              setupHref={isAdmin ? buildUrlFromRoute({ ...route, ...routeForTab("setup") }) : undefined}
+              onSetup={() => navigateTab("setup")}
               canManage={isAdmin}
               onBack={() => navigateTab("telemetry")}
               onOpenView={(nextTab, nextAgent) =>
                 navigate({
                   tab: nextTab,
                   agents: nextAgent ? [nextAgent] : [],
+                  teams: [],
                   selectedProvider: null,
                   selectedUser: null,
                   selectedTool: null,
@@ -1631,11 +1636,14 @@ export default function App() {
               )}
               {tab === "telemetry" && (
                 <ProviderOverview
+                  days={days}
+                  startDate={startDate}
+                  endDate={endDate}
                   setupHref={isAdmin ? buildUrlFromRoute({ ...route, tab: "setup" }) : undefined}
                   onSetup={() => navigateTab("setup")}
                   providerHref={(id) => buildUrlFromRoute({ ...route, tab: "telemetry", selectedProvider: id })}
                   onProvider={(id) => navigate({ tab: "telemetry", selectedProvider: id })}
-                  onOpenView={(nextTab, id) => navigate({ tab: nextTab, agents: [id] })}
+                  onOpenView={(nextTab, id) => navigate({ tab: nextTab, agents: [id], teams: [] })}
                 />
               )}
               {tab === "profile" && (
