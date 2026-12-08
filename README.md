@@ -2,13 +2,7 @@
 
 [![CI](https://github.com/ay-mich/metis/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ay-mich/metis/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/ay-mich/metis)](https://github.com/ay-mich/metis/releases/latest) [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
-Metis is a self-hosted, privacy-first analytics dashboard for AI coding agents. Point your engineering team's agents directly at Metis over OpenTelemetry to track adoption, dormant licenses, API spend, prompt cache savings, MCP tool usage, and model reliability—without an LLM proxy or third-party SaaS.
-
-- **Multi-agent OTLP/HTTP support.** Configure Claude Code, OpenAI Codex, Gemini CLI, GitHub Copilot, and OpenCode in **Agent Setup**, and verify arriving signals in **Telemetry Coverage**.
-- **Spend, model mix, and license reclamation.** Surface idle seats with reclaimable subscription spend, trace API burn by model, team, and developer, and quantify prompt cache savings.
-- **Adoption, reliability, and MCP visibility.** Compare daily, weekly, and monthly active users, spot model latency and `429`/`529` rate limits, and track MCP servers, tool failures, and imported delivery metrics.
-- **Privacy-first by default.** The receiver drops prompts, responses, code snippets, and tool arguments in memory before Redpanda or PostgreSQL; admins can opt in to isolated content capture with 1–90 days of retention.
-- **Self-hosted on your infrastructure.** Powered by FastAPI, Redpanda, PostgreSQL, and React ([architecture guide](./docs/ARCHITECTURE.md)). Run locally with Docker Compose or follow the [Terraform deployment guides](./infra/terraform/README.md).
+See which AI coding agents your team uses, what they cost, and where they slow developers down. Metis brings telemetry from agents such as Claude Code, Codex, and GitHub Copilot into one self-hosted dashboard. By default, prompts and responses are dropped at ingestion.
 
 ![Metis workspace overview showing synthetic seat utilisation, API requests, tool calls, and daily activity](./docs/images/demo-overview.webp)
 
@@ -56,6 +50,10 @@ Metis is a self-hosted, privacy-first analytics dashboard for AI coding agents. 
     </td>
   </tr>
 </table>
+
+### Connect your agents
+
+Use **Agent Setup** to configure supported clients and **Telemetry Coverage** to check which signals are arriving over OpenTelemetry. The default receiver also drops code snippets and tool arguments before storage. Admins can opt in to isolated content capture with 1–90 days of retention.
 
 ## Quick start (Docker Compose)
 
