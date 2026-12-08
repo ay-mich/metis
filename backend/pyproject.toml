@@ -10,7 +10,7 @@ license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.165.1",
+    "fastapi>=0.165.2",
     "uvicorn[standard]>=0.55.0",
     "asyncpg>=0.32.0",
     "alembic>=1.20.1",
