@@ -1,20 +1,65 @@
 # Metis
 
-[![CI](https://github.com/ay-mich/metis/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ay-mich/metis/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/ay-mich/metis)](https://github.com/ay-mich/metis/releases/latest)
+[![CI](https://github.com/ay-mich/metis/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ay-mich/metis/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/ay-mich/metis)](https://github.com/ay-mich/metis/releases/latest) [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
-Metis is a self-hosted dashboard for AI coding agents. It receives OpenTelemetry directly from agents and shows adoption, seat utilisation, spend, token caching, and reliability across models and teams.
+Metis is a self-hosted, privacy-first analytics dashboard for AI coding agents. Point your engineering team's agents directly at Metis over OpenTelemetry to track adoption, dormant licenses, API spend, prompt cache savings, MCP tool usage, and model reliability—without an LLM proxy or third-party SaaS.
 
-![Metis workspace overview showing synthetic seat utilisation, requests, tool calls, and daily activity](./docs/images/demo-overview.png)
+- **Multi-agent OTLP/HTTP support.** Configure Claude Code, OpenAI Codex, Gemini CLI, GitHub Copilot, and OpenCode in **Agent Setup**, and verify arriving signals in **Telemetry Coverage**.
+- **Spend, model mix, and license reclamation.** Surface idle seats with reclaimable subscription spend, trace API burn by model, team, and developer, and quantify prompt cache savings.
+- **Adoption, reliability, and MCP visibility.** Compare daily, weekly, and monthly active users, spot model latency and `429`/`529` rate limits, and track MCP servers, tool failures, and imported delivery metrics.
+- **Privacy-first by default.** The receiver drops prompts, responses, code snippets, and tool arguments in memory before Redpanda or PostgreSQL; admins can opt in to isolated content capture with 1–90 days of retention.
+- **Self-hosted on your infrastructure.** Powered by FastAPI, Redpanda, PostgreSQL, and React ([architecture guide](./docs/ARCHITECTURE.md)). Run locally with Docker Compose or follow the [Terraform deployment guides](./infra/terraform/README.md).
 
-The screenshot shows the built-in demo workspace and uses synthetic data.
+![Metis workspace overview showing synthetic seat utilisation, API requests, tool calls, and daily activity](./docs/images/demo-overview.webp)
 
-- **Connect agents.** Agent Setup configures supported clients including Claude Code, OpenAI Codex, Gemini CLI, GitHub Copilot, and OpenCode. Check Telemetry Coverage to see which signals are arriving.
-- **Control what gets collected.** By default, the receiver drops prompts, responses, code snippets, and tool arguments before they reach Redpanda or PostgreSQL. Workspace admins can opt in to isolated content capture with 1–90 days of database retention.
-- **Run it on your infrastructure.** The [architecture guide](./docs/ARCHITECTURE.md) covers the FastAPI receiver, Redpanda workers, PostgreSQL storage, and React dashboard. Deploy locally with Compose or follow the [shared deployment and Terraform guides](./infra/terraform/README.md).
+*Built-in **Acme Corp (Demo)** workspace using synthetic telemetry.*
+
+[Quick start](#quick-start-docker-compose) · [Demo workspace](#demo-workspace) · [Architecture](./docs/ARCHITECTURE.md) · [API collections](./api/collections/README.md) · [Changelog](./CHANGELOG.md)
+
+**Dashboard walkthrough**
+
+![Walkthrough of Metis demo workspace: drilling from license reclamation into seat utilization and developer detail, inspecting spend and cache efficiency, filtering by team, and checking MCP and multi-agent telemetry coverage](./docs/images/demo-walkthrough.gif)
+
+## Inside Metis
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="./docs/images/demo-spend.webp">
+        <img src="./docs/images/demo-spend.webp" alt="Metis Spend & Tokens view showing API spend, 30-day forecast, and cost by model">
+      </a>
+      <br>
+      <strong>Spend &amp; Tokens</strong> — Track reported and estimated API spend, 30-day burn forecasts, and high-tier model cost skew across teams.
+    </td>
+    <td width="50%" valign="top">
+      <a href="./docs/images/demo-seats.webp">
+        <img src="./docs/images/demo-seats.webp" alt="Metis Seat Utilization view showing active seats, dormant licenses, and reclaimable spend">
+      </a>
+      <br>
+      <strong>Seat Utilization</strong> — Surface dormant seats and reclaimable spend alongside weekly stickiness and team engagement.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="./docs/images/demo-cache.webp">
+        <img src="./docs/images/demo-cache.webp" alt="Metis Cache Efficiency view showing cache hit ratio, net savings, and low-cache cohorts">
+      </a>
+      <br>
+      <strong>Cache Efficiency</strong> — Measure prompt cache hit ratios, net dollar savings after cache writes, and low-cache outliers.
+    </td>
+    <td width="50%" valign="top">
+      <a href="./docs/images/demo-telemetry.webp">
+        <img src="./docs/images/demo-telemetry.webp" alt="Metis Telemetry Coverage view showing provider signal coverage and OTLP endpoints">
+      </a>
+      <br>
+      <strong>Telemetry Coverage</strong> — Verify which coding agents, transports, and OTLP metrics are actively reporting across your workspace.
+    </td>
+  </tr>
+</table>
 
 ## Quick start (Docker Compose)
 
-Install Docker with the Compose plugin, then clone and start Metis.
+Install Docker with the Compose plugin, then clone and start Metis:
 
 ```bash
 git clone https://github.com/ay-mich/metis.git
@@ -23,13 +68,13 @@ cp .env.example .env
 docker compose up -d --build --wait
 ```
 
-Open [the dashboard](http://localhost:8000). To explore synthetic data, follow [Demo workspace](#demo-workspace). To connect your own agents, create an ingest key under **API Keys** and follow **Agent Setup**. New keys expire after 90 days by default. Copy the key when it is first displayed.
+Open [the dashboard](http://localhost:8000). To explore synthetic data, follow [Demo workspace](#demo-workspace). To connect your own agents, create an ingest key under **API Keys** and follow **Agent Setup**. New keys expire after 90 days by default; copy the key when it is first displayed.
 
 For a shared instance or an upgrade, follow the [deployment security guide](./docs/SECURITY.md). To open the optional local Redpanda Console, run `docker compose --profile diagnostics up -d redpanda-console`.
 
 ### Demo workspace
 
-Set `METIS_DEMO_MODE=true` in `.env` and run `docker compose up -d --wait`. Choose **Acme Corp (Demo)** from the workspace switcher to explore the read-only, synthetic 120-seat workspace. It uses its own PostgreSQL organisation ID. Metis rejects ingest keys belonging to the demo organisation.
+Set `METIS_DEMO_MODE=true` in `.env` and run `docker compose up -d --wait`. Choose **Acme Corp (Demo)** from the workspace switcher to explore the read-only, synthetic 120-seat workspace. It uses its own PostgreSQL organisation ID, and Metis rejects ingest keys belonging to the demo organisation.
 
 To hide it from the workspace list in the current browser, open **Demo Settings** and choose **Remove Demo**. You can restore it from **Profile**. Set `METIS_DEMO_MODE=false` and recreate the web container to disable the demo for the installation.
 
@@ -38,11 +83,12 @@ To hide it from the workspace list in the current browser, open **Demo Settings*
 Open the [Metis API collections](./api/collections/README.md) for ready-to-run requests covering health, authentication, dashboard reads, workspace changes, and telemetry ingestion.
 
 ### Deploy with Terraform
+
 See [infra/terraform/README.md](./infra/terraform/README.md) for both the local Docker Terraform environment (`infra/terraform/environments/local`) and the production AWS SaaS environment (`infra/terraform/environments/aws-saas`).
 
 ### Load-test a disposable workspace
 
-The `metis-sim` command sends synthetic telemetry through the receiver to the workspace owning the supplied ingest key. Use it against a disposable development instance.
+The `metis-sim` command sends synthetic telemetry through the receiver to the workspace owning the supplied ingest key. Use it against a disposable development instance:
 
 ```bash
 cd backend
@@ -69,23 +115,17 @@ npm ci
 npm run dev
 ```
 
+Run `npm test` from `frontend` for browser-client and reporting regression tests. Set `METIS_TEST_DATABASE_URL` to a disposable PostgreSQL instance and run `python -m pytest` in `backend` to include migration, database-role, and ingestion tests.
+
 ## Reporting conventions
 
-The workspace time zone applies to displayed timestamps, report date filters, calendar buckets, and CSV exports. Relative ranges include the current workspace day, and custom ranges include both dates. Adoption can be grouped by day, week, or month. Week starts are configurable. Metis stores event timestamps in UTC. Historical aggregates without retained event timestamps keep their original stored date.
-
-Costs are stored and exported in USD. Automatic display uses AUD for Australian timezones, with an optional USD override. AUD amounts are indicative conversions using the quoted date’s [ECB reference rates](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html) throughout the selected report. USD totals include provider-reported amounts, model-catalog estimates, and known historical amounts. Requests with unavailable pricing are counted separately. Older telemetry may have a known amount without a recorded pricing source. Retries are deduplicated for spans with valid trace and span IDs and for logs with a stable `log.record.uid`.
-
-Use the download icon in the report header to open **Application Settings → Data Exports** with the current workspace and filters selected. Pick more reports to download their CSV files in the same ZIP. Administrators can include Prompt Captures metadata. Captured text and tool arguments stay in the Prompt Captures view.
-
-**Overview → All Insights** lists findings with links to the source reports. Select several findings to mark them done together or recover them under **Show reviewed**.
-
-**Health → Telemetry Coverage** shows reporting agents first and scopes coverage to the selected dates. **Last Seen** reflects retained history. Open **Receiver Diagnostics** for observed signals and **Metric Reference** for metric names the receiver understands. **Health → System Health** shows receiver and pipeline diagnostics to administrators within their access scope. Provider details break down request counts by client surface and token usage. Spend, Reliability, MCP, and Productivity show exporter measurements alongside request and tool event reports.
-
-Codex setup enables a trace timing exporter alongside logs and metrics. OpenCode setup collects log events (enabling `capturePromptInLogs` only when the workspace uses Full Content Capture) and flushes aggregate metrics every 15 seconds. For VS Code's separate [Copilot Agent Host exporter](https://code.visualstudio.com/docs/agents/guides/monitoring-agents#configure-dynamic-headers), configure the Metis endpoint and an ingest authorization header through the managed headers provider; client content capture follows the workspace's privacy mode (`captureContent` in VS Code / `logPrompts` in Gemini CLI / `OTEL_LOG_USER_PROMPTS` in Claude Code).
-
-Select rows in **Developer Spend** or the **Developer Roster** and choose **Edit selected** to update their team or USD monthly seat fee. Bulk edits apply to seats in the active workspace and are recorded in **Changes**.
-
-Run `npm test` from `frontend` for browser-client and reporting regression tests. Set `METIS_TEST_DATABASE_URL` to a disposable PostgreSQL instance and run `python -m pytest` in `backend` to include migration, database-role, and ingestion tests.
+- **Time zones & calendars:** The workspace time zone applies to displayed timestamps, report date filters, calendar buckets, and CSV exports. Relative ranges include the current workspace day, and custom ranges include both dates. Adoption can be grouped by day, week, or month, and week starts are configurable. Metis stores event timestamps in UTC; historical aggregates without retained event timestamps keep their original stored date.
+- **Currency & pricing:** Costs are stored and exported in USD. Automatic display uses AUD for Australian timezones, with an optional USD override. AUD amounts are indicative conversions using the quoted date’s [ECB reference rates](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html) throughout the selected report. USD totals include provider-reported amounts, model-catalog estimates, and known historical amounts, while requests with unavailable pricing are counted separately (older telemetry may have a known amount without a recorded pricing source). Retries are deduplicated for spans with valid trace and span IDs and for logs with a stable `log.record.uid`.
+- **Exports, insights & bulk seat edits:** Use the download icon in the report header to open **Application Settings → Data Exports** with the current workspace and filters selected, and pick more reports to download their CSV files in the same ZIP. Administrators can include Prompt Captures metadata; captured text and tool arguments stay in the Prompt Captures view. **Overview → All Insights** lists findings with links to the source reports—select several findings to mark them done together or recover them under **Show reviewed**. Select rows in **Developer Spend** or the **Developer Roster** and choose **Edit selected** to update their team or USD monthly seat fee; bulk edits apply to seats in the active workspace and are recorded in **Changes**.
+- **Telemetry Coverage & client exporters:** **Health → Telemetry Coverage** shows reporting agents first and scopes coverage to the selected dates, while **Last Seen** reflects retained history. Open **Receiver Diagnostics** for observed signals and **Metric Reference** for metric names the receiver understands. **Health → System Health** shows receiver and pipeline diagnostics to administrators within their access scope. Provider details break down request counts by client surface and token usage; Spend, Reliability, MCP, and Productivity show exporter measurements alongside request and tool event reports.
+  - Codex setup enables a trace timing exporter alongside logs and metrics.
+  - OpenCode setup collects log events (enabling `capturePromptInLogs` only when the workspace uses Full Content Capture) and flushes aggregate metrics every 15 seconds.
+  - For VS Code's separate [Copilot Agent Host exporter](https://code.visualstudio.com/docs/agents/guides/monitoring-agents#configure-dynamic-headers), configure the Metis endpoint and an ingest authorization header through the managed headers provider; client content capture follows the workspace's privacy mode (`captureContent` in VS Code / `logPrompts` in Gemini CLI / `OTEL_LOG_USER_PROMPTS` in Claude Code).
 
 ### Import provider and delivery reports
 
@@ -101,7 +141,7 @@ The UI includes a sample for each dataset. Aggregate provider exports to the doc
 
 ## Upgrading & Backups
 
-Back up PostgreSQL before upgrading Metis or changing retention settings. Store backups in a private directory outside the checkout.
+Back up PostgreSQL before upgrading Metis or changing retention settings. Store backups in a private directory outside the checkout:
 
 ```bash
 # Create a private logical backup from a local Compose deployment
