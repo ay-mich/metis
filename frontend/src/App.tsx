@@ -214,7 +214,7 @@ export default function App() {
   const isAdmin = role === "admin" && workspace === "live";
   const [demoAvailable, setDemoAvailable] = useState(false);
   const [demoMode, setDemoMode] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.5.0");
+  const [appVersion, setAppVersion] = useState("0.6.0");
   const [password, setPassword] = useState("");
   const [loginError, setLoginError] = useState<string | null>(null);
   const [logoutFailed, setLogoutFailed] = useState(false);
