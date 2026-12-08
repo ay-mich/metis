@@ -279,7 +279,7 @@ jobs:
         if: (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
         run: docker image save -o "$RUNNER_TEMP/metis-images/metis.tar" metis:ci
       - name: Retain the SBOM
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: metis-sbom
           path: ${{ runner.temp }}/metis-images/metis.cdx.json
@@ -287,7 +287,7 @@ jobs:
           retention-days: 14
       - name: Retain the exact image for publication
         if: (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: metis-scanned-image
           path: ${{ runner.temp }}/metis-images/metis.tar
