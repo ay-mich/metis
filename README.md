@@ -1,29 +1,37 @@
 # Metis
 
-**Open-source, self-hostable analytics for AI coding agents.** Track adoption, cost, and reliability across Claude Code, OpenAI Codex, Gemini CLI & Antigravity, GitHub Copilot, OpenCode, Cursor, Cline, and OpenRouter.
+[![CI](https://github.com/ay-mich/metis/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ay-mich/metis/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/ay-mich/metis)](https://github.com/ay-mich/metis/releases/latest)
 
-- **Zero Proxy**: Native OpenTelemetry (OTLP/HTTP) receiver (`http/protobuf`, `http/json`, `gzip`) across every supported coding agent.
-- **Workspace-controlled content capture.** By default, the receiver drops prompts, responses, code snippets, and tool arguments before telemetry reaches Redpanda or PostgreSQL. Workspace admins can enable capture during onboarding or in Settings. Content sent by supported agents is kept in the isolated `metis.content.captures` stream and `content_captures` table for prompt analytics, with 1–90 days of configurable database retention.
-- **Unified Workspace Installer**: `install-metis.sh` syncs with `GET /v1/agent-config` using one ingest key to configure every active local agent with the workspace's privacy mode, prune disabled agents, and remove all local Metis config with `--uninstall`.
-- **Resilient Domain-Split Streaming Ingest**: Stateless FastAPI OTLP Edge publishes UTF-8 JSON v2 batch envelopes (`gzip`-compressed on the wire) to 4 **Redpanda** topics (`metis.usage.events`, `metis.metrics.points`, `metis.content.captures`, `metis.ingest.dlq`), processed by dedicated consumer workers (`metis-worker`) with exponential-backoff retries, manual offset commits, and unified Edge + Stream DLQ metadata.
-- **Insights**: Seat Utilization with developer profiles, Spend, Cache Efficiency, Adoption, Productivity & MCP, Reasoning Tokens, Model Right-Sizing, Latency Percentiles, and Client Version Drift.
-- **Local and shared deployment**: `docker compose up` for loopback development, a shared HTTPS overlay, and local Docker and AWS ECS Fargate configurations under [infra/terraform/](./infra/terraform/README.md).
+Metis is a self-hosted dashboard for AI coding agents. It receives OpenTelemetry directly from agents and shows adoption, seat utilisation, spend, token caching, and reliability across models and teams.
 
----
+![Metis workspace overview showing synthetic seat utilisation, requests, tool calls, and daily activity](./docs/images/demo-overview.png)
 
-## Quick Start (Docker Compose)
+The screenshot shows the built-in demo workspace and uses synthetic data.
+
+- **Connect agents.** Agent Setup configures supported clients including Claude Code, OpenAI Codex, Gemini CLI, GitHub Copilot, and OpenCode. Check Telemetry Coverage to see which signals are arriving.
+- **Control what gets collected.** By default, the receiver drops prompts, responses, code snippets, and tool arguments before they reach Redpanda or PostgreSQL. Workspace admins can opt in to isolated content capture with 1–90 days of database retention.
+- **Run it on your infrastructure.** The [architecture guide](./docs/ARCHITECTURE.md) covers the FastAPI receiver, Redpanda workers, PostgreSQL storage, and React dashboard. Deploy locally with Compose or follow the [shared deployment and Terraform guides](./infra/terraform/README.md).
+
+## Quick start (Docker Compose)
+
+Install Docker with the Compose plugin, then clone and start Metis.
 
 ```bash
+git clone https://github.com/ay-mich/metis.git
+cd metis
 cp .env.example .env
-docker compose up -d --build
+docker compose up -d --build --wait
 ```
 
-On first boot, Metis runs migrations, maintains partitions, creates the Redpanda topics, and seeds the default organization. Create an ingest key under **API Keys**. New keys expire after 90 days by default. The first display is the only time the dashboard shows the credential.
+Open [the dashboard](http://localhost:8000). To explore synthetic data, follow [Demo workspace](#demo-workspace). To connect your own agents, create an ingest key under **API Keys** and follow **Agent Setup**. New keys expire after 90 days by default. Copy the key when it is first displayed.
 
-- The dashboard and OTLP edge listen at **http://localhost:8000**.
-- Enable the optional local Redpanda Console with `docker compose --profile diagnostics up -d redpanda-console`.
+For a shared instance or an upgrade, follow the [deployment security guide](./docs/SECURITY.md). To open the optional local Redpanda Console, run `docker compose --profile diagnostics up -d redpanda-console`.
 
-For an existing installation, review the database retention rules and supported Redpanda upgrade path before recreating services. Follow [Security and deployment](./docs/SECURITY.md) for shared access, legacy key rotation, and maintenance.
+### Demo workspace
+
+Set `METIS_DEMO_MODE=true` in `.env` and run `docker compose up -d --wait`. Choose **Acme Corp (Demo)** from the workspace switcher to explore the read-only, synthetic 120-seat workspace. It uses its own PostgreSQL organisation ID. Metis rejects ingest keys belonging to the demo organisation.
+
+To hide it from the workspace list in the current browser, open **Demo Settings** and choose **Remove Demo**. You can restore it from **Profile**. Set `METIS_DEMO_MODE=false` and recreate the web container to disable the demo for the installation.
 
 ### Try the API in Bruno or Postman
 
@@ -31,14 +39,6 @@ Open the [Metis API collections](./api/collections/README.md) for ready-to-run r
 
 ### Deploy with Terraform
 See [infra/terraform/README.md](./infra/terraform/README.md) for both the local Docker Terraform environment (`infra/terraform/environments/local`) and the production AWS SaaS environment (`infra/terraform/environments/aws-saas`).
-
-### Demo workspace
-
-Set `METIS_DEMO_MODE=true` and start Metis. Choose **Acme Corp (Demo)** under **Workspace** in the sidebar to explore the synthetic 120-seat sample. The workspace has its own PostgreSQL organization ID and is read-only in the dashboard. Metis rejects ingest keys belonging to the demo organization. Seeding code lives in `backend/metis/demo.py` and is loaded on startup only when demo mode is enabled.
-
-To remove it from your workspace list in the current browser, open **Demo Settings** and choose **Remove Demo**. You can restore it from **Profile**.
-
-To disable it for the entire installation, set `METIS_DEMO_MODE=false` and recreate the web container to hide the workspace and stop seeding it. This leaves its existing rows available for a later re-enable. To permanently remove the sample after disabling the feature, delete the organization with both `slug = 'demo'` and `plan_tier = 'demo'` in PostgreSQL. Its telemetry and related records follow PostgreSQL’s foreign-key cascades.
 
 ### Load-test a disposable workspace
 
@@ -119,7 +119,7 @@ git checkout "$METIS_RELEASE_TAG"  # Set this to the tag of the release you are 
 docker compose up -d --build --wait
 ```
 
-To use a published image, set `METIS_IMAGE` in `.env` to the exact GHCR image reference from the GitHub Release. Run `docker compose pull metis metis-worker` and then `docker compose up -d --no-build --wait` from the matching checkout.
+The [release notes](https://github.com/ay-mich/metis/releases/latest) include the published Linux `amd64` container image and verification instructions. Set `METIS_IMAGE` in `.env` to the exact image reference, then run `docker compose pull metis metis-worker` and `docker compose up -d --no-build --wait` from the matching checkout. Use the source build on ARM64.
 
 In shared deployments (`DEPLOYMENT_MODE=shared`), run schema migrations first with `python -m metis.db_admin migrate` before rolling the edge and worker containers. See [docs/SECURITY.md](./docs/SECURITY.md) and [infra/terraform/README.md](./infra/terraform/README.md) for Redpanda upgrade steps and daily maintenance scheduling.
 
