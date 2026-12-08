@@ -17,7 +17,7 @@
     "@oddbird/popover-polyfill": "^0.7.3",
     "i18next": "^27.2.11",
     "interestfor": "^1.0.14",
-    "lucide-react": "^1.87.0",
+    "lucide-react": "^1.88.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-i18next": "^18.0.3",
