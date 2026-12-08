@@ -9,7 +9,7 @@ RUN VITE_METIS_SOURCE_URL="$METIS_SOURCE_URL" npm run build
 
 # Install frozen Python dependencies in a build stage so uv stays out of the runtime.
 FROM ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
-FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS python-base
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS python-base
 FROM python-base AS python-builder
 WORKDIR /app
 COPY --from=uv /uv /usr/local/bin/uv
