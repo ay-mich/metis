@@ -4,25 +4,61 @@ updates:
     directory: /backend
     schedule:
       interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      uv-routine:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: npm
     directory: /frontend
     schedule:
       interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      npm-routine:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      github-actions-routine:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      docker-routine:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: docker-compose
     directory: /
     schedule:
       interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      docker-compose-routine:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: terraform
     directories:
       - /infra/terraform/environments/local
       - /infra/terraform/environments/aws-saas
     schedule:
       interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      terraform-routine:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
