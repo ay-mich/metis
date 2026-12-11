@@ -85,6 +85,7 @@ const FIELD_LABELS: Record<string, string> = {
   onboarding_completed: "Onboarding completed",
   privacy_mode: "Privacy mode",
   content_retention_days: "Content retention (days)",
+  usage_telemetry_enabled: "Anonymous usage telemetry",
   deleted_count: "Captured records purged",
   status: "Status",
   org_name: "Organization name",

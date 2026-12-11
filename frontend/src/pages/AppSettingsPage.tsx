@@ -8,6 +8,7 @@ import {
 import { WorkspaceAccessSettings } from "../components/WorkspaceAccessSettings";
 import { ModelPricingSettings } from "../components/ModelPricingSettings";
 import { ReportImportSettings } from "../components/ReportImportSettings";
+import { UsageTelemetrySettings } from "../components/UsageTelemetrySettings";
 import { resolveLocale } from "../i18n";
 import {
   api,
@@ -16,6 +17,7 @@ import {
   type AuthUser,
   type PrivacyMode,
   type SetupResponse,
+  type UsageTelemetryStatus,
   type WorkspaceSummary,
 } from "../lib/api";
 import {
@@ -39,6 +41,7 @@ interface Props {
   onWorkspaceDeleted?: (id: string) => void;
   onCurrentUserAccessChanged?: () => Promise<void> | void;
   onPrivacyChanged?: () => void;
+  onUsageTelemetryChanged?: (status: UsageTelemetryStatus) => void;
 }
 
 const TIMEZONES = getAllIanaTimezones().sort();
@@ -61,6 +64,7 @@ export function AppSettingsPage({
   onWorkspaceDeleted,
   onCurrentUserAccessChanged,
   onPrivacyChanged,
+  onUsageTelemetryChanged,
 }: Props) {
   const { t } = useTranslation();
   const { quote, usingFallback } = getMoneyDisplay();
@@ -285,6 +289,9 @@ export function AppSettingsPage({
           workspaceKey={activeWorkspace?.id ?? "default"}
           onPrivacyChanged={onPrivacyChanged}
         />
+      )}
+      {section === "workspace" && !isDemo && (
+        <UsageTelemetrySettings onTelemetryChanged={onUsageTelemetryChanged} />
       )}
       {section === "workspace" && (
         <WorkspaceAccessSettings

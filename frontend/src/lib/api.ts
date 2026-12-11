@@ -1728,7 +1728,49 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ status }),
     }),
+  usageTelemetry: (signal?: AbortSignal) =>
+    fetchJson<UsageTelemetryStatus>("/api/v1/system/telemetry", { signal }),
+  updateUsageTelemetry: (payload: UsageTelemetryUpdateRequest) =>
+    fetchJson<UsageTelemetryStatus>("/api/v1/system/telemetry", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  usageTelemetryPreview: (signal?: AbortSignal) =>
+    fetchJson<UsageTelemetryPreviewResponse>("/api/v1/system/telemetry-preview", { signal }),
 };
+
+export interface UsageTelemetryStatus {
+  can_manage: boolean;
+  effective_enabled: boolean;
+  ui_override: boolean | null;
+  env_locked: boolean;
+  env_locked_reason:
+    | "do_not_track"
+    | "ci"
+    | "pytest"
+    | "unconfigured"
+    | "env_disabled"
+    | "env_enabled"
+    | null;
+  prompt_dismissed: boolean;
+  show_notice_banner: boolean;
+  instance_id: string | null;
+  installed_at: string | null;
+  last_heartbeat_at: string | null;
+  milestones_sent: string[];
+  endpoint_configured: boolean;
+}
+
+export interface UsageTelemetryUpdateRequest {
+  enabled?: boolean | null;
+  dismiss_prompt?: boolean;
+}
+
+export interface UsageTelemetryPreviewResponse {
+  endpoint: string;
+  payload: Record<string, unknown>;
+}
 
 export type DateFormatOption = "iso" | "dmy" | "mdy" | "medium";
 export type TimeFormatOption = "24h" | "12h";

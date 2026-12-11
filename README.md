@@ -163,10 +163,20 @@ In shared deployments (`DEPLOYMENT_MODE=shared`), run schema migrations first wi
 
 Schedule a brief maintenance window for shared deployments upgrading through migration `0015`. Pause the edge before applying the migration and start the new edge once it completes so requests use the new database tenant scope. Keep the database backup for recovery.
 
+## Anonymous Usage Telemetry
+
+To help prioritize improvements, Metis sends anonymous, aggregate product usage milestones and a daily heartbeat from the backend by default (never prompts, user IDs, workspace names, API keys, or IP addresses, and no browser tracking scripts). You can inspect the exact live payload or opt out at any time:
+
+- Set `METIS_TELEMETRY_ENABLED=false` or `DO_NOT_TRACK=1` in `.env`
+- Or toggle it off in **Application Settings → Workspace → Anonymous Product Telemetry** (or click **Disable telemetry** on the one-time setup notice)
+
+See [docs/TELEMETRY.md](./docs/TELEMETRY.md) for the complete field reference and JSON schema.
+
 ## Documentation
 
 - [Architecture and ingestion pipeline](./docs/ARCHITECTURE.md)
 - [Deployment security and operations](./docs/SECURITY.md)
+- [Anonymous product usage telemetry](./docs/TELEMETRY.md)
 - [Bruno and Postman API collections](./api/collections/README.md)
 - [Release history](./CHANGELOG.md)
 

@@ -70,6 +70,7 @@ from metis.ingest.providers import PROVIDER_SPECS, run_provider_test_scenario
 from metis.ingest.router import SlidingWindowRateLimiter, _client_ip
 from metis.platform_telemetry import collect_live_runtime, collect_workspace_runtime
 from metis.tenant import control_connection, tenant_connection
+from metis.usage_telemetry import UsageTelemetryClient
 
 _CANCELLABLE_REPORTS = frozenset({
     "/adoption", "/cache", "/changes", "/content-captures", "/deep-insights", "/seats",
@@ -1388,6 +1389,10 @@ async def export_reports(request: Request, payload: ReportExportRequest) -> Resp
         raise HTTPException(status_code=413, detail="Report is too large; narrow its scope") from exc
     except TimeoutError as exc:
         raise HTTPException(status_code=504, detail="Report took too long; narrow its scope") from exc
+    if telemetry := _get_usage_telemetry(request):
+        telemetry.record_export(
+            is_demo=org_id == getattr(request.app.state, "demo_org_id", None)
+        )
     return Response(
         archive,
         media_type="application/zip",
@@ -1910,6 +1915,12 @@ async def create_ingest_key(request: Request, payload: CreateKeyRequest) -> dict
             connection=conn,
         )
 
+    if telemetry := _get_usage_telemetry(request):
+        telemetry.notify_milestone(
+            "first_ingest_key_created",
+            is_demo=org_id == getattr(request.app.state, "demo_org_id", None),
+        )
+
     return {
         "id": str(row["id"]),
         "name": key_name,
@@ -2038,6 +2049,24 @@ class UpdateDlqStatusRequest(BaseModel):
     status: Literal["quarantined", "acknowledged", "resolved"]
 
 
+class UpdateUsageTelemetryRequest(BaseModel):
+    enabled: bool | None = None
+    dismiss_prompt: bool = False
+
+
+def _get_usage_telemetry(request: Request) -> UsageTelemetryClient | None:
+    client = getattr(request.app.state, "usage_telemetry", None)
+    if client is not None:
+        return client
+    pool = getattr(request.app.state, "pool", None)
+    if pool is None:
+        return None
+    return UsageTelemetryClient(
+        pool,
+        demo_org_id=getattr(request.app.state, "demo_org_id", None),
+    )
+
+
 def _is_operator_health_context(request: Request) -> bool:
     """Return True when the caller is authorized to view instance-wide runtime metrics."""
     principal = get_current_principal(request)
@@ -2121,6 +2150,94 @@ async def update_dlq_event_status(
     return {
         "id": updated["id"],
         "status": updated["status"],
+    }
+
+
+@router.get("/system/telemetry")
+async def get_usage_telemetry_status(request: Request) -> dict:
+    org_id = _get_org_id(request)
+    is_demo = org_id == getattr(request.app.state, "demo_org_id", None)
+    if is_demo or not _is_operator_health_context(request):
+        return {
+            "can_manage": False,
+            "effective_enabled": False,
+            "ui_override": None,
+            "env_locked": False,
+            "env_locked_reason": None,
+            "prompt_dismissed": True,
+            "show_notice_banner": False,
+            "instance_id": None,
+            "installed_at": None,
+            "last_heartbeat_at": None,
+            "milestones_sent": [],
+            "endpoint_configured": False,
+        }
+    telemetry = _get_usage_telemetry(request)
+    if telemetry is None:
+        raise HTTPException(status_code=503, detail="Usage telemetry unavailable")
+    return await telemetry.get_state()
+
+
+@router.put("/system/telemetry")
+async def update_usage_telemetry_status(
+    request: Request,
+    payload: UpdateUsageTelemetryRequest,
+) -> dict:
+    org_id = _get_org_id(request)
+    if org_id == getattr(request.app.state, "demo_org_id", None):
+        raise HTTPException(status_code=403, detail="Demo telemetry settings are read-only")
+    if not _is_operator_health_context(request):
+        raise HTTPException(status_code=403, detail="Operator access required")
+
+    telemetry = _get_usage_telemetry(request)
+    if telemetry is None:
+        raise HTTPException(status_code=503, detail="Usage telemetry unavailable")
+    try:
+        updated, prev_effective, new_effective = await telemetry.update_preference(
+            enabled=payload.enabled,
+            dismiss_prompt=payload.dismiss_prompt,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    if prev_effective != new_effective:
+        repo = _get_repo(request)
+        state_label = "enabled" if new_effective else "disabled"
+        await repo.record_audit_log(
+            org_id=org_id,
+            actor=get_current_actor(request),
+            category="system",
+            action="telemetry.updated",
+            entity_type="instance_telemetry",
+            entity_id="instance",
+            summary=f"Anonymous usage telemetry {state_label}",
+            changes={"usage_telemetry_enabled": {"from": prev_effective, "to": new_effective}},
+        )
+        if new_effective:
+            telemetry.notify_milestone("instance_installed")
+
+    return updated
+
+
+@router.get("/system/telemetry-preview")
+async def get_usage_telemetry_preview(request: Request) -> dict:
+    org_id = _get_org_id(request)
+    if org_id == getattr(request.app.state, "demo_org_id", None):
+        raise HTTPException(status_code=403, detail="Demo telemetry preview is unavailable")
+    if not _is_operator_health_context(request):
+        raise HTTPException(status_code=403, detail="Operator access required")
+
+    telemetry = _get_usage_telemetry(request)
+    if telemetry is None:
+        raise HTTPException(status_code=503, detail="Usage telemetry unavailable")
+    state = await telemetry.get_state()
+    payload = await telemetry.build_heartbeat_payload(
+        instance_id=state["instance_id"],
+        redact_api_key=True,
+    )
+    return {
+        "endpoint": settings.metis_telemetry_endpoint,
+        "payload": payload,
     }
 
 
@@ -2237,6 +2354,11 @@ async def import_provider_report(request: Request, dataset: ImportDataset) -> di
                 action="report.imported", entity_type="report", entity_id=dataset,
                 summary=f"Imported {changed} {dataset} report records", connection=conn,
             )
+    is_demo = org_id == getattr(request.app.state, "demo_org_id", None)
+    if telemetry := _get_usage_telemetry(request):
+        telemetry.record_report_import(is_demo=is_demo)
+        if changed:
+            telemetry.notify_milestone("first_report_imported", is_demo=is_demo)
     return {"processed": len(rows), "changed": changed}
 
 

@@ -32,8 +32,9 @@ import { OnboardingModal } from "./components/OnboardingModal";
 import { ProviderMultiSelect, type ProviderOption } from "./components/ProviderMultiSelect";
 import { ReportErrorBoundary } from "./components/ReportErrorBoundary";
 import { TeamMultiSelect } from "./components/TeamMultiSelect";
+import { TelemetryNoticeBanner } from "./components/TelemetryNoticeBanner";
 import { AGENT_BY_ID, AGENT_CATALOG, isAgentId } from "./lib/agents";
-import { api, ApiError, getApiWorkspace, getApiWorkspaceSlug, onSessionExpired, setApiWorkspace, setApiWorkspaceSlug, type AppSettingsResponse, type AuthUser, type DashboardRole, type ReportSection, type SetupResponse, type WorkspaceMode, type WorkspaceSummary } from "./lib/api";
+import { api, ApiError, getApiWorkspace, getApiWorkspaceSlug, onSessionExpired, setApiWorkspace, setApiWorkspaceSlug, type AppSettingsResponse, type AuthUser, type DashboardRole, type ReportSection, type SetupResponse, type UsageTelemetryStatus, type WorkspaceMode, type WorkspaceSummary } from "./lib/api";
 import { DEFAULT_APP_SETTINGS, setAppSettings, useAppSettings } from "./lib/localization";
 import { getMoneyDisplay } from "./lib/money";
 import { isDemoHidden, setDemoHidden } from "./lib/demoVisibility";
@@ -218,6 +219,7 @@ export default function App() {
   const [password, setPassword] = useState("");
   const [loginError, setLoginError] = useState<string | null>(null);
   const [logoutFailed, setLogoutFailed] = useState(false);
+  const [usageTelemetryStatus, setUsageTelemetryStatus] = useState<UsageTelemetryStatus | null>(null);
 
   const demoModeRef = useRef(demoMode);
   demoModeRef.current = demoMode;
@@ -660,6 +662,21 @@ export default function App() {
   useEffect(() => {
     checkAuth();
   }, [checkAuth]);
+
+  useEffect(() => {
+    if (!authenticated || !isAdmin) {
+      setUsageTelemetryStatus(null);
+      return;
+    }
+    const controller = new AbortController();
+    api
+      .usageTelemetry(controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) setUsageTelemetryStatus(res);
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [authenticated, isAdmin, activeWorkspaceSlug]);
 
   const refreshCurrentUserAccess = useCallback(async () => {
     try {
@@ -1344,6 +1361,12 @@ export default function App() {
           className="mx-auto w-full max-w-7xl flex-1 p-4 focus:outline-none sm:p-6"
           key={`${workspace}:${activeWorkspaceSlug ?? ""}:${reportCalendarKey}`}
         >
+          {isAdmin && (
+            <TelemetryNoticeBanner
+              status={usageTelemetryStatus}
+              onStatusChange={setUsageTelemetryStatus}
+            />
+          )}
           {inviteError && (
             <div className="mb-4">
               <AlertBanner
@@ -1681,6 +1704,7 @@ export default function App() {
                       onWorkspaceDeleted={handleWorkspaceDeleted}
                       onCurrentUserAccessChanged={refreshCurrentUserAccess}
                       onPrivacyChanged={() => loadSetup(workspace === "demo" || !isAdmin)}
+                      onUsageTelemetryChanged={setUsageTelemetryStatus}
                       onSettingsSaved={(result) => {
                         if (workspace !== getApiWorkspace() || activeWorkspaceSlug !== getApiWorkspaceSlug()) return;
                         ++settingsRequest.current;

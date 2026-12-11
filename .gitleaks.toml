@@ -28,6 +28,12 @@ id = "generic-api-key"
   paths = ['''(?:^|/)backend/tests/test_multi_tenant_auth_and_billing\.py$''']
   regexes = ['''^(?:whsec_(?:cloud_)?test_secret_[0-9]+|sk_test_0123456789)$''']
 
+  [[rules.allowlists]]
+  description = "Public write-only PostHog project capture key for opt-out product telemetry"
+  condition = "AND"
+  paths = ['''(?:^|/)backend/metis/config\.py$''']
+  regexes = ['''^phc_ApaGKTKsGVVej8w7JyrLzo4u6DyPEd3xhREPSq6CbAcc$''']
+
 [[rules]]
 id = "stripe-access-token"
   [[rules.allowlists]]
