@@ -47,6 +47,7 @@ from metis.platform_telemetry import (
     collect_live_runtime,
     render_prometheus_metrics,
 )
+from metis.usage_telemetry import UsageTelemetryClient
 from metis.workspaces import router as workspaces_router
 
 configure_logging(settings.log_format)
@@ -88,6 +89,8 @@ async def lifespan(app: FastAPI):
     await platform_telemetry.start()
     app.state.ingest_worker = worker
     app.state.platform_telemetry = platform_telemetry
+    usage_telemetry = UsageTelemetryClient(pool)
+    app.state.usage_telemetry = usage_telemetry
 
     monitor_task = None
     if settings.cloudwatch_pipeline_scope:
@@ -100,8 +103,11 @@ async def lifespan(app: FastAPI):
             from metis.demo import provision_demo_workspace
 
             app.state.demo_org_id = await provision_demo_workspace(pool, worker, app.state.analytics_repo)
+            usage_telemetry.set_demo_org_id(app.state.demo_org_id)
+        await usage_telemetry.start()
         yield
     finally:
+        await usage_telemetry.stop()
         if monitor_task is not None:
             monitor_task.cancel()
             await asyncio.gather(monitor_task, return_exceptions=True)

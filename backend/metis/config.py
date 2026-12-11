@@ -116,6 +116,23 @@ class Settings(BaseSettings):
     log_format: Literal["text", "json"] = "text"
     metrics_enabled: bool = False
     cloudwatch_pipeline_scope: str = ""
+    metis_telemetry_enabled: bool | None = None
+    metis_telemetry_endpoint: str = "https://us.i.posthog.com/i/v0/e/"
+    metis_telemetry_posthog_key: str = Field(
+        default="phc_ApaGKTKsGVVej8w7JyrLzo4u6DyPEd3xhREPSq6CbAcc", repr=False
+    )
+
+    @field_validator("metis_telemetry_enabled", mode="before")
+    @classmethod
+    def _empty_telemetry_flag_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("metis_telemetry_endpoint", "metis_telemetry_posthog_key", mode="before")
+    @classmethod
+    def _strip_telemetry_strings(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
 
     @field_validator("ingest_backend", "metis_run_mode", mode="before")
     @classmethod

@@ -416,3 +416,59 @@ async def test_privacy_mode_update_records_audit_log_and_invalidates_key_cache()
     diff = json.loads(args[-1])
     assert diff["privacy_mode"] == {"from": "privacy_first", "to": "full_capture"}
     assert diff["content_retention_days"] == {"from": 14, "to": 7}
+
+
+@pytest.mark.asyncio
+async def test_usage_telemetry_toggle_records_audit_log_only_on_change(monkeypatch) -> None:
+    from metis.config import settings
+    from metis.usage_telemetry import UsageTelemetryClient
+
+    for var in ("DO_NOT_TRACK", "CI", "GITHUB_ACTIONS", "PYTEST_CURRENT_TEST"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(settings, "metis_telemetry_enabled", None)
+    monkeypatch.setattr(settings, "metis_telemetry_endpoint", "https://us.i.posthog.com/i/v0/e/")
+    monkeypatch.setattr(settings, "metis_telemetry_posthog_key", "phc_test_key_only")
+
+    now = datetime.now(UTC)
+    initial_row = {
+        "instance_id": None,
+        "installed_at": now,
+        "telemetry_enabled_override": None,
+        "prompt_dismissed_at": None,
+        "milestones_sent": {},
+        "last_heartbeat_at": None,
+    }
+    updated_row = {
+        **initial_row,
+        "telemetry_enabled_override": False,
+        "prompt_dismissed_at": now,
+    }
+    pool = _RecordingPool(
+        fetchrow_results=[
+            initial_row,
+            updated_row,
+            updated_row,
+            updated_row,
+        ]
+    )
+    org_id = uuid4()
+    monkeypatch.setattr(app.state, "pool", pool, raising=False)
+    monkeypatch.setattr(app.state, "analytics_repo", AnalyticsRepository(pool), raising=False)  # type: ignore[arg-type]
+    monkeypatch.setattr(app.state, "default_org_id", org_id, raising=False)
+    monkeypatch.setattr(app.state, "demo_org_id", uuid4(), raising=False)
+    monkeypatch.setattr(app.state, "usage_telemetry", UsageTelemetryClient(pool), raising=False)  # type: ignore[arg-type]
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        first = await client.put("/api/v1/system/telemetry", json={"enabled": False})
+        assert first.status_code == 200
+        assert first.json()["effective_enabled"] is False
+
+        noop = await client.put("/api/v1/system/telemetry", json={"enabled": False})
+        assert noop.status_code == 200
+
+    assert len(pool.conn.executed) == 1
+    args = pool.conn.executed[0][1]
+    assert args[2] == "system"
+    assert args[3] == "telemetry.updated"
+    assert json.loads(args[-1]) == {"usage_telemetry_enabled": {"from": True, "to": False}}
