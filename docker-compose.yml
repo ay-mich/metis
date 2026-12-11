@@ -166,6 +166,10 @@ services:
       METIS_DEMO_MODE: ${METIS_DEMO_MODE:-false}
       LOG_FORMAT: ${LOG_FORMAT:-text}
       METRICS_ENABLED: ${METRICS_ENABLED:-false}
+      METIS_TELEMETRY_ENABLED: ${METIS_TELEMETRY_ENABLED:-}
+      DO_NOT_TRACK: ${DO_NOT_TRACK:-}
+      METIS_TELEMETRY_ENDPOINT: ${METIS_TELEMETRY_ENDPOINT:-https://us.i.posthog.com/i/v0/e/}
+      # METIS_TELEMETRY_POSTHOG_KEY: ${METIS_TELEMETRY_POSTHOG_KEY:-}
 
   metis-worker:
     <<: *metis-runtime
