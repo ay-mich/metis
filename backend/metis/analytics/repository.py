@@ -2433,18 +2433,26 @@ class AnalyticsRepository:
         org_id: UUID,
         identifiers: list[str],
         *,
-        team_name: str | None,
-        monthly_seat_cost: Decimal | None,
+        team_name: str | None = None,
+        monthly_seat_cost: Decimal | None = None,
         use_provider_pricing: bool = False,
+        is_licensed: bool | None = None,
         actor: str,
     ) -> int | None:
         """Patch existing seats atomically and audit changed fields once per batch."""
+        from metis.config import settings
+
         unique_ids = list(dict.fromkeys(identifiers))
         effective_manual_cost = None if use_provider_pricing else monthly_seat_cost
         async with tenant_connection(self.pool, org_id, transaction=True) as conn:
+            if settings.billing_enabled and is_licensed is True:
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('metis.seats:' || $1::text))",
+                    str(org_id),
+                )
             existing = await conn.fetch(
                 """
-                SELECT user_identifier, team_name, monthly_seat_cost, custom_seat_cost_override
+                SELECT user_identifier, team_name, monthly_seat_cost, custom_seat_cost_override, is_licensed
                 FROM seats
                 WHERE org_id = $1 AND user_identifier = ANY($2::text[])
                 ORDER BY user_identifier
@@ -2455,6 +2463,30 @@ class AnalyticsRepository:
             )
             if len(existing) != len(unique_ids):
                 return None
+
+            if settings.billing_enabled and is_licensed is True:
+                newly_licensed = sum(1 for row in existing if not row["is_licensed"])
+                if newly_licensed > 0:
+                    from metis.cloud.billing import (
+                        SeatLimitExceededError,
+                        get_org_seat_limit,
+                    )
+
+                    seat_limit = await get_org_seat_limit(conn, org_id)
+                    if seat_limit is not None:
+                        current_licensed = int(
+                            await conn.fetchval(
+                                "SELECT COUNT(*) FROM seats WHERE org_id = $1 AND is_licensed = TRUE",
+                                org_id,
+                            )
+                            or 0
+                        )
+                        if current_licensed + newly_licensed > seat_limit:
+                            raise SeatLimitExceededError(
+                                seat_limit=seat_limit,
+                                current_seats=current_licensed,
+                                requested_seats=current_licensed + newly_licensed,
+                            )
 
             rows = await conn.fetch(
                 """
@@ -2468,25 +2500,28 @@ class AnalyticsRepository:
                         WHEN $5::boolean THEN FALSE
                         WHEN $4::numeric IS NOT NULL THEN TRUE
                         ELSE custom_seat_cost_override
-                    END
+                    END,
+                    is_licensed = COALESCE($6::boolean, is_licensed)
                 WHERE org_id = $1 AND user_identifier = ANY($2::text[])
                   AND (($3::text IS NOT NULL AND team_name IS DISTINCT FROM $3)
                     OR ($4::numeric IS NOT NULL AND (monthly_seat_cost IS DISTINCT FROM $4 OR NOT custom_seat_cost_override))
-                    OR ($5::boolean AND custom_seat_cost_override IS TRUE))
-                RETURNING user_identifier, team_name, monthly_seat_cost, custom_seat_cost_override
+                    OR ($5::boolean AND custom_seat_cost_override IS TRUE)
+                    OR ($6::boolean IS NOT NULL AND is_licensed IS DISTINCT FROM $6))
+                RETURNING user_identifier, team_name, monthly_seat_cost, custom_seat_cost_override, is_licensed
                 """,
                 org_id,
                 unique_ids,
                 team_name,
                 effective_manual_cost,
                 use_provider_pricing,
+                is_licensed,
             )
             if not rows:
                 return 0
 
             previous = {row["user_identifier"]: row for row in existing}
             changes: dict[str, Any] = {}
-            for key in ("team_name", "monthly_seat_cost", "custom_seat_cost_override"):
+            for key in ("team_name", "monthly_seat_cost", "custom_seat_cost_override", "is_licensed"):
                 before = {previous[row["user_identifier"]][key] for row in rows
                           if previous[row["user_identifier"]][key] != row[key]}
                 if before:
@@ -2503,7 +2538,7 @@ class AnalyticsRepository:
             await self.record_audit_log(
                 org_id=org_id,
                 actor=actor,
-                category="account" if "team_name" in changes else "budget",
+                category="account" if ("team_name" in changes or "is_licensed" in changes) else "budget",
                 action="account.bulk_updated",
                 entity_type="seat_group",
                 entity_id="developer_seats",

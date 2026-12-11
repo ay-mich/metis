@@ -1388,6 +1388,7 @@ export const api = {
     team_name?: string;
     monthly_seat_cost?: number;
     use_provider_pricing?: boolean;
+    is_licensed?: boolean;
   }) =>
     fetchJson<{ updated: number; selected: number }>("/api/v1/seats/bulk", {
       method: "PATCH",

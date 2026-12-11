@@ -240,6 +240,7 @@ class BulkDeveloperUpdateRequest(BaseModel):
         default=None, ge=0, le=Decimal("99999999.99"), decimal_places=2,
     )
     use_provider_pricing: bool | None = None
+    is_licensed: bool | None = None
 
 
 class UpdateAppSettingsRequest(BaseModel):
@@ -841,7 +842,12 @@ async def update_developer_seats(request: Request, payload: BulkDeveloperUpdateR
             status_code=422,
             detail="Cannot set a manual seat fee and automatic provider pricing together",
         )
-    if payload.team_name is None and payload.monthly_seat_cost is None and not payload.use_provider_pricing:
+    if (
+        payload.team_name is None
+        and payload.monthly_seat_cost is None
+        and not payload.use_provider_pricing
+        and payload.is_licensed is None
+    ):
         raise HTTPException(status_code=422, detail="Choose at least one field to update")
     cleaned_ids = [identifier.strip() for identifier in payload.identifiers]
     if any(not identifier or identifier == "unknown" for identifier in cleaned_ids):
@@ -854,6 +860,7 @@ async def update_developer_seats(request: Request, payload: BulkDeveloperUpdateR
         team_name=team,
         monthly_seat_cost=payload.monthly_seat_cost,
         use_provider_pricing=bool(payload.use_provider_pricing),
+        is_licensed=payload.is_licensed,
         actor=get_current_actor(request),
     )
     if changed is None:

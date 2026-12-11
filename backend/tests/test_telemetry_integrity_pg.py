@@ -994,6 +994,13 @@ async def test_bulk_seat_edits_are_atomic_scoped_and_audited(pg):
     assert len(audit) == 1 and audit[0]["actor"] == "test"
     assert "second-developer" in audit[0]["changes"] and "monthly_seat_cost" in audit[0]["changes"]
 
+    assert await repo.update_developer_seats(org, identifiers, is_licensed=False, actor="test") == 2
+    assert await repo.update_developer_seats(org, identifiers, is_licensed=False, actor="test") == 0
+    assert await pool.fetchval("SELECT COUNT(*) FROM seats WHERE org_id = $1 AND is_licensed = TRUE", org) == 0
+    assert await pool.fetchval("SELECT is_licensed FROM seats WHERE org_id = $1", org2) is True
+    assert await repo.update_developer_seats(org, identifiers, is_licensed=True, actor="test") == 2
+    assert await pool.fetchval("SELECT COUNT(*) FROM seats WHERE org_id = $1 AND is_licensed = TRUE", org) == 2
+
 
 async def test_dashboard_session_sql_is_scoped_revocable_and_expiring(pg, monkeypatch):
     from types import SimpleNamespace

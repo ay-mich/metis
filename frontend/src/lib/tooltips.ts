@@ -257,6 +257,10 @@ const TOOLTIPS = {
     title: "Set developer team",
     text: "Changes the team for every selected developer. An empty team field assigns them to Unassigned.",
   },
+  bulk_developer_license: {
+    title: "Bulk license status",
+    text: "Keep current license status, reclaim licenses by marking selected seats unlicensed, or mark selected seats licensed without changing team or cost.",
+  },
   display_currency: {
     title: "Display currency",
     text: "Automatic uses AUD for Australian timezones and USD elsewhere. AUD is an indicative ECB conversion applied to the report; stored amounts and CSV exports are in USD.",
