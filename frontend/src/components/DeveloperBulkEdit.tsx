@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Pencil } from "lucide-react";
-import { api } from "../lib/api";
+import { ApiError, api } from "../lib/api";
 import { AlertBanner, Button, InfoTooltip, SettingsRow, settingsControlClass } from "./ui";
 
 interface Props {
@@ -56,10 +56,11 @@ function EditDialog({ identifiers, teams, onClose, onSaved }: {
   const [changeTeam, setChangeTeam] = useState(false);
   const [changeCost, setChangeCost] = useState(false);
   const [costMode, setCostMode] = useState<"auto" | "custom">("auto");
+  const [licenseMode, setLicenseMode] = useState<"keep" | "reclaim" | "license">("keep");
   const [team, setTeam] = useState("");
   const [cost, setCost] = useState("");
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   useEffect(() => {
     ref.current?.showModal();
   }, []);
@@ -67,18 +68,23 @@ function EditDialog({ identifiers, teams, onClose, onSaved }: {
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setSaving(true);
-    setError(false);
+    setErrorMessage(null);
     try {
       const result = await api.bulkUpdateDevelopers({
         identifiers,
         team_name: changeTeam ? team.trim() : undefined,
         monthly_seat_cost: changeCost && costMode === "custom" ? Number(cost) : undefined,
         use_provider_pricing: changeCost && costMode === "auto" ? true : undefined,
+        is_licensed: licenseMode === "keep" ? undefined : licenseMode === "license",
       });
       ref.current?.close();
       onSaved(result.updated);
-    } catch {
-      setError(true);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof ApiError
+          ? err.message
+          : "Could not update the selected seats. Check that they are still in this workspace and try again."
+      );
     } finally {
       setSaving(false);
     }
@@ -134,11 +140,39 @@ function EditDialog({ identifiers, teams, onClose, onSaved }: {
               )}
             </div>
           </SettingsRow>
+          <SettingsRow label="License status" htmlFor={`${id}-license-mode`} tooltipKey="bulk_developer_license">
+            <div className="space-y-1.5">
+              <select
+                id={`${id}-license-mode`}
+                aria-label="License status"
+                value={licenseMode}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  setLicenseMode(value === "reclaim" || value === "license" ? value : "keep");
+                }}
+                className={settingsControlClass}
+              >
+                <option value="keep">Keep current</option>
+                <option value="reclaim">Reclaim licenses</option>
+                <option value="license">Mark licensed</option>
+              </select>
+              {licenseMode === "reclaim" && (
+                <p className="text-[11px] text-slate-500">
+                  Marks selected seats unlicensed and excludes them from seat utilization and reclaimable spend.
+                </p>
+              )}
+              {licenseMode === "license" && (
+                <p className="text-[11px] text-slate-500">
+                  Marks selected seats licensed and includes them in seat utilization and monthly seat spend.
+                </p>
+              )}
+            </div>
+          </SettingsRow>
         </div>
-        {error && <AlertBanner variant="rose"><span role="alert">Could not update the selected seats. Check that they are still in this workspace and try again.</span></AlertBanner>}
+        {errorMessage && <AlertBanner variant="rose"><span role="alert">{errorMessage}</span></AlertBanner>}
         <footer className="flex justify-end gap-2">
           <Button disabled={saving} onClick={() => { ref.current?.close(); onClose(); }}>Cancel</Button>
-          <Button type="submit" variant="primary" disabled={saving || (!changeTeam && !changeCost)}>
+          <Button type="submit" variant="primary" disabled={saving || (!changeTeam && !changeCost && licenseMode === "keep")}>
             {saving ? "Saving…" : "Apply changes"}
           </Button>
         </footer>

@@ -472,3 +472,166 @@ async def test_usage_telemetry_toggle_records_audit_log_only_on_change(monkeypat
     assert args[2] == "system"
     assert args[3] == "telemetry.updated"
     assert json.loads(args[-1]) == {"usage_telemetry_enabled": {"from": True, "to": False}}
+
+
+@pytest.mark.asyncio
+async def test_bulk_seat_license_reclamation_records_audit_log_and_enforces_seat_limit(monkeypatch) -> None:
+    from metis.cloud.billing import SeatLimitExceededError
+    from metis.config import settings
+
+    org = uuid4()
+    other_org = uuid4()
+    seats: dict[tuple, dict] = {
+        (org, "dev1@acme.dev"): {
+            "user_identifier": "dev1@acme.dev",
+            "team_name": "Core",
+            "monthly_seat_cost": 30.0,
+            "custom_seat_cost_override": False,
+            "is_licensed": True,
+        },
+        (org, "dev2@acme.dev"): {
+            "user_identifier": "dev2@acme.dev",
+            "team_name": "Platform",
+            "monthly_seat_cost": 30.0,
+            "custom_seat_cost_override": False,
+            "is_licensed": True,
+        },
+        (other_org, "dev1@acme.dev"): {
+            "user_identifier": "dev1@acme.dev",
+            "team_name": "Other",
+            "monthly_seat_cost": 30.0,
+            "custom_seat_cost_override": False,
+            "is_licensed": True,
+        },
+    }
+    seat_limit: int | None = 1
+
+    class _BulkLicenseConn:
+        def __init__(self) -> None:
+            self.audits: list[tuple] = []
+
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+        async def execute(self, query: str, *args):
+            if "INSERT INTO audit_logs" in query:
+                self.audits.append(args)
+                return "INSERT 0 1"
+            return "OK"
+
+        async def fetch(self, query: str, *args):
+            if "FROM seats" in query and "FOR UPDATE" in query:
+                req_org, ids = args[0], args[1]
+                return [
+                    dict(seats[(req_org, uid)])
+                    for uid in sorted(ids)
+                    if (req_org, uid) in seats
+                ]
+            if "UPDATE seats" in query:
+                req_org, ids, team, cost, auto_price, licensed = args
+                updated = []
+                for uid in ids:
+                    row = seats[(req_org, uid)]
+                    changed = False
+                    if team is not None and row["team_name"] != team:
+                        row["team_name"] = team
+                        changed = True
+                    if auto_price and row["custom_seat_cost_override"]:
+                        row["monthly_seat_cost"] = 0.0
+                        row["custom_seat_cost_override"] = False
+                        changed = True
+                    elif cost is not None and (row["monthly_seat_cost"] != float(cost) or not row["custom_seat_cost_override"]):
+                        row["monthly_seat_cost"] = float(cost)
+                        row["custom_seat_cost_override"] = True
+                        changed = True
+                    if licensed is not None and row["is_licensed"] != licensed:
+                        row["is_licensed"] = licensed
+                        changed = True
+                    if changed:
+                        updated.append(dict(row))
+                return updated
+            return []
+
+        async def fetchrow(self, query: str, *args):
+            if "FROM org_subscriptions" in query:
+                return {"plan": "starter", "status": "active", "seat_limit": seat_limit}
+            return None
+
+        async def fetchval(self, query: str, *args):
+            if "SELECT COUNT(*) FROM seats" in query and "is_licensed = TRUE" in query:
+                req_org = args[0]
+                return sum(1 for (oid, _), row in seats.items() if oid == req_org and row["is_licensed"])
+            return None
+
+    conn = _BulkLicenseConn()
+
+    class _BulkPool:
+        @asynccontextmanager
+        async def acquire(self):
+            yield conn
+
+    repo = AnalyticsRepository(_BulkPool())  # type: ignore[arg-type]
+
+    # Reclaim both licenses in bulk
+    changed = await repo.update_developer_seats(
+        org,
+        ["dev1@acme.dev", "dev2@acme.dev"],
+        is_licensed=False,
+        actor="admin@acme.dev",
+    )
+    assert changed == 2
+    assert seats[(org, "dev1@acme.dev")]["is_licensed"] is False
+    assert seats[(org, "dev2@acme.dev")]["is_licensed"] is False
+    assert seats[(other_org, "dev1@acme.dev")]["is_licensed"] is True
+    assert len(conn.audits) == 1
+    assert conn.audits[0][1] == "admin@acme.dev"
+    assert conn.audits[0][2] == "account"
+    assert conn.audits[0][3] == "account.bulk_updated"
+    diff = json.loads(conn.audits[0][-1])
+    assert diff["is_licensed"] == {"from": True, "to": False}
+    assert diff["affected_developers"] == {"from": None, "to": ["dev1@acme.dev", "dev2@acme.dev"]}
+
+    # No-op repeat writes nothing and records no audit entry
+    assert await repo.update_developer_seats(
+        org,
+        ["dev1@acme.dev", "dev2@acme.dev"],
+        is_licensed=False,
+        actor="admin@acme.dev",
+    ) == 0
+    assert len(conn.audits) == 1
+
+    # Missing seat returns None and touches nothing
+    assert await repo.update_developer_seats(
+        org,
+        ["dev1@acme.dev", "missing@acme.dev"],
+        is_licensed=True,
+        actor="admin@acme.dev",
+    ) is None
+    assert len(conn.audits) == 1
+
+    # Enforces seat_limit when billing_enabled=True and restoring licenses exceeds cap
+    monkeypatch.setattr(settings, "billing_enabled", True)
+    with pytest.raises(SeatLimitExceededError) as exc_info:
+        await repo.update_developer_seats(
+            org,
+            ["dev1@acme.dev", "dev2@acme.dev"],
+            is_licensed=True,
+            actor="admin@acme.dev",
+        )
+    assert exc_info.value.seat_limit == 1
+    assert exc_info.value.requested_seats == 2
+    assert seats[(org, "dev1@acme.dev")]["is_licensed"] is False
+    assert len(conn.audits) == 1
+
+    # Restoring within limit succeeds and audits is_licensed flip
+    seat_limit = 5
+    restored = await repo.update_developer_seats(
+        org,
+        ["dev1@acme.dev", "dev2@acme.dev"],
+        is_licensed=True,
+        actor="admin@acme.dev",
+    )
+    assert restored == 2
+    assert len(conn.audits) == 2
+    assert json.loads(conn.audits[1][-1])["is_licensed"] == {"from": False, "to": True}

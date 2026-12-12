@@ -100,10 +100,22 @@ async def test_bulk_developer_patch_validates_fields_and_keeps_demo_read_only():
         assert rejected.status_code == 403
         assert calls == []
         response = await client.patch("/api/v1/seats/bulk", json=payload)
+        reclaim = await client.patch("/api/v1/seats/bulk", json={"identifiers": ["fixture"], "is_licensed": False})
+        reclaim_demo = await client.patch(
+            "/api/v1/seats/bulk",
+            headers={"X-Metis-Workspace": "demo"},
+            json={"identifiers": ["fixture"], "is_licensed": False},
+        )
+        restore = await client.patch("/api/v1/seats/bulk", json={"identifiers": ["fixture"], "is_licensed": True})
 
     assert response.json() == {"selected": 1, "updated": 1}
     assert calls[0][:2] == (live, ["fixture"])
     assert calls[0][2]["team_name"] == "Unassigned" and calls[0][2]["monthly_seat_cost"] == 0
+    assert calls[0][2]["is_licensed"] is None
+    assert reclaim.status_code == 200 and reclaim.json() == {"selected": 1, "updated": 1}
+    assert calls[1][2]["is_licensed"] is False and calls[1][2]["team_name"] is None
+    assert reclaim_demo.status_code == 403
+    assert restore.status_code == 200 and calls[2][2]["is_licensed"] is True
 
 
 async def test_bulk_developer_patch_rejects_unknown_and_missing_seats():
