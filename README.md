@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/ay-mich/metis/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ay-mich/metis/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/ay-mich/metis)](https://github.com/ay-mich/metis/releases/latest) [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
+**Metis** *(Greek Μῆτις, the goddess of wisdom, craft, and counsel)* — named for turning raw agent telemetry into clear engineering decisions.
+
 See which AI coding agents your team uses, what they cost, and where they slow developers down. Metis brings telemetry from agents such as Claude Code, Codex, and GitHub Copilot into one self-hosted dashboard. By default, prompts and responses are dropped at ingestion.
 
 ![Metis workspace overview showing synthetic seat utilisation, API requests, tool calls, and daily activity](./docs/images/demo-overview.webp)
