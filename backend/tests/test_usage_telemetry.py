@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from metis.analytics.repository import AnalyticsRepository
 from metis.config import Settings, settings
@@ -15,6 +16,7 @@ from metis.usage_telemetry import (
     ALLOWED_ROUTE_GROUPS,
     SCHEMA_VERSION,
     UsageTelemetryClient,
+    _format_state_row,
     bucket_seat_count,
     build_milestone_payload,
     resolve_telemetry_policy,
@@ -32,9 +34,18 @@ def _clear_env_blockers(monkeypatch) -> None:
 class _TelemetryFakeConn:
     """In-memory asyncpg stand-in simulating instance_telemetry_state and aggregate queries."""
 
-    def __init__(self, state_store: dict) -> None:
+    def __init__(self, state_store: dict, *, jsonb_as_str: bool = False) -> None:
         self.state = state_store
+        self.jsonb_as_str = jsonb_as_str
         self.audit_rows: list[tuple] = []
+        self.milestone_updates: int = 0
+        self.tenant_aggregate_queries: list[UUID] = []
+
+    def _serialize_state(self) -> dict:
+        row = dict(self.state)
+        if self.jsonb_as_str and isinstance(row.get("milestones_sent"), dict):
+            row["milestones_sent"] = json.dumps(row["milestones_sent"])
+        return row
 
     @asynccontextmanager
     async def transaction(self):
@@ -49,21 +60,31 @@ class _TelemetryFakeConn:
         return "OK"
 
     async def fetchrow(self, query: str, *args):
+        if "WITH recent_stats AS" in query:
+            org_id = args[0]
+            self.tenant_aggregate_queries.append(org_id)
+            return {
+                "active_providers": list(self.state.get("org_providers", {}).get(org_id, [])),
+                "active_seats_count": self.state.get("org_seats", {}).get(org_id, 0),
+                "has_live_telemetry": org_id in self.state.get("orgs_with_telemetry", set()),
+                "has_report_import": org_id in self.state.get("orgs_with_imports", set()),
+            }
         if "FROM instance_telemetry_state" in query:
-            return dict(self.state)
+            return self._serialize_state()
         if "UPDATE instance_telemetry_state" in query and "telemetry_enabled_override = $1" in query:
             self.state["telemetry_enabled_override"] = args[0]
             if args[1] and self.state["prompt_dismissed_at"] is None:
                 self.state["prompt_dismissed_at"] = datetime.now(UTC)
             self.state["updated_at"] = datetime.now(UTC)
-            return dict(self.state)
+            return self._serialize_state()
         if "UPDATE instance_telemetry_state" in query and "milestones_sent" in query:
+            self.milestone_updates += 1
             milestone, ts = args[0], args[1]
             if milestone in self.state["milestones_sent"]:
                 return None
             self.state["milestones_sent"][milestone] = ts
             self.state["updated_at"] = datetime.now(UTC)
-            return dict(self.state)
+            return self._serialize_state()
         if "UPDATE instance_telemetry_state" in query and "last_heartbeat_at" in query:
             last_hb = self.state["last_heartbeat_at"]
             now = datetime.now(UTC)
@@ -71,7 +92,7 @@ class _TelemetryFakeConn:
                 return None
             self.state["last_heartbeat_at"] = now
             self.state["updated_at"] = now
-            return dict(self.state)
+            return self._serialize_state()
         return None
 
     async def fetchval(self, query: str, *args):
@@ -81,15 +102,6 @@ class _TelemetryFakeConn:
             return self.state["instance_id"]
         if "FROM ingest_keys" in query:
             return self.state.get("has_ingest_key", False)
-        if "COUNT(DISTINCT user_identifier)" in query:
-            org_id = args[0]
-            return self.state.get("org_seats", {}).get(org_id, 0)
-        if "EXISTS(SELECT 1 FROM daily_user_stats" in query:
-            org_id = args[0]
-            return org_id in self.state.get("orgs_with_telemetry", set())
-        if "EXISTS(SELECT 1 FROM provider_report_values" in query:
-            org_id = args[0]
-            return org_id in self.state.get("orgs_with_imports", set())
         return None
 
     async def fetch(self, query: str, *args):
@@ -109,14 +121,11 @@ class _TelemetryFakeConn:
                 if row["org_id"] in org_ids:
                     totals[row["route_group"]] = totals.get(row["route_group"], 0) + row["request_count"]
             return [{"route_group": k, "total_requests": v} for k, v in totals.items()]
-        if "SELECT DISTINCT agent_type" in query:
-            org_id = args[0]
-            return [{"agent_type": p} for p in self.state.get("org_providers", {}).get(org_id, [])]
         return []
 
 
 class _TelemetryFakePool:
-    def __init__(self, state_store: dict | None = None) -> None:
+    def __init__(self, state_store: dict | None = None, *, jsonb_as_str: bool = False) -> None:
         self.state = state_store if state_store is not None else {
             "instance_id": None,
             "installed_at": datetime.now(UTC) - timedelta(hours=5),
@@ -133,7 +142,7 @@ class _TelemetryFakePool:
             "orgs_with_telemetry": set(),
             "orgs_with_imports": set(),
         }
-        self.conn = _TelemetryFakeConn(self.state)
+        self.conn = _TelemetryFakeConn(self.state, jsonb_as_str=jsonb_as_str)
 
     @asynccontextmanager
     async def acquire(self):
@@ -143,6 +152,65 @@ class _TelemetryFakePool:
 def test_settings_empty_telemetry_flag_normalizes_to_none() -> None:
     parsed = Settings(metis_telemetry_enabled="")  # type: ignore[arg-type]
     assert parsed.metis_telemetry_enabled is None
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "",
+        "   ",
+        "https://us.i.posthog.com/i/v0/e/",
+        "https://telemetry.internal:8443/capture",
+    ],
+)
+def test_settings_telemetry_endpoint_allows_empty_or_https(endpoint: str) -> None:
+    parsed = Settings(metis_telemetry_endpoint=endpoint)
+    assert parsed.metis_telemetry_endpoint == endpoint.strip()
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://us.i.posthog.com/i/v0/e/",
+        "ftp://example.com/telemetry",
+        "https://",
+        "https://user:secret@us.i.posthog.com/i/v0/e/",
+        "/relative/path",
+    ],
+)
+def test_settings_telemetry_endpoint_rejects_non_https_or_invalid(endpoint: str) -> None:
+    with pytest.raises(ValidationError, match="HTTPS URL"):
+        Settings(metis_telemetry_endpoint=endpoint)
+
+
+@pytest.mark.parametrize(
+    ("raw_milestones", "expected"),
+    [
+        (
+            '{"instance_installed": "2026-12-10T00:00:00+00:00", "unknown_event": "x"}',
+            ["instance_installed"],
+        ),
+        (
+            {"first_ingest_key_created": "2026-12-10T01:00:00+00:00", "instance_installed": "2026-12-10T00:00:00+00:00"},
+            ["first_ingest_key_created", "instance_installed"],
+        ),
+        ("not-json", []),
+        ('["instance_installed"]', []),
+        (None, []),
+    ],
+)
+def test_format_state_row_decodes_jsonb_str_and_dict(raw_milestones: object, expected: list[str]) -> None:
+    now = datetime(2026, 12, 10, 2, 0, tzinfo=UTC)
+    row = {
+        "instance_id": uuid4(),
+        "installed_at": now,
+        "telemetry_enabled_override": None,
+        "prompt_dismissed_at": None,
+        "milestones_sent": raw_milestones,
+        "last_heartbeat_at": None,
+    }
+    formatted = _format_state_row(row)  # type: ignore[arg-type]
+    assert formatted["milestones_sent"] == expected
 
 
 def test_bucket_seat_count_ranges() -> None:
@@ -323,6 +391,91 @@ async def test_default_on_emits_milestones_and_deduplicates_heartbeat(monkeypatc
     assert usage["imports_count"] == 0
     # Counters reset after successful heartbeat
     assert client._exports_24h == 0
+    # Single CTE query per live org per _collect_aggregates() call:
+    # 1st run_periodic_check() -> _collect_aggregates() + maybe_send_heartbeat() -> build_heartbeat_payload() (2)
+    # 2nd run_periodic_check() -> _collect_aggregates(), heartbeat skipped (1)
+    assert pool.conn.tenant_aggregate_queries == [live_org, live_org, live_org]
+
+
+async def test_jsonb_string_milestones_prevent_repeat_db_writes_across_ticks(monkeypatch) -> None:
+    _clear_env_blockers(monkeypatch)
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"status": 1})
+
+    live_org = uuid4()
+    pool = _TelemetryFakePool(jsonb_as_str=True)
+    pool.state.update({
+        "organizations": [{"id": live_org, "slug": "default", "plan_tier": "self_hosted"}],
+        "has_ingest_key": True,
+        "orgs_with_telemetry": {live_org},
+        "orgs_with_imports": {live_org},
+    })
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        client = UsageTelemetryClient(pool, http_client=http_client)  # type: ignore[arg-type]
+        await client.run_periodic_check()
+        first_tick_updates = pool.conn.milestone_updates
+        assert first_tick_updates == 4
+
+        # Simulate hourly tick with asyncpg returning milestones_sent as a JSON string
+        await client.run_periodic_check()
+        assert pool.conn.milestone_updates == first_tick_updates
+        assert [item["event"] for item in sent] == [
+            "instance_installed",
+            "first_ingest_key_created",
+            "first_live_telemetry_received",
+            "first_report_imported",
+            "daily_heartbeat",
+        ]
+
+
+async def test_post_event_hardens_http_client_and_blocks_redirects(monkeypatch) -> None:
+    _clear_env_blockers(monkeypatch)
+    pool = _TelemetryFakePool()
+    captured_kwargs: list[dict] = []
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs) -> None:
+            captured_kwargs.append(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args) -> None:
+            return None
+
+        async def post(self, _url: str, **_kwargs) -> httpx.Response:
+            return httpx.Response(200, json={"status": 1})
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    client = UsageTelemetryClient(pool)  # type: ignore[arg-type]
+    assert await client._post_event({"event": "daily_heartbeat"}) is True
+    assert captured_kwargs == [
+        {"timeout": 3.0, "trust_env": False, "follow_redirects": False}
+    ]
+
+    # Non-HTTPS endpoint mutated in runtime settings must not send
+    monkeypatch.setattr(settings, "metis_telemetry_endpoint", "http://insecure.example.com/e/")
+    assert await client._post_event({"event": "daily_heartbeat"}) is False
+    assert len(captured_kwargs) == 1
+
+
+async def test_post_event_does_not_follow_redirects_with_injected_client(monkeypatch) -> None:
+    _clear_env_blockers(monkeypatch)
+    pool = _TelemetryFakePool()
+    requested_urls: list[str] = []
+
+    def redirect_handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(redirect_handler)) as http_client:
+        client = UsageTelemetryClient(pool, http_client=http_client)  # type: ignore[arg-type]
+        assert await client._post_event({"event": "daily_heartbeat"}) is False
+        assert requested_urls == ["https://us.i.posthog.com/i/v0/e/"]
 
 
 async def test_silent_resilience_on_network_errors_and_5xx(monkeypatch) -> None:

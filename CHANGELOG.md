@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Bulk License Reclamation**: Added `is_licensed` support to `PATCH /api/v1/seats/bulk` (`BulkDeveloperUpdateRequest` and `AnalyticsRepository.update_developer_seats`, enforcing hosted seat limits and recording `account.bulk_updated` audit diffs) and exposed a **License status** selector (`Keep current` / `Reclaim licenses` / `Mark licensed`) with tooltips in `DeveloperBulkEdit`.
 - **Anonymous Opt-Out Product Telemetry (`0035_instance_usage_telemetry`)**: Added backend-only anonymous adoption milestones (`instance_installed`, `first_ingest_key_created`, `first_live_telemetry_received`, `first_report_imported`) and a multi-replica-safe `daily_heartbeat` sent to PostHog with `$process_person_profile: false` and `$geoip_disable: true`, strict exclusion of demo workspaces and PII/content/keys, `DO_NOT_TRACK=1` / `CI` / `METIS_TELEMETRY_ENABLED` overrides, a one-time dismissible notice banner, **Application Settings → Workspace** toggle + live **Preview Payload** modal, audit logging (`telemetry.updated`), and documentation in `docs/TELEMETRY.md`.
 
+### Fixed
+- **Usage Telemetry JSONB Decoding, Transport Hardening & Query Consolidation**: Decoded `milestones_sent` JSONB strings returned by `asyncpg` in `_format_state_row` to prevent repeat milestone database writes on hourly ticks, required `https://` for non-empty `METIS_TELEMETRY_ENDPOINT`, disabled environment proxy/netrc lookup and HTTP redirects (`trust_env=False`, `follow_redirects=False`) in `UsageTelemetryClient._post_event`, and consolidated per-org aggregate queries inside `tenant_connection` into a single SQL CTE.
+
 ---
 
 ## [0.6.0] - 2026-12-08
