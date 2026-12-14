@@ -1968,7 +1968,8 @@ async def test_tool_event_breakdown_matches_aggregate_and_paginates(pg):
 
 
 async def test_setup_uses_daily_user_stats_and_pricing_uses_unpriced_partial_index(pg, monkeypatch):
-    pool, org = pg
+    pool, _ = pg
+    org = await pool.fetchval("INSERT INTO organizations (name, slug) VALUES ('Pricing', 'pricing') RETURNING id")
     other_org = await pool.fetchval("INSERT INTO organizations (name, slug) VALUES ('Other', 'other') RETURNING id")
     worker = IngestWorker(pool)
     repo = AnalyticsRepository(pool)
@@ -1981,18 +1982,15 @@ async def test_setup_uses_daily_user_stats_and_pricing_uses_unpriced_partial_ind
     other_ev.agent_type = "codex"
     await worker.flush_batch([priced_ev, unpriced_ev, other_ev])
 
-    # Confirm partial covering index exists and planner uses it without scanning priced rows
-    index_exists = await pool.fetchval(
+    # EXPLAIN names the physical partition indexes, not the partitioned parent.
+    child_indexes = await pool.fetch(
         """
-        SELECT EXISTS(
-            SELECT 1 FROM pg_indexes
-            WHERE schemaname = current_schema()
-              AND tablename = 'api_events'
-              AND indexname = 'idx_api_events_org_unpriced'
-        )
+        SELECT inhrelid::regclass::text AS name
+        FROM pg_inherits
+        WHERE inhparent = 'idx_api_events_org_unpriced'::regclass
         """
     )
-    assert index_exists is True
+    assert child_indexes
 
     async with pool.acquire() as conn, conn.transaction():
         await conn.execute("SET LOCAL enable_seqscan = off")
@@ -2011,7 +2009,7 @@ async def test_setup_uses_daily_user_stats_and_pricing_uses_unpriced_partial_ind
             org,
         )
     plan_text = "\n".join(r[0] for r in plan_lines)
-    assert "idx_api_events_org_unpriced" in plan_text
+    assert any(f"using {row['name']} on " in plan_text for row in child_indexes), plan_text
 
     overview = await repo.get_model_pricing_overview(org)
     assert [(r["agent_type"], r["model"], r["requests"]) for r in overview["unpriced_models"]] == [
