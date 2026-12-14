@@ -8,12 +8,15 @@ observability in ``metis.platform_telemetry``.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import platform
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import asyncpg
@@ -146,13 +149,24 @@ def build_milestone_payload(
     }
 
 
+def _decode_milestones_sent(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, str):
+        try:
+            decoded = json.loads(raw)
+            return decoded if isinstance(decoded, dict) else {}
+        except ValueError:
+            return {}
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    return {}
+
+
 def _format_state_row(row: asyncpg.Record) -> dict[str, Any]:
     db_override = row["telemetry_enabled_override"]
     policy = resolve_telemetry_policy(db_override)
     prompt_dismissed = row["prompt_dismissed_at"] is not None
     last_heartbeat = row["last_heartbeat_at"]
-    raw_milestones = row["milestones_sent"]
-    milestones_sent = dict(raw_milestones) if isinstance(raw_milestones, dict) else {}
+    milestones_sent = _decode_milestones_sent(row["milestones_sent"])
     return {
         "can_manage": True,
         "effective_enabled": policy.effective_enabled,
@@ -330,48 +344,45 @@ class UsageTelemetryClient:
 
         for org_id in org_ids:
             async with tenant_connection(self._pool, org_id) as conn:
-                provider_rows = await conn.fetch(
+                row = await conn.fetchrow(
                     """
-                    SELECT DISTINCT agent_type
-                    FROM daily_user_stats
-                    WHERE org_id = $1
-                      AND day >= (now() AT TIME ZONE 'UTC')::date - 1
+                    WITH recent_stats AS (
+                        SELECT agent_type, user_identifier
+                        FROM daily_user_stats
+                        WHERE org_id = $1
+                          AND day >= (now() AT TIME ZONE 'UTC')::date - 1
+                    )
+                    SELECT
+                        COALESCE(
+                            (
+                                SELECT array_agg(DISTINCT agent_type)
+                                FROM recent_stats
+                                WHERE agent_type IS NOT NULL
+                            ),
+                            ARRAY[]::text[]
+                        ) AS active_providers,
+                        COALESCE(
+                            (SELECT COUNT(DISTINCT user_identifier)::int FROM recent_stats),
+                            0
+                        ) AS active_seats_count,
+                        EXISTS(
+                            SELECT 1 FROM daily_user_stats WHERE org_id = $1
+                        ) AS has_live_telemetry,
+                        (
+                            EXISTS(SELECT 1 FROM provider_report_values WHERE org_id = $1)
+                            OR EXISTS(SELECT 1 FROM delivery_report_events WHERE org_id = $1)
+                        ) AS has_report_import
                     """,
                     org_id,
                 )
-                for row in provider_rows:
-                    agent_type = row["agent_type"]
+                if row is None:
+                    continue
+                for agent_type in row["active_providers"] or ():
                     if agent_type in ALLOWED_PROVIDERS:
                         active_providers.add(agent_type)
-
-                seat_count = await conn.fetchval(
-                    """
-                    SELECT COUNT(DISTINCT user_identifier)::int
-                    FROM daily_user_stats
-                    WHERE org_id = $1
-                      AND day >= (now() AT TIME ZONE 'UTC')::date - 1
-                    """,
-                    org_id,
-                )
-                active_seats_count += int(seat_count or 0)
-
-                if not has_live_telemetry:
-                    has_live_telemetry = bool(
-                        await conn.fetchval(
-                            "SELECT EXISTS(SELECT 1 FROM daily_user_stats WHERE org_id = $1)",
-                            org_id,
-                        )
-                    )
-                if not has_report_import:
-                    has_report_import = bool(
-                        await conn.fetchval(
-                            """
-                            SELECT EXISTS(SELECT 1 FROM provider_report_values WHERE org_id = $1)
-                                OR EXISTS(SELECT 1 FROM delivery_report_events WHERE org_id = $1)
-                            """,
-                            org_id,
-                        )
-                    )
+                active_seats_count += int(row["active_seats_count"] or 0)
+                has_live_telemetry = has_live_telemetry or bool(row["has_live_telemetry"])
+                has_report_import = has_report_import or bool(row["has_report_import"])
 
         return {
             "milestones": {
@@ -420,15 +431,23 @@ class UsageTelemetryClient:
         api_key = settings.metis_telemetry_posthog_key.strip()
         if not endpoint or not api_key:
             return False
+        parsed = urlsplit(endpoint)
+        if parsed.scheme != "https" or not parsed.hostname:
+            return False
         try:
             if self._http_client is not None:
                 response = await self._http_client.post(
                     endpoint,
                     json=payload,
                     timeout=_REQUEST_TIMEOUT_SEC,
+                    follow_redirects=False,
                 )
             else:
-                async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT_SEC) as client:
+                async with httpx.AsyncClient(
+                    timeout=_REQUEST_TIMEOUT_SEC,
+                    trust_env=False,
+                    follow_redirects=False,
+                ) as client:
                     response = await client.post(endpoint, json=payload)
             if 200 <= response.status_code < 300:
                 return True
