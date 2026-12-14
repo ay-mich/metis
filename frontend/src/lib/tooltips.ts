@@ -263,7 +263,7 @@ const TOOLTIPS = {
   },
   display_currency: {
     title: "Display currency",
-    text: "Automatic uses AUD for Australian timezones and USD elsewhere. AUD is an indicative ECB conversion applied to the report; stored amounts and CSV exports are in USD.",
+    text: "Automatic uses AUD for Australian timezones and USD elsewhere, or choose USD, AUD, EUR, GBP, CAD, NZD, SGD, or JPY. Non-USD currencies use an indicative ECB reference rate for dashboard display; stored amounts and CSV exports remain in USD.",
   },
   adoption_interval: {
     title: "Adoption interval",

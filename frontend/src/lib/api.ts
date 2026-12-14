@@ -1777,11 +1777,13 @@ export type DateFormatOption = "iso" | "dmy" | "mdy" | "medium";
 export type TimeFormatOption = "24h" | "12h";
 type WeekStartOption = "monday" | "sunday";
 
-type DisplayCurrency = "auto" | "USD" | "AUD";
+export type SupportedCurrency = "USD" | "AUD" | "EUR" | "GBP" | "CAD" | "NZD" | "SGD" | "JPY";
+export type DisplayCurrency = "auto" | SupportedCurrency;
 export type LocaleOption = "auto" | "en-US" | "en-AU" | "en-GB";
 
 export interface DisplayExchangeRate {
-  aud_per_usd: number;
+  currency: SupportedCurrency;
+  rate_per_usd: number;
   as_of: string;
 }
 
