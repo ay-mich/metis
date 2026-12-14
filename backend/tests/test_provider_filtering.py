@@ -244,3 +244,118 @@ async def test_multi_select_agents_teams_and_custom_date_range() -> None:
         assert args[2] == ["Platform", "Mobile"]
         assert args[3] == ["gemini_cli", "opencode"]
         assert args[4] == date(2026, 11, 15)
+
+
+@pytest.mark.asyncio
+async def test_setup_resolves_observed_agents_from_daily_user_stats_with_demo_and_org_isolation(
+    monkeypatch,
+) -> None:
+    live_org = uuid4()
+    demo_org = uuid4()
+    observed_by_org = {
+        live_org: ["claude_code", "opencode"],
+        demo_org: ["claude_code", "codex", "gemini_cli"],
+    }
+    orgs = {
+        live_org: {
+            "name": "Live WS",
+            "enabled_agents": ["claude_code"],
+            "onboarding_completed": True,
+            "privacy_mode": "privacy_first",
+            "content_retention_days": 14,
+        },
+        demo_org: {
+            "name": "Demo",
+            "enabled_agents": ["claude_code", "codex", "gemini_cli"],
+            "onboarding_completed": True,
+            "privacy_mode": "privacy_first",
+            "content_retention_days": 14,
+        },
+    }
+    queries: list[tuple[str, tuple]] = []
+
+    class _SetupConn:
+        @asynccontextmanager
+        async def transaction(self):
+            yield
+
+        async def fetchrow(self, sql: str, *args):
+            queries.append((sql, args))
+            if "FROM organizations" in sql:
+                return orgs[args[0]]
+            return None
+
+        async def fetch(self, sql: str, *args):
+            queries.append((sql, args))
+            if "FROM daily_user_stats" in sql:
+                return [{"agent_type": a} for a in observed_by_org[args[0]]]
+            raise AssertionError(f"Unexpected fetch query: {sql}")
+
+    class _SetupRepo:
+        async def list_ingest_keys(self, _org_id):
+            return []
+
+    monkeypatch.setattr(app.state, "pool", _RecordingPool(_SetupConn()), raising=False)  # type: ignore[arg-type]
+    monkeypatch.setattr(app.state, "analytics_repo", _SetupRepo(), raising=False)
+    monkeypatch.setattr(app.state, "default_org_id", live_org, raising=False)
+    monkeypatch.setattr(app.state, "demo_org_id", demo_org, raising=False)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+        live_resp = await client.get("/api/v1/setup")
+        demo_resp = await client.get("/api/v1/setup", headers={"X-Metis-Workspace": "demo"})
+
+    assert live_resp.status_code == 200
+    assert live_resp.json()["observed_agents"] == ["claude_code", "opencode"]
+    assert demo_resp.status_code == 200
+    assert demo_resp.json()["observed_agents"] == ["claude_code", "codex", "gemini_cli"]
+
+    agent_queries = [(sql, args) for sql, args in queries if "DISTINCT agent_type" in sql]
+    assert len(agent_queries) == 2
+    assert all("FROM daily_user_stats WHERE org_id = $1" in sql for sql, _ in agent_queries)
+    assert all("api_events" not in sql for sql, _ in queries)
+    assert [args[0] for _, args in agent_queries] == [live_org, demo_org]
+
+
+@pytest.mark.asyncio
+async def test_pricing_overview_uses_partial_index_predicate_and_org_scope() -> None:
+    org_id = uuid4()
+    conn = _RecordingConn(
+        fetch_results=[
+            [],  # rules
+            [],  # provider_subs
+            [{"model": "custom-unpriced", "agent_type": "opencode", "requests": 4, "requests_with_usage": 3}],
+            [],  # observations
+        ]
+    )
+    repo = AnalyticsRepository(_RecordingPool(conn))  # type: ignore[arg-type]
+    overview = await repo.get_model_pricing_overview(org_id)
+
+    assert len(overview["unpriced_models"]) == 1
+    assert overview["unpriced_models"][0]["model"] == "custom-unpriced"
+    unpriced_sql, unpriced_args = conn.queries[2]
+    assert "FROM api_events" in unpriced_sql
+    assert "WHERE org_id = $1 AND event_type = 'api_request'" in unpriced_sql
+    assert "(cost_source = 'unavailable' OR (cost_source IS NULL AND cost_usd = 0))" in unpriced_sql
+    assert unpriced_args == (org_id,)
+
+
+def test_alembic_unpriced_partial_index_migration_is_linear_head() -> None:
+    from pathlib import Path
+
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    cfg = Config(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_dir / "migrations"))
+    script = ScriptDirectory.from_config(cfg)
+    heads = script.get_heads()
+    assert heads == ["0036_unpriced_partial_index"]
+
+    migration_source = (
+        backend_dir / "migrations" / "versions" / "0036_api_events_unpriced_partial_index.py"
+    ).read_text(encoding="utf-8")
+    assert "idx_api_events_org_unpriced" in migration_source
+    assert "INCLUDE (input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens)" in migration_source
+    assert "WHERE event_type = 'api_request'" in migration_source
+    assert "cost_source = 'unavailable' OR (cost_source IS NULL AND cost_usd = 0)" in migration_source

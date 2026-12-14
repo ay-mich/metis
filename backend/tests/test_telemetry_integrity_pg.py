@@ -1965,3 +1965,66 @@ async def test_tool_event_breakdown_matches_aggregate_and_paginates(pg):
     assert all(event["success"] is False and "session_id" not in event for event in events)
     accepted = await repo.get_tool_events(org, "exec_command", outcome="accepted", **filters)
     assert {event["duration_ms"] for event in accepted["events"]} == {100, 102}
+
+
+async def test_setup_uses_daily_user_stats_and_pricing_uses_unpriced_partial_index(pg, monkeypatch):
+    pool, _ = pg
+    org = await pool.fetchval("INSERT INTO organizations (name, slug) VALUES ('Pricing', 'pricing') RETURNING id")
+    other_org = await pool.fetchval("INSERT INTO organizations (name, slug) VALUES ('Other', 'other') RETURNING id")
+    worker = IngestWorker(pool)
+    repo = AnalyticsRepository(pool)
+    t = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+
+    priced_ev = _request(org, t, model="claude-sonnet-4-5", cost=Decimal("0.05"))
+    unpriced_ev = _request(org, t + timedelta(minutes=1), model="unpriced-custom-model", cost=None)
+    unpriced_ev.agent_type = "opencode"
+    other_ev = _request(other_org, t + timedelta(minutes=2), model="other-org-model", cost=None)
+    other_ev.agent_type = "codex"
+    await worker.flush_batch([priced_ev, unpriced_ev, other_ev])
+
+    # EXPLAIN names the physical partition indexes, not the partitioned parent.
+    child_indexes = await pool.fetch(
+        """
+        SELECT inhrelid::regclass::text AS name
+        FROM pg_inherits
+        WHERE inhparent = 'idx_api_events_org_unpriced'::regclass
+        """
+    )
+    assert child_indexes
+
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL enable_seqscan = off")
+        plan_lines = await conn.fetch(
+            """
+            EXPLAIN
+            SELECT model, agent_type, COUNT(*)::int AS requests,
+                   COUNT(*) FILTER (WHERE input_tokens::bigint + output_tokens
+                       + cache_read_tokens + cache_creation_tokens > 0)::int AS requests_with_usage,
+                   MAX(occurred_at) AS last_seen_at
+            FROM api_events
+            WHERE org_id = $1 AND event_type = 'api_request'
+              AND (cost_source = 'unavailable' OR (cost_source IS NULL AND cost_usd = 0))
+            GROUP BY model, agent_type ORDER BY requests DESC LIMIT 50
+            """,
+            org,
+        )
+    plan_text = "\n".join(r[0] for r in plan_lines)
+    assert any(f"using {row['name']} on " in plan_text for row in child_indexes), plan_text
+
+    overview = await repo.get_model_pricing_overview(org)
+    assert [(r["agent_type"], r["model"], r["requests"]) for r in overview["unpriced_models"]] == [
+        ("opencode", "unpriced-custom-model", 1),
+    ]
+
+    # /api/v1/setup reads observed_agents from daily_user_stats with org isolation
+    monkeypatch.setattr(app.state, "pool", pool, raising=False)
+    monkeypatch.setattr(app.state, "analytics_repo", repo, raising=False)
+    monkeypatch.setattr(app.state, "default_org_id", org, raising=False)
+    monkeypatch.setattr(app.state, "demo_org_id", other_org, raising=False)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+        live_setup = await client.get("/api/v1/setup")
+        demo_setup = await client.get("/api/v1/setup", headers={"X-Metis-Workspace": "demo"})
+    assert live_setup.status_code == 200
+    assert live_setup.json()["observed_agents"] == ["claude_code", "opencode"]
+    assert demo_setup.status_code == 200
+    assert demo_setup.json()["observed_agents"] == ["codex"]

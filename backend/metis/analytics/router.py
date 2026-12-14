@@ -1101,7 +1101,7 @@ async def get_setup(request: Request) -> dict:
             org_id,
         )
         observed_rows = await conn.fetch(
-            "SELECT DISTINCT agent_type FROM api_events WHERE org_id = $1 ORDER BY agent_type",
+            "SELECT DISTINCT agent_type FROM daily_user_stats WHERE org_id = $1 ORDER BY agent_type",
             org_id,
         )
     enabled_agents = (

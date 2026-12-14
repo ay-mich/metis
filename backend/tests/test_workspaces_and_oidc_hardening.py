@@ -236,7 +236,7 @@ class _HardeningPool:
 
     async def fetch(self, sql: str, *args):
         self.sql_log.append(sql)
-        if "SELECT DISTINCT agent_type FROM api_events" in sql:
+        if "SELECT DISTINCT agent_type FROM daily_user_stats" in sql:
             return []
         return []
 
