@@ -134,6 +134,19 @@ class Settings(BaseSettings):
     def _strip_telemetry_strings(cls, value: object) -> object:
         return value.strip() if isinstance(value, str) else value
 
+    @field_validator("metis_telemetry_endpoint")
+    @classmethod
+    def _validate_telemetry_endpoint(cls, value: str) -> str:
+        if not value:
+            return ""
+        try:
+            url = urlsplit(value)
+        except ValueError:
+            raise ValueError("METIS_TELEMETRY_ENDPOINT must be an HTTPS URL") from None
+        if url.scheme != "https" or not url.hostname or url.username or url.password:
+            raise ValueError("METIS_TELEMETRY_ENDPOINT must be an HTTPS URL")
+        return value
+
     @field_validator("ingest_backend", "metis_run_mode", mode="before")
     @classmethod
     def _normalize_runtime_mode(cls, value: str) -> str:
