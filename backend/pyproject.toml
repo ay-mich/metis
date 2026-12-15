@@ -10,7 +10,7 @@ license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.165.2",
+    "fastapi>=0.167.0",
     "uvicorn[standard]>=0.55.0",
     "asyncpg>=0.32.0",
     "alembic>=1.20.1",
@@ -21,7 +21,7 @@ dependencies = [
     # FastAPI 0.165.1 still calls the positional OpenTelemetry logger API.
     "opentelemetry-api>=1.46.1,<1.47",
     "opentelemetry-proto>=1.46.0",
-    "protobuf>=7.36.2",
+    "protobuf>=7.37.0",
     "httpx>=0.29.0",
     "python-multipart>=0.0.34",
     "aiokafka~=0.15.0",
@@ -32,7 +32,7 @@ dependencies = [
 dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
-    "ruff>=0.17.6",
+    "ruff>=0.17.7",
 ]
 
 [project.scripts]
