@@ -46,6 +46,7 @@ import { ReportRefreshContext } from "./lib/useAnalyticsData";
 import { useReportToday } from "./lib/useReportToday";
 import { INSIGHT_PAGES } from "./lib/insightPages";
 import {
+  buildSharePath,
   buildShareUrl,
   buildUrlFromRoute,
   isPlainLeftClick,
@@ -161,6 +162,10 @@ function getInitialRoute(): RouteState {
 export default function App() {
   const { t } = useTranslation();
   const [route, setRoute] = useState<RouteState>(getInitialRoute);
+  // Capture the link before initial URL normalization removes share-only parameters.
+  const sharedWorkspaceId = useRef(
+    route.workspace === "live" ? new URLSearchParams(window.location.search).get("workspace_id") : null
+  );
   const appSettings = useAppSettings();
   const today = useReportToday(appSettings.timezone);
   const { requestedCurrency, usingFallback } = getMoneyDisplay();
@@ -637,7 +642,14 @@ export default function App() {
           setWorkspaces(result.workspaces);
           const saved = invitation?.workspace.slug ?? window.localStorage.getItem("metis_workspace_slug");
           const checkoutWorkspace = checkoutReturnWorkspace(result.workspaces, billingReturnRef.current?.workspaceId);
-          const chosen = checkoutWorkspace ?? result.workspaces.find((workspace) => workspace.slug === saved)
+          const requestedId = invitation || billingReturnRef.current ? null : sharedWorkspaceId.current;
+          sharedWorkspaceId.current = null;
+          const linked = result.workspaces.find((item) => item.id === requestedId);
+          if (requestedId && !linked) {
+            setInviteError("You do not have access to the workspace in this link.");
+            navigate({ ...routeForTab("home"), teams: [], agents: [], startDate: undefined, endDate: undefined, days: 30 }, { replace: true });
+          }
+          const chosen = checkoutWorkspace ?? linked ?? result.workspaces.find((workspace) => workspace.slug === saved)
             ?? result.workspaces[0];
           if (billingReturnRef.current && !checkoutWorkspace) {
             setBillingReturn(null);
@@ -865,7 +877,7 @@ export default function App() {
                 billingReturn ? `/settings/workspace?${new URLSearchParams({
                   billing: billingReturn.result,
                   ...(billingReturn.workspaceId ? { billing_workspace: billingReturn.workspaceId } : {}),
-                })}` : buildUrlFromRoute(route)
+                })}` : buildSharePath(route, sharedWorkspaceId.current)
               )}`}
               onClick={() => {
                 setOidcError(null);
@@ -986,7 +998,7 @@ export default function App() {
       window.clearTimeout(linkCopyTimerRef.current);
       linkCopyTimerRef.current = null;
     }
-    const canonicalUrl = buildShareUrl(window.location.origin, route);
+    const canonicalUrl = buildShareUrl(window.location.origin, route, activeWorkspace?.id);
     try {
       if (!navigator.clipboard?.writeText) {
         throw new Error("Clipboard API unavailable");
@@ -1515,7 +1527,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setInviteError(null)}
-                    aria-label="Dismiss invitation error"
+                    aria-label="Dismiss workspace error"
                     className="rounded p-1 opacity-70 hover:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600"
                   >
                     <X className="h-3.5 w-3.5" aria-hidden="true" />

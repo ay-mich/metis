@@ -411,11 +411,17 @@ export function buildUrlFromRoute(state: RouteState): string {
   return qs ? `${pathname}?${qs}` : pathname;
 }
 
-/**
- * Build the full canonical shareable URL (`origin + pathname?search`) for the given route state.
- */
-export function buildShareUrl(origin: string, state: RouteState): string {
-  return `${origin.replace(/\/+$/, "")}${buildUrlFromRoute(state)}`;
+// A shared link must override the recipient's saved live/demo preference.
+export function buildSharePath(state: RouteState, workspaceId?: string | null): string {
+  const [path, query] = buildUrlFromRoute(state).split("?");
+  const params = new URLSearchParams(query);
+  params.set("workspace", state.workspace);
+  if (state.workspace === "live" && workspaceId) params.set("workspace_id", workspaceId);
+  return `${path}?${params}`;
+}
+
+export function buildShareUrl(origin: string, state: RouteState, workspaceId?: string | null): string {
+  return `${origin.replace(/\/+$/, "")}${buildSharePath(state, workspaceId)}`;
 }
 
 /**

@@ -24,8 +24,17 @@ test("buildShareUrl produces canonical absolute URL preserving workspace and act
   );
   assert.equal(
     buildShareUrl("https://metis.example.com", drilldown),
-    "https://metis.example.com/users/dev001%40acme.dev?from=spend&agent=gemini_cli&days=14"
+    "https://metis.example.com/users/dev001%40acme.dev?from=spend&agent=gemini_cli&days=14&workspace=live"
   );
+});
+
+test("shared links override saved demo mode and isolate named workspaces", () => {
+  const live = parseRouteFromLocation("/seats", "?team=Core");
+  const url = new URL(buildShareUrl("https://metis.example.com", live, "workspace-b"));
+  assert.equal(url.searchParams.get("workspace_id"), "workspace-b");
+  assert.deepEqual(parseRouteFromLocation(url.pathname, url.search, "demo"), live);
+  const demo = buildShareUrl("https://metis.example.com", { ...live, workspace: "demo" }, "workspace-b");
+  assert.equal(new URL(demo).searchParams.has("workspace_id"), false);
 });
 
 test("getActiveFilterChips builds dismissible chips for providers, teams, and custom date range", () => {
