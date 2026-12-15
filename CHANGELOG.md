@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Setup & Pricing Partition Scan Elimination (`0036_unpriced_partial_index`)**: Switched `GET /api/v1/setup` (`observed_agents`) from scanning `api_events` partitions to querying `daily_user_stats` (indexed by `(org_id, agent_type, day DESC)` with RLS and Live/Demo parity), and added partial covering index `idx_api_events_org_unpriced` on `api_events` so `GET /api/v1/pricing` (`AnalyticsRepository.get_model_pricing_overview`) resolves `unpriced_models` without scanning priced `api_events` rows.
 - **Usage Telemetry JSONB Decoding, Transport Hardening & Query Consolidation**: Decoded `milestones_sent` JSONB strings returned by `asyncpg` in `_format_state_row` to prevent repeat milestone database writes on hourly ticks, required `https://` for non-empty `METIS_TELEMETRY_ENDPOINT`, disabled environment proxy/netrc lookup and HTTP redirects (`trust_env=False`, `follow_redirects=False`) in `UsageTelemetryClient._post_event`, and consolidated per-org aggregate queries inside `tenant_connection` into a single SQL CTE.
 
+### Security
+- **Password Session Generation KDF**: Derived password-backed dashboard session generations in `backend/metis/auth.py` with cached `PBKDF2-HMAC-SHA256` (`600,000` iterations) instead of fast HMAC-SHA256 (existing password-login sessions will need to sign in once after upgrade).
+- **Hardened SPA Static File Resolution**: Updated `_resolve_spa_file` in `backend/metis/main.py` to traverse directory entries directly under `static_dir` without passing untrusted request paths into filesystem path expressions.
+
 ---
 
 ## [0.6.0] - 2026-12-08

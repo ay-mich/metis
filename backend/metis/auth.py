@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import re
 import secrets
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Literal
 from uuid import UUID
 
@@ -188,9 +190,24 @@ def _session_hash(request: Request) -> str | None:
     return hash_api_key(cookie) if cookie and _SESSION_TOKEN.fullmatch(cookie) else None
 
 
+_SESSION_GENERATION_PBKDF2_ITERATIONS = 600_000
+
+
+@lru_cache(maxsize=16)
+def _derive_session_generation(session_secret: str, role: DashboardRole, password: str) -> str:
+    salt = f"{session_secret}\0{role}".encode()
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode(),
+        salt,
+        _SESSION_GENERATION_PBKDF2_ITERATIONS,
+        dklen=32,
+    ).hex()
+
+
 def _session_generation(role: DashboardRole) -> str:
     password = settings.admin_password if role == "admin" else settings.dashboard_viewer_password
-    return hmac.digest(settings.session_secret.encode(), f"{role}\0{password}".encode(), "sha256").hex()
+    return _derive_session_generation(settings.session_secret, role, password)
 
 
 def _user_session_generation(user_id: UUID) -> str:

@@ -443,18 +443,39 @@ app.include_router(billing_webhook_router)
 def _resolve_spa_file(static_dir: Path, full_path: str) -> Path:
     """Resolve a requested SPA path safely within static_dir, preventing path traversal."""
     static_root = static_dir.resolve()
-    if full_path:
+    fallback = static_root / "index.html"
+    if (
+        not full_path
+        or full_path.startswith("/")
+        or full_path.endswith("/")
+        or "\\" in full_path
+        or "\x00" in full_path
+    ):
+        return fallback
+
+    parts = full_path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return fallback
+
+    current = static_root
+    for part in parts:
+        if not current.is_dir():
+            return fallback
         try:
-            candidate = (static_root / full_path).resolve()
+            match = next((entry for entry in current.iterdir() if entry.name == part), None)
+        except OSError:
+            return fallback
+        if match is None:
+            return fallback
+        try:
+            resolved = match.resolve()
         except (OSError, ValueError):
-            candidate = None
-        if (
-            candidate is not None
-            and candidate.is_relative_to(static_root)
-            and candidate.is_file()
-        ):
-            return candidate
-    return static_root / "index.html"
+            return fallback
+        if not resolved.is_relative_to(static_root):
+            return fallback
+        current = resolved
+
+    return current if current.is_file() else fallback
 
 
 # Serve built React SPA when STATIC_DIR is present (Docker / production)

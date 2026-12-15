@@ -920,7 +920,12 @@ def test_render_install_script_is_valid_bash() -> None:
 
     script = render_install_script("https://metis.example.com/")
     assert script.startswith("#!/usr/bin/env bash")
-    assert "https://metis.example.com" in script
+    default_url_lines = [
+        line.removeprefix("METIS_DEFAULT_URL=")
+        for line in script.splitlines()
+        if line.startswith("METIS_DEFAULT_URL=")
+    ]
+    assert default_url_lines == ["https://metis.example.com"]
     assert "claude_code" in script
     assert "gemini_cli" in script
     assert "codex" in script
