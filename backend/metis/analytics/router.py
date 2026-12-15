@@ -669,17 +669,22 @@ async def get_teams(request: Request) -> dict:
 async def get_seats(
     request: Request,
     days: int = Query(30, ge=1, le=365),
-    dormant_days: int = Query(14, ge=1, le=365),
+    dormant_days: Annotated[int | None, Query(ge=1, le=365)] = None,
     team: str | None = Query(None, max_length=5000),
     agent: str | None = Query(None, max_length=1500),
     start_date: Annotated[date | None, Query()] = None,
     end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
     repo, org_id, preferences = await _report_scope(request, start_date, end_date)
+    effective_dormant_days = (
+        dormant_days
+        if dormant_days is not None
+        else int(preferences.get("default_dormant_days") or 14)
+    )
     return await repo.get_seat_utilization(
         org_id,
         days=days,
-        dormant_days=dormant_days,
+        dormant_days=effective_dormant_days,
         team=team or None,
         agent=agent or None,
         start_date=start_date,
@@ -1033,17 +1038,22 @@ async def get_user_detail(
     request: Request,
     user_identifier: Annotated[str, Path(min_length=1, max_length=512)],
     days: int = Query(30, ge=1, le=365),
-    dormant_days: int = Query(14, ge=1, le=365),
+    dormant_days: Annotated[int | None, Query(ge=1, le=365)] = None,
     agent: str | None = Query(None, max_length=1500),
     start_date: Annotated[date | None, Query()] = None,
     end_date: Annotated[date | None, Query()] = None,
 ) -> dict:
     repo, org_id, preferences = await _report_scope(request, start_date, end_date)
+    effective_dormant_days = (
+        dormant_days
+        if dormant_days is not None
+        else int(preferences.get("default_dormant_days") or 14)
+    )
     detail = await repo.get_user_detail(
         org_id,
         user_identifier=user_identifier,
         days=days,
-        dormant_days=dormant_days,
+        dormant_days=effective_dormant_days,
         agent=agent or None,
         start_date=start_date,
         end_date=end_date,
