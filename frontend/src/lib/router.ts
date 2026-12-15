@@ -414,9 +414,12 @@ export function buildUrlFromRoute(state: RouteState): string {
 // A shared link must override the recipient's saved live/demo preference.
 export function buildSharePath(state: RouteState, workspaceId?: string | null): string {
   const [path, query] = buildUrlFromRoute(state).split("?");
-  const params = new URLSearchParams(query);
-  params.set("workspace", state.workspace);
+  // Keep the workspace ahead of long filters on the bounded OIDC return path.
+  const params = new URLSearchParams({ workspace: state.workspace });
   if (state.workspace === "live" && workspaceId) params.set("workspace_id", workspaceId);
+  new URLSearchParams(query).forEach((value, key) => {
+    if (key !== "workspace") params.append(key, value);
+  });
   return `${path}?${params}`;
 }
 

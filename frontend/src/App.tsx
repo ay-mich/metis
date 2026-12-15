@@ -162,7 +162,7 @@ function getInitialRoute(): RouteState {
 export default function App() {
   const { t } = useTranslation();
   const [route, setRoute] = useState<RouteState>(getInitialRoute);
-  // Capture the link before initial URL normalization removes share-only parameters.
+  // Keep a linked workspace scoped to this tab until the user switches workspaces.
   const sharedWorkspaceId = useRef(
     route.workspace === "live" ? new URLSearchParams(window.location.search).get("workspace_id") : null
   );
@@ -299,7 +299,9 @@ export default function App() {
 
   // Normalize unknown/legacy URLs on initial load without adding a history entry
   useEffect(() => {
-    const canonical = buildUrlFromRoute(route);
+    const canonical = sharedWorkspaceId.current
+      ? buildSharePath(route, sharedWorkspaceId.current)
+      : buildUrlFromRoute(route);
     const current = `${window.location.pathname}${window.location.search}`;
     if (canonical !== current && !new URLSearchParams(window.location.search).has("invite")) {
       window.history.replaceState(null, "", canonical);
@@ -310,6 +312,12 @@ export default function App() {
   // Sync browser Back/Forward navigation via popstate
   useEffect(() => {
     const onPopState = () => {
+      const targetId = new URLSearchParams(window.location.search).get("workspace_id");
+      if (targetId !== sharedWorkspaceId.current) {
+        // Re-check membership before restoring a different workspace from browser history.
+        window.location.reload();
+        return;
+      }
       let next = parseRouteFromLocation(
         window.location.pathname,
         window.location.search,
@@ -362,7 +370,9 @@ export default function App() {
       const prev = routeRef.current;
       const next: RouteState = { ...prev, ...patch };
       routeRef.current = next;
-      const nextUrl = buildUrlFromRoute(next);
+      const nextUrl = sharedWorkspaceId.current
+        ? buildSharePath(next, sharedWorkspaceId.current)
+        : buildUrlFromRoute(next);
       const currentUrl = `${window.location.pathname}${window.location.search}`;
       if (nextUrl !== currentUrl) {
         if (options?.replace) {
@@ -403,7 +413,10 @@ export default function App() {
   const selectNamedWorkspace = useCallback((workspace: WorkspaceSummary, preserveRoute = false) => {
     setApiWorkspaceSlug(workspace.slug);
     setActiveWorkspaceSlug(workspace.slug);
-    window.localStorage.setItem("metis_workspace_slug", workspace.slug);
+    if (!preserveRoute || sharedWorkspaceId.current !== workspace.id) {
+      sharedWorkspaceId.current = null;
+      window.localStorage.setItem("metis_workspace_slug", workspace.slug);
+    }
     setRole(workspace.role === "viewer" ? "viewer" : "admin");
     setTeams([]);
     setSetupData(null);
@@ -550,6 +563,7 @@ export default function App() {
 
   const handleWorkspaceChange = (next: WorkspaceMode, destination?: Tab) => {
     if (next === workspace) return;
+    sharedWorkspaceId.current = null;
     setTeams([]);
     setSetupData(null);
     setAppSettings(DEFAULT_APP_SETTINGS);
@@ -643,8 +657,8 @@ export default function App() {
           const saved = invitation?.workspace.slug ?? window.localStorage.getItem("metis_workspace_slug");
           const checkoutWorkspace = checkoutReturnWorkspace(result.workspaces, billingReturnRef.current?.workspaceId);
           const requestedId = invitation || billingReturnRef.current ? null : sharedWorkspaceId.current;
-          sharedWorkspaceId.current = null;
           const linked = result.workspaces.find((item) => item.id === requestedId);
+          sharedWorkspaceId.current = linked?.id ?? null;
           if (requestedId && !linked) {
             setInviteError("You do not have access to the workspace in this link.");
             navigate({ ...routeForTab("home"), teams: [], agents: [], startDate: undefined, endDate: undefined, days: 30 }, { replace: true });

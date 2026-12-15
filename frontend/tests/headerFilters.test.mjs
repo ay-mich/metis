@@ -24,7 +24,7 @@ test("buildShareUrl produces canonical absolute URL preserving workspace and act
   );
   assert.equal(
     buildShareUrl("https://metis.example.com", drilldown),
-    "https://metis.example.com/users/dev001%40acme.dev?from=spend&agent=gemini_cli&days=14&workspace=live"
+    "https://metis.example.com/users/dev001%40acme.dev?workspace=live&from=spend&agent=gemini_cli&days=14"
   );
 });
 
@@ -32,6 +32,11 @@ test("shared links override saved demo mode and isolate named workspaces", () =>
   const live = parseRouteFromLocation("/seats", "?team=Core");
   const url = new URL(buildShareUrl("https://metis.example.com", live, "workspace-b"));
   assert.equal(url.searchParams.get("workspace_id"), "workspace-b");
+  const longLink = new URL(buildShareUrl("https://metis.example.com", {
+    ...live, teams: ["team".repeat(160)],
+  }, "workspace-b"));
+  const redirect = new URL((longLink.pathname + longLink.search).slice(0, 512), longLink.origin);
+  assert.equal(redirect.searchParams.get("workspace_id"), "workspace-b");
   assert.deepEqual(parseRouteFromLocation(url.pathname, url.search, "demo"), live);
   const demo = buildShareUrl("https://metis.example.com", { ...live, workspace: "demo" }, "workspace-b");
   assert.equal(new URL(demo).searchParams.has("workspace_id"), false);
