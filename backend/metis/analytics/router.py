@@ -28,7 +28,11 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, field_validator
 
 from metis import __version__
-from metis.analytics.exchange_rates import get_aud_exchange_rate
+from metis.analytics.exchange_rates import (
+    SUPPORTED_DISPLAY_CURRENCIES,
+    SupportedCurrency,
+    get_display_exchange_rate,
+)
 from metis.analytics.exports import (
     ADMIN_ONLY_REPORT_SECTIONS,
     DeveloperReportNotFound,
@@ -249,7 +253,7 @@ class UpdateAppSettingsRequest(BaseModel):
     locale: Literal["auto", "en-US", "en-AU", "en-GB"] | None = None
     date_format: Literal["iso", "dmy", "mdy", "medium"] | None = None
     time_format: Literal["24h", "12h"] | None = None
-    display_currency: Literal["auto", "USD", "AUD"] | None = None
+    display_currency: Literal["auto"] | SupportedCurrency | None = None
     week_starts_on: Literal["monday", "sunday"] | None = None
     default_date_range_days: Literal[7, 14, 30, 90] | None = None
     default_dormant_days: int | None = Field(default=None, ge=1, le=365)
@@ -1366,13 +1370,21 @@ async def purge_content_captures(request: Request) -> dict:
     return {"deleted": deleted}
 
 
+def _resolve_display_currency(preferences: dict[str, Any]) -> str:
+    currency = str(preferences.get("display_currency", "auto"))
+    if currency == "auto":
+        return "AUD" if str(preferences.get("timezone", "")).startswith("Australia/") else "USD"
+    return currency if currency in SUPPORTED_DISPLAY_CURRENCIES else "USD"
+
+
 async def _settings_with_exchange_rate(result: dict) -> dict:
-    preferences = result["settings"]
-    currency = preferences.get("display_currency", "auto")
-    use_aud = currency == "AUD" or (
-        currency == "auto" and str(preferences["timezone"]).startswith("Australia/")
+    active_currency = _resolve_display_currency(result["settings"])
+    rate = (
+        await get_display_exchange_rate(active_currency)
+        if active_currency != "USD"
+        else None
     )
-    return {**result, "display_exchange_rate": await get_aud_exchange_rate() if use_aud else None}
+    return {**result, "display_exchange_rate": rate}
 
 
 @router.get("/exports/catalog")

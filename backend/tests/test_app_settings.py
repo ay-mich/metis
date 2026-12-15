@@ -131,10 +131,10 @@ def _build_test_client(initial_settings: dict | None = None):
 
 
 def test_settings_endpoints_validate_timezone_and_record_audit_log(monkeypatch) -> None:
-    async def fake_rate():
-        return {"aud_per_usd": 1.5, "as_of": "2026-11-27"}
+    async def fake_rate(currency: str):
+        return {"currency": currency, "rate_per_usd": 1.5, "as_of": "2026-11-27"}
 
-    monkeypatch.setattr("metis.analytics.router.get_aud_exchange_rate", fake_rate)
+    monkeypatch.setattr("metis.analytics.router.get_display_exchange_rate", fake_rate)
     client, audit_entries = _build_test_client()
 
     get_res = client.get("/api/v1/settings")
@@ -161,7 +161,11 @@ def test_settings_endpoints_validate_timezone_and_record_audit_log(monkeypatch) 
     assert body["settings"]["timezone"] == "Australia/Sydney"
     assert body["settings"]["date_format"] == "dmy"
     assert body["settings"]["default_dormant_days"] == 21
-    assert body["display_exchange_rate"]["aud_per_usd"] == 1.5
+    assert body["display_exchange_rate"] == {
+        "currency": "AUD",
+        "rate_per_usd": 1.5,
+        "as_of": "2026-11-27",
+    }
     assert len(audit_entries) == 1
     assert audit_entries[0]["action"] == "settings.updated"
     assert audit_entries[0]["changes"]["timezone"] == {"from": "UTC", "to": "Australia/Sydney"}
@@ -173,49 +177,83 @@ def test_settings_endpoints_validate_timezone_and_record_audit_log(monkeypatch) 
 
 
 def test_currency_override_is_validated_and_audited(monkeypatch) -> None:
-    async def unavailable_rate():
+    async def unavailable_rate(_currency: str):
         return None
 
-    monkeypatch.setattr("metis.analytics.router.get_aud_exchange_rate", unavailable_rate)
+    monkeypatch.setattr("metis.analytics.router.get_display_exchange_rate", unavailable_rate)
     client, audit_entries = _build_test_client({"timezone": "Australia/Sydney"})
     result = client.get("/api/v1/settings").json()
     assert result["settings"]["display_currency"] == "auto"
     assert result["display_exchange_rate"] is None
-    assert client.put("/api/v1/settings", json={"display_currency": "JPY"}).status_code == 422
-    response = client.put("/api/v1/settings", json={"display_currency": "USD"})
-    assert response.json()["settings"]["display_currency"] == "USD"
+    assert client.put("/api/v1/settings", json={"display_currency": "CHF"}).status_code == 422
+
+    for currency in ("USD", "AUD", "EUR", "GBP", "CAD", "NZD", "SGD", "JPY"):
+        res = client.put("/api/v1/settings", json={"display_currency": currency})
+        assert res.status_code == 200
+        assert res.json()["settings"]["display_currency"] == currency
+
     assert audit_entries[0]["changes"] == {"display_currency": {"from": "auto", "to": "USD"}}
+    assert audit_entries[-1]["changes"] == {"display_currency": {"from": "SGD", "to": "JPY"}}
 
 
 def test_currency_fx_fetch_behavior_org_name_validation_and_dormant_days_365(monkeypatch) -> None:
-    fx_calls = 0
+    fx_calls: list[str] = []
+    rates = {
+        "AUD": 1.52,
+        "EUR": 0.91,
+        "GBP": 0.78,
+        "CAD": 1.38,
+        "NZD": 1.66,
+        "SGD": 1.34,
+        "JPY": 152.5,
+    }
 
-    async def counting_rate():
-        nonlocal fx_calls
-        fx_calls += 1
-        return {"aud_per_usd": 1.52, "as_of": "2026-11-27"}
+    async def counting_rate(currency: str):
+        fx_calls.append(currency)
+        return {"currency": currency, "rate_per_usd": rates[currency], "as_of": "2026-11-27"}
 
-    monkeypatch.setattr("metis.analytics.router.get_aud_exchange_rate", counting_rate)
+    monkeypatch.setattr("metis.analytics.router.get_display_exchange_rate", counting_rate)
 
     # 1. display_currency="AUD" under UTC fetches FX
     client_utc, _ = _build_test_client({"timezone": "UTC", "display_currency": "AUD"})
     res_aud = client_utc.get("/api/v1/settings")
     assert res_aud.status_code == 200
-    assert res_aud.json()["display_exchange_rate"] == {"aud_per_usd": 1.52, "as_of": "2026-11-27"}
-    assert fx_calls == 1
+    assert res_aud.json()["display_exchange_rate"] == {
+        "currency": "AUD",
+        "rate_per_usd": 1.52,
+        "as_of": "2026-11-27",
+    }
+    assert fx_calls == ["AUD"]
 
-    # 2. display_currency="USD" under Australia/Sydney skips FX
+    # 2. display_currency="EUR" and "JPY" under UTC fetch FX for the chosen currency
+    res_eur = client_utc.put("/api/v1/settings", json={"display_currency": "EUR"})
+    assert res_eur.status_code == 200
+    assert res_eur.json()["display_exchange_rate"] == {
+        "currency": "EUR",
+        "rate_per_usd": 0.91,
+        "as_of": "2026-11-27",
+    }
+    res_jpy = client_utc.put("/api/v1/settings", json={"display_currency": "JPY"})
+    assert res_jpy.status_code == 200
+    assert res_jpy.json()["display_exchange_rate"] == {
+        "currency": "JPY",
+        "rate_per_usd": 152.5,
+        "as_of": "2026-11-27",
+    }
+    assert fx_calls == ["AUD", "EUR", "JPY"]
+
+    # 3. display_currency="USD" under Australia/Sydney skips FX
     client_syd, _ = _build_test_client({"timezone": "Australia/Sydney", "display_currency": "USD"})
     res_usd = client_syd.get("/api/v1/settings")
     assert res_usd.status_code == 200
     assert res_usd.json()["display_exchange_rate"] is None
-    assert fx_calls == 1
+    assert fx_calls == ["AUD", "EUR", "JPY"]
 
-    # 3. Whitespace-only org_name is rejected with 422
+    # 4. Whitespace-only org_name is rejected with 422
     blank_org = client_utc.put("/api/v1/settings", json={"org_name": "   "})
     assert blank_org.status_code == 422
 
-    # 4. dormant_days=365 is accepted on /seats and /users/{id}
+    # 5. dormant_days=365 is accepted on /seats and /users/{id}
     seats_res = client_utc.get("/api/v1/seats?dormant_days=365")
     assert seats_res.status_code == 200
     assert seats_res.json()["summary"]["dormant_threshold_days"] == 365
@@ -226,10 +264,10 @@ def test_currency_fx_fetch_behavior_org_name_validation_and_dormant_days_365(mon
 
 
 def test_locale_setting_is_validated_and_audited(monkeypatch) -> None:
-    async def unavailable_rate():
+    async def unavailable_rate(_currency: str):
         return None
 
-    monkeypatch.setattr("metis.analytics.router.get_aud_exchange_rate", unavailable_rate)
+    monkeypatch.setattr("metis.analytics.router.get_display_exchange_rate", unavailable_rate)
     client, audit_entries = _build_test_client({"timezone": "Australia/Sydney"})
 
     get_res = client.get("/api/v1/settings").json()

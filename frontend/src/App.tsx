@@ -155,7 +155,7 @@ export default function App() {
   const [route, setRoute] = useState<RouteState>(getInitialRoute);
   const appSettings = useAppSettings();
   const today = useReportToday(appSettings.timezone);
-  const { usingFallback } = getMoneyDisplay();
+  const { requestedCurrency, usingFallback } = getMoneyDisplay();
   const {
     tab,
     selectedUser,
@@ -1350,7 +1350,7 @@ export default function App() {
 
         {usingFallback && (
           <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200 px-4 py-2 text-[11px] text-slate-600 sm:px-6">
-            <span>AUD reference rate unavailable · showing USD</span>
+            <span>{requestedCurrency} reference rate unavailable · showing USD</span>
             <InfoTooltip tooltipKey="display_currency" />
           </div>
         )}
