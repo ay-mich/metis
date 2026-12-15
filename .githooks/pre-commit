@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+# Only run when staged changes can affect the generated requests.
+if git diff --cached --quiet -- backend/metis backend/pyproject.toml backend/uv.lock 'api/collections/*.py'; then
+  exit 0
+fi
+if ! git diff --quiet -- backend/metis backend/pyproject.toml backend/uv.lock 'api/collections/*.py'; then
+  echo 'Partial backend changes detected. Verify collections against the staged API manually.' >&2
+  exit 0
+fi
+exec backend/.venv/bin/python api/collections/generate.py --stage

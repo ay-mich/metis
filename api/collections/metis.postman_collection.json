@@ -672,7 +672,7 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/v1/seats?days=30&dormant_days=14",
+              "raw": "{{base_url}}/api/v1/seats?days=30",
               "host": [
                 "{{base_url}}"
               ],
@@ -690,8 +690,8 @@
                 },
                 {
                   "key": "dormant_days",
-                  "value": "14",
-                  "disabled": false,
+                  "value": "1",
+                  "disabled": true,
                   "description": "Range 1 through 365."
                 },
                 {
@@ -1051,7 +1051,7 @@
               }
             ],
             "url": {
-              "raw": "{{base_url}}/api/v1/users/:user_identifier?days=30&dormant_days=14",
+              "raw": "{{base_url}}/api/v1/users/:user_identifier?days=30",
               "host": [
                 "{{base_url}}"
               ],
@@ -1070,8 +1070,8 @@
                 },
                 {
                   "key": "dormant_days",
-                  "value": "14",
-                  "disabled": false,
+                  "value": "1",
+                  "disabled": true,
                   "description": "Range 1 through 365."
                 },
                 {

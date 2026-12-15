@@ -29,3 +29,10 @@ backend/.venv/bin/python api/collections/generate.py
 The generator reads FastAPI's `app.openapi()` straight from the checkout. It adds and removes requests as routes change and derives paths, query parameters, JSON examples, and success status assertions from the schema. [`examples.py`](./examples.py) contains optional names, documentation, and payload overrides for existing workflows. Generic examples can require a real resource ID or a file before sending.
 
 Commit the generated exports with API changes. CI runs `generate.py --check` and flags stale exports. Keep personal request and environment files outside the generated filenames so the next refresh preserves them.
+
+To refresh and stage generated requests automatically for backend commits, run
+`git config --local core.hooksPath .githooks` from the repository root after
+setting up the backend virtual environment. If you already use Git hooks,
+call `.githooks/pre-commit` from your existing hook instead. The hook skips
+partially staged backend changes and stops before overwriting edited exports.
+CI still checks all pull requests, including commits from other clients.

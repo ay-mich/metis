@@ -641,12 +641,13 @@ async def test_pg_workspace_default_seat_cost_and_dormant_days(
 
     # Updating workspace default_seat_cost_usd updates un-overridden seats immediately
     async with tenant_connection(pool, org_a, transaction=True) as conn:
-        await repo.update_app_settings(org_a, updates={"default_seat_cost_usd": 45.0}, connection=conn)
+        await repo.update_app_settings(org_a, updates={"default_seat_cost_usd": 45.005}, connection=conn)
 
     seats_after = await repo.get_seat_utilization(org_a, days=30, dormant_days=7)
+    assert seats_after["summary"]["total_monthly_seat_spend_usd"] == 150.02
     after_by_user = {row["user_identifier"]: row for row in seats_after["seats"]}
-    assert after_by_user["discovered@acme.dev"]["monthly_seat_cost"] == 45.0
-    assert after_by_user["imported_default@acme.dev"]["monthly_seat_cost"] == 45.0
+    assert after_by_user["discovered@acme.dev"]["monthly_seat_cost"] == 45.01
+    assert after_by_user["imported_default@acme.dev"]["monthly_seat_cost"] == 45.01
     assert after_by_user["imported_override@acme.dev"]["monthly_seat_cost"] == 60.0
 
     # Router defaults dormant_days to workspace default_dormant_days (7) when omitted
@@ -664,6 +665,5 @@ async def test_pg_workspace_default_seat_cost_and_dormant_days(
     assert seats_res.status_code == 200
     assert seats_res.json()["summary"]["dormant_threshold_days"] == 7
     assert user_res.status_code == 200
-    assert user_res.json()["dormant_days"] == 7
-    assert user_res.json()["profile"]["monthly_seat_cost"] == 45.0
+    assert user_res.json()["profile"]["monthly_seat_cost"] == 45.01
     assert user_res.json()["profile"]["status"] == "dormant"

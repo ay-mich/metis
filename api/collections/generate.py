@@ -3,6 +3,7 @@
 import argparse
 import json
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlencode
@@ -480,7 +481,9 @@ def obsolete_files(files: dict[Path, str]) -> list[Path]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stage", action="store_true", help="Stage only regenerated files")
+    mode.add_argument(
         "--check",
         action="store_true",
         help="Check that the tracked files match the generator",
@@ -499,11 +502,20 @@ def main() -> None:
                 f"Run python api/collections/generate.py from the repository root.\n{paths}\n",
             )
     else:
+        outputs = [str(path.relative_to(ROOT)) for path in changed + obsolete]
+        if args.stage and outputs:
+            dirty = subprocess.check_output(
+                ["git", "status", "--porcelain", "--untracked-files=all", "--", *outputs], cwd=ROOT
+            )
+            if dirty:
+                parser.exit(1, "Generated files have local changes. Review them before refreshing.\n")
         for path in changed:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(files[path], encoding="utf-8")
         for path in obsolete:
             path.unlink()
+        if args.stage and outputs:
+            subprocess.run(["git", "add", "--", *outputs], cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":

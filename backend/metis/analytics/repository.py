@@ -243,7 +243,7 @@ def _seat_fee_ctes(
                     SELECT 1 FROM workspace_provider_subscriptions WHERE org_id = $1
                 ) AS has_provider_subs,
                 COALESCE(
-                    NULLIF((SELECT app_settings->>'default_seat_cost_usd' FROM organizations WHERE id = $1), '')::float,
+                    NULLIF((SELECT app_settings->>'default_seat_cost_usd' FROM organizations WHERE id = $1), '')::numeric(10, 2)::float,
                     {default_seat_cost}
                 ) AS default_seat_cost_usd
         ),
@@ -1389,7 +1389,7 @@ class AnalyticsRepository:
                                 SELECT 1 FROM workspace_provider_subscriptions WHERE org_id = $1
                             ) AS has_provider_subs,
                             COALESCE(
-                                NULLIF((SELECT app_settings->>'default_seat_cost_usd' FROM organizations WHERE id = $1), '')::float,
+                                NULLIF((SELECT app_settings->>'default_seat_cost_usd' FROM organizations WHERE id = $1), '')::numeric(10, 2)::float,
                                 {float(DEFAULT_APP_SETTINGS["default_seat_cost_usd"])}
                             ) AS default_seat_cost_usd
                     ),
