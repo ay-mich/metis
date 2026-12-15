@@ -393,3 +393,46 @@ async def test_setup_returns_ingest_keys_for_oidc_admin_principal() -> None:
 
     viewer_res = await get_setup(_make_request("viewer"))
     assert viewer_res["keys"] == []
+
+
+def test_session_generation_uses_64_char_kdf_and_rotates_with_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    from metis.auth import _session_generation
+
+    secret_alpha = "session-hmac-test-fixture-alpha-00000000"
+    monkeypatch.setattr(settings, "session_secret", secret_alpha)
+    monkeypatch.setattr(settings, "admin_password", "shared-pass-1234")
+    monkeypatch.setattr(settings, "dashboard_viewer_password", "shared-pass-1234")
+
+    admin_gen = _session_generation("admin")
+    viewer_gen = _session_generation("viewer")
+    expected_admin = hashlib.pbkdf2_hmac(
+        "sha256",
+        b"shared-pass-1234",
+        f"{secret_alpha}\0admin".encode(),
+        600_000,
+        dklen=32,
+    ).hex()
+    expected_viewer = hashlib.pbkdf2_hmac(
+        "sha256",
+        b"shared-pass-1234",
+        f"{secret_alpha}\0viewer".encode(),
+        600_000,
+        dklen=32,
+    ).hex()
+    assert len(admin_gen) == 64
+    assert len(viewer_gen) == 64
+    bytes.fromhex(admin_gen)
+    bytes.fromhex(viewer_gen)
+    assert admin_gen == expected_admin
+    assert viewer_gen == expected_viewer
+    assert admin_gen != viewer_gen
+
+    monkeypatch.setattr(settings, "admin_password", "rotated-admin-pass-5678")
+    assert _session_generation("admin") != admin_gen
+
+    monkeypatch.setattr(settings, "session_secret", "session-hmac-test-fixture-beta-00000000")
+    assert _session_generation("viewer") != viewer_gen

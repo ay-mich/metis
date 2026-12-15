@@ -38,23 +38,41 @@ def test_resolve_spa_file_blocks_path_traversal_and_symlinks(tmp_path: Path) -> 
     index_html.write_text("<html>index</html>")
     app_js = static_dir / "app.js"
     app_js.write_text("console.log('ok');")
+    sub_dir = static_dir / "sub"
+    sub_dir.mkdir()
+    nested_js = sub_dir / "nested.js"
+    nested_js.write_text("console.log('nested');")
 
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    outside_nested = outside_dir / "secret.txt"
+    outside_nested.write_text("TOP_SECRET_NESTED")
     outside_secret = tmp_path / "secret.txt"
     outside_secret.write_text("TOP_SECRET")
     symlink_escape = static_dir / "leak.txt"
     symlink_escape.symlink_to(outside_secret)
+    symlink_dir_escape = static_dir / "escaped_dir"
+    symlink_dir_escape.symlink_to(outside_dir)
 
-    # Normal static asset is served
+    # Normal static asset (root and nested) is served
     assert _resolve_spa_file(static_dir, "app.js") == app_js.resolve()
-    # SPA client route falls back to index.html
+    assert _resolve_spa_file(static_dir, "sub/nested.js") == nested_js.resolve()
+    # SPA client route, empty path, and directories fall back to index.html
+    assert _resolve_spa_file(static_dir, "") == index_html.resolve()
+    assert _resolve_spa_file(static_dir, "sub") == index_html.resolve()
     assert _resolve_spa_file(static_dir, "settings/keys") == index_html.resolve()
     # Parent directory traversal falls back to index.html
     assert _resolve_spa_file(static_dir, "../secret.txt") == index_html.resolve()
     assert _resolve_spa_file(static_dir, "assets/../../secret.txt") == index_html.resolve()
+    # Trailing slashes, backslashes, and null bytes fall back to index.html
+    assert _resolve_spa_file(static_dir, "app.js/") == index_html.resolve()
+    assert _resolve_spa_file(static_dir, "sub\\nested.js") == index_html.resolve()
+    assert _resolve_spa_file(static_dir, "app.js\x00") == index_html.resolve()
     # Absolute path traversal falls back to index.html
     assert _resolve_spa_file(static_dir, str(outside_secret)) == index_html.resolve()
-    # Symlink pointing outside static_dir falls back to index.html
+    # Symlinks (file and directory) pointing outside static_dir fall back to index.html
     assert _resolve_spa_file(static_dir, "leak.txt") == index_html.resolve()
+    assert _resolve_spa_file(static_dir, "escaped_dir/secret.txt") == index_html.resolve()
 
 
 def test_safe_key_prefix_masks_short_initial_ingest_keys() -> None:
