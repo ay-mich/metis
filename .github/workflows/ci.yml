@@ -271,7 +271,7 @@ jobs:
           docker run --rm --network none --entrypoint sh metis:ci -ec '
             test -s /app/LICENSE
             test -s /app/static/assets/third-party-licenses.md
-            test -s /app/.venv/lib/python3.12/site-packages/metis-*.dist-info/licenses/LICENSE
+            test -s /app/.venv/lib/python3.*/site-packages/metis-*.dist-info/licenses/LICENSE
           '
       - name: Scan release images and generate CycloneDX SBOM
         env:
