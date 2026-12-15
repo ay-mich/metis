@@ -412,6 +412,13 @@ export function buildUrlFromRoute(state: RouteState): string {
 }
 
 /**
+ * Build the full canonical shareable URL (`origin + pathname?search`) for the given route state.
+ */
+export function buildShareUrl(origin: string, state: RouteState): string {
+  return `${origin.replace(/\/+$/, "")}${buildUrlFromRoute(state)}`;
+}
+
+/**
  * Check whether a click on an `<a href>` should be handled by client-side routing
  * (normal unmodified primary-button click) vs. letting the browser open a new tab/window.
  */

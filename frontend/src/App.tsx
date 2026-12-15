@@ -3,9 +3,11 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { useTranslation } from "react-i18next";
 import {
   Activity,
+  Check,
   History,
   Home,
   KeyRound,
+  Link2,
   LogOut,
   Menu,
   MessageSquareText,
@@ -23,7 +25,7 @@ import { AlertBanner, Button } from "./components/ui";
 import { ReportExportLink } from "./components/ReportExportLink";
 import { SettingsLayout } from "./components/SettingsLayout";
 import { DemoWorkspacePreference } from "./components/DemoWorkspacePreference";
-import { DateRangePicker } from "./components/DateRangePicker";
+import { DateRangePicker, formatDateRangeLabel } from "./components/DateRangePicker";
 import { InfoTooltip } from "./components/InfoTooltip";
 import { InsightHeading } from "./components/InsightHeading";
 import { InsightSection } from "./components/InsightSection";
@@ -44,6 +46,7 @@ import { ReportRefreshContext } from "./lib/useAnalyticsData";
 import { useReportToday } from "./lib/useReportToday";
 import { INSIGHT_PAGES } from "./lib/insightPages";
 import {
+  buildShareUrl,
   buildUrlFromRoute,
   isPlainLeftClick,
   parseRouteFromLocation,
@@ -52,6 +55,11 @@ import {
   type SettingsTab,
   type Tab,
 } from "./lib/router";
+import {
+  clearAllHeaderFilters,
+  getActiveFilterChips,
+  removeFilterChip,
+} from "./lib/headerFilters";
 
 const sourceUrl: string | undefined = import.meta.env.VITE_METIS_SOURCE_URL;
 
@@ -178,6 +186,8 @@ export default function App() {
   const analyticsFilters = { days, startDate, endDate, team: teamParam, agent: agentParam };
 
   const [reportRefresh, setReportRefresh] = useState(0);
+  const [linkCopyState, setLinkCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const linkCopyTimerRef = useRef<number | null>(null);
   const [teams, setTeams] = useState<string[]>([]);
   const [settingsData, setSettingsData] = useState<AppSettingsResponse | null>(null);
   const [settingsFailed, setSettingsFailed] = useState(false);
@@ -739,6 +749,12 @@ export default function App() {
 
   useEffect(() => onSessionExpired(clearSession), [clearSession]);
 
+  useEffect(() => () => {
+    if (linkCopyTimerRef.current !== null) {
+      window.clearTimeout(linkCopyTimerRef.current);
+    }
+  }, []);
+
   // Keep document.title in sync with every route
   useEffect(() => {
     if (!authenticated) {
@@ -945,6 +961,50 @@ export default function App() {
   const usesReportCalendar = !["setup", "keys", "settings", "profile", "exports"].includes(tab)
     || Boolean(selectedUser || selectedTool || selectedModel || selectedClient);
   const reportCalendarKey = usesReportCalendar ? `${appSettings.timezone}:${startDate ? "" : today}` : "";
+  const showHeaderFilters = hasWorkspace && (usesReportCalendar || tab === "exports");
+  const canFilterProviders =
+    showHeaderFilters &&
+    tab !== "telemetry" &&
+    !selectedClient &&
+    Boolean(selectedUser || selectedTool || selectedModel || (tab !== "changes" && tab !== "system"));
+  const canFilterTeams =
+    showHeaderFilters &&
+    !selectedUser &&
+    tab !== "changes" &&
+    tab !== "system" &&
+    tab !== "telemetry";
+  const activeFilterChips = getActiveFilterChips(route, {
+    includeProviders: canFilterProviders,
+    includeTeams: canFilterTeams,
+    includeDateRange: showHeaderFilters,
+    dateRangeLabel:
+      startDate && endDate ? formatDateRangeLabel({ days, startDate, endDate }) : undefined,
+  });
+
+  const handleCopyLink = async () => {
+    if (linkCopyTimerRef.current !== null) {
+      window.clearTimeout(linkCopyTimerRef.current);
+      linkCopyTimerRef.current = null;
+    }
+    const canonicalUrl = buildShareUrl(window.location.origin, route);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard API unavailable");
+      }
+      await navigator.clipboard.writeText(canonicalUrl);
+      setLinkCopyState("copied");
+      linkCopyTimerRef.current = window.setTimeout(() => {
+        setLinkCopyState("idle");
+        linkCopyTimerRef.current = null;
+      }, 1500);
+    } catch {
+      setLinkCopyState("failed");
+      linkCopyTimerRef.current = window.setTimeout(() => {
+        setLinkCopyState("idle");
+        linkCopyTimerRef.current = null;
+      }, 2000);
+    }
+  };
 
   const renderNavList = (items: readonly NavItem[], labelId: string) => (
     <ul aria-labelledby={labelId} className="space-y-1">
@@ -1275,10 +1335,9 @@ export default function App() {
             )}
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            {!(authUser && workspace === "live" && workspaces.length === 0) &&
-              (usesReportCalendar || tab === "exports") && (
+            {showHeaderFilters && (
               <>
-                {tab !== "telemetry" && (selectedUser || selectedTool || selectedModel || (tab !== "changes" && tab !== "system")) && !selectedClient && availableAgents.length > 0 && (
+                {canFilterProviders && availableAgents.length > 0 && (
                   <div className="inline-flex items-center gap-1">
                     <ProviderMultiSelect
                       options={availableAgents}
@@ -1288,7 +1347,7 @@ export default function App() {
                     <InfoTooltip tooltipKey="provider_filter" />
                   </div>
                 )}
-                {!selectedUser && tab !== "changes" && tab !== "system" && tab !== "telemetry" && (
+                {canFilterTeams && (
                   <div className="inline-flex items-center gap-1">
                     <TeamMultiSelect
                       teams={teams}
@@ -1335,6 +1394,45 @@ export default function App() {
                 )}
                 <button
                   type="button"
+                  onClick={handleCopyLink}
+                  title={getTooltip("copy_link").text}
+                  aria-label={
+                    linkCopyState === "copied"
+                      ? "Copied link to clipboard"
+                      : linkCopyState === "failed"
+                        ? "Could not copy link"
+                        : "Copy link to current view"
+                  }
+                  className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
+                    linkCopyState === "copied"
+                      ? "border-emerald-300 bg-emerald-50 text-emerald-700"
+                      : linkCopyState === "failed"
+                        ? "border-rose-300 bg-rose-50 text-rose-700"
+                        : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  {linkCopyState === "copied" ? (
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>
+                    {linkCopyState === "copied"
+                      ? "Copied"
+                      : linkCopyState === "failed"
+                        ? "Copy failed"
+                        : "Copy link"}
+                  </span>
+                </button>
+                <span className="sr-only" role="status" aria-live="polite">
+                  {linkCopyState === "copied"
+                    ? "Copied"
+                    : linkCopyState === "failed"
+                      ? "Could not copy link"
+                      : ""}
+                </span>
+                <button
+                  type="button"
                   onClick={refreshPage}
                   title={getTooltip("report_refresh").text}
                   className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
@@ -1346,6 +1444,48 @@ export default function App() {
               </div>
             )}
           </div>
+          {activeFilterChips.length > 0 && (
+            <div
+              aria-label="Active filters"
+              className="flex w-full flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2.5"
+            >
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500">
+                Active filters
+                <InfoTooltip tooltipKey="active_filter_chips" />
+              </span>
+              {activeFilterChips.map((chip) => (
+                <span
+                  key={chip.id}
+                  className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-800"
+                >
+                  <span className="max-w-[240px] truncate">{chip.label}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      navigate(
+                        removeFilterChip(route, chip, appSettings.default_date_range_days),
+                        { replace: true }
+                      )
+                    }
+                    aria-label={chip.ariaLabel}
+                    className="inline-flex h-4 w-4 items-center justify-center rounded-full text-indigo-600 transition hover:bg-indigo-200/70 hover:text-indigo-900 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </span>
+              ))}
+              <button
+                type="button"
+                onClick={() =>
+                  navigate(clearAllHeaderFilters(appSettings.default_date_range_days), { replace: true })
+                }
+                aria-label="Clear all active filters"
+                className="ml-auto rounded-md px-2 py-0.5 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+              >
+                Clear filters
+              </button>
+            </div>
+          )}
         </header>
 
         {usingFallback && (
