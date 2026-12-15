@@ -1230,7 +1230,7 @@ class IngestWorker:
                     input.team_name,
                     input.is_licensed,
                     COALESCE(
-                        NULLIF(o.app_settings->>'default_seat_cost_usd', '')::numeric(10, 2),
+                        o.default_seat_cost_usd,
                         {default_seat_cost:.2f}
                     ),
                     input.first_seen_at,
@@ -1238,7 +1238,7 @@ class IngestWorker:
                 FROM unnest(
                     $1::uuid[], $2::text[], $3::text[], $4::text[], $5::boolean[], $6::timestamptz[], $7::timestamptz[]
                 ) AS input(org_id, user_identifier, account_uuid, team_name, is_licensed, first_seen_at, last_seen_at)
-                LEFT JOIN organizations o ON o.id = input.org_id
+                LEFT JOIN metis_worker_seat_defaults o ON o.id = input.org_id
                 ORDER BY 1, 2
                 ON CONFLICT (org_id, user_identifier) DO NOTHING
                 RETURNING org_id, user_identifier

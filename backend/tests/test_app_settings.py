@@ -484,8 +484,8 @@ async def test_workspace_default_seat_cost_used_across_queries_import_and_discov
     )
     worker_insert_sql, worker_insert_args = worker_conn.fetch_calls[1]
     assert "monthly_seat_cost" in worker_insert_sql
-    assert "app_settings->>'default_seat_cost_usd'" in worker_insert_sql
-    assert "LEFT JOIN organizations o ON o.id = input.org_id" in worker_insert_sql
+    assert "o.default_seat_cost_usd" in worker_insert_sql
+    assert "LEFT JOIN metis_worker_seat_defaults o ON o.id = input.org_id" in worker_insert_sql
     assert len(worker_insert_args) == 7
 
     # 6. Migration 0037 grants worker read/insert access cleanly on linear head

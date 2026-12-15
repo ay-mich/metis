@@ -405,3 +405,22 @@ Workspace analytics and telemetry are scoped to `org_id`. Identity, membership, 
 - **OIDC/SSO & Workspaces (Implemented)**: Standards-compliant OIDC authentication (`AUTH_MODE=oidc` or `hybrid`) with PKCE (`S256`), mapping verified `users` to `organizations` via `org_memberships` (`owner`/`admin`/`viewer`) and `workspace_invitations`.
 - **Stripe Billing (Implemented)**: Optional `BILLING_ENABLED=true` integration (`backend/metis/cloud/billing.py`) providing Checkout, Customer Portal, HMAC-verified `/api/v1/billing/webhook` handling, `org_subscriptions`, and transactional `seat_limit` enforcement.
 - **PostgreSQL Row-Level Security (Implemented)**: `FORCE ROW LEVEL SECURITY` policies (`metis.tenant_id` / `metis.control_plane`) enforced across tenant-scoped, content-capture, and platform telemetry tables under least-privilege runtime database roles.
+
+### Upgrading legacy seat prices before migration 0037
+
+Before upgrading a workspace without provider subscriptions, compare its seat roster
+with the workspace default. Migration 0023 introduced the override flag without
+marking older custom amounts. To identify candidates, run this read-only query
+with the workspace UUID bound to `$1` in the corresponding tenant session.
+
+```sql
+SELECT user_identifier, monthly_seat_cost
+FROM seats
+WHERE org_id = $1 AND NOT custom_seat_cost_override AND monthly_seat_cost > 0
+  AND NOT EXISTS (SELECT 1 FROM workspace_provider_subscriptions WHERE org_id = $1);
+```
+
+For each confirmed custom price, explicitly set the monthly seat cost in the
+developer profile so the override is saved and audited. Verify the amounts in
+the seat report. Unmarked seats follow future workspace default changes. The
+upgrade retains stored amounts and leaves existing overrides intact.

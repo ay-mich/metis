@@ -595,6 +595,12 @@ async def test_pg_workspace_default_seat_cost_and_dormant_days(
     worker = IngestWorker(pool)
     async with pool.acquire() as conn, conn.transaction():
         await conn.execute("SET LOCAL ROLE metis_worker_runtime")
+        assert not await conn.fetchval(
+            "SELECT has_column_privilege(current_user, 'organizations', 'app_settings', 'SELECT')"
+        )
+        assert await conn.fetchval(
+            "SELECT default_seat_cost_usd FROM metis_worker_seat_defaults WHERE id = $1", org_a
+        ) == 35
         await worker._write_seats(
             conn,
             {(org_a, "discovered@acme.dev"): [None, "Platform", ten_days_ago, ten_days_ago]},
