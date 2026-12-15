@@ -67,7 +67,7 @@ export function AppSettingsPage({
   onUsageTelemetryChanged,
 }: Props) {
   const { t } = useTranslation();
-  const { quote, usingFallback } = getMoneyDisplay();
+  const { requestedCurrency, quote, usingFallback } = getMoneyDisplay();
   const [editedName, setEditedName] = useState<string | null>(null);
   const [edits, setEdits] = useState<Partial<AppSettings>>({});
   const [saving, setSaving] = useState(false);
@@ -208,14 +208,20 @@ export function AppSettingsPage({
                   <select id="settings-display-currency" value={draft.display_currency} className={settingsControlClass}
                     onChange={(event) => update("display_currency", event.target.value as AppSettings["display_currency"])}>
                     <option value="auto">Automatic from timezone</option>
-                    <option value="AUD">AUD (Australian dollar)</option>
                     <option value="USD">USD (US dollar)</option>
+                    <option value="AUD">AUD (Australian dollar)</option>
+                    <option value="EUR">EUR (Euro)</option>
+                    <option value="GBP">GBP (British pound)</option>
+                    <option value="CAD">CAD (Canadian dollar)</option>
+                    <option value="NZD">NZD (New Zealand dollar)</option>
+                    <option value="SGD">SGD (Singapore dollar)</option>
+                    <option value="JPY">JPY (Japanese yen)</option>
                   </select>
                   {(quote || usingFallback) && (
                     <p className="mt-1.5 text-[11px] text-slate-500">
                       {quote
-                        ? `Approximate AUD · ECB rate from ${formatDate(quote.as_of, draft)}`
-                        : "AUD reference rate unavailable · showing USD"}
+                        ? `Approximate ${quote.currency} · ECB rate from ${formatDate(quote.as_of, draft)}`
+                        : `${requestedCurrency} reference rate unavailable · showing USD`}
                     </p>
                   )}
                 </div>

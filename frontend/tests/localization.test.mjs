@@ -6,15 +6,55 @@ import { DEFAULT_APP_SETTINGS, formatChartDate, setAppSettings } from "../src/li
 
 test("Sydney uses the dated AUD quote, honors USD override, and falls back safely", () => {
   const settings = { timezone: "Australia/Sydney", display_currency: "auto" };
-  const quote = { aud_per_usd: 1.5, as_of: "2026-11-27" };
+  const quote = { currency: "AUD", rate_per_usd: 1.5, as_of: "2026-11-27" };
   setDisplayCurrency(settings, quote);
   assert.equal(formatMoney(100), "AUD 150.00");
   assert.equal(formatInsightMoney("USD 10.00 out of USD 1,000.50"), "AUD 15.00 out of AUD 1,500.75");
   setDisplayCurrency({ ...settings, display_currency: "USD" }, quote);
   assert.equal(formatMoney(100), "USD 100.00");
+  assert.equal(getMoneyDisplay().usingFallback, false);
   setDisplayCurrency(settings, null);
   assert.equal(formatMoney(100), "USD 100.00");
   assert.equal(getMoneyDisplay().usingFallback, true);
+  assert.equal(getMoneyDisplay().requestedCurrency, "AUD");
+});
+
+test("multi-currency display formats EUR, GBP, CAD, NZD, SGD, and JPY and guards mismatched quotes", () => {
+  const cases = [
+    ["EUR", 0.85, "EUR 85.00", "EUR 8.5K"],
+    ["GBP", 0.79, "GBP 79.00", "GBP 7.9k"],
+    ["CAD", 1.38, "CAD 138.00", "CAD 13.8K"],
+    ["NZD", 1.65, "NZD 165.00", "NZD 16.5K"],
+    ["SGD", 1.34, "SGD 134.00", "SGD 13.4K"],
+    ["JPY", 150, "JPY 15,000", "JPY 1.5M"],
+  ];
+  for (const [currency, rate, formatted, compact] of cases) {
+    setDisplayCurrency(
+      { timezone: "UTC", display_currency: currency },
+      { currency, rate_per_usd: rate, as_of: "2026-11-27" }
+    );
+    assert.equal(formatMoney(100), formatted);
+    assert.equal(formatMoney(10000, true), compact);
+    assert.equal(getMoneyDisplay().usingFallback, false);
+  }
+
+  // Small sub-yen amounts keep fractional precision while zero stays whole
+  setDisplayCurrency(
+    { timezone: "UTC", display_currency: "JPY" },
+    { currency: "JPY", rate_per_usd: 150, as_of: "2026-11-27" }
+  );
+  assert.equal(formatMoney(0.005), "JPY 0.75");
+  assert.equal(formatMoney(-0), "JPY 0");
+  assert.equal(formatMoney(-0, true), "JPY 0");
+
+  // Mismatched currency quote falls back safely to USD without converting with wrong rate
+  setDisplayCurrency(
+    { timezone: "UTC", display_currency: "EUR" },
+    { currency: "AUD", rate_per_usd: 1.5, as_of: "2026-11-27" }
+  );
+  assert.equal(formatMoney(100), "USD 100.00");
+  assert.equal(getMoneyDisplay().usingFallback, true);
+  assert.equal(getMoneyDisplay().requestedCurrency, "EUR");
 });
 
 test("formatMoney guards NaN, Infinity, and normalizes -0", () => {
