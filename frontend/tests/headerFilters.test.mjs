@@ -5,6 +5,8 @@ import {
   clearAllHeaderFilters,
   getActiveFilterChips,
   removeFilterChip,
+  reportReturnPath,
+  takeReportPath,
 } from "../src/lib/headerFilters.ts";
 import { getTooltip } from "../src/lib/tooltips.ts";
 
@@ -136,4 +138,22 @@ test("removeFilterChip and clearAllHeaderFilters produce minimal route patches",
 test("header copy link and active filter chips have tooltip entries", () => {
   assert.ok(getTooltip("copy_link").title && getTooltip("copy_link").text);
   assert.ok(getTooltip("active_filter_chips").title && getTooltip("active_filter_chips").text);
+});
+
+test("long sign-in returns restore the exact report only once in the originating tab", () => {
+  const values = new Map();
+  const storage = {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  };
+  assert.equal(reportReturnPath("/seats", storage), "/seats");
+  const path = "/spend?workspace=live&workspace_id=b&team=" + "team".repeat(150) + "&days=7";
+  const redirect = reportReturnPath(path, storage);
+  assert.ok(redirect.length < 512);
+  const search = new URL(redirect, "https://metis.example.com").search;
+  assert.equal(takeReportPath("?resume_report=wrong", storage), null);
+  assert.equal(takeReportPath(search, storage), path);
+  assert.equal(takeReportPath(search, storage), null);
+  assert.equal(values.size, 0);
 });

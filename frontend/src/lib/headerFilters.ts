@@ -112,3 +112,22 @@ export function clearAllHeaderFilters(defaultDays: number): Partial<RouteState> 
     hasExplicitDateRange: false,
   };
 }
+
+// OIDC stores at most 512 characters. Only a one-use reference travels through
+// the sign-in service for long reports, and only this tab can restore the path.
+export function reportReturnPath(path: string, storage: Storage): string {
+  if (path.length <= 512) return path;
+  const nonce = crypto.randomUUID();
+  storage.setItem("metis_report_path", path);
+  storage.setItem("metis_report_nonce", nonce);
+  return "/?resume_report=" + nonce;
+}
+
+export function takeReportPath(search: string, storage: Storage): string | null {
+  const nonce = new URLSearchParams(search).get("resume_report");
+  if (!nonce || nonce !== storage.getItem("metis_report_nonce")) return null;
+  const path = storage.getItem("metis_report_path");
+  storage.removeItem("metis_report_nonce");
+  storage.removeItem("metis_report_path");
+  return path?.startsWith("/") && !path.startsWith("//") && !path.includes("\\") ? path : null;
+}
