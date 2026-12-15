@@ -1,5 +1,6 @@
 import importlib
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -63,3 +64,39 @@ def test_collection_refresh_follows_openapi_without_example_overrides(monkeypatc
     assert custom.is_file()
     monkeypatch.setattr(sys, "argv", ["generate.py", "--check"])
     generator.main()
+
+
+def test_collection_hook_stages_manual_refresh_and_preserves_local_edits(monkeypatch, tmp_path):
+    source = Path(__file__).resolve().parents[2] / "api" / "collections"
+    monkeypatch.syspath_prepend(str(source))
+    generator = importlib.import_module("generate")
+    monkeypatch.setattr(generator, "ROOT", tmp_path)
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(key, raising=False)
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True)
+
+    git("init", "-q")
+    folder = tmp_path / "bruno"
+    folder.mkdir()
+    request = folder / "report.yml"
+    old = folder / "old.yml"
+    for path in (request, old):
+        path.write_text(generator.GENERATED + "old")
+    git("add", "bruno")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial")
+    expected = generator.GENERATED + "new"
+    monkeypatch.setattr(generator, "render", lambda: {request: expected})
+    monkeypatch.setattr(sys, "argv", ["generate.py"])
+    generator.main()
+    (folder / "personal.yml").write_text("private")
+    monkeypatch.setattr(sys, "argv", ["generate.py", "--stage"])
+    generator.main()
+    assert git("ls-files").splitlines() == ["bruno/report.yml"]
+    assert git("show", ":bruno/report.yml") == expected
+    request.write_text("manual")
+    with pytest.raises(SystemExit):
+        generator.main()
+    assert request.read_text() == "manual"
+    assert git("show", ":bruno/report.yml") == expected

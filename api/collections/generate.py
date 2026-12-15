@@ -514,8 +514,19 @@ def main() -> None:
             path.write_text(files[path], encoding="utf-8")
         for path in obsolete:
             path.unlink()
-        if args.stage and outputs:
-            subprocess.run(["git", "add", "--", *outputs], cwd=ROOT, check=True)
+        if args.stage:
+            # A manual refresh can leave correct exports and deletions only in the working tree.
+            paths = [str(path.relative_to(ROOT)) for path in files]
+            deleted = subprocess.check_output(
+                ["git", "ls-files", "--deleted", "-z", "--", "bruno"], cwd=ROOT, text=True
+            )
+            for name in deleted.split("\0"):
+                if name.endswith(".yml") and subprocess.check_output(
+                    ["git", "show", f":./{name}"], cwd=ROOT
+                ).startswith(GENERATED.encode()):
+                    paths.append(name)
+            if paths:
+                subprocess.run(["git", "add", "--", *paths], cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":
