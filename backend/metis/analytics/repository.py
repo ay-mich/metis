@@ -592,10 +592,10 @@ class AnalyticsRepository:
                     imported.team,
                     TRUE,
                     CASE
-                        WHEN imported.seat_cost > 0 THEN imported.seat_cost::numeric(10, 2)
+                        WHEN imported.seat_cost::numeric(10, 2) > 0 THEN imported.seat_cost::numeric(10, 2)
                         ELSE org_defaults.default_seat_cost_usd
                     END,
-                    (imported.seat_cost > 0)
+                    (imported.seat_cost::numeric(10, 2) > 0)
                 FROM unnest($2::text[], $3::text[], $4::text[], $5::float8[])
                      AS imported(email, name, team, seat_cost)
                 CROSS JOIN org_defaults

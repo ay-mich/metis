@@ -1076,9 +1076,10 @@ async def update_user_profile(
             status_code=422,
             detail="Cannot set a manual seat fee and automatic provider pricing together",
         )
-    repo = _get_repo(request)
+    repo, org_id, preferences = await _report_scope(request, None, None)
     profile = await repo.update_user_profile(
-        _get_org_id(request),
+        org_id,
+        dormant_days=int(preferences.get("default_dormant_days") or 14),
         user_identifier=user_identifier,
         display_name=payload.display_name,
         display_name_set="display_name" in fields,

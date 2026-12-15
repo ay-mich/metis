@@ -17,6 +17,8 @@ class _FakeConn:
         self._fetch_iter = iter(fetch_results)
 
     async def fetchrow(self, query: str, *args):
+        if "SELECT name, app_settings FROM organizations" in query:
+            return {"name": "Test", "app_settings": {}}
         return next(self._fetchrow_iter)
 
     async def fetch(self, query: str, *args):

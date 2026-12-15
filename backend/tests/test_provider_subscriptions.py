@@ -204,6 +204,9 @@ async def test_user_and_bulk_endpoints_handle_use_provider_pricing_validation(
     captured_calls: list[tuple[str, dict]] = []
 
     class _StubRepo:
+        async def get_app_settings(self, org_id):
+            return {"settings": {"default_dormant_days": 7}}
+
         async def update_user_profile(self, org_id, *, user_identifier, **kwargs):
             captured_calls.append(("user", {"user_identifier": user_identifier, **kwargs}))
             return {
@@ -254,6 +257,7 @@ async def test_user_and_bulk_endpoints_handle_use_provider_pricing_validation(
     assert ok_bulk.status_code == 200
     assert ok_bulk.json() == {"updated": 1, "selected": 1}
     assert captured_calls[0][1]["use_provider_pricing"] is True
+    assert captured_calls[0][1]["dormant_days"] == 7
     assert captured_calls[1][1]["use_provider_pricing"] is True
 
 
@@ -630,6 +634,9 @@ async def test_pg_workspace_default_seat_cost_and_dormant_days(
             today,
         )
 
+    await repo.import_roster(
+        org_a, [{"email": "imported_default@acme.dev", "monthly_seat_cost": 0.001}], actor="admin"
+    )
     seats_report = await repo.get_seat_utilization(org_a, days=30, dormant_days=7)
     by_user = {row["user_identifier"]: row for row in seats_report["seats"]}
     assert by_user["discovered@acme.dev"]["monthly_seat_cost"] == 35.0
@@ -667,6 +674,10 @@ async def test_pg_workspace_default_seat_cost_and_dormant_days(
     ) as client:
         seats_res = await client.get("/api/v1/seats")
         user_res = await client.get("/api/v1/users/discovered@acme.dev")
+        edited = await client.patch("/api/v1/users/discovered@acme.dev", json={"display_name": "Example"})
+
+    assert edited.status_code == 200
+    assert edited.json()["profile"]["status"] == "dormant"
 
     assert seats_res.status_code == 200
     assert seats_res.json()["summary"]["dormant_threshold_days"] == 7

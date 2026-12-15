@@ -100,3 +100,9 @@ def test_collection_hook_stages_manual_refresh_and_preserves_local_edits(monkeyp
         generator.main()
     assert request.read_text() == "manual"
     assert git("show", ":bruno/report.yml") == expected
+
+    git("add", "bruno/report.yml")
+    request.write_text(expected)
+    with pytest.raises(SystemExit):
+        generator.main()
+    assert git("show", ":bruno/report.yml") == "manual"

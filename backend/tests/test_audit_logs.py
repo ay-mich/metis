@@ -232,6 +232,7 @@ async def test_update_user_profile_records_team_and_budget_audit_logs() -> None:
     now = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
     pool = _RecordingPool(
         fetchrow_results=[
+            {"name": "Test", "app_settings": {}},
             # 1st PATCH: seat cost only -> categorized as "budget"
             {
                 "user_identifier": "dev001@acme.dev",
@@ -247,6 +248,7 @@ async def test_update_user_profile_records_team_and_budget_audit_logs() -> None:
                 "prev_monthly_seat_cost": 30.0,
                 "prev_is_licensed": True,
             },
+            {"name": "Test", "app_settings": {}},
             # 2nd PATCH: team label changed -> categorized as "account"
             {
                 "user_identifier": "dev001@acme.dev",

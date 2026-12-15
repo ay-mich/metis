@@ -427,9 +427,9 @@ async def test_workspace_default_seat_cost_used_across_queries_import_and_discov
     assert changed == 1
     import_sql, import_args = import_conn.executed[0]
     assert "AS default_seat_cost_usd" in import_sql
-    assert "WHEN imported.seat_cost > 0 THEN imported.seat_cost::numeric(10, 2)" in import_sql
+    assert "WHEN imported.seat_cost::numeric(10, 2) > 0 THEN imported.seat_cost::numeric(10, 2)" in import_sql
     assert "ELSE org_defaults.default_seat_cost_usd" in import_sql
-    assert "(imported.seat_cost > 0)" in import_sql
+    assert "(imported.seat_cost::numeric(10, 2) > 0)" in import_sql
     assert len(import_args) == 5
 
     # 4. update_user_profile fallback insert writes and returns default_seat_cost_usd

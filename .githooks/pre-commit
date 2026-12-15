@@ -8,4 +8,14 @@ if ! git diff --quiet -- backend/metis backend/pyproject.toml backend/uv.lock 'a
   echo 'Partial backend changes detected. Verify collections against the staged API manually.' >&2
   exit 0
 fi
+# Git uses a temporary index for path-limited commits. Staging there would
+# leave the normal index holding obsolete requests after the commit.
+case "${GIT_INDEX_FILE:-index}" in
+  index|*/index|*/index.lock) ;;
+  *) if ! git diff --quiet -- api/collections/bruno api/collections/metis.postman_collection.json; then
+       echo 'Use a normal staged commit to include refreshed API exports.' >&2
+       exit 1
+     fi
+     exec backend/.venv/bin/python api/collections/generate.py --check ;;
+esac
 exec backend/.venv/bin/python api/collections/generate.py --stage

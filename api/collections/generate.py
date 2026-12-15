@@ -526,6 +526,11 @@ def main() -> None:
                 ).startswith(GENERATED.encode()):
                     paths.append(name)
             if paths:
+                status = subprocess.check_output(
+                    ["git", "status", "--porcelain", "--", *paths], cwd=ROOT
+                )
+                if any(line[:1] not in (b" ", b"?") and line[1:2] != b" " for line in status.splitlines()):
+                    parser.exit(1, "Generated exports have partially staged edits. Review the index first.\n")
                 subprocess.run(["git", "add", "--", *paths], cwd=ROOT, check=True)
 
 
