@@ -15,7 +15,7 @@ resource "docker_volume" "redpanda" {
 }
 
 resource "docker_image" "postgres" {
-  name         = "postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
+  name         = "postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6"
   keep_locally = true
 }
 
