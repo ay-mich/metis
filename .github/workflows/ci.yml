@@ -22,6 +22,22 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  scope:
+    name: Select PR checks
+    runs-on: ubuntu-latest
+    outputs:
+      docker: ${{ steps.paths.outputs.docker }}
+      recovery: ${{ steps.paths.outputs.recovery }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: paths
+        if: github.event_name == 'pull_request'
+        run: bash .github/security/pr-scope.sh
+
   backend:
     name: Backend (ruff + pytest)
     runs-on: ubuntu-latest
@@ -62,6 +78,8 @@ jobs:
         run: uv run pytest -v
 
   failure-recovery:
+    needs: scope
+    if: "!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.recovery != 'false')"
     name: Failure-Recovery (Real Redpanda + PostgreSQL)
     runs-on: ubuntu-latest
     services:
@@ -133,7 +151,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --no-audit
       - name: Test report dates
         run: npm test
       - name: Typecheck and build
@@ -242,7 +260,8 @@ jobs:
     name: Docker Build, Image Scan, and Passive Baseline
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    needs: [backend, frontend, failure-recovery, source-security]
+    needs: scope
+    if: "!cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docker != 'false')"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -273,12 +292,10 @@ jobs:
             test -s /app/static/assets/third-party-licenses.md
             test -s /app/.venv/lib/python3.*/site-packages/metis-*.dist-info/licenses/LICENSE
           '
-      - name: Scan release images and generate CycloneDX SBOM
+      - name: Scan images, generate the SBOM and run the ZAP baseline
         env:
           METIS_ENFORCE_IMAGE_POLICY: ${{ ((github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))) && 'app' || 'none' }}
-        run: bash .github/security/scan-images.sh "$RUNNER_TEMP/metis-images"
-      - name: Run OWASP ZAP passive baseline
-        run: bash .github/security/zap-baseline.sh
+        run: bash .github/security/check-image.sh
       - name: Save the scanned image for protected publication
         if: (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
         run: docker image save -o "$RUNNER_TEMP/metis-images/metis.tar" metis:ci
@@ -301,7 +318,7 @@ jobs:
   publish-image:
     name: Publish and Attest Metis
     if: (github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
-    needs: [docker]
+    needs: [backend, frontend, failure-recovery, source-security, docker]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: metis-release
