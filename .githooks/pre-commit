@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+# Only run when staged changes can affect the generated requests.
+if git diff --cached --quiet -- backend/metis backend/pyproject.toml backend/uv.lock 'api/collections/*.py'; then
+  exit 0
+fi
+if ! git diff --quiet -- backend/metis backend/pyproject.toml backend/uv.lock 'api/collections/*.py'; then
+  echo 'Partial backend changes detected. Verify collections against the staged API manually.' >&2
+  exit 0
+fi
+# Git uses a temporary index for path-limited commits. Staging there would
+# leave the normal index holding obsolete requests after the commit.
+case "${GIT_INDEX_FILE:-index}" in
+  index|*/index|*/index.lock) ;;
+  *) exec backend/.venv/bin/python api/collections/generate.py --check-index ;;
+esac
+exec backend/.venv/bin/python api/collections/generate.py --stage

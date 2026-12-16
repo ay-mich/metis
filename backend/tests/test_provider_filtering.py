@@ -350,7 +350,8 @@ def test_alembic_unpriced_partial_index_migration_is_linear_head() -> None:
     cfg.set_main_option("script_location", str(backend_dir / "migrations"))
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["0036_unpriced_partial_index"]
+    assert len(heads) == 1
+    assert "0036_unpriced_partial_index" in [rev.revision for rev in script.walk_revisions()]
 
     migration_source = (
         backend_dir / "migrations" / "versions" / "0036_api_events_unpriced_partial_index.py"

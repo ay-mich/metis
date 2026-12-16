@@ -12,7 +12,7 @@ from uuid import UUID
 
 import asyncpg
 
-from metis.analytics.repository import AnalyticsRepository
+from metis.analytics.repository import DEFAULT_APP_SETTINGS, AnalyticsRepository
 from metis.config import settings
 from metis.ingest.kafka_metadata import TopicIdentity
 from metis.ingest.otlp import clean_capture_field
@@ -1214,16 +1214,32 @@ class IngestWorker:
             licensed[org_id] += int(is_licensed)
             new_rows.append((org_id, user_id, account, team, is_licensed, first_seen, last_seen))
 
+        default_seat_cost = float(DEFAULT_APP_SETTINGS["default_seat_cost_usd"])
         inserted: set[tuple[UUID, str]] = set()
         if new_rows:
             rows = await conn.fetch(
-                """
+                f"""
                 INSERT INTO seats (
-                    org_id, user_identifier, account_uuid, team_name, is_licensed, first_seen_at, last_seen_at
+                    org_id, user_identifier, account_uuid, team_name, is_licensed,
+                    monthly_seat_cost, first_seen_at, last_seen_at
                 )
-                SELECT * FROM unnest(
+                SELECT
+                    input.org_id,
+                    input.user_identifier,
+                    input.account_uuid,
+                    input.team_name,
+                    input.is_licensed,
+                    COALESCE(
+                        o.default_seat_cost_usd,
+                        {default_seat_cost:.2f}
+                    ),
+                    input.first_seen_at,
+                    input.last_seen_at
+                FROM unnest(
                     $1::uuid[], $2::text[], $3::text[], $4::text[], $5::boolean[], $6::timestamptz[], $7::timestamptz[]
-                ) ORDER BY 1, 2
+                ) AS input(org_id, user_identifier, account_uuid, team_name, is_licensed, first_seen_at, last_seen_at)
+                LEFT JOIN metis_worker_seat_defaults o ON o.id = input.org_id
+                ORDER BY 1, 2
                 ON CONFLICT (org_id, user_identifier) DO NOTHING
                 RETURNING org_id, user_identifier
                 """,

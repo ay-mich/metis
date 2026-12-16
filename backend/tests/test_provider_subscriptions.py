@@ -204,6 +204,9 @@ async def test_user_and_bulk_endpoints_handle_use_provider_pricing_validation(
     captured_calls: list[tuple[str, dict]] = []
 
     class _StubRepo:
+        async def get_app_settings(self, org_id):
+            return {"settings": {"default_dormant_days": 7}}
+
         async def update_user_profile(self, org_id, *, user_identifier, **kwargs):
             captured_calls.append(("user", {"user_identifier": user_identifier, **kwargs}))
             return {
@@ -254,6 +257,7 @@ async def test_user_and_bulk_endpoints_handle_use_provider_pricing_validation(
     assert ok_bulk.status_code == 200
     assert ok_bulk.json() == {"updated": 1, "selected": 1}
     assert captured_calls[0][1]["use_provider_pricing"] is True
+    assert captured_calls[0][1]["dormant_days"] == 7
     assert captured_calls[1][1]["use_provider_pricing"] is True
 
 
@@ -565,3 +569,118 @@ def test_seat_summary_csv_includes_total_monthly_seat_spend_usd() -> None:
     )
     row = next(csv.DictReader(io.StringIO(data.decode("utf-8-sig"))))
     assert row["total_monthly_seat_spend_usd"] == "120.0"
+
+
+@pytest.mark.skipif(not DATABASE_URL, reason="Set METIS_TEST_DATABASE_URL for PostgreSQL tests")
+@pytest.mark.asyncio
+async def test_pg_workspace_default_seat_cost_and_dormant_days(
+    pg_subs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+
+    from metis.ingest.worker import IngestWorker
+
+    pool, org_a, _ = pg_subs
+    repo = AnalyticsRepository(pool)
+
+    # Configure custom workspace defaults with no provider subscriptions
+    async with tenant_connection(pool, org_a, transaction=True) as conn:
+        await repo.update_app_settings(
+            org_a,
+            updates={"default_seat_cost_usd": 35.0, "default_dormant_days": 7},
+            connection=conn,
+        )
+
+    now = datetime.now(UTC)
+    ten_days_ago = now - timedelta(days=10)
+    today = now.date()
+
+    # Telemetry seat auto-discovery via IngestWorker writes default_seat_cost_usd
+    worker = IngestWorker(pool)
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL ROLE metis_worker_runtime")
+        assert not await conn.fetchval(
+            "SELECT has_column_privilege(current_user, 'organizations', 'app_settings', 'SELECT')"
+        )
+        assert await conn.fetchval(
+            "SELECT default_seat_cost_usd FROM metis_worker_seat_defaults WHERE id = $1", org_a
+        ) == 35
+        await worker._write_seats(
+            conn,
+            {(org_a, "discovered@acme.dev"): [None, "Platform", ten_days_ago, ten_days_ago]},
+        )
+
+    # Roster import with unset/0 cost uses default_seat_cost_usd; positive cost sets custom override
+    await repo.import_roster(
+        org_a,
+        [
+            {"email": "imported_default@acme.dev", "team_name": "Core"},
+            {"email": "imported_override@acme.dev", "team_name": "Core", "monthly_seat_cost": 60.0},
+        ],
+        actor="admin",
+    )
+
+    # Un-materialized user with telemetry in daily_user_stats
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO daily_user_stats (
+                org_id, day, user_identifier, team_name, agent_type, model,
+                request_count, input_tokens, output_tokens, cost_usd
+            )
+            VALUES ($1, $2, 'unmat_default@acme.dev', 'Data', 'claude_code', 'claude-sonnet-4', 1, 100, 50, 0)
+            """,
+            org_a,
+            today,
+        )
+
+    await repo.import_roster(
+        org_a, [{"email": "imported_default@acme.dev", "monthly_seat_cost": 0.001}], actor="admin"
+    )
+    seats_report = await repo.get_seat_utilization(org_a, days=30, dormant_days=7)
+    by_user = {row["user_identifier"]: row for row in seats_report["seats"]}
+    assert by_user["discovered@acme.dev"]["monthly_seat_cost"] == 35.0
+    assert by_user["discovered@acme.dev"]["seat_cost_source"] == "workspace_default"
+    assert by_user["discovered@acme.dev"]["status"] == "dormant"
+    assert by_user["imported_default@acme.dev"]["monthly_seat_cost"] == 35.0
+    assert by_user["imported_default@acme.dev"]["custom_seat_cost_override"] is False
+    assert by_user["imported_override@acme.dev"]["monthly_seat_cost"] == 60.0
+    assert by_user["imported_override@acme.dev"]["custom_seat_cost_override"] is True
+
+    unmat_detail = await repo.get_user_detail(org_a, "unmat_default@acme.dev", days=30, dormant_days=7)
+    assert unmat_detail is not None
+    assert unmat_detail["profile"]["monthly_seat_cost"] == 35.0
+    assert unmat_detail["profile"]["seat_cost_source"] == "workspace_default"
+
+    # Updating workspace default_seat_cost_usd updates un-overridden seats immediately
+    async with tenant_connection(pool, org_a, transaction=True) as conn:
+        await repo.update_app_settings(org_a, updates={"default_seat_cost_usd": 45.005}, connection=conn)
+
+    seats_after = await repo.get_seat_utilization(org_a, days=30, dormant_days=7)
+    assert seats_after["summary"]["total_monthly_seat_spend_usd"] == 150.02
+    after_by_user = {row["user_identifier"]: row for row in seats_after["seats"]}
+    assert after_by_user["discovered@acme.dev"]["monthly_seat_cost"] == 45.01
+    assert after_by_user["imported_default@acme.dev"]["monthly_seat_cost"] == 45.01
+    assert after_by_user["imported_override@acme.dev"]["monthly_seat_cost"] == 60.0
+
+    # Router defaults dormant_days to workspace default_dormant_days (7) when omitted
+    monkeypatch.setattr(app.state, "pool", pool, raising=False)
+    monkeypatch.setattr(app.state, "analytics_repo", repo, raising=False)
+    monkeypatch.setattr(app.state, "default_org_id", org_a, raising=False)
+    monkeypatch.setattr(app.state, "demo_org_id", None, raising=False)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+    ) as client:
+        seats_res = await client.get("/api/v1/seats")
+        user_res = await client.get("/api/v1/users/discovered@acme.dev")
+        edited = await client.patch("/api/v1/users/discovered@acme.dev", json={"display_name": "Example"})
+
+    assert edited.status_code == 200
+    assert edited.json()["profile"]["status"] == "dormant"
+
+    assert seats_res.status_code == 200
+    assert seats_res.json()["summary"]["dormant_threshold_days"] == 7
+    assert user_res.status_code == 200
+    assert user_res.json()["profile"]["monthly_seat_cost"] == 45.01
+    assert user_res.json()["profile"]["status"] == "dormant"

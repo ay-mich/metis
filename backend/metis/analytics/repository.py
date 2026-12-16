@@ -235,11 +235,17 @@ def _seat_fee_ctes(
     distinct_cols = "user_identifier, agent_type" if group_by_user else "agent_type"
     sub_select_user = "dp.user_identifier," if group_by_user else ""
     sub_group = "GROUP BY dp.user_identifier" if group_by_user else ""
+    default_seat_cost = float(DEFAULT_APP_SETTINGS["default_seat_cost_usd"])
     return f"""
         workspace_sub_meta AS (
-            SELECT EXISTS(
-                SELECT 1 FROM workspace_provider_subscriptions WHERE org_id = $1
-            ) AS has_provider_subs
+            SELECT
+                EXISTS(
+                    SELECT 1 FROM workspace_provider_subscriptions WHERE org_id = $1
+                ) AS has_provider_subs,
+                COALESCE(
+                    NULLIF((SELECT app_settings->>'default_seat_cost_usd' FROM organizations WHERE id = $1), '')::numeric(10, 2)::float,
+                    {default_seat_cost}
+                ) AS default_seat_cost_usd
         ),
         distinct_providers AS (
             SELECT DISTINCT {distinct_cols}
@@ -295,7 +301,7 @@ def _effective_seat_fee_select(
             WHEN {seat_alias}.custom_seat_cost_override THEN {seat_alias}.monthly_seat_cost::float
             WHEN COALESCE({sub_alias}.matched_sub_count, 0) > 0 THEN COALESCE({sub_alias}.provider_seat_cost, 0)::float
             WHEN {meta_alias}.has_provider_subs THEN 0.0
-            ELSE {seat_alias}.monthly_seat_cost::float
+            ELSE {meta_alias}.default_seat_cost_usd
         END AS monthly_seat_cost,
         CASE
             WHEN {seat_alias}.custom_seat_cost_override THEN 'custom_override'
@@ -563,22 +569,43 @@ class AnalyticsRepository:
                         current_seats=current_licensed,
                         requested_seats=total_after,
                     )
+            default_seat_cost = float(DEFAULT_APP_SETTINGS["default_seat_cost_usd"])
             command = await conn.execute(
-                """
+                f"""
+                WITH org_defaults AS (
+                    SELECT COALESCE(
+                        NULLIF(
+                            (SELECT app_settings->>'default_seat_cost_usd' FROM organizations WHERE id = $1),
+                            ''
+                        )::numeric(10, 2),
+                        {default_seat_cost:.2f}
+                    ) AS default_seat_cost_usd
+                )
                 INSERT INTO seats (
                     org_id, user_identifier, display_name, team_name,
                     is_licensed, monthly_seat_cost, custom_seat_cost_override
                 )
-                SELECT $1, email, name, team, TRUE, seat_cost::numeric(10, 2), (seat_cost > 0)
+                SELECT
+                    $1,
+                    imported.email,
+                    imported.name,
+                    imported.team,
+                    TRUE,
+                    CASE
+                        WHEN imported.seat_cost::numeric(10, 2) > 0 THEN imported.seat_cost::numeric(10, 2)
+                        ELSE org_defaults.default_seat_cost_usd
+                    END,
+                    (imported.seat_cost::numeric(10, 2) > 0)
                 FROM unnest($2::text[], $3::text[], $4::text[], $5::float8[])
                      AS imported(email, name, team, seat_cost)
-                ORDER BY email
+                CROSS JOIN org_defaults
+                ORDER BY imported.email
                 ON CONFLICT (org_id, user_identifier) DO UPDATE SET
                     display_name = COALESCE(EXCLUDED.display_name, seats.display_name),
                     team_name = EXCLUDED.team_name,
                     is_licensed = TRUE,
                     monthly_seat_cost = EXCLUDED.monthly_seat_cost,
-                    custom_seat_cost_override = (EXCLUDED.monthly_seat_cost > 0)
+                    custom_seat_cost_override = EXCLUDED.custom_seat_cost_override
                 WHERE (
                     seats.display_name,
                     seats.team_name,
@@ -591,7 +618,7 @@ class AnalyticsRepository:
                         EXCLUDED.team_name,
                         TRUE,
                         EXCLUDED.monthly_seat_cost,
-                        (EXCLUDED.monthly_seat_cost > 0)
+                        EXCLUDED.custom_seat_cost_override
                     )
                 """,
                 org_id,
@@ -1357,9 +1384,14 @@ class AnalyticsRepository:
                         GROUP BY user_identifier
                     ),
                     workspace_sub_meta AS (
-                        SELECT EXISTS(
-                            SELECT 1 FROM workspace_provider_subscriptions WHERE org_id = $1
-                        ) AS has_provider_subs
+                        SELECT
+                            EXISTS(
+                                SELECT 1 FROM workspace_provider_subscriptions WHERE org_id = $1
+                            ) AS has_provider_subs,
+                            COALESCE(
+                                NULLIF((SELECT app_settings->>'default_seat_cost_usd' FROM organizations WHERE id = $1), '')::numeric(10, 2)::float,
+                                {float(DEFAULT_APP_SETTINGS["default_seat_cost_usd"])}
+                            ) AS default_seat_cost_usd
                     ),
                     distinct_providers AS (
                         SELECT agent_type FROM daily_user_stats WHERE org_id = $1 AND user_identifier = $2 {agent_3}
@@ -1396,6 +1428,7 @@ class AnalyticsRepository:
                         fs.first_day,
                         fs.last_day,
                         wsm.has_provider_subs,
+                        wsm.default_seat_cost_usd,
                         ups.provider_seat_cost,
                         ups.matched_sub_count,
                         ups.provider_subscriptions
@@ -1421,6 +1454,11 @@ class AnalyticsRepository:
                     else None
                 )
                 has_subs = bool(fallback_map.get("has_provider_subs", False))
+                default_seat_cost = float(
+                    fallback_map["default_seat_cost_usd"]
+                    if fallback_map.get("default_seat_cost_usd") is not None
+                    else DEFAULT_APP_SETTINGS["default_seat_cost_usd"]
+                )
                 matched_count = int(fallback_map.get("matched_sub_count") or 0)
                 provider_cost = float(fallback_map.get("provider_seat_cost") or 0.0)
                 provider_subs = _parse_provider_subs(fallback_map.get("provider_subscriptions"))
@@ -1431,7 +1469,7 @@ class AnalyticsRepository:
                     monthly_seat_cost = 0.0
                     seat_cost_source = "provider_subscription"
                 else:
-                    monthly_seat_cost = 0.0
+                    monthly_seat_cost = round(default_seat_cost, 2)
                     seat_cost_source = "workspace_default"
                 profile = {
                     "user_identifier": fallback_map["user_identifier"],
@@ -2239,6 +2277,7 @@ class AnalyticsRepository:
                         sb.first_day,
                         sb.last_day,
                         wsm.has_provider_subs,
+                        wsm.default_seat_cost_usd,
                         ups.provider_seat_cost,
                         ups.matched_sub_count,
                         ups.provider_subscriptions
@@ -2262,6 +2301,11 @@ class AnalyticsRepository:
                     datetime.combine(fallback_map["last_day"], datetime.min.time(), tzinfo=UTC)
                     if fallback_map["last_day"]
                     else None
+                )
+                default_seat_cost = float(
+                    fallback_map["default_seat_cost_usd"]
+                    if fallback_map.get("default_seat_cost_usd") is not None
+                    else DEFAULT_APP_SETTINGS["default_seat_cost_usd"]
                 )
                 row = await conn.fetchrow(
                     """
@@ -2301,7 +2345,7 @@ class AnalyticsRepository:
                     cleaned_display,
                     cleaned_team or "Unassigned",
                     bool(is_licensed) if is_licensed_set and is_licensed is not None else False,
-                    cleaned_cost if cleaned_cost is not None else 0.0,
+                    cleaned_cost if cleaned_cost is not None else default_seat_cost,
                     first_seen,
                     last_seen,
                     cutoff_dormant,
@@ -2330,7 +2374,11 @@ class AnalyticsRepository:
                 effective_cost = 0.0
                 seat_source = "provider_subscription"
             else:
-                effective_cost = raw_manual_cost
+                effective_cost = float(
+                    fallback_map["default_seat_cost_usd"]
+                    if fallback_map.get("default_seat_cost_usd") is not None
+                    else DEFAULT_APP_SETTINGS["default_seat_cost_usd"]
+                )
                 seat_source = "workspace_default"
         else:
             effective_cost = float(row_map["monthly_seat_cost"])
