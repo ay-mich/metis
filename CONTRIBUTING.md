@@ -25,7 +25,7 @@ docker run --rm -d --name metis-dev-postgres -p 127.0.0.1:5432:5432 \
 # 2. Backend
 cd backend
 uv sync --extra dev
-INGEST_BACKEND=memory uv run uvicorn metis.main:app --reload --port 8000 --no-proxy-headers --no-access-log
+INGEST_BACKEND=memory uv run uvicorn metis.main:app --reload --port 8000 --no-proxy-headers --no-access-log --timeout-keep-alive 61
 
 # 3. Frontend (in a second terminal)
 cd frontend
