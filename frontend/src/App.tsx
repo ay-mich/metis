@@ -685,8 +685,11 @@ export default function App() {
         if (res.authenticated) {
           // Password sessions can only access the deployment's default workspace.
           const target = sharedWorkspaceId.current;
-          if (target && !(await api.workspaces()).workspaces.some((item) => item.id === target)) {
-            sharedWorkspaceId.current = null;
+          if (target || res.auth_mode === "hybrid") {
+            const { workspaces } = await api.workspaces();
+            sharedWorkspaceId.current = workspaces[0]?.id ?? null;
+          }
+          if (target && target !== sharedWorkspaceId.current) {
             setInviteError("Sign in with a workspace account to open this report.");
             navigate({ ...routeForTab("home"), agents: [], teams: [], startDate: "", endDate: "", days: 30 }, { replace: true });
           }
