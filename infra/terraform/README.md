@@ -2,7 +2,7 @@
 
 Metis separates the dashboard and OTLP edge from the broker worker in streamed deployments. Configure the browser access boundary, distinct database and Kafka logins, and broker retention before exposing a shared installation.
 
-For direct Uvicorn deployments, use `--no-access-log --no-proxy-headers`. Metis records grouped HTTP metrics and validates forwarding headers from explicitly trusted proxies.
+For direct Uvicorn deployments, use `--no-access-log --no-proxy-headers --timeout-keep-alive 61`. Metis records grouped HTTP metrics and validates forwarding headers from explicitly trusted proxies.
 
 CI blocks image secret findings and checks fixable high and critical advisories in Metis before publishing its image. It reports advisories in the pinned Compose service images separately. Before rolling out a shared Compose installation, run `.github/security/scan-images.sh` with `METIS_ENFORCE_IMAGE_POLICY=all` and the intended release image in `METIS_IMAGE_UNDER_TEST`, then resolve any vendor findings that would block the rollout.
 
