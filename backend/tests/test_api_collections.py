@@ -91,6 +91,17 @@ def test_collection_hook_stages_manual_refresh_and_preserves_local_edits(monkeyp
     monkeypatch.setattr(sys, "argv", ["generate.py"])
     generator.main()
     (folder / "personal.yml").write_text("private")
+    monkeypatch.setattr(sys, "argv", ["generate.py", "--check-index"])
+    git("add", "-u")
+    added = folder / "new.yml"
+    added.write_text(expected)
+    monkeypatch.setattr(generator, "render", lambda: {request: expected, added: expected})
+    with pytest.raises(SystemExit):
+        generator.main()
+    added.unlink()
+    monkeypatch.setattr(generator, "render", lambda: {request: expected})
+    generator.main()
+    git("reset", "--quiet")
     monkeypatch.setattr(sys, "argv", ["generate.py", "--stage"])
     generator.main()
     assert git("ls-files").splitlines() == ["bruno/report.yml"]

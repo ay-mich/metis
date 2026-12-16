@@ -482,6 +482,7 @@ def obsolete_files(files: dict[Path, str]) -> list[Path]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-index", action="store_true", help="Verify staged exports without writing")
     mode.add_argument("--stage", action="store_true", help="Stage only regenerated files")
     mode.add_argument(
         "--check",
@@ -494,7 +495,14 @@ def main() -> None:
     changed = [
         path for path, data in files.items() if not path.is_file() or path.read_text() != data
     ]
-    if args.check:
+    paths = [str(path.relative_to(ROOT)) for path in files]
+    if args.check_index:
+        tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT, text=True)
+        if set(paths).difference(tracked.split("\0")) or subprocess.run(
+            ["git", "diff", "--quiet", "--", "bruno", "metis.postman_collection.json"], cwd=ROOT
+        ).returncode:
+            parser.exit(1, "Include all generated exports in the staged commit.\n")
+    if args.check or args.check_index:
         if changed or obsolete:
             paths = "\n".join(str(path.relative_to(ROOT)) for path in changed + obsolete)
             parser.exit(
@@ -509,14 +517,9 @@ def main() -> None:
             )
             if dirty:
                 parser.exit(1, "Generated files have local changes. Review them before refreshing.\n")
-        for path in changed:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(files[path], encoding="utf-8")
-        for path in obsolete:
-            path.unlink()
         if args.stage:
             # A manual refresh can leave correct exports and deletions only in the working tree.
-            paths = [str(path.relative_to(ROOT)) for path in files]
+            paths.extend(str(path.relative_to(ROOT)) for path in obsolete)
             deleted = subprocess.check_output(
                 ["git", "ls-files", "--deleted", "-z", "--", "bruno"], cwd=ROOT, text=True
             )
@@ -531,7 +534,13 @@ def main() -> None:
                 )
                 if any(line[:1] not in (b" ", b"?") and line[1:2] != b" " for line in status.splitlines()):
                     parser.exit(1, "Generated exports have partially staged edits. Review the index first.\n")
-                subprocess.run(["git", "add", "--", *paths], cwd=ROOT, check=True)
+        for path in changed:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(files[path], encoding="utf-8")
+        for path in obsolete:
+            path.unlink()
+        if args.stage and paths:
+            subprocess.run(["git", "add", "--", *paths], cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":
