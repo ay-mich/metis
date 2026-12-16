@@ -3,9 +3,11 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { useTranslation } from "react-i18next";
 import {
   Activity,
+  Check,
   History,
   Home,
   KeyRound,
+  Link2,
   LogOut,
   Menu,
   MessageSquareText,
@@ -23,7 +25,7 @@ import { AlertBanner, Button } from "./components/ui";
 import { ReportExportLink } from "./components/ReportExportLink";
 import { SettingsLayout } from "./components/SettingsLayout";
 import { DemoWorkspacePreference } from "./components/DemoWorkspacePreference";
-import { DateRangePicker } from "./components/DateRangePicker";
+import { DateRangePicker, formatDateRangeLabel } from "./components/DateRangePicker";
 import { InfoTooltip } from "./components/InfoTooltip";
 import { InsightHeading } from "./components/InsightHeading";
 import { InsightSection } from "./components/InsightSection";
@@ -44,7 +46,8 @@ import { ReportRefreshContext } from "./lib/useAnalyticsData";
 import { useReportToday } from "./lib/useReportToday";
 import { INSIGHT_PAGES } from "./lib/insightPages";
 import {
-  buildUrlFromRoute,
+  buildSharePath,
+  buildShareUrl,
   isPlainLeftClick,
   parseRouteFromLocation,
   routeForTab,
@@ -52,6 +55,13 @@ import {
   type SettingsTab,
   type Tab,
 } from "./lib/router";
+import {
+  clearAllHeaderFilters,
+  reportReturnPath,
+  takeReportPath,
+  getActiveFilterChips,
+  removeFilterChip,
+} from "./lib/headerFilters";
 
 const sourceUrl: string | undefined = import.meta.env.VITE_METIS_SOURCE_URL;
 
@@ -135,6 +145,8 @@ function parseOidcErrorParam(search: string): string | null {
 }
 
 function getInitialRoute(): RouteState {
+  const report = takeReportPath(window.location.search, sessionStorage);
+  if (report) window.history.replaceState(null, "", report);
   const savedWs = window.localStorage.getItem("metis_workspace");
   const fallbackWs: WorkspaceMode = savedWs === "demo" ? "demo" : "live";
   let initial = parseRouteFromLocation(
@@ -146,13 +158,22 @@ function getInitialRoute(): RouteState {
     initial = { ...initial, workspace: "live", settingsSection: "workspace" };
   }
   setApiWorkspace(initial.workspace);
-  window.localStorage.setItem("metis_workspace", initial.workspace);
+  if (!new URLSearchParams(window.location.search).has("workspace")) {
+    window.localStorage.setItem("metis_workspace", initial.workspace);
+  }
   return initial;
 }
 
 export default function App() {
   const { t } = useTranslation();
   const [route, setRoute] = useState<RouteState>(getInitialRoute);
+  // Keep a linked workspace scoped to this tab until the user switches workspaces.
+  const sharedWorkspaceId = useRef(
+    route.workspace === "live" ? new URLSearchParams(window.location.search).get("workspace_id") : null
+  );
+  const viewUrl = useCallback(
+    (state: RouteState) => buildSharePath(state, sharedWorkspaceId.current), []
+  );
   const appSettings = useAppSettings();
   const today = useReportToday(appSettings.timezone);
   const { requestedCurrency, usingFallback } = getMoneyDisplay();
@@ -178,6 +199,8 @@ export default function App() {
   const analyticsFilters = { days, startDate, endDate, team: teamParam, agent: agentParam };
 
   const [reportRefresh, setReportRefresh] = useState(0);
+  const [linkCopyState, setLinkCopyState] = useState<"idle" | "copied" | "failed">("idle");
+  const linkCopyTimerRef = useRef<number | null>(null);
   const [teams, setTeams] = useState<string[]>([]);
   const [settingsData, setSettingsData] = useState<AppSettingsResponse | null>(null);
   const [settingsFailed, setSettingsFailed] = useState(false);
@@ -284,7 +307,7 @@ export default function App() {
 
   // Normalize unknown/legacy URLs on initial load without adding a history entry
   useEffect(() => {
-    const canonical = buildUrlFromRoute(route);
+    const canonical = viewUrl(route);
     const current = `${window.location.pathname}${window.location.search}`;
     if (canonical !== current && !new URLSearchParams(window.location.search).has("invite")) {
       window.history.replaceState(null, "", canonical);
@@ -295,6 +318,12 @@ export default function App() {
   // Sync browser Back/Forward navigation via popstate
   useEffect(() => {
     const onPopState = () => {
+      const targetId = new URLSearchParams(window.location.search).get("workspace_id");
+      if (targetId !== sharedWorkspaceId.current) {
+        // Re-check membership before restoring a different workspace from browser history.
+        window.location.reload();
+        return;
+      }
       let next = parseRouteFromLocation(
         window.location.pathname,
         window.location.search,
@@ -302,7 +331,7 @@ export default function App() {
       );
       if (authenticated && next.workspace === "demo" && !demoModeRef.current) {
         next = { ...next, ...routeForTab("home"), workspace: "live", agents: [], teams: [] };
-        window.history.replaceState(null, "", buildUrlFromRoute(next));
+        window.history.replaceState(null, "", viewUrl(next));
       }
       const wsChanged = next.workspace !== workspaceRef.current;
       if (wsChanged) {
@@ -312,7 +341,6 @@ export default function App() {
         setSettingsData(null);
         setShowOnboarding(false);
         setApiWorkspace(next.workspace);
-        window.localStorage.setItem("metis_workspace", next.workspace);
         if (authenticated) {
           loadTeams();
           loadSetup(next.workspace === "demo" || role !== "admin");
@@ -347,7 +375,7 @@ export default function App() {
       const prev = routeRef.current;
       const next: RouteState = { ...prev, ...patch };
       routeRef.current = next;
-      const nextUrl = buildUrlFromRoute(next);
+      const nextUrl = viewUrl(next);
       const currentUrl = `${window.location.pathname}${window.location.search}`;
       if (nextUrl !== currentUrl) {
         if (options?.replace) {
@@ -372,7 +400,7 @@ export default function App() {
       setRoute(next);
       setMobileNavOpen(false);
     },
-    []
+    [viewUrl]
   );
 
   const navigateTab = useCallback((nextTab: Tab) => navigate(routeForTab(nextTab)), [navigate]);
@@ -388,7 +416,10 @@ export default function App() {
   const selectNamedWorkspace = useCallback((workspace: WorkspaceSummary, preserveRoute = false) => {
     setApiWorkspaceSlug(workspace.slug);
     setActiveWorkspaceSlug(workspace.slug);
-    window.localStorage.setItem("metis_workspace_slug", workspace.slug);
+    if (!preserveRoute || sharedWorkspaceId.current !== workspace.id) {
+      sharedWorkspaceId.current = null;
+      window.localStorage.setItem("metis_workspace_slug", workspace.slug);
+    }
     setRole(workspace.role === "viewer" ? "viewer" : "admin");
     setTeams([]);
     setSetupData(null);
@@ -447,14 +478,14 @@ export default function App() {
 
   const getUserHref = useCallback(
     (userIdentifier: string) =>
-      buildUrlFromRoute({
+      viewUrl({
         ...route,
         selectedUser: userIdentifier,
         selectedTool: null,
         selectedModel: null,
         selectedClient: null,
       }),
-    [route]
+    [route, viewUrl]
   );
   const selectUser = useCallback(
     (userIdentifier: string) =>
@@ -467,8 +498,8 @@ export default function App() {
     [navigate]
   );
   const getToolHref = useCallback(
-    (name: string) => buildUrlFromRoute({ ...route, selectedTool: name }),
-    [route]
+    (name: string) => viewUrl({ ...route, selectedTool: name }),
+    [route, viewUrl]
   );
   const selectTool = useCallback(
     (toolName: string) =>
@@ -481,8 +512,8 @@ export default function App() {
     [navigate]
   );
   const getModelHref = useCallback(
-    (name: string) => buildUrlFromRoute({ ...route, selectedModel: name }),
-    [route]
+    (name: string) => viewUrl({ ...route, selectedModel: name }),
+    [route, viewUrl]
   );
   const selectModel = useCallback(
     (modelName: string) =>
@@ -496,8 +527,8 @@ export default function App() {
   );
   const getClientHref = useCallback(
     (agent: string, version: string) =>
-      buildUrlFromRoute({ ...route, selectedClient: { agent, version } }),
-    [route]
+      viewUrl({ ...route, selectedClient: { agent, version } }),
+    [route, viewUrl]
   );
   const selectClient = useCallback(
     (agentType: string, clientVersion: string) =>
@@ -535,6 +566,7 @@ export default function App() {
 
   const handleWorkspaceChange = (next: WorkspaceMode, destination?: Tab) => {
     if (next === workspace) return;
+    sharedWorkspaceId.current = null;
     setTeams([]);
     setSetupData(null);
     setAppSettings(DEFAULT_APP_SETTINGS);
@@ -627,7 +659,14 @@ export default function App() {
           setWorkspaces(result.workspaces);
           const saved = invitation?.workspace.slug ?? window.localStorage.getItem("metis_workspace_slug");
           const checkoutWorkspace = checkoutReturnWorkspace(result.workspaces, billingReturnRef.current?.workspaceId);
-          const chosen = checkoutWorkspace ?? result.workspaces.find((workspace) => workspace.slug === saved)
+          const requestedId = invitation || billingReturnRef.current ? null : sharedWorkspaceId.current;
+          const linked = result.workspaces.find((item) => item.id === requestedId);
+          sharedWorkspaceId.current = linked?.id ?? null;
+          if (requestedId && !linked) {
+            setInviteError("You do not have access to the workspace in this link.");
+            navigate({ ...routeForTab("home"), teams: [], agents: [], startDate: undefined, endDate: undefined, days: 30 }, { replace: true });
+          }
+          const chosen = checkoutWorkspace ?? linked ?? result.workspaces.find((workspace) => workspace.slug === saved)
             ?? result.workspaces[0];
           if (billingReturnRef.current && !checkoutWorkspace) {
             setBillingReturn(null);
@@ -644,6 +683,16 @@ export default function App() {
           return;
         }
         if (res.authenticated) {
+          // Password sessions can only access the deployment's default workspace.
+          const target = sharedWorkspaceId.current;
+          if (target || res.auth_mode === "hybrid") {
+            const { workspaces } = await api.workspaces();
+            sharedWorkspaceId.current = workspaces[0]?.id ?? null;
+          }
+          if (target && target !== sharedWorkspaceId.current) {
+            setInviteError("Sign in with a workspace account to open this report.");
+            navigate({ ...routeForTab("home"), agents: [], teams: [], startDate: "", endDate: "", days: 30 }, { replace: true });
+          }
           loadTeams();
           loadSetup(activeMode === "demo" || res.role !== "admin");
           loadSettings();
@@ -738,6 +787,12 @@ export default function App() {
   }, [navigateTab]);
 
   useEffect(() => onSessionExpired(clearSession), [clearSession]);
+
+  useEffect(() => () => {
+    if (linkCopyTimerRef.current !== null) {
+      window.clearTimeout(linkCopyTimerRef.current);
+    }
+  }, []);
 
   // Keep document.title in sync with every route
   useEffect(() => {
@@ -849,9 +904,14 @@ export default function App() {
                 billingReturn ? `/settings/workspace?${new URLSearchParams({
                   billing: billingReturn.result,
                   ...(billingReturn.workspaceId ? { billing_workspace: billingReturn.workspaceId } : {}),
-                })}` : buildUrlFromRoute(route)
+                })}` : buildSharePath(route, sharedWorkspaceId.current)
               )}`}
-              onClick={() => {
+              onClick={(event) => {
+                if (!billingReturn) {
+                  const report = buildSharePath(route, sharedWorkspaceId.current);
+                  event.currentTarget.href = "/api/v1/auth/oidc/start?redirect_to=" +
+                    encodeURIComponent(reportReturnPath(report, sessionStorage));
+                }
                 setOidcError(null);
                 const invite = new URLSearchParams(window.location.search).get("invite");
                 if (invite) sessionStorage.setItem("metis_pending_invite", invite);
@@ -945,6 +1005,50 @@ export default function App() {
   const usesReportCalendar = !["setup", "keys", "settings", "profile", "exports"].includes(tab)
     || Boolean(selectedUser || selectedTool || selectedModel || selectedClient);
   const reportCalendarKey = usesReportCalendar ? `${appSettings.timezone}:${startDate ? "" : today}` : "";
+  const showHeaderFilters = hasWorkspace && (usesReportCalendar || tab === "exports");
+  const canFilterProviders =
+    showHeaderFilters &&
+    tab !== "telemetry" &&
+    !selectedClient &&
+    Boolean(selectedUser || selectedTool || selectedModel || (tab !== "changes" && tab !== "system"));
+  const canFilterTeams =
+    showHeaderFilters &&
+    !selectedUser &&
+    tab !== "changes" &&
+    tab !== "system" &&
+    tab !== "telemetry";
+  const activeFilterChips = getActiveFilterChips(route, {
+    includeProviders: canFilterProviders,
+    includeTeams: canFilterTeams,
+    includeDateRange: showHeaderFilters,
+    dateRangeLabel:
+      startDate && endDate ? formatDateRangeLabel({ days, startDate, endDate }) : undefined,
+  });
+
+  const handleCopyLink = async () => {
+    if (linkCopyTimerRef.current !== null) {
+      window.clearTimeout(linkCopyTimerRef.current);
+      linkCopyTimerRef.current = null;
+    }
+    const canonicalUrl = buildShareUrl(window.location.origin, route, activeWorkspace?.id ?? sharedWorkspaceId.current);
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard API unavailable");
+      }
+      await navigator.clipboard.writeText(canonicalUrl);
+      setLinkCopyState("copied");
+      linkCopyTimerRef.current = window.setTimeout(() => {
+        setLinkCopyState("idle");
+        linkCopyTimerRef.current = null;
+      }, 1500);
+    } catch {
+      setLinkCopyState("failed");
+      linkCopyTimerRef.current = window.setTimeout(() => {
+        setLinkCopyState("idle");
+        linkCopyTimerRef.current = null;
+      }, 2000);
+    }
+  };
 
   const renderNavList = (items: readonly NavItem[], labelId: string) => (
     <ul aria-labelledby={labelId} className="space-y-1">
@@ -952,7 +1056,7 @@ export default function App() {
         const isDetail = Boolean(selectedUser || selectedTool || selectedModel || selectedClient || selectedProvider || selectedKeyId);
         const isExactPage = tab === id && !isDetail;
         const highlighted = tab === id || (id === "settings" && tab === "exports");
-        const href = buildUrlFromRoute({ ...route, ...routeForTab(id) });
+        const href = viewUrl({ ...route, ...routeForTab(id) });
         return (
           <li key={id}>
             <a
@@ -989,7 +1093,7 @@ export default function App() {
     <>
       <div className="flex items-center justify-between border-b border-slate-800 px-5 py-4">
         <a
-          href={buildUrlFromRoute({ ...route, ...routeForTab("home") })}
+          href={viewUrl({ ...route, ...routeForTab("home") })}
           onClick={(e) => {
             if (isPlainLeftClick(e)) {
               e.preventDefault();
@@ -1064,7 +1168,7 @@ export default function App() {
         </div>}
         {workspace === "demo" && (
           <a
-            href={buildUrlFromRoute(settingsTabRoute("workspace"))}
+            href={viewUrl(settingsTabRoute("workspace"))}
             aria-current={demoSettings ? "page" : undefined}
             onClick={(event) => {
               if (!isPlainLeftClick(event)) return;
@@ -1137,7 +1241,7 @@ export default function App() {
           {(authUser || authMode !== "none" || demoAvailable) && (
             <div className="flex items-center gap-1.5">
               <a
-                href={buildUrlFromRoute({ ...route, ...routeForTab("profile") })}
+                href={viewUrl({ ...route, ...routeForTab("profile") })}
                 aria-current={tab === "profile" ? "page" : undefined}
                 onClick={(e) => {
                   if (isPlainLeftClick(e)) {
@@ -1275,10 +1379,9 @@ export default function App() {
             )}
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            {!(authUser && workspace === "live" && workspaces.length === 0) &&
-              (usesReportCalendar || tab === "exports") && (
+            {showHeaderFilters && (
               <>
-                {tab !== "telemetry" && (selectedUser || selectedTool || selectedModel || (tab !== "changes" && tab !== "system")) && !selectedClient && availableAgents.length > 0 && (
+                {canFilterProviders && availableAgents.length > 0 && (
                   <div className="inline-flex items-center gap-1">
                     <ProviderMultiSelect
                       options={availableAgents}
@@ -1288,7 +1391,7 @@ export default function App() {
                     <InfoTooltip tooltipKey="provider_filter" />
                   </div>
                 )}
-                {!selectedUser && tab !== "changes" && tab !== "system" && tab !== "telemetry" && (
+                {canFilterTeams && (
                   <div className="inline-flex items-center gap-1">
                     <TeamMultiSelect
                       teams={teams}
@@ -1331,8 +1434,47 @@ export default function App() {
             {hasWorkspace && (
               <div className="flex shrink-0 items-center gap-1.5">
                 {canExportReports && exportReport && tab !== "exports" && (
-                  <ReportExportLink href={buildUrlFromRoute(exportRoute)} onNavigate={() => navigate(exportRoute)} />
+                  <ReportExportLink href={viewUrl(exportRoute)} onNavigate={() => navigate(exportRoute)} />
                 )}
+                <button
+                  type="button"
+                  onClick={handleCopyLink}
+                  title={getTooltip("copy_link").text}
+                  aria-label={
+                    linkCopyState === "copied"
+                      ? "Copied link to clipboard"
+                      : linkCopyState === "failed"
+                        ? "Could not copy link"
+                        : "Copy link to current view"
+                  }
+                  className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
+                    linkCopyState === "copied"
+                      ? "border-emerald-300 bg-emerald-50 text-emerald-700"
+                      : linkCopyState === "failed"
+                        ? "border-rose-300 bg-rose-50 text-rose-700"
+                        : "border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                  }`}
+                >
+                  {linkCopyState === "copied" ? (
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>
+                    {linkCopyState === "copied"
+                      ? "Copied"
+                      : linkCopyState === "failed"
+                        ? "Copy failed"
+                        : "Copy link"}
+                  </span>
+                </button>
+                <span className="sr-only" role="status" aria-live="polite">
+                  {linkCopyState === "copied"
+                    ? "Copied"
+                    : linkCopyState === "failed"
+                      ? "Could not copy link"
+                      : ""}
+                </span>
                 <button
                   type="button"
                   onClick={refreshPage}
@@ -1346,6 +1488,48 @@ export default function App() {
               </div>
             )}
           </div>
+          {activeFilterChips.length > 0 && (
+            <div
+              aria-label="Active filters"
+              className="flex w-full flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2.5"
+            >
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500">
+                Active filters
+                <InfoTooltip tooltipKey="active_filter_chips" />
+              </span>
+              {activeFilterChips.map((chip) => (
+                <span
+                  key={chip.id}
+                  className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-800"
+                >
+                  <span className="max-w-[240px] truncate">{chip.label}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      navigate(
+                        removeFilterChip(route, chip, appSettings.default_date_range_days),
+                        { replace: true }
+                      )
+                    }
+                    aria-label={chip.ariaLabel}
+                    className="inline-flex h-4 w-4 items-center justify-center rounded-full text-indigo-600 transition hover:bg-indigo-200/70 hover:text-indigo-900 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-600"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </span>
+              ))}
+              <button
+                type="button"
+                onClick={() =>
+                  navigate(clearAllHeaderFilters(appSettings.default_date_range_days), { replace: true })
+                }
+                aria-label="Clear all active filters"
+                className="ml-auto rounded-md px-2 py-0.5 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+              >
+                Clear filters
+              </button>
+            </div>
+          )}
         </header>
 
         {usingFallback && (
@@ -1375,7 +1559,7 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setInviteError(null)}
-                    aria-label="Dismiss invitation error"
+                    aria-label="Dismiss workspace error"
                     className="rounded p-1 opacity-70 hover:opacity-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600"
                   >
                     <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1482,7 +1666,7 @@ export default function App() {
               startDate={startDate}
               endDate={endDate}
               setup={setupData}
-              setupHref={isAdmin ? buildUrlFromRoute({ ...route, ...routeForTab("setup") }) : undefined}
+              setupHref={isAdmin ? viewUrl({ ...route, ...routeForTab("setup") }) : undefined}
               onSetup={() => navigateTab("setup")}
               canManage={isAdmin}
               onBack={() => navigateTab("telemetry")}
@@ -1520,7 +1704,7 @@ export default function App() {
                   {...analyticsFilters}
                   includeCaptures={isAdmin && setupData?.privacy_mode === "full_capture"}
                   includeSystemHealth={isAdmin}
-                  getReportHref={(reportTab) => buildUrlFromRoute({
+                  getReportHref={(reportTab) => viewUrl({
                     ...route,
                     ...routeForTab(reportTab),
                     adoptionInterval: reportTab === "adoption" ? "week" : undefined,
@@ -1653,7 +1837,7 @@ export default function App() {
                   onRedoOnboarding={() => setShowOnboarding(true)}
                   onOpenApiKeys={() => navigateTab("keys")}
                   onInspectProvider={(providerId) => navigate({ tab: "telemetry", selectedProvider: providerId })}
-                  telemetryHref={buildUrlFromRoute({ ...route, tab: "telemetry" })}
+                  telemetryHref={viewUrl({ ...route, tab: "telemetry" })}
                   onTelemetry={() => navigateTab("telemetry")}
                 />
               )}
@@ -1662,9 +1846,9 @@ export default function App() {
                   days={days}
                   startDate={startDate}
                   endDate={endDate}
-                  setupHref={isAdmin ? buildUrlFromRoute({ ...route, tab: "setup" }) : undefined}
+                  setupHref={isAdmin ? viewUrl({ ...route, tab: "setup" }) : undefined}
                   onSetup={() => navigateTab("setup")}
-                  providerHref={(id) => buildUrlFromRoute({ ...route, tab: "telemetry", selectedProvider: id })}
+                  providerHref={(id) => viewUrl({ ...route, tab: "telemetry", selectedProvider: id })}
                   onProvider={(id) => navigate({ tab: "telemetry", selectedProvider: id })}
                   onOpenView={(nextTab, id) => navigate({ tab: nextTab, agents: [id], teams: [] })}
                 />
@@ -1681,7 +1865,7 @@ export default function App() {
                   current={settingsTab}
                   demo={workspace === "demo"}
                   links={SETTINGS_TABS.filter(({ id }) => isAdmin || id === "exports" || (workspace === "demo" && id === "workspace"))
-                    .map(({ id, label }) => ({ id, label, href: buildUrlFromRoute(settingsTabRoute(id)) }))}
+                    .map(({ id, label }) => ({ id, label, href: viewUrl(settingsTabRoute(id)) }))}
                   onNavigate={(section) => navigate(settingsTabRoute(section))}
                 >
                   <ReportErrorBoundary key={settingsTab}>

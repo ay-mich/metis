@@ -233,6 +233,14 @@ const TOOLTIPS = {
     title: "Refresh report data",
     text: "Fetch the latest data for this workspace and keep the current filters.",
   },
+  copy_link: {
+    title: "Copy shareable link",
+    text: "Copies the canonical URL for this view and its active workspace and report filters to your clipboard.",
+  },
+  active_filter_chips: {
+    title: "Active filters",
+    text: "Shows currently applied provider, team, and custom date filters. Dismiss individual chips or clear all filters at once.",
+  },
   overview_active_developers: {
     title: "Daily active developers",
     text: "Distinct developers with observed coding-agent activity on each workspace calendar day.",
