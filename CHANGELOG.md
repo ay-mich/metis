@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Run image checks alongside tests and combine Git history scans in the required security job. Pull requests skip the container build or broker tests when the affected files cannot change those checks.
+
 ### Added
 - **Header Copy Link & Active Filter Chips**: Added a **Copy link** button next to export/refresh in `frontend/src/App.tsx` (with accessible `"Copied"` confirmation state via `buildShareUrl`) and dismissible active filter chips for selected **Providers**, **Teams**, and custom date ranges with a one-click **Clear filters** action (`frontend/src/lib/headerFilters.ts`), backed by tooltip entries in `frontend/src/lib/tooltips.ts` and unit tests in `frontend/tests/headerFilters.test.mjs`.
 - **Multi-Currency ECB Display Options**: Expanded `display_currency` preferences beyond `auto`/`USD`/`AUD` to support `EUR`, `GBP`, `CAD`, `NZD`, `SGD`, and `JPY` using cached daily ECB cross-rates (`backend/metis/analytics/exchange_rates.py`, `GET/PUT /api/v1/settings` with audit logging), updated `frontend/src/lib/money.ts`, `AppSettingsPage`, fallback banners, and tooltips while keeping storage and CSV exports in USD.

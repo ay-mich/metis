@@ -62,7 +62,7 @@ def scan(target: Path, report_dir: Path, mode: str) -> int:
         "--ignore-gitleaks-allow", "--report-format", "json", "--report-path", f"/reports/{mode}.json",
     ]
     if mode == "git":
-        args.append("--log-opts=--all")
+        args.append("--log-opts=--all -m")
     status = subprocess.run([*args, "."], check=False).returncode
     if status and report.is_file():
         for item in json.loads(report.read_text()) or []:
