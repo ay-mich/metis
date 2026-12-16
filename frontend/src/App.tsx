@@ -48,7 +48,6 @@ import { INSIGHT_PAGES } from "./lib/insightPages";
 import {
   buildSharePath,
   buildShareUrl,
-  buildUrlFromRoute,
   isPlainLeftClick,
   parseRouteFromLocation,
   routeForTab,
@@ -172,9 +171,9 @@ export default function App() {
   const sharedWorkspaceId = useRef(
     route.workspace === "live" ? new URLSearchParams(window.location.search).get("workspace_id") : null
   );
-  const viewUrl = useCallback((state: RouteState) => sharedWorkspaceId.current
-    ? buildSharePath(state, sharedWorkspaceId.current)
-    : buildUrlFromRoute(state), []);
+  const viewUrl = useCallback(
+    (state: RouteState) => buildSharePath(state, sharedWorkspaceId.current), []
+  );
   const appSettings = useAppSettings();
   const today = useReportToday(appSettings.timezone);
   const { requestedCurrency, usingFallback } = getMoneyDisplay();
@@ -308,9 +307,7 @@ export default function App() {
 
   // Normalize unknown/legacy URLs on initial load without adding a history entry
   useEffect(() => {
-    const canonical = new URLSearchParams(window.location.search).has("workspace")
-      ? buildSharePath(route, sharedWorkspaceId.current)
-      : viewUrl(route);
+    const canonical = viewUrl(route);
     const current = `${window.location.pathname}${window.location.search}`;
     if (canonical !== current && !new URLSearchParams(window.location.search).has("invite")) {
       window.history.replaceState(null, "", canonical);
@@ -334,7 +331,7 @@ export default function App() {
       );
       if (authenticated && next.workspace === "demo" && !demoModeRef.current) {
         next = { ...next, ...routeForTab("home"), workspace: "live", agents: [], teams: [] };
-        window.history.replaceState(null, "", buildUrlFromRoute(next));
+        window.history.replaceState(null, "", viewUrl(next));
       }
       const wsChanged = next.workspace !== workspaceRef.current;
       if (wsChanged) {
@@ -344,7 +341,6 @@ export default function App() {
         setSettingsData(null);
         setShowOnboarding(false);
         setApiWorkspace(next.workspace);
-        window.localStorage.setItem("metis_workspace", next.workspace);
         if (authenticated) {
           loadTeams();
           loadSetup(next.workspace === "demo" || role !== "admin");
@@ -687,7 +683,9 @@ export default function App() {
           return;
         }
         if (res.authenticated) {
-          if (sharedWorkspaceId.current) {
+          // Password sessions can only access the deployment's default workspace.
+          const target = sharedWorkspaceId.current;
+          if (target && !(await api.workspaces()).workspaces.some((item) => item.id === target)) {
             sharedWorkspaceId.current = null;
             setInviteError("Sign in with a workspace account to open this report.");
             navigate({ ...routeForTab("home"), agents: [], teams: [], startDate: "", endDate: "", days: 30 }, { replace: true });
@@ -1029,7 +1027,7 @@ export default function App() {
       window.clearTimeout(linkCopyTimerRef.current);
       linkCopyTimerRef.current = null;
     }
-    const canonicalUrl = buildShareUrl(window.location.origin, route, activeWorkspace?.id);
+    const canonicalUrl = buildShareUrl(window.location.origin, route, activeWorkspace?.id ?? sharedWorkspaceId.current);
     try {
       if (!navigator.clipboard?.writeText) {
         throw new Error("Clipboard API unavailable");

@@ -150,10 +150,12 @@ test("long sign-in returns restore the exact report only once in the originating
   assert.equal(reportReturnPath("/seats", storage), "/seats");
   const path = "/spend?workspace=live&workspace_id=b&team=" + "team".repeat(150) + "&days=7";
   const redirect = reportReturnPath(path, storage);
+  const other = reportReturnPath(path + "&team=Core", storage);
   assert.ok(redirect.length < 512);
   const search = new URL(redirect, "https://metis.example.com").search;
   assert.equal(takeReportPath("?resume_report=wrong", storage), null);
   assert.equal(takeReportPath(search, storage), path);
   assert.equal(takeReportPath(search, storage), null);
+  assert.equal(takeReportPath(other.slice(1), storage), path + "&team=Core");
   assert.equal(values.size, 0);
 });

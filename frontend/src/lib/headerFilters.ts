@@ -118,16 +118,15 @@ export function clearAllHeaderFilters(defaultDays: number): Partial<RouteState> 
 export function reportReturnPath(path: string, storage: Storage): string {
   if (path.length <= 512) return path;
   const nonce = crypto.randomUUID();
-  storage.setItem("metis_report_path", path);
-  storage.setItem("metis_report_nonce", nonce);
+  storage.setItem("metis_report_path:" + nonce, path);
   return "/?resume_report=" + nonce;
 }
 
 export function takeReportPath(search: string, storage: Storage): string | null {
   const nonce = new URLSearchParams(search).get("resume_report");
-  if (!nonce || nonce !== storage.getItem("metis_report_nonce")) return null;
-  const path = storage.getItem("metis_report_path");
-  storage.removeItem("metis_report_nonce");
-  storage.removeItem("metis_report_path");
+  if (!nonce) return null;
+  const key = "metis_report_path:" + nonce;
+  const path = storage.getItem(key);
+  storage.removeItem(key);
   return path?.startsWith("/") && !path.startsWith("//") && !path.includes("\\") ? path : null;
 }
