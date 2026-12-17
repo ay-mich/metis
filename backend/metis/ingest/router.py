@@ -4,6 +4,7 @@ import asyncio
 import ipaddress
 import json
 import logging
+import re
 import time
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable
@@ -26,6 +27,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTracePartialSuccess,
     ExportTraceServiceResponse,
 )
+from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from metis.auth import (
@@ -35,6 +37,7 @@ from metis.auth import (
     extract_bearer_token,
 )
 from metis.config import settings
+from metis.db import safe_key_prefix
 from metis.ingest.allowlist import safe_metadata_text
 from metis.ingest.otlp import (
     InvalidEventTimestampError,
@@ -54,7 +57,7 @@ from metis.ingest.stream import (
 )
 from metis.ingest.worker import IngestWorker
 from metis.models import ContentCapture, IngestItem, KeyUsageEvent
-from metis.tenant import control_connection
+from metis.tenant import control_connection, tenant_connection
 
 logger = logging.getLogger("metis.ingest.router")
 
@@ -69,7 +72,7 @@ class SlidingWindowRateLimiter:
         self.max_buckets = max_buckets
         self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
 
-    def can_allow(self, key: str) -> bool:
+    def can_allow(self, key: str, *, reserve: int = 0) -> bool:
         if self.max_requests <= 0:
             return True
         now = time.monotonic()
@@ -84,7 +87,7 @@ class SlidingWindowRateLimiter:
             return len(self._buckets) < self.max_buckets
         while bucket and bucket[0] <= cutoff:
             bucket.popleft()
-        return len(bucket) < self.max_requests
+        return len(bucket) < self.max_requests - reserve
 
     def allow(self, key: str) -> bool:
         if self.max_requests <= 0:
@@ -156,9 +159,13 @@ def _client_ip(request: Request) -> str:
 
 class _IngestAdmission:
     def __init__(self) -> None:
+        self.replay_ip = SlidingWindowRateLimiter(settings.ingest_rate_limit_per_min)
         self.by_key = SlidingWindowRateLimiter(settings.ingest_key_rate_limit_per_min)
+        self.by_org = SlidingWindowRateLimiter(settings.ingest_org_rate_limit_per_min)
+        self.by_org_replay = SlidingWindowRateLimiter(settings.ingest_org_replay_rate_limit_per_min)
         self.global_limit = SlidingWindowRateLimiter(settings.ingest_global_rate_limit_per_min)
         self.concurrent = asyncio.Semaphore(settings.ingest_max_concurrent_requests)
+        self.in_flight: int = 0
 
 
 def _ingest_admission(request: Request) -> _IngestAdmission:
@@ -178,19 +185,64 @@ def _rate_limit_response() -> HTTPException:
 
 
 async def _limit_concurrent_ingest(request: Request) -> AsyncIterator[None]:
-    _enforce_rate_limit(request)
-    request.state.resolved_ingest_key = await _authenticate_otlp(request)
+    replay = request.headers.get("x-metis-traffic-class", "").strip().lower() == "replay"
     admission = _ingest_admission(request)
-    if not admission.global_limit.allow("ingest"):
-        raise _rate_limit_response()
+    if replay:
+        # Bound unauthenticated retries without charging rejected replays to live clients.
+        if not admission.replay_ip.allow(_client_ip(request)):
+            raise _rate_limit_response()
+    else:
+        _enforce_rate_limit(request)
+    resolved = await _authenticate_otlp(request)
+    request.state.resolved_ingest_key = resolved
+    budgets = [
+        (admission.by_key, str(resolved.key_id)),
+        (admission.by_org, str(resolved.org_id)),
+        (admission.global_limit, "ingest"),
+    ]
+    if replay:
+        limiter = getattr(request.app.state, "ingest_rate_limiter", None)
+        if limiter is not None:
+            budgets.append((limiter, _client_ip(request)))
+        if not admission.by_org_replay.can_allow(str(resolved.org_id)):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Workspace replay rate limit exceeded; live telemetry prioritized",
+                headers={"Retry-After": "15"},
+            )
+        available_slots = settings.ingest_max_concurrent_requests - admission.in_flight
+        if (
+            settings.ingest_replay_concurrency_reserve > 0
+            and settings.ingest_replay_concurrency_reserve < settings.ingest_max_concurrent_requests
+            and available_slots <= settings.ingest_replay_concurrency_reserve
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Replay throttled to prioritize live telemetry",
+                headers={"Retry-After": "5"},
+            )
     if admission.concurrent.locked():
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many concurrent OTLP requests",
             headers={"Retry-After": "5"},
         )
+    # No await between checking and charging. Reserve the last quarter of
+    # each shared minute budget for live traffic whenever capacity permits.
+    for limit, bucket in budgets:
+        reserve = (limit.max_requests + 3) // 4 if replay and limit.max_requests > 1 else 0
+        if not limit.can_allow(bucket, reserve=reserve):
+            raise _rate_limit_response()
+    if replay:
+        admission.by_org_replay.allow(str(resolved.org_id))
+    for limit, bucket in budgets:
+        limit.allow(bucket)
     async with admission.concurrent:
-        yield
+        admission.in_flight += 1
+        try:
+            yield
+        finally:
+            admission.in_flight -= 1
 
 
 router = APIRouter(tags=["otlp"], dependencies=[Depends(_limit_concurrent_ingest)])
@@ -261,8 +313,6 @@ async def _authenticate_otlp(request: Request):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or revoked ingest key",
         )
-    if not _ingest_admission(request).by_key.allow(str(resolved.key_id)):
-        raise _rate_limit_response()
     return resolved
 
 
@@ -818,8 +868,167 @@ async def get_agent_config(
     raw_privacy = row["privacy_mode"] if row and "privacy_mode" in row else resolved.privacy_mode
     privacy_mode = "full_capture" if raw_privacy == "full_capture" else "privacy_first"
     return {
+        "workspace_id": str(resolved.org_id),
         "enabled_agents": enabled_agents,
         "privacy_mode": privacy_mode,
         "capture_content": privacy_mode == "full_capture",
         "default_team": resolved.default_team,
+    }
+
+
+_COLLECTOR_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+
+
+class CollectorHeartbeatRequest(BaseModel):
+    collector_id: str = Field(min_length=1, max_length=128)
+    hostname: str = Field(default="", max_length=255)
+    developer_identifier: str | None = Field(default=None, max_length=320)
+    collector_version: str = Field(default="", max_length=64)
+    os_platform: str = Field(default="", max_length=64)
+    deployment_mode: Literal["local", "gateway"] = "local"
+    status: Literal["healthy", "degraded", "offline", "paused", "auth_error", "recovering"] = "healthy"
+    pending_events: int = Field(default=0, ge=0)
+    pending_bytes: int = Field(default=0, ge=0)
+    max_buffer_bytes: int = Field(default=536_870_912, gt=0)
+    dropped_events: int = Field(default=0, ge=0)
+    rejected_events: int = Field(default=0, ge=0)
+    oldest_pending_event_at: datetime | None = None
+    last_successful_delivery_at: datetime | None = None
+
+    @field_validator("collector_id")
+    @classmethod
+    def _validate_collector_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > 128 or not _COLLECTOR_ID_RE.fullmatch(cleaned):
+            raise ValueError("collector_id must contain only [A-Za-z0-9._:-]")
+        return cleaned
+
+    @field_validator("oldest_pending_event_at", "last_successful_delivery_at")
+    @classmethod
+    def _normalize_utc(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+@router.post("/v1/collectors/heartbeat")
+async def collector_heartbeat(
+    request: Request,
+    payload: CollectorHeartbeatRequest,
+    resolved: Annotated[ResolvedKey, Depends(_authenticate_otlp)],
+) -> dict:
+    """Register or refresh health status for a local or gateway Metis collector."""
+    hostname = (safe_metadata_text(payload.hostname) or "")[:255] if payload.hostname else ""
+    developer_identifier = (
+        safe_metadata_text(payload.developer_identifier, identifier=True)
+        if payload.developer_identifier
+        else None
+    )
+    if developer_identifier is not None:
+        developer_identifier = developer_identifier[:320]
+    collector_version = (
+        (safe_metadata_text(payload.collector_version) or "")[:64]
+        if payload.collector_version
+        else ""
+    )
+    os_platform = (
+        (safe_metadata_text(payload.os_platform) or "")[:64]
+        if payload.os_platform
+        else ""
+    )
+    key_prefix = getattr(resolved, "key_prefix", None)
+    if not key_prefix:
+        raw_token = extract_bearer_token(request)
+        key_prefix = safe_key_prefix(raw_token) if raw_token else ""
+
+    async with tenant_connection(request.app.state.pool, resolved.org_id, transaction=True) as conn:
+        row = await conn.fetchrow(
+            """
+            INSERT INTO collectors (
+                org_id,
+                collector_id,
+                hostname,
+                developer_identifier,
+                collector_version,
+                os_platform,
+                deployment_mode,
+                status,
+                pending_events,
+                pending_bytes,
+                max_buffer_bytes,
+                dropped_events,
+                rejected_events,
+                oldest_pending_event_at,
+                last_successful_delivery_at,
+                last_heartbeat_at,
+                first_seen_at,
+                key_prefix
+            )
+            VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8,
+                $9, $10, $11, $12, $13, $14, $15, NOW(), NOW(), $16
+            )
+            ON CONFLICT (org_id, collector_id) DO UPDATE SET
+                hostname = EXCLUDED.hostname,
+                developer_identifier = EXCLUDED.developer_identifier,
+                collector_version = EXCLUDED.collector_version,
+                os_platform = EXCLUDED.os_platform,
+                deployment_mode = EXCLUDED.deployment_mode,
+                status = EXCLUDED.status,
+                pending_events = EXCLUDED.pending_events,
+                pending_bytes = EXCLUDED.pending_bytes,
+                max_buffer_bytes = EXCLUDED.max_buffer_bytes,
+                dropped_events = EXCLUDED.dropped_events,
+                rejected_events = EXCLUDED.rejected_events,
+                oldest_pending_event_at = EXCLUDED.oldest_pending_event_at,
+                last_successful_delivery_at = EXCLUDED.last_successful_delivery_at,
+                last_heartbeat_at = NOW(),
+                key_prefix = EXCLUDED.key_prefix
+            RETURNING (xmax = 0) AS inserted
+            """,
+            resolved.org_id,
+            payload.collector_id,
+            hostname,
+            developer_identifier,
+            collector_version,
+            os_platform,
+            payload.deployment_mode,
+            payload.status,
+            payload.pending_events,
+            payload.pending_bytes,
+            payload.max_buffer_bytes,
+            payload.dropped_events,
+            payload.rejected_events,
+            payload.oldest_pending_event_at,
+            payload.last_successful_delivery_at,
+            key_prefix,
+        )
+        inserted = bool(row["inserted"]) if row is not None else False
+        repo = getattr(request.app.state, "analytics_repo", None)
+        if inserted and repo is not None:
+            await repo.record_audit_log(
+                org_id=resolved.org_id,
+                actor="system (collector)",
+                category="collector",
+                action="collector.registered",
+                entity_type="collector",
+                entity_id=payload.collector_id,
+                summary=(
+                    f'Collector "{payload.collector_id}" registered '
+                    f'({hostname or "unknown host"}, {payload.deployment_mode})'
+                ),
+                changes={
+                    "hostname": {"from": None, "to": hostname},
+                    "deployment_mode": {"from": None, "to": payload.deployment_mode},
+                    "key_prefix": {"from": None, "to": key_prefix},
+                },
+                connection=conn,
+            )
+
+    return {
+        "status": "ok",
+        "collector_id": payload.collector_id,
+        "server_time": datetime.now(UTC).isoformat(),
+        "workspace_id": str(resolved.org_id),
+        "recommended_heartbeat_interval_sec": 60,
     }

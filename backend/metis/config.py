@@ -93,8 +93,12 @@ class Settings(BaseSettings):
     ingest_max_body_bytes: int = 2 * 1024 * 1024  # 2 MB (raw and decompressed)
     ingest_rate_limit_per_min: int = 300  # per-IP sliding window
     ingest_key_rate_limit_per_min: int = Field(default=1200, ge=1, le=100_000)
+    ingest_org_rate_limit_per_min: int = Field(default=3000, ge=1, le=1_000_000)
+    ingest_org_replay_rate_limit_per_min: int = Field(default=1200, ge=1, le=1_000_000)
     ingest_global_rate_limit_per_min: int = Field(default=6000, ge=1, le=1_000_000)
     ingest_max_concurrent_requests: int = Field(default=16, ge=1, le=256)
+    ingest_replay_concurrency_reserve: int = Field(default=4, ge=0, le=128)
+    collector_offline_threshold_minutes: int = Field(default=10, ge=1, le=1440)
     ingest_body_timeout_seconds: float = Field(default=10.0, ge=1.0, le=120.0)
     ingest_max_events_per_request: int = Field(default=5000, ge=1, le=100_000)
     ingest_key_cache_ttl_seconds: float = Field(default=10.0, ge=0.0, le=60.0)

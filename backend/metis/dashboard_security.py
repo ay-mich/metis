@@ -225,7 +225,7 @@ class DashboardSecurityMiddleware:
                     headers["Content-Security-Policy"] = _CSP
                 if settings.deployment_mode == "shared":
                     headers["Strict-Transport-Security"] = "max-age=31536000"
-                if is_dashboard_api or path == "/setup/install.sh":
+                if is_dashboard_api or path in ("/setup/install.sh", "/setup/install-collector.ps1"):
                     headers["Cache-Control"] = "no-store"
             await send(message)
 

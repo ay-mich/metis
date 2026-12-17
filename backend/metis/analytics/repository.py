@@ -34,6 +34,7 @@ from metis.analytics.report_calendar import (
     report_rollup,
     report_zone,
 )
+from metis.config import settings
 from metis.ingest.allowlist import REDACTED_CREDENTIAL_MARKER, redact_credential_text
 from metis.ingest.genai_metrics import EXPORTER_METRIC_GROUPS
 from metis.ingest.otlp import SCHEMA_OBSERVED_NAMES
@@ -3146,6 +3147,7 @@ class AnalyticsRepository:
             "provider": 0,
             "api_key": 0,
             "budget": 0,
+            "collector": 0,
             "system": 0,
         }
         total_changes = 0
@@ -6555,3 +6557,226 @@ class AnalyticsRepository:
         }
         payload["insights"] = compute_content_capture_insights(payload, span_days)
         return payload
+
+    async def get_collector_health(
+        self,
+        org_id: UUID,
+        *,
+        window: tuple[datetime, datetime] | None = None,
+        offline_threshold_minutes: int | None = None,
+    ) -> dict[str, Any]:
+        """Return registered collector statuses, buffer depth, and completeness status."""
+        threshold = (
+            offline_threshold_minutes
+            if offline_threshold_minutes is not None
+            else settings.collector_offline_threshold_minutes
+        )
+        async with tenant_connection(self.pool, org_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT
+                    collector_id,
+                    hostname,
+                    developer_identifier,
+                    collector_version,
+                    os_platform,
+                    deployment_mode,
+                    status,
+                    pending_events,
+                    pending_bytes,
+                    max_buffer_bytes,
+                    dropped_events,
+                    rejected_events,
+                    oldest_pending_event_at,
+                    last_successful_delivery_at,
+                    last_heartbeat_at,
+                    first_seen_at,
+                    key_prefix,
+                    COALESCE(losses.reported, 0) AS reported
+                FROM collectors
+                LEFT JOIN (
+                    SELECT org_id, collector_id, SUM(events) AS reported
+                    FROM collector_losses
+                    WHERE org_id = $1 AND reported_at >= $2 AND reported_at < $3
+                    GROUP BY org_id, collector_id
+                ) losses USING (org_id, collector_id)
+                WHERE org_id = $1
+                ORDER BY last_heartbeat_at DESC, collector_id ASC
+                """,
+                org_id,
+                *(window or (datetime.now(UTC) - timedelta(hours=24), datetime.now(UTC))),
+            )
+
+        now = datetime.now(UTC)
+        collectors: list[dict[str, Any]] = []
+        healthy = 0
+        degraded = 0
+        offline = 0
+        total_pending_events = 0
+        total_pending_bytes = 0
+        total_dropped_events = 0
+        total_rejected_events = 0
+        max_oldest_pending_age_sec: int | None = None
+        has_auth_error_or_degraded = False
+
+        for r in rows:
+            last_hb = r["last_heartbeat_at"]
+            last_hb_utc = last_hb.replace(tzinfo=UTC) if last_hb.tzinfo is None else last_hb.astimezone(UTC)
+            heartbeat_stale = (now - last_hb_utc).total_seconds() > threshold * 60
+            raw_status = str(r["status"])
+            effective_status = "offline" if heartbeat_stale else raw_status
+
+            if effective_status == "healthy":
+                healthy += 1
+            elif effective_status in {"degraded", "recovering", "paused", "auth_error"}:
+                degraded += 1
+                if effective_status in {"degraded", "auth_error"}:
+                    has_auth_error_or_degraded = True
+            else:
+                offline += 1
+
+            pending_events = int(r["pending_events"] or 0)
+            pending_bytes = int(r["pending_bytes"] or 0)
+            max_buffer_bytes = int(r["max_buffer_bytes"] or 536_870_912)
+            dropped_events = int(r["dropped_events"] or 0)
+            rejected_events = int(r["rejected_events"] or 0)
+
+            total_pending_events += pending_events
+            total_pending_bytes += pending_bytes
+            total_dropped_events += dropped_events
+            total_rejected_events += rejected_events
+
+            buffer_utilization_pct = (
+                round(min(100.0, (pending_bytes / max_buffer_bytes) * 100.0), 1)
+                if max_buffer_bytes > 0
+                else 0.0
+            )
+
+            oldest_pending = r["oldest_pending_event_at"]
+            oldest_pending_utc: datetime | None = None
+            oldest_pending_age_sec: int | None = None
+            if oldest_pending is not None:
+                oldest_pending_utc = (
+                    oldest_pending.replace(tzinfo=UTC)
+                    if oldest_pending.tzinfo is None
+                    else oldest_pending.astimezone(UTC)
+                )
+                oldest_pending_age_sec = max(0, int((now - oldest_pending_utc).total_seconds()))
+                if (
+                    max_oldest_pending_age_sec is None
+                    or oldest_pending_age_sec > max_oldest_pending_age_sec
+                ):
+                    max_oldest_pending_age_sec = oldest_pending_age_sec
+
+            last_delivery = r["last_successful_delivery_at"]
+            last_delivery_utc = (
+                (
+                    last_delivery.replace(tzinfo=UTC)
+                    if last_delivery.tzinfo is None
+                    else last_delivery.astimezone(UTC)
+                )
+                if last_delivery is not None
+                else None
+            )
+            first_seen = r["first_seen_at"]
+            first_seen_utc = (
+                (
+                    first_seen.replace(tzinfo=UTC)
+                    if first_seen.tzinfo is None
+                    else first_seen.astimezone(UTC)
+                )
+                if first_seen is not None
+                else None
+            )
+
+            collectors.append(
+                {
+                    "collector_id": str(r["collector_id"]),
+                    "hostname": str(r["hostname"] or ""),
+                    "developer_identifier": r["developer_identifier"],
+                    "collector_version": str(r["collector_version"] or ""),
+                    "os_platform": str(r["os_platform"] or ""),
+                    "deployment_mode": str(r["deployment_mode"]),
+                    "status": raw_status,
+                    "effective_status": effective_status,
+                    "heartbeat_stale": heartbeat_stale,
+                    "pending_events": pending_events,
+                    "pending_bytes": pending_bytes,
+                    "max_buffer_bytes": max_buffer_bytes,
+                    "buffer_utilization_pct": buffer_utilization_pct,
+                    "dropped_events": dropped_events,
+                    "rejected_events": rejected_events,
+                    "oldest_pending_event_at": (
+                        oldest_pending_utc.isoformat() if oldest_pending_utc is not None else None
+                    ),
+                    "oldest_pending_age_sec": oldest_pending_age_sec,
+                    "last_successful_delivery_at": (
+                        last_delivery_utc.isoformat() if last_delivery_utc is not None else None
+                    ),
+                    "last_heartbeat_at": last_hb_utc.isoformat(),
+                    "first_seen_at": (
+                        first_seen_utc.isoformat() if first_seen_utc is not None else None
+                    ),
+                    "key_prefix": str(r["key_prefix"] or ""),
+                }
+            )
+
+        reported = sum(int(r["reported"]) for r in rows)
+        last_delivery_at = max(
+            (c["last_successful_delivery_at"] for c in collectors if c["last_successful_delivery_at"]),
+            default=None,
+        )
+        registered = len(collectors)
+        if registered == 0:
+            completeness_status = "direct_only"
+        elif reported > 0:
+            completeness_status = "data_loss"
+        elif offline > 0 or (degraded > 0 and has_auth_error_or_degraded):
+            completeness_status = "degraded"
+        elif total_pending_events > 0:
+            completeness_status = "backfilling"
+        else:
+            completeness_status = "complete"
+
+        return {
+            "summary": {
+                "registered": registered,
+                "reported_drops": reported,
+                "last_successful_delivery_at": last_delivery_at,
+                "healthy": healthy,
+                "degraded": degraded,
+                "offline": offline,
+                "pending_events": total_pending_events,
+                "pending_bytes": total_pending_bytes,
+                "dropped_events": total_dropped_events,
+                "rejected_events": total_rejected_events,
+                "oldest_pending_age_sec": max_oldest_pending_age_sec,
+                "completeness_status": completeness_status,
+            },
+            "collectors": collectors,
+            "offline_threshold_minutes": threshold,
+        }
+
+    async def delete_collector(
+        self,
+        org_id: UUID,
+        collector_id: str,
+        *,
+        connection: asyncpg.Connection | None = None,
+    ) -> dict[str, Any] | None:
+        """Delete a registered collector for an organization and return removed metadata."""
+        async with (
+            tenant_connection(self.pool, org_id)
+            if connection is None
+            else nullcontext(connection)
+        ) as conn:
+            row = await conn.fetchrow(
+                """
+                DELETE FROM collectors
+                WHERE org_id = $1 AND collector_id = $2
+                RETURNING collector_id, hostname, deployment_mode
+                """,
+                org_id,
+                collector_id,
+            )
+        return dict(row) if row is not None else None

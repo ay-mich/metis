@@ -1760,6 +1760,7 @@ async def get_provider_overview(
         "metrics": registered_otlp_metrics(),
         "unattributed_observations": telemetry["unknown"]["schema"],
         "providers": providers,
+        "collector_health": await _get_repo(request).get_collector_health(org_id, window=window),
     }
 
 
@@ -2564,3 +2565,34 @@ async def recalculate_pricing(request: Request) -> dict:
                 connection=conn,
             )
     return counts
+
+
+@router.delete("/collectors/{collector_id}")
+async def delete_collector(
+    request: Request,
+    collector_id: Annotated[str, Path(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")],
+) -> dict:
+    org_id = _get_org_id(request)
+    repo = _get_repo(request)
+    async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
+        deleted = await repo.delete_collector(org_id, collector_id, connection=conn)
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="Collector not found")
+        await repo.record_audit_log(
+            org_id=org_id,
+            actor=get_current_actor(request),
+            category="collector",
+            action="collector.removed",
+            entity_type="collector",
+            entity_id=collector_id,
+            summary=(
+                f'Removed collector "{collector_id}" '
+                f'({deleted["hostname"] or "unknown host"}, {deleted["deployment_mode"]})'
+            ),
+            changes={
+                "hostname": {"from": deleted["hostname"], "to": None},
+                "deployment_mode": {"from": deleted["deployment_mode"], "to": None},
+            },
+            connection=conn,
+        )
+    return {"deleted": True, "collector_id": collector_id}

@@ -216,6 +216,20 @@ async def _seed_demo_audit_logs(pool: asyncpg.Pool, org_id: UUID) -> None:
                  "input_per_1m": {"from": None, "to": 2.5}},
             ),
             (
+                now - timedelta(hours=3),
+                "system (collector)",
+                "collector",
+                "collector.registered",
+                "collector",
+                "col-macbook-dev001",
+                'Collector "col-macbook-dev001" registered (dev001-mbp.local, local)',
+                {
+                    "hostname": {"from": None, "to": "dev001-mbp.local"},
+                    "deployment_mode": {"from": None, "to": "local"},
+                    "key_prefix": {"from": None, "to": "mt_live_demo01"},
+                },
+            ),
+            (
                 now - timedelta(hours=2),
                 "admin",
                 "account",
@@ -625,6 +639,157 @@ async def _seed_demo_platform_telemetry(
                 )
 
 
+async def _seed_demo_collectors(pool: asyncpg.Pool, org_id: UUID) -> None:
+    """Seed 12 realistic local and gateway collectors into the Demo Workspace."""
+    async with tenant_connection(pool, org_id) as conn:
+        has_collectors = await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM collectors WHERE org_id = $1 LIMIT 1)",
+            org_id,
+        )
+        if has_collectors:
+            return
+
+        now = datetime.now(UTC)
+        max_buf = 536_870_912
+        rows = [
+            (
+                org_id,
+                "col-gw-prod-us-east-01",
+                "otel-gw-01.internal.acme.dev",
+                None,
+                __version__,
+                "linux/amd64",
+                "gateway",
+                "healthy",
+                0,
+                0,
+                max_buf,
+                0,
+                0,
+                None,
+                now - timedelta(seconds=18),
+                now - timedelta(seconds=18),
+                now - timedelta(days=21),
+                "mt_live_demo02",
+            ),
+        ]
+        platforms = ("darwin/arm64", "linux/amd64", "darwin/arm64", "windows/amd64")
+        # 8 healthy local workstation collectors
+        for idx in range(1, 9):
+            dev = f"dev{idx:03d}@acme.dev"
+            hb = now - timedelta(seconds=15 + idx * 7)
+            rows.append(
+                (
+                    org_id,
+                    f"col-macbook-dev{idx:03d}",
+                    f"dev{idx:03d}-workstation.local",
+                    dev,
+                    __version__,
+                    platforms[(idx - 1) % len(platforms)],
+                    "local",
+                    "healthy",
+                    0,
+                    0,
+                    max_buf,
+                    0,
+                    0,
+                    None,
+                    hb,
+                    hb,
+                    now - timedelta(days=18 - (idx % 7)),
+                    "mt_live_demo01" if idx <= 5 else "mt_live_demo03",
+                )
+            )
+        # 1 recovering local collector (draining buffered events)
+        rows.append(
+            (
+                org_id,
+                "col-macbook-dev009",
+                "dev009-workstation.local",
+                "dev009@acme.dev",
+                __version__,
+                "darwin/arm64",
+                "local",
+                "recovering",
+                42,
+                184_320,
+                max_buf,
+                0,
+                0,
+                now - timedelta(minutes=7),
+                now - timedelta(minutes=1),
+                now - timedelta(seconds=45),
+                now - timedelta(days=14),
+                "mt_live_demo01",
+            )
+        )
+        # 1 degraded local collector (upstream transient failures, spooling safely)
+        rows.append(
+            (
+                org_id,
+                "col-linux-dev010",
+                "dev010-linux.local",
+                "dev010@acme.dev",
+                __version__,
+                "linux/amd64",
+                "local",
+                "degraded",
+                118,
+                524_288,
+                max_buf,
+                0,
+                0,
+                now - timedelta(minutes=19),
+                now - timedelta(minutes=12),
+                now - timedelta(minutes=1),
+                now - timedelta(days=11),
+                "mt_live_demo02",
+            )
+        )
+        # 1 stale-heartbeat collector (transitions to effective_status="offline")
+        rows.append(
+            (
+                org_id,
+                "col-macbook-dev011",
+                "dev011-workstation.local",
+                "dev011@acme.dev",
+                __version__,
+                "darwin/arm64",
+                "local",
+                "healthy",
+                0,
+                0,
+                max_buf,
+                0,
+                0,
+                None,
+                now - timedelta(minutes=45),
+                now - timedelta(minutes=45),
+                now - timedelta(days=10),
+                "mt_live_demo01",
+            )
+        )
+
+        await conn.executemany(
+            """
+            INSERT INTO collectors (
+                org_id, collector_id, hostname, developer_identifier,
+                collector_version, os_platform, deployment_mode, status,
+                pending_events, pending_bytes, max_buffer_bytes,
+                dropped_events, rejected_events,
+                oldest_pending_event_at, last_successful_delivery_at,
+                last_heartbeat_at, first_seen_at, key_prefix
+            )
+            VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8,
+                $9, $10, $11, $12, $13, $14, $15, $16, $17, $18
+            )
+            ON CONFLICT (org_id, collector_id) DO NOTHING
+            """,
+            rows,
+        )
+
+
 async def seed_demo_data(
     pool: asyncpg.Pool,
     worker: IngestWorker,
@@ -643,6 +808,7 @@ async def seed_demo_data(
     await _seed_demo_ingest_keys(pool, org_id, days=days)
     await _seed_demo_audit_logs(pool, org_id)
     await _seed_demo_platform_telemetry(pool, org_id, days=days)
+    await _seed_demo_collectors(pool, org_id)
 
     async with tenant_connection(pool, org_id) as conn:
         seeded = await conn.fetchrow(
