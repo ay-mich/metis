@@ -2,7 +2,7 @@
 info:
   name: Revoke Workspace Invitation
   type: http
-  seq: 13
+  seq: 14
 http:
   method: DELETE
   url: '{{base_url}}/api/v1/workspaces/invitations/:invitation_id'

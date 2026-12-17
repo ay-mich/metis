@@ -1046,6 +1046,7 @@ async def test_real_rebalance_fences_pending_commit(
     monkeypatch.setattr(settings, "kafka_consumer_group", group)
     monkeypatch.setattr(settings, "kafka_usage_topic", topic)
     monkeypatch.setattr(settings, "kafka_metrics_topic", f"{topic}.metrics")
+    monkeypatch.setattr(settings, "kafka_content_topic", f"{topic}.content")
     monkeypatch.setattr(settings, "kafka_usage_partitions", 2)
     monkeypatch.setattr(settings, "kafka_dlq_topic", f"{topic}.dlq")
     monkeypatch.setattr(settings, "kafka_auto_create_topics", True)
@@ -1155,6 +1156,7 @@ async def test_real_redpanda_postgres_replay_safety_and_quarantine(
     monkeypatch.setattr(settings, "kafka_bootstrap_servers", kafka_bootstrap)
     monkeypatch.setattr(settings, "kafka_usage_topic", events_topic)
     monkeypatch.setattr(settings, "kafka_metrics_topic", f"{events_topic}.metrics")
+    monkeypatch.setattr(settings, "kafka_content_topic", f"{events_topic}.content")
     monkeypatch.setattr(settings, "kafka_dlq_topic", dlq_topic)
     monkeypatch.setattr(settings, "kafka_consumer_group", group_id)
     monkeypatch.setattr(settings, "kafka_stream_id", f"test-{run_id}")
@@ -1237,7 +1239,11 @@ async def test_real_redpanda_postgres_replay_safety_and_quarantine(
         producer = RedpandaProducer()
         await producer.start()
         try:
-            assert await producer.check_ready(timeout_sec=3)
+            # A newly created DLQ can be absent from the first metadata snapshot.
+            # Keep the original deadline and require every partition to be ready.
+            async with asyncio.timeout(3):
+                while not await producer.check_ready(timeout_sec=0.5):
+                    await asyncio.sleep(0.1)
             assert await producer.publish_many([ev_with_id, ev_without_id, metric_delta]) is True
 
             # Consumer 1: crash after DB flush BEFORE committing Kafka offsets

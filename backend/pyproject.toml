@@ -36,6 +36,7 @@ dev = [
 ]
 
 [project.scripts]
+metis = "metis.cli:main"
 metis-sim = "metis.sim:main"
 
 [tool.hatch.build.targets.wheel]

@@ -39,6 +39,8 @@ UNINSTALL="0"
 CAPTURE_CONTENT="0"
 CAPTURE_EXPLICIT="0"
 SYNC_QUIET="0"
+COLLECTOR_MODE="0"
+COLLECTOR_PORT="4318"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -72,6 +74,14 @@ while [[ $# -gt 0 ]]; do
       CAPTURE_EXPLICIT="1"
       shift
       ;;
+    --collector)
+      COLLECTOR_MODE="1"
+      shift
+      ;;
+    --collector-port)
+      COLLECTOR_PORT="${{2:-}}"
+      shift 2
+      ;;
     --uninstall)
       UNINSTALL="1"
       shift
@@ -98,7 +108,7 @@ if [[ "$UNINSTALL" != "1" && -z "$METIS_KEY" ]]; then
   printf '\\n'
 fi
 
-METIS_URL="$METIS_URL" METIS_KEY="$METIS_KEY" METIS_TEAM="$METIS_TEAM" METIS_EMAIL="$METIS_EMAIL" METIS_UNINSTALL="$UNINSTALL" python3 -I - <<'PY'
+METIS_URL="$METIS_URL" METIS_KEY="$METIS_KEY" METIS_TEAM="$METIS_TEAM" METIS_EMAIL="$METIS_EMAIL" METIS_UNINSTALL="$UNINSTALL" METIS_COLLECTOR_PORT="$COLLECTOR_PORT" python3 -I - <<'PY'
 import ipaddress, os, re
 from urllib.parse import urlsplit
 
@@ -114,6 +124,14 @@ try:
 except ValueError:
     raise SystemExit("Use an HTTPS Metis origin, or HTTP with a loopback address.")
 
+port_raw = os.environ.get("METIS_COLLECTOR_PORT", "4318").strip()
+try:
+    collector_port = int(port_raw)
+    if not (1024 <= collector_port <= 65535):
+        raise ValueError
+except ValueError:
+    raise SystemExit("--collector-port must be an integer between 1024 and 65535.")
+
 key = os.environ["METIS_KEY"]
 if os.environ["METIS_UNINSTALL"] != "1" and not re.fullmatch(r"[A-Za-z0-9._~-]{{4,512}}", key):
     raise SystemExit("The ingest key has an invalid format.")
@@ -124,6 +142,7 @@ for label, max_len in (("METIS_TEAM", 120), ("METIS_EMAIL", 256)):
         raise SystemExit(f"{{label}} contains unsupported characters or exceeds {{max_len}} characters.")
 PY
 
+METIS_UPSTREAM_URL="$METIS_URL"
 export METIS_MDM="$MDM_MODE"
 export METIS_CAPTURE_CONTENT="$CAPTURE_CONTENT"
 
@@ -1048,9 +1067,43 @@ run_local_agent_by_id() {{
   esac
 }}
 
+resolve_metis_cli() {{
+  if [[ -n "${{METIS_CLI:-}}" && -x "${{METIS_CLI}}" ]]; then
+    printf '%s' "$METIS_CLI"
+    return 0
+  fi
+  if command -v metis >/dev/null 2>&1; then
+    command -v metis
+    return 0
+  fi
+  if [[ -x "$HOME/.local/bin/metis" ]]; then
+    printf '%s' "$HOME/.local/bin/metis"
+    return 0
+  fi
+  return 1
+}}
+
+start_collector() {{
+  local metis_bin
+  if ! metis_bin="$(resolve_metis_cli)"; then
+    echo "Install the metis CLI before using --collector (agent settings are unchanged):" >&2
+    echo '  uv tool install "git+https://github.com/ay-mich/metis.git#subdirectory=backend"' >&2
+    exit 1
+  fi
+  INIT_ARGS=(--upstream-url "$METIS_UPSTREAM_URL" --listen-port "$COLLECTOR_PORT")
+  if [[ -n "$METIS_EMAIL" ]]; then
+    INIT_ARGS+=(--developer-identifier "$METIS_EMAIL")
+  fi
+  METIS_KEY="$METIS_KEY" "$metis_bin" collector init "${{INIT_ARGS[@]}}" </dev/null
+  "$metis_bin" collector install-service </dev/null
+  METIS_URL="http://127.0.0.1:${{COLLECTOR_PORT}}"
+  CAPTURE_CONTENT="0"
+  export METIS_CAPTURE_CONTENT="0"
+}}
+
 if [[ "$UNINSTALL" != "1" && "$AGENT_EXPLICIT" == "0" ]]; then
   SYNC_INFO="$(
-    METIS_URL="$METIS_URL" \\
+    METIS_URL="$METIS_UPSTREAM_URL" \\
     METIS_KEY="$METIS_KEY" \\
     METIS_CAPTURE_EXPLICIT="$CAPTURE_EXPLICIT" \\
     METIS_CAPTURE_CONTENT="$CAPTURE_CONTENT" \\
@@ -1098,6 +1151,10 @@ PY
   export METIS_CAPTURE_CONTENT="$CAPTURE_CONTENT"
   echo "Synced workspace settings (privacy_mode=$SYNC_PRIVACY, agents=${{SYNC_AGENTS_CSV:-none}})."
 
+  if [[ "$COLLECTOR_MODE" == "1" ]]; then
+    start_collector
+  fi
+
   LOCAL_AGENTS=("claude_code" "gemini_cli" "codex" "github_copilot" "opencode" "cline")
   for local_id in "${{LOCAL_AGENTS[@]}}"; do
     if [[ ",$SYNC_AGENTS_CSV," == *",$local_id,"* ]]; then
@@ -1106,15 +1163,31 @@ PY
       UNINSTALL="1" SYNC_QUIET="1" run_local_agent_by_id "$local_id"
     fi
   done
-elif [[ "$AGENT" == "all" ]]; then
-  run_claude
-  run_gemini
-  run_codex
-  run_copilot
-  run_opencode
-  run_cline
 else
-  run_local_agent_by_id "$AGENT"
+  if [[ "$COLLECTOR_MODE" == "1" && "$UNINSTALL" != "1" ]]; then
+    start_collector
+  fi
+  if [[ "$AGENT" == "all" ]]; then
+    run_claude
+    run_gemini
+    run_codex
+    run_copilot
+    run_opencode
+    run_cline
+  else
+    run_local_agent_by_id "$AGENT"
+  fi
+fi
+
+if [[ "$COLLECTOR_MODE" == "1" ]]; then
+  if [[ "$UNINSTALL" == "1" ]]; then
+    if METIS_BIN="$(resolve_metis_cli)"; then
+      "$METIS_BIN" collector uninstall-service </dev/null || true
+      echo "  [OK] Local Metis Collector service removed"
+    else
+      echo "  [NOTE] metis CLI not found; skipped collector service uninstall."
+    fi
+  fi
 fi
 
 if [[ "$UNINSTALL" == "1" ]]; then
@@ -1127,6 +1200,311 @@ fi
 """
 
 
+@lru_cache(maxsize=4)
+def render_windows_collector_script(default_endpoint: str) -> str:
+    endpoint = default_endpoint.rstrip("/").replace("'", "''")
+    return f"""#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Metis Local Collector & Coding-Agent Telemetry Installer for Windows.
+.DESCRIPTION
+    Configures local AI coding agents (Claude Code, Gemini CLI, Codex, VS Code Copilot, OpenCode)
+    to emit OTLP telemetry to the loopback Metis Collector (http://127.0.0.1:<Port>) and
+    initializes the Metis Collector service forwarding to the upstream Metis server.
+#>
+[CmdletBinding()]
+param(
+    [string]$Endpoint = $(if ($env:METIS_URL) {{ $env:METIS_URL }} else {{ '{endpoint}' }}),
+    [ValidateRange(1024, 65535)]
+    [int]$Port = 4318,
+    [string]$Agent = "all",
+    [string]$Team = $env:METIS_TEAM,
+    [string]$Email = $env:METIS_EMAIL,
+    [switch]$CaptureContent,
+    [switch]$Uninstall
+)
+
+$ErrorActionPreference = "Stop"
+$UpstreamUrl = $Endpoint.Trim().TrimEnd('/')
+
+try {{
+    $Uri = [System.Uri]$UpstreamUrl
+    $HostName = $Uri.Host
+    $IsLoopback = $HostName -eq "localhost" -or $HostName -eq "127.0.0.1" -or $HostName -eq "::1"
+    if ($Uri.Scheme -notin @("http", "https") -or [string]::IsNullOrWhiteSpace($HostName)) {{
+        throw "Invalid URL"
+    }}
+    if ($Uri.Scheme -eq "http" -and -not $IsLoopback) {{
+        throw "Remote HTTP disallowed"
+    }}
+}} catch {{
+    Write-Error "Use an HTTPS Metis origin, or HTTP with a loopback address."
+    exit 1
+}}
+
+$MetisKey = $env:METIS_KEY
+if (-not $Uninstall -and [string]::IsNullOrWhiteSpace($MetisKey)) {{
+    $Secure = Read-Host -Prompt "Metis ingest key" -AsSecureString
+    $Bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
+    try {{
+        $MetisKey = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($Bstr)
+    }} finally {{
+        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Bstr)
+    }}
+}}
+
+if (-not $Uninstall -and ($MetisKey -notmatch '^[A-Za-z0-9._~-]{{4,512}}$')) {{
+    Write-Error "The ingest key has an invalid format."
+    exit 1
+}}
+
+$CollectorUrl = "http://127.0.0.1:$Port"
+$CaptureBool = [bool]$CaptureContent
+$AgentExplicit = $PSBoundParameters.ContainsKey('Agent')
+$EnabledAgents = @("claude_code", "gemini_cli", "codex", "github_copilot", "opencode")
+
+if (-not $Uninstall -and -not $AgentExplicit) {{
+    try {{
+        $Headers = @{{ Authorization = "Bearer $MetisKey"; Accept = "application/json" }}
+        $Sync = Invoke-RestMethod -Uri "$UpstreamUrl/v1/agent-config" -Headers $Headers -Method Get -TimeoutSec 10
+        if ($Sync.privacy_mode -eq "full_capture" -and -not $PSBoundParameters.ContainsKey('CaptureContent')) {{
+            $CaptureBool = $true
+        }}
+        if ($Sync.enabled_agents) {{
+            $EnabledAgents = @($Sync.enabled_agents)
+        }}
+        Write-Host "Synced workspace settings (privacy_mode=$($Sync.privacy_mode), agents=$($EnabledAgents -join ','))."
+    }} catch {{
+        Write-Error "Failed to sync workspace settings from $UpstreamUrl/v1/agent-config. Verify your URL and ingest key, or pass -Agent <name>."
+        exit 1
+    }}
+}} elseif ($Agent -ne "all") {{
+    $EnabledAgents = @($Agent)
+}}
+
+function Write-Utf8NoBom([string]$Path, [string]$Content) {{
+    $Dir = Split-Path -Parent $Path
+    if (-not (Test-Path $Dir)) {{
+        New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    }}
+    if (Test-Path $Path) {{
+        $Stamp = Get-Date -Format "yyyyMMddHHmmss"
+        Copy-Item -Path $Path -Destination "$Path.metis.bak.$Stamp" -Force
+    }}
+    $Enc = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $Content, $Enc)
+}}
+
+function Read-JsonObject([string]$Path) {{
+    if (-not (Test-Path $Path)) {{ return @{{}} }}
+    $Raw = Get-Content -Path $Path -Raw -Encoding UTF8
+    if ([string]::IsNullOrWhiteSpace($Raw)) {{ return @{{}} }}
+    $Obj = $Raw | ConvertFrom-Json
+    $Map = @{{}}
+    foreach ($Prop in $Obj.PSObject.Properties) {{ $Map[$Prop.Name] = $Prop.Value }}
+    return $Map
+}}
+
+function Configure-Claude([bool]$Remove) {{
+    $Path = Join-Path $env:USERPROFILE ".claude\\settings.json"
+    if ($Remove -and -not (Test-Path $Path)) {{ return }}
+    $Data = Read-JsonObject $Path
+    $EnvMap = @{{}}
+    if ($Data.ContainsKey("env") -and $null -ne $Data["env"]) {{
+        foreach ($Prop in $Data["env"].PSObject.Properties) {{ $EnvMap[$Prop.Name] = $Prop.Value }}
+    }}
+    $Keys = @(
+        "CLAUDE_CODE_ENABLE_TELEMETRY", "OTEL_METRICS_EXPORTER", "OTEL_LOGS_EXPORTER",
+        "OTEL_EXPORTER_OTLP_PROTOCOL", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "OTEL_LOG_USER_PROMPTS"
+    )
+    if ($Remove) {{
+        foreach ($K in $Keys) {{ $EnvMap.Remove($K) }}
+    }} else {{
+        $EnvMap["CLAUDE_CODE_ENABLE_TELEMETRY"] = "1"
+        $EnvMap["OTEL_METRICS_EXPORTER"] = "otlp"
+        $EnvMap["OTEL_LOGS_EXPORTER"] = "otlp"
+        $EnvMap["OTEL_EXPORTER_OTLP_PROTOCOL"] = "http/protobuf"
+        $EnvMap["OTEL_EXPORTER_OTLP_ENDPOINT"] = $CollectorUrl
+        $EnvMap["OTEL_EXPORTER_OTLP_HEADERS"] = "Authorization=Bearer $MetisKey"
+        $EnvMap["OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE"] = "delta"
+        $EnvMap["OTEL_LOG_USER_PROMPTS"] = $(if ($CaptureBool) {{ "1" }} else {{ "0" }})
+        $Attrs = @()
+        if ($Team) {{ $Attrs += "team.name=$Team" }}
+        if ($Email) {{ $Attrs += "user.email=$Email" }}
+        if ($Attrs.Count -gt 0) {{ $EnvMap["OTEL_RESOURCE_ATTRIBUTES"] = ($Attrs -join ",") }}
+    }}
+    $Data["env"] = $EnvMap
+    Write-Utf8NoBom $Path (($Data | ConvertTo-Json -Depth 10) + "`n")
+    Write-Host "  [OK] Claude Code -> $Path"
+}}
+
+function Configure-Gemini([bool]$Remove) {{
+    $Path = Join-Path $env:USERPROFILE ".gemini\\settings.json"
+    if ($Remove -and -not (Test-Path $Path)) {{ return }}
+    $Data = Read-JsonObject $Path
+    if ($Remove) {{
+        $Data.Remove("telemetry")
+    }} else {{
+        $Data["telemetry"] = @{{
+            enabled = $true
+            target = "local"
+            otlpEndpoint = $CollectorUrl
+            otlpProtocol = "http"
+            otlpHeaders = @{{ Authorization = "Bearer $MetisKey" }}
+            logPrompts = $CaptureBool
+        }}
+    }}
+    Write-Utf8NoBom $Path (($Data | ConvertTo-Json -Depth 10) + "`n")
+    Write-Host "  [OK] Gemini CLI -> $Path"
+}}
+
+function Configure-Codex([bool]$Remove) {{
+    $Path = Join-Path $env:USERPROFILE ".codex\\config.toml"
+    if ($Remove -and -not (Test-Path $Path)) {{ return }}
+    $Content = if (Test-Path $Path) {{ Get-Content -Path $Path -Raw -Encoding UTF8 }} else {{ "" }}
+    $Content = [regex]::Replace($Content, "(?s)# >>> metis-otel >>>.*?# <<< metis-otel <<<\\r?\\n?", "").TrimEnd()
+    if (-not $Remove) {{
+        $PromptFlag = if ($CaptureBool) {{ "true" }} else {{ "false" }}
+        $Block = @"
+# >>> metis-otel >>>
+[otel]
+environment = "production"
+log_user_prompt = $PromptFlag
+
+[otel.exporter.otlp-http]
+endpoint = "$CollectorUrl/v1/logs"
+protocol = "json"
+headers = {{ Authorization = "Bearer $MetisKey" }}
+
+[otel.metrics_exporter.otlp-http]
+endpoint = "$CollectorUrl/v1/metrics"
+protocol = "json"
+headers = {{ Authorization = "Bearer $MetisKey" }}
+
+[otel.trace_exporter.otlp-http]
+endpoint = "$CollectorUrl/v1/traces"
+protocol = "json"
+headers = {{ Authorization = "Bearer $MetisKey", "X-Metis-Codex-Timing" = "1" }}
+# <<< metis-otel <<<
+"@
+        $Content = if ($Content) {{ "$Content`n`n$Block`n" }} else {{ "$Block`n" }}
+    }} else {{
+        $Content = if ($Content) {{ "$Content`n" }} else {{ "" }}
+    }}
+    Write-Utf8NoBom $Path $Content
+    Write-Host "  [OK] OpenAI Codex -> $Path"
+}}
+
+function Configure-Copilot([bool]$Remove) {{
+    if (-not $env:APPDATA) {{ return }}
+    $Path = Join-Path $env:APPDATA "Code\\User\\settings.json"
+    if ($Remove -and -not (Test-Path $Path)) {{ return }}
+    $Data = Read-JsonObject $Path
+    $Prefix = "github.copilot.chat.otel."
+    if ($Remove) {{
+        foreach ($K in @("enabled", "exporterType", "protocol", "otlpEndpoint", "headers", "serviceName", "captureContent")) {{
+            $Data.Remove("$Prefix$K")
+        }}
+    }} else {{
+        $Data["$($Prefix)enabled"] = $true
+        $Data["$($Prefix)exporterType"] = "otlp-http"
+        $Data["$($Prefix)protocol"] = "http/protobuf"
+        $Data["$($Prefix)otlpEndpoint"] = $CollectorUrl
+        $Data["$($Prefix)headers"] = @{{ authorization = "Bearer $MetisKey" }}
+        $Data["$($Prefix)serviceName"] = "copilot-chat"
+        $Data["$($Prefix)captureContent"] = $CaptureBool
+    }}
+    Write-Utf8NoBom $Path (($Data | ConvertTo-Json -Depth 10) + "`n")
+    Write-Host "  [OK] VS Code Copilot -> $Path"
+}}
+
+function Configure-OpenCode([bool]$Remove) {{
+    $Path = Join-Path $env:USERPROFILE ".config\\opencode\\opencode.json"
+    if ($Remove -and -not (Test-Path $Path)) {{ return }}
+    $Data = Read-JsonObject $Path
+    $Pkg = "@devtheops/opencode-plugin-otel"
+    $Existing = @()
+    if ($Data.ContainsKey("plugins") -and $null -ne $Data["plugins"]) {{
+        $Existing = @($Data["plugins"] | Where-Object {{ $_ -ne $Pkg -and $_.package -ne $Pkg }})
+    }}
+    if (-not $Remove) {{
+        $Res = @("service.name=opencode")
+        if ($Email) {{ $Res += "user.email=$Email" }}
+        if ($Team) {{ $Res += "team.name=$Team" }}
+        $Existing += @{{
+            package = $Pkg
+            options = @{{
+                enabled = $true
+                endpoint = $CollectorUrl
+                protocol = "http/protobuf"
+                otlpHeaders = "Authorization=Bearer $MetisKey"
+                resourceAttributes = ($Res -join ",")
+                metricsTemporality = "delta"
+                metricsInterval = 15000
+                combineReasoningTokens = $false
+                capturePromptInLogs = $CaptureBool
+                disabledTraces = @("all")
+            }}
+        }}
+    }}
+    $Data["plugins"] = $Existing
+    Write-Utf8NoBom $Path (($Data | ConvertTo-Json -Depth 10) + "`n")
+    Write-Host "  [OK] OpenCode -> $Path"
+}}
+
+$MetisCli = $null
+if ($env:METIS_CLI -and (Test-Path $env:METIS_CLI)) {{
+    $MetisCli = $env:METIS_CLI
+}} elseif ($FoundCli = Get-Command metis -ErrorAction SilentlyContinue) {{
+    $MetisCli = $FoundCli.Source
+}} elseif (Test-Path (Join-Path $env:USERPROFILE ".local\\bin\\metis.exe")) {{
+    $MetisCli = Join-Path $env:USERPROFILE ".local\\bin\\metis.exe"
+}}
+if (-not $Uninstall) {{
+    if (-not $MetisCli) {{
+        throw "Install the metis CLI before configuring agents: uv tool install `"git+https://github.com/ay-mich/metis.git#subdirectory=backend`""
+    }}
+    $PrevKey = $env:METIS_KEY
+    $env:METIS_KEY = $MetisKey
+    try {{
+        # metis collector init must succeed before touching any agent.
+        $InitArgs = @("collector", "init", "--upstream-url", $UpstreamUrl, "--listen-port", $Port)
+        if ($Email) {{ $InitArgs += @("--developer-identifier", $Email) }}
+        & $MetisCli @InitArgs
+        if ($LASTEXITCODE -ne 0) {{ throw "Collector initialization failed." }}
+        & $MetisCli collector install-service
+        if ($LASTEXITCODE -ne 0) {{ throw "Collector readiness check failed." }}
+        $CaptureBool = $false
+    }} finally {{
+        $env:METIS_KEY = $PrevKey
+    }}
+}}
+$TargetAgents = if ($Uninstall) {{ @("claude_code", "gemini_cli", "codex", "github_copilot", "opencode") }} else {{ $EnabledAgents }}
+foreach ($Item in $TargetAgents) {{
+    switch -Regex ($Item) {{
+        '^(claude_code|claude)$' {{ Configure-Claude ([bool]$Uninstall) }}
+        '^(gemini_cli|gemini|agy)$' {{ Configure-Gemini ([bool]$Uninstall) }}
+        '^(codex|openai)$' {{ Configure-Codex ([bool]$Uninstall) }}
+        '^(github_copilot|copilot|vscode)$' {{ Configure-Copilot ([bool]$Uninstall) }}
+        '^opencode$' {{ Configure-OpenCode ([bool]$Uninstall) }}
+    }}
+}}
+
+if ($Uninstall) {{
+    if ($MetisCli) {{
+        & $MetisCli collector uninstall-service
+        Write-Host "  [OK] Local Metis Collector service removed"
+    }} else {{
+        Write-Host "  [NOTE] metis CLI not found; skipped collector service uninstall."
+    }}
+    Write-Host "Done. Removed local Metis telemetry configuration."
+}} else {{
+    Write-Host "Done! Restart your coding agents to stream telemetry via the local Metis Collector."
+}}
+"""
+
+
 @router.get("/setup/install.sh")
 async def get_install_script() -> Response:
     script = render_install_script(settings.public_url)
@@ -1135,6 +1513,21 @@ async def get_install_script() -> Response:
         media_type="text/x-shellscript; charset=utf-8",
         headers={
             "Content-Disposition": 'attachment; filename="install-metis.sh"',
+            "Cache-Control": "no-cache",
+            "X-Metis-Installer-Version": __version__,
+            "X-Metis-Installer-SHA256": hashlib.sha256(script.encode("utf-8")).hexdigest(),
+        },
+    )
+
+
+@router.get("/setup/install-collector.ps1")
+async def get_windows_collector_script() -> Response:
+    script = render_windows_collector_script(settings.public_url)
+    return Response(
+        content=script,
+        media_type="text/plain; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="install-metis-collector.ps1"',
             "Cache-Control": "no-cache",
             "X-Metis-Installer-Version": __version__,
             "X-Metis-Installer-SHA256": hashlib.sha256(script.encode("utf-8")).hexdigest(),

@@ -39,6 +39,8 @@ def classify_route_group(path: str) -> str:
         return "otlp_metrics"
     if path == "/v1/traces":
         return "otlp_traces"
+    if path == "/v1/collectors/heartbeat":
+        return "collector_heartbeat"
     if path in ("/healthz", "/livez", "/api/v1/health") or path.startswith("/readyz"):
         return "health"
     if path.startswith("/api/v1/auth/"):
@@ -47,7 +49,7 @@ def classify_route_group(path: str) -> str:
         return "system_api"
     if path.startswith("/api/v1/"):
         return "analytics_api"
-    if path == "/setup/install.sh" or path.startswith("/install"):
+    if path in ("/setup/install.sh", "/setup/install-collector.ps1") or path.startswith("/install"):
         return "installer"
     if path == "/" or path.startswith("/assets/") or path.endswith((".js", ".css", ".svg", ".ico", ".png")):
         return "static_ui"

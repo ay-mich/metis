@@ -3,6 +3,7 @@ import {
   Bot,
   Cpu,
   DollarSign,
+  HardDrive,
   History,
   KeyRound,
   Layers,
@@ -54,6 +55,11 @@ const CATEGORY_META: Record<
     badgeClass: "bg-sky-50 text-sky-700 ring-1 ring-inset ring-sky-200",
     icon: KeyRound,
   },
+  collector: {
+    label: "Collector",
+    badgeClass: "bg-indigo-50 text-indigo-700 ring-1 ring-inset ring-indigo-200",
+    icon: HardDrive,
+  },
   system: {
     label: "System",
     badgeClass: "bg-slate-100 text-slate-700 ring-1 ring-inset ring-slate-200",
@@ -67,6 +73,7 @@ const CATEGORY_TABS: Array<{ id: string; label: string }> = [
   { id: "budget", label: "Budget & Cost" },
   { id: "provider", label: "Providers" },
   { id: "api_key", label: "API Keys" },
+  { id: "collector", label: "Collectors" },
   { id: "system", label: "System" },
 ];
 
@@ -118,6 +125,9 @@ const FIELD_LABELS: Record<string, string> = {
   plan: "Plan",
   seat_limit: "Seat limit",
   role: "Role",
+  collector_id: "Collector ID",
+  hostname: "Hostname",
+  deployment_mode: "Deployment mode",
 };
 
 const NULL_VALUE_LABELS: Record<string, string> = {
