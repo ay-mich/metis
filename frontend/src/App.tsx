@@ -33,9 +33,11 @@ import { IntervalSelect } from "./components/IntervalSelect";
 import { OnboardingModal } from "./components/OnboardingModal";
 import { ProviderMultiSelect, type ProviderOption } from "./components/ProviderMultiSelect";
 import { ReportErrorBoundary } from "./components/ReportErrorBoundary";
+import { SidebarThemeSwitcher } from "./components/ThemeSwitcher";
 import { TeamMultiSelect } from "./components/TeamMultiSelect";
 import { TelemetryNoticeBanner } from "./components/TelemetryNoticeBanner";
-import { AGENT_BY_ID, AGENT_CATALOG, isAgentId } from "./lib/agents";
+import { AGENT_BY_ID, isAgentId, AGENT_CATALOG } from "./lib/agents";
+import { resolvePageTitle, SETTINGS_TABS } from "./lib/pageTitle";
 import { api, ApiError, getApiWorkspace, getApiWorkspaceSlug, onSessionExpired, setApiWorkspace, setApiWorkspaceSlug, type AppSettingsResponse, type AuthUser, type DashboardRole, type ReportSection, type SetupResponse, type UsageTelemetryStatus, type WorkspaceMode, type WorkspaceSummary } from "./lib/api";
 import { DEFAULT_APP_SETTINGS, setAppSettings, useAppSettings } from "./lib/localization";
 import { getMoneyDisplay } from "./lib/money";
@@ -125,14 +127,6 @@ const NAV_ITEMS: NavItem[] = [
   CAPTURES_NAV_ITEM,
   ...HEALTH_NAV_ITEMS,
   ...ADMIN_NAV_ITEMS,
-];
-
-const SETTINGS_TABS: Array<{ id: SettingsTab; label: string }> = [
-  { id: "preferences", label: "Preferences" },
-  { id: "workspace", label: "Workspace" },
-  { id: "analytics", label: "Costs & Reporting" },
-  { id: "imports", label: "Data Imports" },
-  { id: "exports", label: "Data Exports" },
 ];
 
 function parseOidcErrorParam(search: string): string | null {
@@ -243,6 +237,8 @@ export default function App() {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [logoutFailed, setLogoutFailed] = useState(false);
   const [usageTelemetryStatus, setUsageTelemetryStatus] = useState<UsageTelemetryStatus | null>(null);
+  const [resolvedUserTitle, setResolvedUserTitle] = useState<{ id: string; name: string } | null>(null);
+  const [resolvedKeyTitle, setResolvedKeyTitle] = useState<{ id: string; name: string } | null>(null);
 
   const demoModeRef = useRef(demoMode);
   demoModeRef.current = demoMode;
@@ -794,25 +790,40 @@ export default function App() {
     }
   }, []);
 
+  const selectedUserName =
+    route.selectedUser && resolvedUserTitle?.id === route.selectedUser
+      ? resolvedUserTitle.name
+      : null;
+  const selectedKeyName =
+    route.selectedKeyId && resolvedKeyTitle?.id === route.selectedKeyId
+      ? resolvedKeyTitle.name
+      : null;
+
+  const handleUserProfileName = useCallback((name: string) => {
+    const userId = routeRef.current.selectedUser;
+    if (!userId) return;
+    setResolvedUserTitle((prev) =>
+      prev?.id === userId && prev.name === name ? prev : { id: userId, name }
+    );
+  }, []);
+
+  const handleSelectedKeyNameChange = useCallback((name: string | null) => {
+    const keyId = routeRef.current.selectedKeyId;
+    setResolvedKeyTitle((prev) => {
+      if (!keyId || !name) return null;
+      if (prev?.id === keyId && prev.name === name) return prev;
+      return { id: keyId, name };
+    });
+  }, []);
+
   // Keep document.title in sync with every route
   useEffect(() => {
-    if (!authenticated) {
-      document.title = PRODUCT_NAME;
-      return;
-    }
-    if (selectedUser) return; // UserDetail updates title with the developer's display name
-    if (selectedProvider) {
-      const label = isAgentId(selectedProvider)
-        ? AGENT_BY_ID[selectedProvider].name
-        : selectedProvider;
-      document.title = `${label} | ${PRODUCT_NAME}`;
-      return;
-    }
-    const current = NAV_ITEMS.find((n) => n.id === tab);
-    const title = tab === "exports" ? "Data Exports"
-      : tab === "settings" && workspace === "demo" ? "Demo Settings" : current?.label;
-    document.title = title ? `${title} | ${PRODUCT_NAME}` : PRODUCT_NAME;
-  }, [authenticated, tab, selectedUser, selectedProvider, workspace]);
+    document.title = resolvePageTitle(route, {
+      authenticated,
+      selectedUserName,
+      selectedKeyName,
+    });
+  }, [authenticated, route, selectedUserName, selectedKeyName]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1183,126 +1194,126 @@ export default function App() {
         )}
       </nav>
 
-      {/* Account & Workspace Switcher Group */}
-      {(authUser || authMode !== "none" || demoAvailable || workspaces.length > 0) && (
-        <div className="border-t border-slate-800 px-3 py-3 text-[11px] text-slate-400 space-y-2.5">
-          {(demoMode || workspaces.length > 1) ? (
-            <div className="px-1">
-              <label
-                htmlFor={`ws-select-${surface}`}
-                className="mb-1 flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400"
-              >
-                <span>Workspace</span>
-                <InfoTooltip tooltipKey="workspace_switcher" />
-              </label>
-              <select
-                id={`ws-select-${surface}`}
-                value={workspace === "demo" ? "demo" : activeWorkspaceSlug || workspaces[0]?.slug || "live"}
-                onChange={(e) => {
-                  const slug = e.target.value;
-                  const selected = workspaces.find((ws) => ws.slug === slug);
-                  if (slug === "demo") handleWorkspaceChange("demo");
-                  else if (selected) selectNamedWorkspace(selected);
-                  else handleWorkspaceChange("live");
-                }}
-                className="w-full rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-xs text-slate-100 focus-visible:outline-2 focus-visible:outline-indigo-400"
-              >
-                {workspaces.length === 0 && <option value="live">Live Workspace</option>}
-                {workspaces.map((ws) => (
-                  <option key={ws.id} value={ws.slug}>
-                    {ws.name} ({ws.role})
-                  </option>
-                ))}
-                {demoMode && <option value="demo">Acme Corp (Demo)</option>}
-              </select>
-            </div>
-          ) : workspaces.length === 1 ? (
-            (() => {
-              const singleWs = activeWorkspace ?? workspaces[0];
-              return (
-                <div className="px-1">
-                  <div className="mb-1 flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                    <span>Workspace</span>
-                    <InfoTooltip tooltipKey="workspace_switcher" />
-                  </div>
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-800/60 px-2.5 py-1.5 text-xs text-slate-100">
-                    <span className="truncate font-medium" title={singleWs.name}>
-                      {singleWs.name}
-                    </span>
-                    <span className="shrink-0 rounded bg-slate-700/80 px-1.5 py-0.5 text-[10px] font-medium capitalize text-slate-200">
-                      {singleWs.role}
-                    </span>
-                  </div>
+      {/* Account, Workspace & Appearance Footer Group */}
+      <div className="border-t border-slate-800 px-3 py-3 text-[11px] text-slate-400 space-y-2.5">
+        {(demoMode || workspaces.length > 1) ? (
+          <div className="px-1">
+            <label
+              htmlFor={`ws-select-${surface}`}
+              className="mb-1 flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400"
+            >
+              <span>Workspace</span>
+              <InfoTooltip tooltipKey="workspace_switcher" />
+            </label>
+            <select
+              id={`ws-select-${surface}`}
+              value={workspace === "demo" ? "demo" : activeWorkspaceSlug || workspaces[0]?.slug || "live"}
+              onChange={(e) => {
+                const slug = e.target.value;
+                const selected = workspaces.find((ws) => ws.slug === slug);
+                if (slug === "demo") handleWorkspaceChange("demo");
+                else if (selected) selectNamedWorkspace(selected);
+                else handleWorkspaceChange("live");
+              }}
+              className="w-full rounded-lg border border-slate-700 bg-slate-800 px-2 py-1.5 text-xs text-slate-100 focus-visible:outline-2 focus-visible:outline-indigo-400"
+            >
+              {workspaces.length === 0 && <option value="live">Live Workspace</option>}
+              {workspaces.map((ws) => (
+                <option key={ws.id} value={ws.slug}>
+                  {ws.name} ({ws.role})
+                </option>
+              ))}
+              {demoMode && <option value="demo">Acme Corp (Demo)</option>}
+            </select>
+          </div>
+        ) : workspaces.length === 1 ? (
+          (() => {
+            const singleWs = activeWorkspace ?? workspaces[0];
+            return (
+              <div className="px-1">
+                <div className="mb-1 flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  <span>Workspace</span>
+                  <InfoTooltip tooltipKey="workspace_switcher" />
                 </div>
-              );
-            })()
-          ) : null}
-
-          {(authUser || authMode !== "none" || demoAvailable) && (
-            <div className="flex items-center gap-1.5">
-              <a
-                href={viewUrl({ ...route, ...routeForTab("profile") })}
-                aria-current={tab === "profile" ? "page" : undefined}
-                onClick={(e) => {
-                  if (isPlainLeftClick(e)) {
-                    e.preventDefault();
-                    navigateTab("profile");
-                  }
-                }}
-                className={`flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 py-1.5 transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400 ${
-                  tab === "profile"
-                    ? "bg-indigo-600 text-white"
-                    : "text-slate-200 hover:bg-slate-800 hover:text-white"
-                }`}
-                title="View profile"
-              >
-                <span
-                  aria-hidden="true"
-                  className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold ${
-                    tab === "profile"
-                      ? "bg-white/20 text-white"
-                      : "bg-indigo-600/80 text-white"
-                  }`}
-                >
-                  {(authUser?.display_name || (isAdmin ? "AD" : "VW"))
-                    .trim()
-                    .split(/\s+/)
-                    .slice(0, 2)
-                    .map((p) => p[0])
-                    .join("")
-                    .toUpperCase()}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-xs font-medium leading-tight">
-                    {authUser?.display_name || (authMode === "none" ? "Local Profile" : isAdmin ? "Administrator" : "Viewer")}
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-800/60 px-2.5 py-1.5 text-xs text-slate-100">
+                  <span className="truncate font-medium" title={singleWs.name}>
+                    {singleWs.name}
                   </span>
-                  {authUser?.email && (
-                    <span
-                      className={`block truncate text-[10px] leading-tight ${
-                        tab === "profile" ? "text-indigo-100" : "text-slate-400"
-                      }`}
-                    >
-                      {authUser.email}
-                    </span>
-                  )}
-                </span>
-              </a>
+                  <span className="shrink-0 rounded bg-slate-700/80 px-1.5 py-0.5 text-[10px] font-medium capitalize text-slate-200">
+                    {singleWs.role}
+                  </span>
+                </div>
+              </div>
+            );
+          })()
+        ) : null}
 
-              {authMode !== "none" && (
-                <button
-                  type="button"
-                  onClick={handleLogout}
-                  aria-label="Sign out"
-                  title="Sign out"
-                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-800 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400"
-                >
-                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+        {(authUser || authMode !== "none" || demoAvailable) && (
+          <div className="flex items-center gap-1.5">
+            <a
+              href={viewUrl({ ...route, ...routeForTab("profile") })}
+              aria-current={tab === "profile" ? "page" : undefined}
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  navigateTab("profile");
+                }
+              }}
+              className={`flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2 py-1.5 transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400 ${
+                tab === "profile"
+                  ? "bg-indigo-600 text-white"
+                  : "text-slate-200 hover:bg-slate-800 hover:text-white"
+              }`}
+              title="View profile"
+            >
+              <span
+                aria-hidden="true"
+                className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold ${
+                  tab === "profile"
+                    ? "bg-white/20 text-white"
+                    : "bg-indigo-600/80 text-white"
+                }`}
+              >
+                {(authUser?.display_name || (isAdmin ? "AD" : "VW"))
+                  .trim()
+                  .split(/\s+/)
+                  .slice(0, 2)
+                  .map((p) => p[0])
+                  .join("")
+                  .toUpperCase()}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-xs font-medium leading-tight">
+                  {authUser?.display_name || (authMode === "none" ? "Local Profile" : isAdmin ? "Administrator" : "Viewer")}
+                </span>
+                {authUser?.email && (
+                  <span
+                    className={`block truncate text-[10px] leading-tight ${
+                      tab === "profile" ? "text-indigo-100" : "text-slate-400"
+                    }`}
+                  >
+                    {authUser.email}
+                  </span>
+                )}
+              </span>
+            </a>
+
+            {authMode !== "none" && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                aria-label="Sign out"
+                title="Sign out"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-800 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400"
+              >
+                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        )}
+
+        <SidebarThemeSwitcher />
+      </div>
 
       {/* System Status Footer Group */}
       <div className="border-t border-slate-800 px-4 py-3 text-[11px] text-slate-400">
@@ -1619,6 +1630,7 @@ export default function App() {
               backLabel={NAV_ITEMS.find((n) => n.id === tab)?.label ?? "Dashboard"}
               onBack={() => navigate({ selectedUser: null })}
               onTeamsChanged={loadTeams}
+              onUserNameLoaded={handleUserProfileName}
             />
           ) : selectedTool ? (
             <ToolDetail
@@ -1828,6 +1840,7 @@ export default function App() {
                 <ApiKeysSettings
                   selectedKeyId={selectedKeyId}
                   onSelectKey={(keyId) => navigate({ selectedKeyId: keyId })}
+                  onSelectedKeyNameChange={handleSelectedKeyNameChange}
                   onKeysChanged={() => loadSetup(workspace === "demo" || !isAdmin)}
                 />
               )}

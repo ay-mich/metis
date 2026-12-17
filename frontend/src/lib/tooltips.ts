@@ -325,7 +325,7 @@ const TOOLTIPS = {
     title: "API error rate",
     text: "Recorded API errors as a share of recorded requests and errors combined.",
   },
-  // ── Global Header Controls ───────────────────────────────────────────────
+  // ── Global Header & Sidebar Controls ─────────────────────────────────────
   workspace_switcher: {
     title: "Workspace Mode",
     text: "Switch between your Live Workspace telemetry and an isolated 120-seat Acme Corp Demo dataset. Demo data never mixes with your real metrics.",
@@ -344,7 +344,7 @@ const TOOLTIPS = {
   },
   theme_toggle: {
     title: "Appearance",
-    text: "Choose System, Light, or Dark mode. Saved in your browser so your preference never affects other users in your workspace.",
+    text: "Choose System, Light, or Dark mode from the sidebar or your profile. Saved in your browser so your preference never affects other users in your workspace.",
   },
 
   // ── Home Overview ────────────────────────────────────────────────────────

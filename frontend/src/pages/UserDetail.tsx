@@ -71,6 +71,7 @@ interface Props {
   backLabel: string;
   onBack: () => void;
   onTeamsChanged?: () => void;
+  onUserNameLoaded?: (displayName: string) => void;
 }
 
 function formatPctDelta(pct: number | null, days: number): string {
@@ -92,6 +93,7 @@ export function UserDetail({
   backLabel,
   onBack,
   onTeamsChanged,
+  onUserNameLoaded,
 }: Props) {
   const chartTheme = useChartTheme();
   const appSettings = useAppSettings();
@@ -216,9 +218,13 @@ export function UserDetail({
 
   useEffect(() => {
     if (data?.profile) {
-      document.title = `${data.profile.display_name} | ${PRODUCT_NAME}`;
+      if (onUserNameLoaded) {
+        onUserNameLoaded(data.profile.display_name);
+      } else {
+        document.title = `${data.profile.display_name} | ${PRODUCT_NAME}`;
+      }
     }
-  }, [data?.profile]);
+  }, [data?.profile, onUserNameLoaded]);
 
   const toolColumns = useMemo<Column<UserDetailResponse["top_tools"][number]>[]>(
     () => [
