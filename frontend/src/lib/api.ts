@@ -693,7 +693,7 @@ export interface ContentCapturesResponse {
   insights: ContentCaptureInsights;
 }
 
-type AuditCategory = "account" | "provider" | "api_key" | "budget" | "system";
+type AuditCategory = "account" | "provider" | "api_key" | "budget" | "collector" | "system";
 
 export interface AuditChangeEntry {
   id: string;
@@ -789,10 +789,61 @@ export interface ProviderMetricRegistration {
   provider: string;
 }
 
+export type CollectorStatus = "healthy" | "degraded" | "offline" | "paused" | "auth_error" | "recovering";
+export type CollectorCompletenessStatus = "complete" | "backfilling" | "degraded" | "data_loss" | "direct_only";
+
+export interface CollectorEntry {
+  collector_id: string;
+  hostname: string;
+  developer_identifier: string | null;
+  collector_version: string;
+  os_platform: string;
+  deployment_mode: "local" | "gateway";
+  status: CollectorStatus;
+  reported_status: CollectorStatus;
+  effective_status: CollectorStatus;
+  heartbeat_stale: boolean;
+  pending_events: number;
+  pending_bytes: number;
+  max_buffer_bytes: number;
+  buffer_utilization_pct: number;
+  dropped_events: number;
+  rejected_events: number;
+  oldest_pending_event_at: string | null;
+  oldest_pending_age_sec: number | null;
+  last_successful_delivery_at: string | null;
+  last_heartbeat_at: string;
+  first_seen_at: string;
+  key_prefix: string;
+}
+
+export interface CollectorHealthSummary {
+  registered: number;
+  reported_drops: number;
+  healthy: number;
+  degraded: number;
+  offline: number;
+  pending_events: number;
+  pending_bytes: number;
+  dropped_events: number;
+  rejected_events: number;
+  oldest_pending_event_at: string | null;
+  oldest_pending_age_sec: number | null;
+  last_successful_delivery_at: string | null;
+  completeness_status: CollectorCompletenessStatus;
+}
+
+export interface CollectorHealthData {
+  summary: CollectorHealthSummary;
+  collectors: CollectorEntry[];
+  offline_threshold_minutes: number;
+}
+
 export interface ProviderOverviewResponse {
   providers: ProviderOverviewEntry[];
   metrics: ProviderMetricRegistration[];
   unattributed_observations: ProviderSchemaObservation[];
+  collector_health?: CollectorHealthData;
 }
 export interface ProviderSchemaObservation {
   signal: string;
@@ -1678,6 +1729,10 @@ export const api = {
       `/api/v1/providers/overview${buildQuery({ days, start_date: startDate, end_date: endDate })}`,
       { signal }
     ),
+  removeCollector: (collectorId: string) =>
+    fetchJson<{ deleted: boolean; collector_id: string }>(`/api/v1/collectors/${encodeURIComponent(collectorId)}`, {
+      method: "DELETE",
+    }),
   providerDetail: (agentId: string, { days, startDate, endDate }: ProviderReportDates, signal?: AbortSignal) =>
     fetchJson<ProviderDetailResponse>(
       `/api/v1/providers/${encodeURIComponent(agentId)}${buildQuery({ days, start_date: startDate, end_date: endDate })}`,

@@ -1443,6 +1443,71 @@ const TOOLTIPS = {
     title: "Anonymous instance ID",
     text: "Random UUIDv4 generated only when telemetry is enabled. Never derived from hostnames, domains, or workspace identifiers.",
   },
+  // ── Collector Health & Setup Mode ────────────────────────────────────────
+  collector_health_section: {
+    title: "Collector Health",
+    text: "Tracks local and gateway Metis collectors that buffer OTLP telemetry on encrypted disk when offline and report periodic heartbeats.",
+  },
+  collector_completeness: {
+    title: "Ingestion Completeness",
+    text: "Combines current delivery health with losses first reported during the selected period. The default loss window is 24 hours. This is not a guarantee that every source event arrived.",
+  },
+  collector_registered: {
+    title: "Registered Collectors",
+    text: "Total local and gateway collectors registered in this workspace, broken down by healthy, degraded, and offline heartbeat status.",
+  },
+  collector_pending_events: {
+    title: "Pending Events",
+    text: "Telemetry events currently queued on collector disks waiting for delivery to Metis, along with the age of the oldest buffered event.",
+  },
+  collector_dropped_events: {
+    title: "Dropped Events",
+    text: "New drops first reported by registered collectors during the selected period, or the last 24 hours without a filter. The original events may be older. Lifetime totals reflect current collector counters.",
+  },
+  collector_last_delivery: {
+    title: "Last Delivery",
+    text: "Most recent timestamp when any registered collector successfully delivered buffered telemetry to this workspace.",
+  },
+  collector_table: {
+    title: "Registered Collectors",
+    text: "Per-collector status, deployment mode, queued backlog, disk buffer utilization, dropped events, and recent heartbeat times.",
+  },
+  collector_col_host: {
+    title: "Host / Developer",
+    text: "Machine hostname, optional developer identifier, platform, and collector version reported by the agent collector.",
+  },
+  collector_col_mode: {
+    title: "Deployment Mode",
+    text: "Whether the collector runs locally on a developer machine or as a shared gateway forwarding telemetry for multiple clients.",
+  },
+  collector_col_status: {
+    title: "Collector Status",
+    text: "Current collector state reported on heartbeat, plus a Stale indicator when no heartbeat has arrived within the offline threshold.",
+  },
+  collector_col_pending: {
+    title: "Pending Backlog",
+    text: "Number of buffered events waiting on disk to be sent and the age of the oldest queued event.",
+  },
+  collector_col_buffer: {
+    title: "Disk Buffer Utilization",
+    text: "Percentage of the collector's maximum local disk buffer currently used. Levels at or above 80% are highlighted in amber.",
+  },
+  collector_col_dropped: {
+    title: "Dropped & Rejected Events",
+    text: "Events dropped locally when the disk buffer reached capacity or TTL, plus invalid payloads rejected by Metis.",
+  },
+  collector_col_last_delivery: {
+    title: "Last Delivery",
+    text: "Most recent time this collector successfully flushed buffered telemetry to the Metis server.",
+  },
+  collector_col_heartbeat: {
+    title: "Last Heartbeat",
+    text: "Most recent health heartbeat received from this collector.",
+  },
+  setup_collector_mode: {
+    title: "Delivery Mode",
+    text: "Direct sends OTLP straight to Metis. Local Collector adds an offline-capable 512 MB / 7-day encrypted disk buffer that runs independently of Docker.",
+  },
 } as const satisfies Record<string, TooltipEntry>;
 
 export type TooltipKey = keyof typeof TOOLTIPS;

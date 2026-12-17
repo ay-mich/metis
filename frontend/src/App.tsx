@@ -1846,6 +1846,7 @@ export default function App() {
                   days={days}
                   startDate={startDate}
                   endDate={endDate}
+                  canManageCollectors={isAdmin}
                   setupHref={isAdmin ? viewUrl({ ...route, tab: "setup" }) : undefined}
                   onSetup={() => navigateTab("setup")}
                   providerHref={(id) => viewUrl({ ...route, tab: "telemetry", selectedProvider: id })}

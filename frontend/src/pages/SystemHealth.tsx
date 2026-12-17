@@ -58,6 +58,7 @@ const ROUTE_GROUP_LABELS: Record<string, string> = {
   otlp_logs: "OTLP Logs (/v1/logs)",
   otlp_metrics: "OTLP Metrics (/v1/metrics)",
   otlp_traces: "OTLP Traces (/v1/traces)",
+  collector_heartbeat: "Collector Heartbeats (/v1/collectors/heartbeat)",
   analytics_api: "Dashboard API (/api/v1/*)",
   auth_api: "Auth API (/api/v1/auth/*)",
   system_api: "System Health API",

@@ -7,6 +7,7 @@ import {
   Copy,
   Download,
   Eye,
+  HardDrive,
   ShieldCheck,
   Terminal,
   Trash2,
@@ -31,6 +32,7 @@ export function WorkspaceInstallCard({
   hasUnsavedSelection = false,
 }: Props) {
   const [mode, setMode] = useState<"quick" | "mdm">("quick");
+  const [deliveryMode, setDeliveryMode] = useState<"direct" | "collector">("direct");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [showUninstall, setShowUninstall] = useState(false);
   const [showScript, setShowScript] = useState(false);
@@ -41,12 +43,16 @@ export function WorkspaceInstallCard({
 
   const localAgents = enabledAgents.filter((id) => AGENT_BY_ID[id]?.supportsInstallerScript);
   const normalizedUrl = publicUrl.replace(/\/$/, "");
-  const quickCmd = `cd ~/Downloads && bash ./install-metis.sh`;
-  const mdmCmd = `METIS_KEY="<your-ingest-key>" METIS_URL="${normalizedUrl}" bash ./install-metis.sh --mdm`;
+  const isCollectorMode = deliveryMode === "collector";
+  const collectorFlag = isCollectorMode ? " --collector" : "";
+  const quickCmd = `cd ~/Downloads && bash ./install-metis.sh${collectorFlag}`;
+  const mdmCmd = `METIS_KEY="<your-ingest-key>" METIS_URL="${normalizedUrl}" bash ./install-metis.sh --mdm${collectorFlag}`;
   const uninstallCmd =
     mode === "mdm"
-      ? `bash ./install-metis.sh --mdm --uninstall`
-      : `cd ~/Downloads && bash ./install-metis.sh --uninstall`;
+      ? `bash ./install-metis.sh --mdm${collectorFlag} --uninstall`
+      : `cd ~/Downloads && bash ./install-metis.sh${collectorFlag} --uninstall`;
+  const collectorInstallCliCmd = `uv tool install "git+https://github.com/ay-mich/metis.git#subdirectory=backend"`;
+  const collectorDiagCmd = `metis collector status\nmetis collector diagnostics`;
 
   const copyText = async (id: string, text: string) => {
     try {
@@ -141,25 +147,136 @@ export function WorkspaceInstallCard({
         </span>
       </div>
 
-      {/* Synced Local Agents Summary */}
-      <div className="flex flex-wrap items-center gap-1.5 text-xs">
-        <span className="inline-flex items-center gap-1 font-medium text-slate-700">
-          Syncs local agents
-          <InfoTooltip tooltipKey="setup_unified_sync" />:
-        </span>
-        {localAgents.length > 0 ? (
-          localAgents.map((id) => (
-            <span
-              key={id}
-              className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-800"
+      {/* Delivery Mode Toggle + Synced Local Agents Summary */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-700">
+            Delivery Mode
+            <InfoTooltip tooltipKey="setup_collector_mode" />:
+          </span>
+          <div
+            role="group"
+            aria-label="Delivery Mode"
+            className="inline-flex rounded-lg bg-slate-100 p-1"
+          >
+            <button
+              type="button"
+              aria-pressed={deliveryMode === "direct"}
+              onClick={() => setDeliveryMode("direct")}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                deliveryMode === "direct"
+                  ? "bg-white text-slate-900 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
             >
-              {AGENT_BY_ID[id].name}
-            </span>
-          ))
-        ) : (
-          <span className="text-slate-500">No local scriptable agents enabled</span>
-        )}
+              Direct
+            </button>
+            <button
+              type="button"
+              aria-pressed={deliveryMode === "collector"}
+              onClick={() => setDeliveryMode("collector")}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                deliveryMode === "collector"
+                  ? "bg-white text-slate-900 shadow-xs"
+                  : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              <HardDrive className="h-3.5 w-3.5" aria-hidden="true" />
+              Local Collector
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          <span className="inline-flex items-center gap-1 font-medium text-slate-700">
+            Syncs local agents
+            <InfoTooltip tooltipKey="setup_unified_sync" />:
+          </span>
+          {localAgents.length > 0 ? (
+            localAgents.map((id) => (
+              <span
+                key={id}
+                className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-800"
+              >
+                {AGENT_BY_ID[id].name}
+              </span>
+            ))
+          ) : (
+            <span className="text-slate-500">No local scriptable agents enabled</span>
+          )}
+        </div>
       </div>
+
+      {isCollectorMode && (
+        <AlertBanner
+          variant="indigo"
+          icon={<HardDrive className="h-4 w-4" aria-hidden="true" />}
+          title="Local Collector (512 MB / 7-day encrypted disk buffer)"
+        >
+          <div className="space-y-2.5">
+            <p>
+              Runs a lightweight native daemon independently of Docker, queuing OTLP telemetry in
+              an encrypted 512 MB / 7-day local disk buffer when offline and automatically
+              backfilling once connectivity returns. Install the Metis CLI first (e.g. via{" "}
+              <code className="rounded bg-indigo-100/70 px-1 py-0.5 font-mono text-[11px]">uv tool install</code>
+              ). Setup checks the running service before changing agent settings. Collector mode always filters content before buffering.
+            </p>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium">1. Install Metis CLI</span>
+                <button
+                  type="button"
+                  onClick={() => copyText("workspace-collector-cli", collectorInstallCliCmd)}
+                  aria-label="Copy Metis CLI install command"
+                  className="inline-flex items-center gap-1 font-medium text-indigo-700 hover:text-indigo-900"
+                >
+                  {copiedId === "workspace-collector-cli" ? (
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  {copiedId === "workspace-collector-cli" ? "Copied" : "Copy"}
+                </button>
+              </div>
+              <pre className="overflow-x-auto rounded-lg bg-slate-900 p-2.5 font-mono text-[11px] leading-relaxed text-slate-100">
+                {collectorInstallCliCmd}
+              </pre>
+            </div>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium">2. Collector diagnostics</span>
+                <button
+                  type="button"
+                  onClick={() => copyText("workspace-collector-diag", collectorDiagCmd)}
+                  aria-label="Copy collector diagnostics commands"
+                  className="inline-flex items-center gap-1 font-medium text-indigo-700 hover:text-indigo-900"
+                >
+                  {copiedId === "workspace-collector-diag" ? (
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  {copiedId === "workspace-collector-diag" ? "Copied" : "Copy"}
+                </button>
+              </div>
+              <pre className="overflow-x-auto rounded-lg bg-slate-900 p-2.5 font-mono text-[11px] leading-relaxed text-slate-100">
+                {collectorDiagCmd}
+              </pre>
+            </div>
+            <p className="text-[11px]">
+              Windows host? Download or run the{" "}
+              <a
+                href="/setup/install-collector.ps1"
+                download="install-collector.ps1"
+                className="font-medium underline hover:no-underline"
+              >
+                Windows PowerShell installer (/setup/install-collector.ps1)
+              </a>
+              .
+            </p>
+          </div>
+        </AlertBanner>
+      )}
 
       {hasUnsavedSelection && (
         <AlertBanner variant="amber" className="px-3.5 py-2.5 text-xs">
@@ -226,8 +343,8 @@ export function WorkspaceInstallCard({
 
           <p className="text-[11px] text-slate-500">
             Changed agents or privacy mode later? Just re-run{" "}
-            <code className="rounded bg-slate-100 px-1">bash ./install-metis.sh</code> — no
-            re-download required.
+            <code className="rounded bg-slate-100 px-1">bash ./install-metis.sh{collectorFlag}</code>{" "}
+            — no re-download required.
           </p>
         </div>
       ) : (
