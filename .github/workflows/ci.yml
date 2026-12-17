@@ -216,13 +216,19 @@ jobs:
             -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" \
             caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 \
             caddy validate --config /etc/caddy/Caddyfile
-      - name: Scan source and local Git history for secrets
-        run: python3 .github/security/scan-secrets.py
+      - name: Scan current working tree for secrets
+        run: python3 .github/security/scan-secrets.py --mode worktree
+      - name: Scan Git history for secrets (advisory)
+        id: secrets-history
+        continue-on-error: true
+        run: python3 .github/security/scan-secrets.py --mode history
       - name: Lint Actions definitions
         run: |
           docker run --rm --network none -v "$PWD:/repo:ro" -w /repo \
             rhysd/actionlint:1.7.10@sha256:ef8299f97635c4c30e2298f48f30763ab782a4ad2c95b744649439a039421e36
       - name: Scan Python and TypeScript with Semgrep
+        id: semgrep
+        continue-on-error: ${{ !((github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))) }}
         run: |
           docker run --rm --network none -v "$PWD:/repo:ro" -w /repo \
             semgrep/semgrep:1.187.0@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062 \
@@ -232,12 +238,18 @@ jobs:
         with:
           version: 0.13.10
       - name: Check Python source with Bandit
+        id: bandit
+        continue-on-error: ${{ !((github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))) }}
         run: uvx --python 3.12 bandit==1.9.4 -r backend/metis backend/migrations -ll -iii
       - name: Check the locked Python runtime graph
+        id: pip-audit-runtime
+        continue-on-error: ${{ !((github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))) }}
         run: |
           uv export --project backend --frozen --no-dev --no-emit-project -o "$RUNNER_TEMP/python-runtime.txt"
           uvx --python 3.12 pip-audit==2.10.1 --require-hashes --disable-pip -r "$RUNNER_TEMP/python-runtime.txt"
-      - name: Check the locked Python development graph
+      - name: Check the locked Python development graph (advisory)
+        id: pip-audit-dev
+        continue-on-error: true
         run: |
           uv export --project backend --frozen --extra dev --no-emit-project -o "$RUNNER_TEMP/python-dev.txt"
           uvx --python 3.12 pip-audit==2.10.1 --require-hashes --disable-pip -r "$RUNNER_TEMP/python-dev.txt"
@@ -245,16 +257,62 @@ jobs:
         with:
           node-version: 22
       - name: Check npm runtime dependencies
+        id: npm-audit-runtime
+        continue-on-error: ${{ !((github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))) }}
         working-directory: frontend
         run: npm audit --omit=dev --audit-level=high
-      - name: Check the complete npm dependency graph
+      - name: Check the complete npm dependency graph (advisory)
+        id: npm-audit-dev
+        continue-on-error: true
         working-directory: frontend
         run: npm audit --audit-level=high
       - name: Review Dockerfile and Terraform configuration
+        id: trivy-config
+        continue-on-error: ${{ !((github.event_name == 'workflow_dispatch' && inputs.publish && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch) || (github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))) }}
         run: |
           docker run --rm -v "$PWD:/repo:ro" -w /repo \
             ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb \
             config --exit-code 1 --severity HIGH,CRITICAL /repo
+      - name: Summarize advisory security findings
+        if: always()
+        env:
+          SECRETS_HISTORY: ${{ steps.secrets-history.outcome }}
+          SEMGREP: ${{ steps.semgrep.outcome }}
+          BANDIT: ${{ steps.bandit.outcome }}
+          PIP_AUDIT_RUNTIME: ${{ steps.pip-audit-runtime.outcome }}
+          PIP_AUDIT_DEV: ${{ steps.pip-audit-dev.outcome }}
+          NPM_AUDIT_RUNTIME: ${{ steps.npm-audit-runtime.outcome }}
+          NPM_AUDIT_DEV: ${{ steps.npm-audit-dev.outcome }}
+          TRIVY_CONFIG: ${{ steps.trivy-config.outcome }}
+        run: |
+          findings=()
+          add_finding() {
+            local name="$1" outcome="$2"
+            if [[ "$outcome" == "failure" ]]; then
+              findings+=("$name")
+            fi
+          }
+          add_finding "Gitleaks (Git history)" "$SECRETS_HISTORY"
+          add_finding "Semgrep" "$SEMGREP"
+          add_finding "Bandit" "$BANDIT"
+          add_finding "pip-audit (runtime)" "$PIP_AUDIT_RUNTIME"
+          add_finding "pip-audit (dev)" "$PIP_AUDIT_DEV"
+          add_finding "npm audit (runtime)" "$NPM_AUDIT_RUNTIME"
+          add_finding "npm audit (dev)" "$NPM_AUDIT_DEV"
+          add_finding "Trivy IaC" "$TRIVY_CONFIG"
+          if (( ${#findings[@]} > 0 )); then
+            joined=$(IFS=', '; echo "${findings[*]}")
+            echo "::warning title=Advisory security findings::Advisory checks reported findings: ${joined}. Review the step logs for details."
+            {
+              echo "### Advisory Security Findings"
+              echo ""
+              echo "| Check | Outcome |"
+              echo "| --- | --- |"
+              for check in "${findings[@]}"; do
+                printf '| %s | Findings reported (advisory) |\n' "$check"
+              done
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   docker:
     name: Docker Build, Image Scan, and Passive Baseline

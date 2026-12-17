@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Made CI security and dependency scans (Semgrep, Bandit, Trivy IaC, runtime `pip-audit`/`npm audit`, and full-history Gitleaks) advisory on pull requests and branch pushes while keeping release-tag/publish gates and current working-tree Gitleaks checks strictly enforced, enabled inline `# gitleaks:allow` comments, and removed `.coderabbit.yaml`.
 - Bound collector queues to their destination, verified workspace identity during key rotation, and checked service readiness before redirecting agents. Restarts respect expiry and replay pacing. The gateway now uses mutual TLS and the native encrypted queue.
 - Show newly reported drops for the selected period separately from cumulative collector losses. Migration `0039_collector_losses` records changes from the first heartbeat after upgrade.
 - Run image checks alongside tests and combine Git history scans in the required security job. Pull requests skip the container build or broker tests when the affected files cannot change those checks.
