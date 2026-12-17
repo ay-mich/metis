@@ -26,7 +26,12 @@ from metis import __version__
 from metis.auth import ResolvedKey
 from metis.ingest import install_files
 from metis.ingest.install_files import update_managed_settings
-from metis.ingest.installer import get_install_script, render_install_script
+from metis.ingest.installer import (
+    get_install_script,
+    get_windows_collector_script,
+    render_install_script,
+    render_windows_collector_script,
+)
 from metis.ingest.router import get_agent_config
 
 
@@ -442,6 +447,7 @@ async def test_get_agent_config_returns_org_agents_and_privacy_mode() -> None:
     )
     out = await get_agent_config(req, resolved=resolved)
     assert out == {
+        "workspace_id": str(org_id),
         "enabled_agents": ["gemini_cli", "opencode"],
         "privacy_mode": "full_capture",
         "capture_content": True,
@@ -683,3 +689,160 @@ def test_copilot_mdm_writes_supported_schema_and_upgrades_legacy_config(tmp_path
     }
     subprocess.run([*args, "--uninstall"], input=script, text=True, capture_output=True, env=env, check=True)
     assert json.loads(target.read_text()) == existing
+
+
+def test_installer_collector_mode_syncs_upstream_and_configures_loopback(tmp_path: Path) -> None:
+    sync_calls: list[str] = []
+
+    class _SyncHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            sync_calls.append(self.path)
+            if self.path == "/v1/agent-config":
+                body = json.dumps({
+                    "enabled_agents": ["claude_code", "codex"],
+                    "privacy_mode": "privacy_first",
+                    "capture_content": False,
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SyncHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        upstream = f"http://127.0.0.1:{server.server_address[1]}"
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        log_file = tmp_path / "metis_cli_calls.log"
+        fake_cli = bindir / "metis"
+        fake_cli.write_text(
+            "#!/usr/bin/env bash\n"
+            f'printf "%s|%s\\n" "$*" "${{METIS_KEY:-}}" >> "{log_file}"\n',
+            encoding="utf-8",
+        )
+        fake_cli.chmod(0o700)
+
+        env = {
+            **os.environ,
+            "HOME": str(tmp_path),
+            "PATH": f"{bindir}:{os.defpath}",
+            "METIS_KEY": "mt_live_collector_test_key",
+            "METIS_URL": upstream,
+        }
+        proc = subprocess.run(
+            ["bash", "-s", "--", "--collector", "--collector-port", "4319"],
+            input=render_install_script(upstream),
+            text=True,
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert sync_calls == ["/v1/agent-config"]
+
+        claude_cfg = json.loads((tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        assert claude_cfg["env"]["OTEL_EXPORTER_OTLP_ENDPOINT"] == "http://127.0.0.1:4319"
+
+        codex_cfg = (tmp_path / ".codex" / "config.toml").read_text(encoding="utf-8")
+        assert 'endpoint = "http://127.0.0.1:4319/v1/logs"' in codex_cfg
+
+        cli_lines = log_file.read_text(encoding="utf-8").splitlines()
+        assert f"collector init --upstream-url {upstream} --listen-port 4319|mt_live_collector_test_key" in cli_lines
+        assert "collector install-service|mt_live_collector_test_key" in cli_lines
+
+        # Failed readiness must preserve working settings on a port change.
+        fake_cli.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "$2" == "install-service" ]]; then exit 1; fi\n'
+            f'printf "%s|%s\\n" "$*" "${{METIS_KEY:-}}" >> "{log_file}"\n',
+            encoding="utf-8",
+        )
+        failure = subprocess.run(
+            ["bash", "-s", "--", "--collector", "--collector-port", "4321"],
+            input=render_install_script(upstream), text=True, capture_output=True, env=env,
+            check=False,
+        )
+        assert failure.returncode != 0
+        assert (tmp_path / ".codex" / "config.toml").read_text(encoding="utf-8") == codex_cfg
+
+        # Uninstall invokes uninstall-service and removes agent configs
+        uninstall_proc = subprocess.run(
+            ["bash", "-s", "--", "--collector", "--uninstall"],
+            input=render_install_script(upstream),
+            text=True,
+            capture_output=True,
+            env={**env, "METIS_KEY": ""},
+            check=False,
+        )
+        assert uninstall_proc.returncode == 0, uninstall_proc.stderr
+        assert "collector uninstall-service|" in log_file.read_text(encoding="utf-8").splitlines()
+        assert "OTEL_EXPORTER_OTLP_ENDPOINT" not in json.loads(
+            (tmp_path / ".claude" / "settings.json").read_text(encoding="utf-8")
+        ).get("env", {})
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_installer_collector_without_cli_and_port_validation(tmp_path: Path) -> None:
+    bad_port = _run_installer(tmp_path, "--agent", "claude", "--collector", "--collector-port", "80")
+    assert bad_port.returncode != 0
+    assert "1024 and 65535" in bad_port.stderr
+    assert not (tmp_path / ".claude").exists()
+
+    non_numeric = _run_installer(tmp_path, "--agent", "claude", "--collector", "--collector-port", "abc")
+    assert non_numeric.returncode != 0
+    assert "1024 and 65535" in non_numeric.stderr
+
+    # Missing CLI must leave agent settings untouched.
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "PATH": "/usr/bin:/bin",
+        "METIS_KEY": "mt_live_no_cli_test_key",
+        "METIS_URL": "http://localhost:8000",
+    }
+    proc = subprocess.run(
+        ["bash", "-s", "--", "--agent", "claude", "--collector", "--collector-port", "4320"],
+        input=render_install_script("http://localhost:8000"),
+        text=True,
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "Install the metis CLI" in proc.stderr
+    assert "uv tool install" in proc.stderr
+    assert not (tmp_path / ".claude" / "settings.json").exists()
+
+
+async def test_windows_collector_installer_response_and_contents() -> None:
+    response = await get_windows_collector_script()
+    assert response.headers["X-Metis-Installer-Version"] == __version__
+    assert response.headers["X-Metis-Installer-SHA256"] == hashlib.sha256(response.body).hexdigest()
+    assert response.headers["Content-Disposition"] == 'attachment; filename="install-metis-collector.ps1"'
+
+    script = render_windows_collector_script("https://metis.example.com")
+    default_endpoint_lines = [
+        line.strip()
+        for line in script.splitlines()
+        if "[string]$Endpoint =" in line
+    ]
+    assert default_endpoint_lines == [
+        "[string]$Endpoint = $(if ($env:METIS_URL) { $env:METIS_URL } else { 'https://metis.example.com' }),"
+    ]
+    assert "http://127.0.0.1:$Port" in script
+    assert "/v1/agent-config" in script
+    assert "collector" in script
+    assert "install-service" in script
+    assert "uninstall-service" in script
+    assert "uv tool install" in script
