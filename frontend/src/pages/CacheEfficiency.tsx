@@ -248,6 +248,21 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
       <ChartCard
         title={`Daily Cache Hit Ratio (%) vs. ${targetHitPct}% Target`}
         tooltipKey="daily_cache_hit_ratio"
+        exportFilename="metis-cache-daily-hit-ratio"
+        exportCsv={() => ({
+          headers: [
+            "Day",
+            "Cache Hit Ratio (%)",
+            "Cache Read Tokens",
+            "Anomaly",
+          ],
+          rows: dailySeries.map((d) => [
+            d.day,
+            d.cache_hit_ratio_pct,
+            d.cache_read_tokens,
+            d.anomaly_hit_ratio !== null ? "Yes" : "No",
+          ]),
+        })}
         subtitle={hitRatioFloor > 0
           ? `Focused scale ${hitRatioFloor}–100%.${targetInView ? "" : ` The ${targetHitPct}% target is below this range.`}`
           : undefined}
@@ -319,6 +334,16 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
 
       <div id="cache-session-phases" className="scroll-mt-6 grid gap-4 xl:grid-cols-2">
         <InsightBars title="Cache Reads by Session Phase" tooltipKey="cache_phase_chart" unit="%"
+          exportFilename="metis-cache-session-phases-chart"
+          exportCsv={() => ({
+            headers: ["Session Phase", "Cache Read Share (%)"],
+            rows: (data.session_phases ?? [])
+              .filter((row) => row.prompt_tokens > 0)
+              .map((row) => [
+                row.phase === "first" ? "First request" : "Later requests",
+                Number(((100 * row.cache_reads) / row.prompt_tokens).toFixed(2)),
+              ]),
+          })}
           emptyMessage="No session-linked requests with token usage in this date range."
           rows={(data.session_phases ?? []).filter((row) => row.prompt_tokens > 0).map((row) => ({
             label: row.phase === "first" ? "First request" : "Later requests",
@@ -327,6 +352,15 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
           series={[{ key: "share", label: "Cache read share", color: "indigo" }]} />
         <DataTable title="Cache by Session Phase" titleTooltipKey="cache_session_phase" rows={data.session_phases ?? []}
           columns={cachePhaseColumns} rowKey={(r) => r.phase} defaultSortKey="phase"
+          exportFilename="metis-cache-session-phases.csv"
+          exportRows={(rows) => ({
+            headers: ["Session Phase", "Requests", "Cache Read Share (%)"],
+            rows: rows.map((r) => [
+              r.phase === "first" ? "First observed request" : "Later requests",
+              r.requests,
+              r.prompt_tokens > 0 ? Number(((100 * r.cache_reads) / r.prompt_tokens).toFixed(2)) : null,
+            ]),
+          })}
           emptyMessage="No session-linked requests with token usage in this date range." />
       </div>
 
@@ -366,6 +400,29 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
           searchPlaceholder="Search users or teams…"
           emptyMessage="No cache efficiency records yet."
           onRowClick={(u) => onSelectUser(u.user_identifier)}
+          exportFilename="metis-cache-by-developer.csv"
+          exportRows={(rows) => ({
+            headers: [
+              "Developer",
+              "User ID",
+              "Team",
+              "Hit Ratio (%)",
+              "vs. Org Avg (pp)",
+              "Cache Read Tokens",
+              "Est. Saved (USD)",
+              "Est. Upside (USD)",
+            ],
+            rows: rows.map((u) => [
+              u.display_name || u.user_identifier,
+              u.user_identifier,
+              u.team_name,
+              u.cache_hit_ratio_pct,
+              Number((u.cache_hit_ratio_pct - orgHitRatio).toFixed(1)),
+              u.cache_read_tokens,
+              u.priced_cache_reads === 0 && u.cache_read_tokens > 0 ? null : u.estimated_savings_usd,
+              u.cache_upside_usd,
+            ]),
+          })}
         />
       </section>
     </div>

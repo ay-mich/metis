@@ -214,6 +214,19 @@ export function AdoptionPatterns({ heatmap, cohorts, adoption_retention: retenti
             subtext="Returned after at least 28 days" />
         </div>}
         <InsightBars title="Retention by First-Use Week" tooltipKey="retention_chart" unit="%"
+          exportFilename="metis-adoption-retention-chart"
+          exportCsv={() => ({
+            headers: ["First-Use Week", "Week 2 Retention (%)", "Week 4 Retention (%)"],
+            rows: retention
+              .filter((row) => row.eligible_week_two || row.eligible_week_four)
+              .sort((a, b) => b.cohort_week.localeCompare(a.cohort_week))
+              .slice(0, 8)
+              .map((row) => [
+                row.cohort_week,
+                row.eligible_week_two ? Number(((100 * row.retained_week_two) / row.eligible_week_two).toFixed(1)) : null,
+                row.eligible_week_four ? Number(((100 * row.retained_week_four) / row.eligible_week_four).toFixed(1)) : null,
+              ]),
+          })}
           emptyMessage={retention.length ? "The observed cohorts are still in their follow-up windows." : "No first-use cohorts in this date range."}
           rows={retention.filter((row) => row.eligible_week_two || row.eligible_week_four)
             .sort((a, b) => b.cohort_week.localeCompare(a.cohort_week)).slice(0, 8).map((row) => ({
@@ -224,6 +237,29 @@ export function AdoptionPatterns({ heatmap, cohorts, adoption_retention: retenti
           series={[{ key: "weekTwo", label: "Week 2", color: "indigo" }, { key: "weekFour", label: "Week 4", color: "emerald" }]} />
         <DataTable title="First-Use Retention" titleTooltipKey="retention_table" rows={retention}
           columns={retentionColumns} rowKey={(r) => r.cohort_week} defaultSortKey="week" defaultSortDir="desc"
+          exportFilename="metis-adoption-retention.csv"
+          exportRows={(rows) => ({
+            headers: [
+              "First-Use Week",
+              "First Observed",
+              "Week 2 Eligible",
+              "Week 2 Retained",
+              "Week 2 Retention (%)",
+              "Week 4 Eligible",
+              "Week 4 Retained",
+              "Week 4 Retention (%)",
+            ],
+            rows: rows.map((r) => [
+              r.cohort_week,
+              r.new_developers,
+              r.eligible_week_two,
+              r.retained_week_two,
+              r.eligible_week_two ? Number(((100 * r.retained_week_two) / r.eligible_week_two).toFixed(1)) : null,
+              r.eligible_week_four,
+              r.retained_week_four,
+              r.eligible_week_four ? Number(((100 * r.retained_week_four) / r.eligible_week_four).toFixed(1)) : null,
+            ]),
+          })}
           emptyMessage="No first-observed developers in this date range." />
       </section>
 

@@ -31,6 +31,11 @@ function DailyProductivity({ rows, kind }: {
 
   return <ChartCard title={code ? "Daily Lines of Code (Added vs. Removed)" : "Daily Tool Activity"}
     tooltipKey={code ? "productivity_daily_chart" : "productivity_tool_activity"} isEmpty={!rows.length}
+    exportFilename={code ? "metis-productivity-daily-loc" : "metis-productivity-daily-tools"}
+    exportCsv={() => ({
+      headers: ["Day", code ? "LOC Added" : "Tool Events", code ? "LOC Removed" : "Successful Tool Events"],
+      rows: rows.map((row) => [row.day, row.primary, row.secondary]),
+    })}
     emptyMessage={code ? "No lines-of-code telemetry in this date range." : "No tool activity in this date range."}>
     <ResponsiveContainer width="100%" height={224}>
       <AreaChart data={rows}>
@@ -201,6 +206,11 @@ export function Productivity({ productivity, session_depth: sess, exporter_produ
         <ChartCard
           title="Session Depth Distribution"
           tooltipKey="session_depth_chart"
+          exportFilename="metis-productivity-session-depth"
+          exportCsv={() => ({
+            headers: ["Session Bucket", "Sessions"],
+            rows: sess.buckets.map((b) => [b.bucket, b.sessions]),
+          })}
           headerRight={
             <span className="text-[11px] tabular-nums text-slate-500">
               Avg {sess.summary.avg_turns} turns · {sess.summary.avg_duration_min} min
@@ -255,6 +265,7 @@ export function Productivity({ productivity, session_depth: sess, exporter_produ
           defaultSortKey="loc_added"
           defaultSortDir="desc"
           searchPlaceholder="Search teams…"
+          exportFilename="metis-productivity-by-team.csv"
         />
       ) : (
         <p className="text-xs text-slate-600">
