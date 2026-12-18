@@ -1,5 +1,5 @@
 import { useReportRefresh } from "../lib/useAnalyticsData";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   Area,
   AreaChart,
@@ -48,6 +48,7 @@ interface Props {
   days?: number;
   selectedKeyId?: string | null;
   onSelectKey?: (keyId: string | null) => void;
+  onSelectedKeyNameChange?: (name: string | null) => void;
   onKeyCreated?: (rawKey: string) => void;
   onKeysChanged?: () => void;
 }
@@ -103,6 +104,7 @@ export function ApiKeysSettings({
   days: externalDays,
   selectedKeyId: controlledKeyId,
   onSelectKey,
+  onSelectedKeyNameChange,
   onKeyCreated,
   onKeysChanged,
 }: Props) {
@@ -125,6 +127,16 @@ export function ApiKeysSettings({
   };
   const [detail, setDetail] = useState<IngestKeyDetailResponse | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
+
+  const resolvedSelectedKeyName = useMemo(() => {
+    if (!selectedKeyId) return null;
+    if (detail?.key.id === selectedKeyId) return detail.key.name;
+    return overview?.keys.find((item) => item.id === selectedKeyId)?.name ?? null;
+  }, [selectedKeyId, detail, overview]);
+
+  useEffect(() => {
+    onSelectedKeyNameChange?.(resolvedSelectedKeyName);
+  }, [onSelectedKeyNameChange, resolvedSelectedKeyName]);
 
   const [newKeyName, setNewKeyName] = useState("");
   const [newKeyTeam, setNewKeyTeam] = useState("");

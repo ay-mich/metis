@@ -1,8 +1,9 @@
 import { useReportRefresh } from "../lib/useAnalyticsData";
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { Check, CheckCircle2, LogOut, Monitor, Moon, Save, Sun } from "lucide-react";
+import { Check, CheckCircle2, LogOut, Save } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { AnalyticsError } from "../components/AnalyticsError";
+import { COLOR_SCHEME_OPTIONS, useColorSchemeOverride } from "../components/ThemeSwitcher";
 import {
   AlertBanner,
   Button,
@@ -18,7 +19,6 @@ import {
   type UserProfileResponse,
 } from "../lib/api";
 import { formatDate, formatDateTime, useAppSettings } from "../lib/localization";
-import { applyColorScheme, getStoredColorScheme, subscribeColorScheme } from "../lib/theme";
 
 interface Props {
   onLogout: () => void;
@@ -328,8 +328,7 @@ export function ProfilePage({ onLogout, onProfileUpdated, demoPreference }: Prop
 
 function AppearanceSettings() {
   const { t } = useTranslation();
-  const [theme, setTheme] = useState(getStoredColorScheme);
-  useEffect(() => subscribeColorScheme(() => setTheme(getStoredColorScheme())), []);
+  const [theme, setTheme] = useColorSchemeOverride();
   return (
     <SettingsSection
       title={t("settings.appearance")}
@@ -337,16 +336,12 @@ function AppearanceSettings() {
       description={t("settings.appearanceDescription")}
     >
       <div className="flex flex-wrap gap-2" role="group" aria-label={t("settings.colorTheme")}>
-        {([
-          { value: null, label: "System", icon: Monitor },
-          { value: "light", label: "Light", icon: Sun },
-          { value: "dark", label: "Dark", icon: Moon },
-        ] as const).map(({ value, label, icon: Icon }) => (
+        {COLOR_SCHEME_OPTIONS.map(({ value, label, icon: Icon }) => (
           <Button
             key={label}
             aria-pressed={theme === value}
             variant={theme === value ? "primary" : "secondary"}
-            onClick={() => applyColorScheme(value)}
+            onClick={() => setTheme(value)}
           >
             <Icon className="h-3.5 w-3.5" aria-hidden="true" /> {label}
           </Button>
