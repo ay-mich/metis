@@ -1508,6 +1508,14 @@ const TOOLTIPS = {
     title: "Delivery Mode",
     text: "Direct sends OTLP straight to Metis. Local Collector adds an offline-capable 512 MB / 7-day encrypted disk buffer that runs independently of Docker.",
   },
+  table_export_csv: {
+    title: "Export table CSV",
+    text: "Download the currently filtered and sorted table rows as a formula-safe CSV file.",
+  },
+  chart_export: {
+    title: "Export chart",
+    text: "Download this chart as a theme-matched PNG image or export its underlying series as CSV when available.",
+  },
 } as const satisfies Record<string, TooltipEntry>;
 
 export type TooltipKey = keyof typeof TOOLTIPS;

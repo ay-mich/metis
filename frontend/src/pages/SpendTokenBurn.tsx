@@ -384,6 +384,11 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
           isEmpty={!chartSeries.some((day) => day.cost_usd !== null)}
           emptyMessage="No priced requests in the selected period."
           tooltipKey="spend_forecast_chart"
+          exportFilename="metis-spend-daily"
+          exportCsv={() => ({
+            headers: ["Day", "Actual Spend (USD)", "Forecast Spend (USD)", "Anomaly Spike (USD)"],
+            rows: chartSeries.map((d) => [d.day, d.cost_usd, d.projected_cost_usd, d.anomaly_cost_usd]),
+          })}
           className="lg:col-span-2"
         >
           <div className="h-64">
@@ -458,6 +463,11 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
         <InsightBars
           title="Known Spend by Model"
           tooltipKey="spend_by_model"
+          exportFilename="metis-spend-by-model-chart"
+          exportCsv={() => ({
+            headers: ["Model", "Known Spend (USD)"],
+            rows: modelSpendChartData.map((r) => [r.model, r.cost_usd]),
+          })}
           categoryWidth={156}
           emptyMessage="No priced model requests in the selected period."
           rows={modelSpendChartData.map((r) => ({ label: r.model, cost_usd: r.cost_usd }))}
@@ -477,6 +487,17 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
         searchPlaceholder="Search teams…"
         emptyMessage="No team spend records in this period."
         columns={teamColumns}
+        exportFilename="metis-spend-by-team.csv"
+        exportRows={(rows) => ({
+          headers: ["Team", "Active Developers", "Total Tokens", "Known Cost (USD)", "Unpriced Requests"],
+          rows: rows.map((row) => [
+            row.team_name,
+            row.active_users,
+            row.total_tokens,
+            knownCost(row.cost_usd, row.cost_coverage),
+            row.cost_coverage?.unavailable ?? 0,
+          ]),
+        })}
       />
 
       <section id="developer-spend" tabIndex={-1} aria-label="Developer spend" className="min-w-0">
@@ -501,6 +522,40 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
           searchPlaceholder="Search developers…"
           emptyMessage="No spend records yet."
           onRowClick={(u) => onSelectUser(u.user_identifier)}
+          exportFilename="metis-spend-by-developer.csv"
+          exportRows={(rows) => ({
+            headers: [
+              "Developer",
+              "User ID",
+              "Team",
+              "Requests",
+              "Cost / Req (USD)",
+              "Cache Hit (%)",
+              "Share (%)",
+              "Known Cost (USD)",
+              "Unpriced Requests",
+            ],
+            rows: rows.map((u) => {
+              const denom = u.input_tokens + u.cache_creation_tokens + u.cache_read_tokens;
+              const cacheHitPct = denom > 0 ? Number(((u.cache_read_tokens / denom) * 100).toFixed(1)) : null;
+              const cost = knownCost(u.cost_usd, u.cost_coverage);
+              const sharePct = cost !== null && totalSpendUsd > 0 ? Number(((cost / totalSpendUsd) * 100).toFixed(2)) : null;
+              const costPerReq = u.requests > 0 && !u.cost_coverage?.unavailable
+                ? Number((u.cost_usd / u.requests).toFixed(6))
+                : null;
+              return [
+                u.display_name || u.user_identifier,
+                u.user_identifier,
+                u.team_name,
+                u.requests,
+                costPerReq,
+                cacheHitPct,
+                sharePct,
+                cost,
+                u.cost_coverage?.unavailable ?? 0,
+              ];
+            }),
+          })}
         />
       </section>
 
@@ -514,6 +569,16 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
         defaultSortKey="requests"
         columns={modelCoverageColumns}
         onRowClick={(row) => onSelectModel(row.model)}
+        exportFilename="metis-spend-by-model.csv"
+        exportRows={(rows) => ({
+          headers: ["Model", "Requests", "Known Cost (USD)", "Unpriced Requests"],
+          rows: rows.map((row) => [
+            row.model,
+            row.requests,
+            knownCost(row.cost_usd, row.cost_coverage),
+            row.cost_coverage?.unavailable ?? 0,
+          ]),
+        })}
       />
 
       <section id="model-costs" tabIndex={-1} aria-label="Model optimization">
