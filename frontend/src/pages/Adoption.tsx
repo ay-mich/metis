@@ -348,6 +348,17 @@ function AdoptionReport({
           isEmpty={periods.length === 0}
           emptyMessage="No activity in the selected date range."
           tooltipKey="wau_and_sessions_chart"
+          exportFilename={`metis-adoption-${interval}-activity`}
+          exportCsv={() => ({
+            headers: ["Period Start", "Active Developers", "Sessions", "Requests", "Complete Period"],
+            rows: periods.map((p) => [
+              p.period_start,
+              p.active_users,
+              p.sessions,
+              p.requests,
+              p.is_complete === false ? "No" : "Yes",
+            ]),
+          })}
           className="lg:col-span-2"
         >
           <div className="h-64">
@@ -445,6 +456,16 @@ function AdoptionReport({
         <ChartCard
           title={`${label} Engagement and Error Rate`}
           tooltipKey="adoption_depth_reliability_chart"
+          exportFilename={`metis-adoption-${interval}-engagement`}
+          exportCsv={() => ({
+            headers: ["Period Start", "Hours per Active Developer", "API Error Rate (%)", "Errors"],
+            rows: depthReliabilitySeries.map((p) => [
+              p.period_start,
+              p.hours_per_user,
+              p.error_rate_pct,
+              p.errors,
+            ]),
+          })}
         >
           <div className="h-56">
             <ResponsiveContainer width="100%" height="100%">
@@ -511,6 +532,29 @@ function AdoptionReport({
           searchPlaceholder="Search tools…"
           emptyMessage="No tool calls recorded yet."
           onRowClick={(t) => onSelectTool(t.tool_name)}
+          exportFilename="metis-adoption-top-tools.csv"
+          exportRows={(rows) => ({
+            headers: ["Tool", "Calls", "Share (%)", "Accepted", "Rejected", "Accept Rate (%)", "Signal", "Avg Duration (ms)"],
+            rows: rows.map((t) => {
+              const signal = t.accept_rate_pct === null
+                ? ""
+                : t.accept_rate_pct >= 90
+                  ? "High Trust"
+                  : t.accept_rate_pct < 75
+                    ? "High Friction"
+                    : "Normal";
+              return [
+                t.tool_name,
+                t.calls,
+                totalToolCalls > 0 ? Number(((t.calls / totalToolCalls) * 100).toFixed(2)) : null,
+                t.accepted,
+                t.rejected,
+                t.accept_rate_pct,
+                signal,
+                t.avg_duration_ms > 0 ? t.avg_duration_ms : null,
+              ];
+            }),
+          })}
         />
       </section>
       {toolEventsDialog}

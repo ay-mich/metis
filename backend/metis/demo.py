@@ -216,6 +216,16 @@ async def _seed_demo_audit_logs(pool: asyncpg.Pool, org_id: UUID) -> None:
                  "input_per_1m": {"from": None, "to": 2.5}},
             ),
             (
+                now - timedelta(hours=1, minutes=30),
+                "admin",
+                "budget",
+                "report.imported",
+                "report",
+                "billing",
+                "Imported 1 billing report records",
+                {"source": {"from": None, "to": "openrouter"}},
+            ),
+            (
                 now - timedelta(hours=3),
                 "system (collector)",
                 "collector",

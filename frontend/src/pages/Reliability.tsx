@@ -46,6 +46,16 @@ function ReliabilityTrends({ daily }: { daily: DeepInsightSections["reliability_
 
   return <div id="reliability-trends" className="grid scroll-mt-6 grid-cols-1 gap-6 xl:grid-cols-2">
     <ChartCard title="Daily API Activity" tooltipKey="reliability_daily_activity" isEmpty={!data.length}
+      exportFilename="metis-reliability-daily-activity"
+      exportCsv={() => ({
+        headers: ["Day", "Requests", "API Errors", "API Error Rate (%)"],
+        rows: data.map((row) => [
+          row.day,
+          row.requests,
+          row.errors,
+          row.errorRate === null ? null : Number(row.errorRate.toFixed(2)),
+        ]),
+      })}
       emptyMessage="No API requests or errors in this date range." plotClassName="h-64" className="min-w-0">
       <ResponsiveContainer width="100%" height="100%">
         <ComposedChart data={data}>
@@ -65,6 +75,11 @@ function ReliabilityTrends({ daily }: { daily: DeepInsightSections["reliability_
       </ResponsiveContainer>
     </ChartCard>
     <ChartCard title="Daily Request Latency" tooltipKey="reliability_daily_latency"
+      exportFilename="metis-reliability-daily-latency"
+      exportCsv={() => ({
+        headers: ["Day", "Timed Requests", "P50 (ms)", "P95 (ms)"],
+        rows: data.map((row) => [row.day, row.timed_requests, row.p50_ms, row.p95_ms]),
+      })}
       isEmpty={!data.some((day) => day.timed_requests > 0)} emptyMessage="No request-level timings in this date range."
       plotClassName="h-64" className="min-w-0">
       <ResponsiveContainer width="100%" height="100%">
@@ -365,6 +380,19 @@ export function Reliability({
       <ReliabilityTrends daily={latencyRel.daily ?? []} />
       <InsightBars id="reliability-coverage" className="scroll-mt-6"
         title="Request Telemetry Coverage" tooltipKey="request_coverage_chart" unit="%"
+        exportFilename="metis-reliability-telemetry-coverage-chart"
+        exportCsv={() => ({
+          headers: ["Provider", "Token Usage (%)", "Request Timing (%)", "Client Version (%)", "Known Cost (%)"],
+          rows: coverage
+            .filter((row) => row.requests > 0)
+            .map((row) => [
+              getAgentLabel(row.agent_type),
+              Number(((100 * row.with_usage) / row.requests).toFixed(1)),
+              Number(((100 * row.with_duration) / row.requests).toFixed(1)),
+              Number(((100 * row.with_version) / row.requests).toFixed(1)),
+              Number(((100 * row.with_cost) / row.requests).toFixed(1)),
+            ]),
+        })}
         emptyMessage="No API requests to measure coverage in this date range."
         rows={coverage.filter((row) => row.requests > 0).map((row) => ({
           label: getAgentLabel(row.agent_type),
@@ -388,6 +416,31 @@ export function Reliability({
         searchPlaceholder="Search models or providers…"
         emptyMessage="No model request or error telemetry recorded in this window."
         onRowClick={(r) => onSelectModel(r.model)}
+        exportFilename="metis-reliability-models.csv"
+        exportRows={(rows) => ({
+          headers: [
+            "Model",
+            "Provider",
+            "Requests",
+            "Timed Requests",
+            "P50 (ms)",
+            "P95 (ms)",
+            "P99 (ms)",
+            "429 / 529 Errors",
+            "Error Rate (%)",
+          ],
+          rows: rows.map((r) => [
+            r.model,
+            getAgentLabel(r.agent_type),
+            r.requests,
+            r.timed_requests ?? 0,
+            r.p50_ms > 0 ? Math.round(r.p50_ms) : null,
+            r.p95_ms > 0 ? Math.round(r.p95_ms) : null,
+            r.p99_ms > 0 ? Math.round(r.p99_ms) : null,
+            r.rate_limit_errors,
+            r.error_rate_pct,
+          ]),
+        })}
       /></div>
 
       <div id="reliability-clients" className="scroll-mt-6"><DataTable
@@ -401,11 +454,54 @@ export function Reliability({
         searchPlaceholder="Search provider or version…"
         emptyMessage="No client version metadata recorded in this window."
         onRowClick={(r) => onSelectClient(r.agent_type, r.client_version)}
+        exportFilename="metis-reliability-client-versions.csv"
+        exportRows={(rows) => ({
+          headers: ["Provider", "Client Version", "Surface", "Active Users", "Requests", "Timed Requests", "P95 Latency (ms)", "Last Seen"],
+          rows: rows.map((r) => [
+            getAgentLabel(r.agent_type),
+            r.client_version,
+            r.client_surface,
+            r.active_users,
+            r.requests,
+            r.timed_requests,
+            r.p95_ms,
+            r.last_seen_at ?? "",
+          ]),
+        })}
       /></div>
 
       <DataTable title="Telemetry Coverage & Freshness" titleTooltipKey="coverage_table" rows={coverage}
         columns={coverageColumns} rowKey={(r) => r.agent_type} defaultSortKey="agent_type"
-        searchPlaceholder="Search providers…" emptyMessage="No request, tool, or exporter data in this date range." />
+        searchPlaceholder="Search providers…" emptyMessage="No request, tool, or exporter data in this date range."
+        exportFilename="metis-reliability-coverage.csv"
+        exportRows={(rows) => ({
+          headers: [
+            "Provider",
+            "Requests",
+            "With Token Usage",
+            "With Request Timing",
+            "With Client Version",
+            "With Cost",
+            "Tool Events",
+            "With Tool Outcome",
+            "With Tool Timing",
+            "Exporter Metrics",
+            "Last Seen",
+          ],
+          rows: rows.map((r) => [
+            getAgentLabel(r.agent_type),
+            r.requests,
+            r.with_usage,
+            r.with_duration,
+            r.with_version,
+            r.with_cost,
+            r.tool_events,
+            r.with_outcome,
+            r.with_tool_duration,
+            r.exporter_metrics,
+            r.last_seen_at ?? "",
+          ]),
+        })} />
 
       <InsightSection section="reliability_exporter" label="exporter timing and activity" {...analyticsFilters}>
         {({ exporter_latency = [], exporter_reliability_activity = [] }) => (

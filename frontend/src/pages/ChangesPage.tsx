@@ -128,6 +128,7 @@ const FIELD_LABELS: Record<string, string> = {
   collector_id: "Collector ID",
   hostname: "Hostname",
   deployment_mode: "Deployment mode",
+  deleted_records: "Report records deleted",
 };
 
 const NULL_VALUE_LABELS: Record<string, string> = {

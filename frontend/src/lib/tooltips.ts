@@ -103,7 +103,13 @@ const TOOLTIPS = {
     text: "Shows which retained request and tool records include each field. Exporter instruments are counted separately, and last seen follows the selected date range.",
   },
   provider_import_dataset: { title: "Report type", text: "Billing appears in Spend, provider adoption appears in Adoption, and PR and deployment outcomes appear in Productivity." },
-  provider_import_file: { title: "Normalized JSON file", text: "Choose a JSON array of up to 2,000 records or 1 MiB. Importing the same record updates its prior value." },
+  provider_import_file: { title: "Normalized JSON or CSV file", text: "Choose a JSON array or CSV file of up to 2,000 records or 1 MiB. Importing the same record updates its prior value." },
+  provider_import_batches: { title: "Imported report batches", text: "Summary of imported records grouped by UTC day, source, provider, and team. Removing a batch deletes those stored rows and logs an audit entry." },
+  provider_import_clear_all: { title: "Clear dataset imports", text: "Remove all imported records for the currently selected report type in this workspace." },
+  imported_batch_day: { title: "Imported UTC day", text: "Reporting day (UTC) covered by the imported batch." },
+  imported_batch_provider: { title: "Attributed provider", text: "Coding agent or provider attributed to this imported batch." },
+  imported_batch_rows: { title: "Stored records", text: "Number of normalized rows stored for this day, source, and team." },
+  imported_batch_actions: { title: "Batch actions", text: "Remove this imported batch from the workspace." },
   imported_billing: { title: "Imported billing and credits", text: "Totals from external reports in the selected date range. Sources, billing measures and units remain distinct from Metis request costs." },
   imported_adoption: { title: "Imported provider adoption", text: "Provider-reported daily adoption records. Daily active user counts may include the same people on multiple days." },
   imported_source: { title: "Report source", text: "Provider system or billing scope named in the import." },
@@ -1515,6 +1521,14 @@ const TOOLTIPS = {
   empty_state_open_setup: {
     title: "Open Agent Setup",
     text: "Configure an AI coding agent or local collector to begin sending telemetry to this workspace.",
+  },
+  table_export_csv: {
+    title: "Export table CSV",
+    text: "Download the currently filtered and sorted table rows as a formula-safe CSV file.",
+  },
+  chart_export: {
+    title: "Export chart",
+    text: "Download this chart as a theme-matched PNG image or export its underlying series as CSV when available.",
   },
 } as const satisfies Record<string, TooltipEntry>;
 

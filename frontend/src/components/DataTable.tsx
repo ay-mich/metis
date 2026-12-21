@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowDown, ArrowUp, ArrowUpDown, Search, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Download, Search, X } from "lucide-react";
 import { InfoTooltip } from "./InfoTooltip";
 import { DEFAULT_PAGE_SIZE, PAGE_SIZE_OPTIONS, TablePagination } from "./TablePagination";
+import { downloadCsv, resolveTableCsvData, type CsvCell, type CsvExportData } from "../lib/csv";
 import type { TooltipKey } from "../lib/tooltips";
+
+export { resolveTableCsvData };
 
 export interface Column<T> {
   key: string;
@@ -14,6 +17,10 @@ export interface Column<T> {
   sortValue?: (row: T) => string | number | null | undefined;
   /** Optional extra search text (if omitted, sortValue is searched). */
   searchValue?: (row: T) => string;
+  /** Optional value used for CSV export when `exportRows` is omitted. */
+  exportValue?: (row: T) => CsvCell;
+  /** Set to false to omit an action/decorative column from automatic CSV exports. */
+  exportable?: boolean;
   render: (row: T) => ReactNode;
   headerClassName?: string;
   cellClassName?: string;
@@ -70,6 +77,8 @@ interface DataTableProps<T> {
   onRetry?: () => void;
   tableClassName?: string;
   caption?: string;
+  exportFilename?: string;
+  exportRows?: (rows: T[]) => CsvExportData;
 }
 
 export function DataTable<T>({
@@ -105,6 +114,8 @@ export function DataTable<T>({
   onRetry,
   tableClassName,
   caption,
+  exportFilename,
+  exportRows,
 }: DataTableProps<T>) {
   const [internalSearch, setInternalSearch] = useState("");
   const [internalSortKey, setInternalSortKey] = useState<string | null>(defaultSortKey ?? null);
@@ -225,6 +236,12 @@ export function DataTable<T>({
     selection.onChange(next);
   };
 
+  const handleExportCsv = () => {
+    if (!exportFilename || processedRows.length === 0) return;
+    const { headers, rows: csvRows } = resolveTableCsvData(columns, processedRows, exportRows);
+    downloadCsv(exportFilename, headers, csvRows);
+  };
+
   const colSpan = columns.length + (selection ? 1 : 0);
 
   return (
@@ -243,6 +260,22 @@ export function DataTable<T>({
 
         <div className="flex flex-wrap items-center gap-2.5">
           {toolbarRight}
+          {exportFilename && (
+            <span className="inline-flex items-center gap-1">
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                disabled={loading || processedRows.length === 0}
+                aria-label={`Export ${title ?? "table"} as CSV`}
+                title="Export current table rows as CSV"
+                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>CSV</span>
+              </button>
+              <InfoTooltip tooltipKey="table_export_csv" />
+            </span>
+          )}
           {searchable && <div className="relative">
             <Search
               className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"

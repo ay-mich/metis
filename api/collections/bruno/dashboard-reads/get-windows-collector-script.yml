@@ -2,7 +2,7 @@
 info:
   name: Get Windows Collector Script
   type: http
-  seq: 28
+  seq: 29
 http:
   method: GET
   url: '{{base_url}}/setup/install-collector.ps1'
