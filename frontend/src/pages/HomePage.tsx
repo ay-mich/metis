@@ -89,7 +89,17 @@ export function HomePage({
               { field: "active_users", title: "Daily Active Developers", tooltip: "overview_active_developers", color: chartTheme.series.indigo },
               { field: "requests", title: "Daily API Requests", tooltip: "overview_daily_requests", color: chartTheme.series.emerald },
             ] as const).map(({ field, title, tooltip, color }) => (
-              <ChartCard key={field} title={title} tooltipKey={tooltip} isEmpty={!daily.some((day) => day[field] > 0)}>
+              <ChartCard
+                key={field}
+                title={title}
+                tooltipKey={tooltip}
+                isEmpty={!daily.some((day) => day[field] > 0)}
+                exportFilename={`metis-home-${field}`}
+                exportCsv={() => ({
+                  headers: ["Date", field === "requests" ? "API Requests" : "Active Developers"],
+                  rows: daily.map((day) => [day.period_start, day[field]]),
+                })}
+              >
                 <div className="h-56">
                   <ResponsiveContainer width="100%" height="100%">
                     <BarChart data={daily}>

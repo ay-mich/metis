@@ -42,6 +42,17 @@ export function ExporterTimingChart({ id, rows, title }: { id: string; rows: Exp
 
   return <InsightBars id={id} title={title} tooltipKey="exporter_timing_chart" unit="ms" rows={chartRows}
     className="scroll-mt-6"
+    exportFilename={`${id}-chart`}
+    exportCsv={() => ({
+      headers: ["Model", "Source Metric", "Samples", "P50 Upper Bound (ms)", "P95 Upper Bound (ms)"],
+      rows: finite.map((row) => [
+        row.model === "unknown" ? "Model unspecified" : row.model,
+        row.source_metric,
+        row.samples,
+        row.p50_upper_ms,
+        row.p95_upper_ms,
+      ]),
+    })}
     emptyMessage={samples.length ? "The exporter supplied no finite percentile bounds for this instrument." : "No exporter timing samples in this date range."}
     series={[{ key: "p50", label: "P50 upper bound", color: "sky" }, { key: "p95", label: "P95 upper bound", color: "indigo" }]}
     control={instrument && <div className="flex min-w-0 flex-wrap items-center gap-2">

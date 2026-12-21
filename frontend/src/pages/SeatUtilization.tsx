@@ -391,6 +391,35 @@ export function SeatUtilization({
           searchPlaceholder="Search developers…"
           emptyMessage={canEdit ? "No seats match your filters. Import a CSV roster or connect an agent in Settings." : "No seats match your filters."}
           onRowClick={(s) => onSelectUser(s.user_identifier)}
+          exportFilename="metis-seat-utilization.csv"
+          exportRows={(rows) => ({
+            headers: [
+              "Developer",
+              "User ID",
+              "Team",
+              "Status",
+              "Engagement",
+              "Last Seen",
+              "Sessions",
+              "Requests",
+              "Known API Cost (USD)",
+              "Licensed",
+              "Monthly Seat Fee (USD)",
+            ],
+            rows: rows.map((s) => [
+              s.display_name || s.user_identifier,
+              s.user_identifier,
+              s.team_name,
+              s.status,
+              getEngagementTier(s),
+              s.last_seen_at ?? "",
+              s.sessions,
+              s.requests,
+              knownCost(s.cost_usd, s.cost_coverage),
+              s.is_licensed ? "Yes" : "No",
+              s.is_licensed ? s.monthly_seat_cost : null,
+            ]),
+          })}
           toolbarLeft={
             <div className="flex items-center gap-1.5">
               {(["all", "active", "dormant"] as const).map((st) => (

@@ -216,6 +216,21 @@ export function Mcp({
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
         <InsightBars id="mcp-recovery" className="scroll-mt-6"
             title="Same-Tool Follow-Up Outcomes" tooltipKey="mcp_recovery_chart"
+            exportFilename="metis-mcp-followup-outcomes"
+            exportCsv={() => ({
+              headers: ["Tool", "Eligible Failures", "Succeeded", "Failed Again", "No Execution Observed"],
+              rows: toolHotspots
+                .filter((row) => row.eligible_failures > 0)
+                .sort((a, b) => b.eligible_failures - a.eligible_failures)
+                .slice(0, 6)
+                .map((row) => [
+                  row.tool_name,
+                  row.eligible_failures,
+                  row.followed_by_success,
+                  row.followups - row.followed_by_success,
+                  row.eligible_failures - row.followups,
+                ]),
+            })}
             emptyMessage="No timed follow-up windows for tool failures in this date range."
             rows={toolHotspots.filter((row) => row.eligible_failures > 0)
               .sort((a, b) => b.eligible_failures - a.eligible_failures).slice(0, 6).map((row) => ({
@@ -242,6 +257,18 @@ export function Mcp({
         defaultSortDir="desc"
         searchPlaceholder="Search MCP servers…"
         emptyMessage="No MCP server calls in this date range."
+        exportFilename="metis-mcp-servers.csv"
+        exportRows={(rows) => ({
+          headers: ["MCP Server", "Calls", "Active Users", "Accept Rate (%)", "Success Rate (%)", "Avg Latency (ms)"],
+          rows: rows.map((s) => [
+            s.server_name,
+            s.calls,
+            s.unique_users,
+            s.accept_rate_pct,
+            s.success_rate_pct,
+            s.avg_duration_ms > 0 ? Math.round(s.avg_duration_ms) : null,
+          ]),
+        })}
       />
 
       <div id="mcp-hotspots" className="scroll-mt-6"><DataTable
@@ -255,6 +282,31 @@ export function Mcp({
         searchPlaceholder="Search tools…"
         emptyMessage="No tool execution telemetry recorded in this window."
         onRowClick={(r) => onSelectTool(r.tool_name)}
+        exportFilename="metis-mcp-tool-hotspots.csv"
+        exportRows={(rows) => ({
+          headers: [
+            "Tool",
+            "Calls",
+            "Failure Rate (%)",
+            "Failures",
+            "Reject Rate (%)",
+            "Avg Latency (ms)",
+            "P95 Latency (ms)",
+            "Eligible Failures",
+            "Followed by Success",
+          ],
+          rows: rows.map((r) => [
+            r.tool_name,
+            r.calls,
+            r.failure_rate_pct,
+            r.failure_count,
+            r.reject_rate_pct,
+            r.avg_duration_ms > 0 ? Math.round(r.avg_duration_ms) : null,
+            r.p95_duration_ms > 0 ? Math.round(r.p95_duration_ms) : null,
+            r.eligible_failures,
+            r.followed_by_success,
+          ]),
+        })}
       /></div>
 
       <ExporterMetricsTable rows={exporterMetrics} kind="mcp" />

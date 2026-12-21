@@ -133,6 +133,7 @@ const latencyColumns: Column<ExporterMetricRow>[] = [
 const latencyTarget: Column<ExporterMetricRow> = { key: "within_one_second", label: "Within 1 s", tooltipKey: "exporter_first_response_target",
   align: "right", cellClassName: "whitespace-nowrap tabular-nums",
   sortValue: (r) => (r.within_one_second == null || r.samples <= 0 ? null : r.within_one_second / r.samples),
+  exportValue: (r) => (r.within_one_second == null || r.samples <= 0 ? null : Math.floor((100 * r.within_one_second) / r.samples)),
   render: (r) => (r.within_one_second == null || r.samples <= 0 ? "—" : `≥ ${Math.floor((100 * r.within_one_second) / r.samples)}%`) };
 const responseLatencyColumns = [...latencyColumns, latencyTarget];
 
@@ -206,6 +207,18 @@ function ExporterMetricChart({ rows, title }: { rows: ExporterMetricRow[]; title
   }));
   return <InsightBars title={`${title} comparison`} tooltipKey="exporter_chart" rows={chartRows}
     subtitle={`${exporterMetricLabel(example.metric_name)} · ${example.samples > 0 ? "Average per sample" : "Total"}`}
+    exportFilename={`metis-exporter-${example.metric_name}`}
+    exportCsv={() => ({
+      headers: ["Provider", "Model", "Metric", "Source Metric", "Value", "Samples"],
+      rows: activeRows.map((row) => [
+        getAgentLabel(row.agent_type),
+        row.model,
+        exporterMetricLabel(row.metric_name),
+        row.source_metric,
+        exporterValue(row),
+        row.samples,
+      ]),
+    })}
     series={[{ key: "value", label: exporterMetricLabel(example.metric_name), color: "indigo" }]}
     formatValue={(value) => formatExporterValue(value, example.metric_name)}
     control={<div className="flex flex-wrap items-center gap-2">
@@ -236,6 +249,7 @@ export function ExporterMetricsTable({ rows, kind = "tokens" }: { rows: Exporter
     defaultSortKey={kind === "latency" || kind === "mcpLatency" ? "samples" : "total"}
     emptyMessage="No matching exporter metrics in this date range."
     searchPlaceholder="Search providers and metrics…"
+    exportFilename={`metis-exporter-${kind}.csv`}
     />
   </div>;
 }

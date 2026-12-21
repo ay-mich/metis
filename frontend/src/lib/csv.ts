@@ -1,9 +1,52 @@
-export function downloadCsv(
-  filename: string,
+export type CsvCell = string | number | boolean | null | undefined;
+
+export interface CsvExportData {
+  headers: string[];
+  rows: CsvCell[][];
+}
+
+export interface CsvColumnDef<T> {
+  label: string;
+  sortValue?: (row: T) => string | number | null | undefined;
+  searchValue?: (row: T) => string;
+  exportValue?: (row: T) => CsvCell;
+  exportable?: boolean;
+}
+
+export function resolveTableCsvData<T>(
+  columns: CsvColumnDef<T>[],
+  rows: T[],
+  exportRows?: (rows: T[]) => CsvExportData
+): CsvExportData {
+  if (exportRows) {
+    return exportRows(rows);
+  }
+  const exportCols = columns.filter(
+    (col) => col.exportable !== false && Boolean(col.exportValue || col.sortValue || col.searchValue)
+  );
+  return {
+    headers: exportCols.map((col) => col.label),
+    rows: rows.map((row) =>
+      exportCols.map((col) => {
+        if (col.exportValue) return col.exportValue(row);
+        if (col.sortValue) return col.sortValue(row);
+        if (col.searchValue) return col.searchValue(row);
+        return "";
+      })
+    ),
+  };
+}
+
+export function normalizeCsvFilename(filename: string): string {
+  const trimmed = filename.trim() || "export";
+  return trimmed.toLowerCase().endsWith(".csv") ? trimmed : `${trimmed}.csv`;
+}
+
+export function buildCsvContent(
   headers: string[],
-  rows: Array<Array<string | number | boolean | null | undefined>>
-): void {
-  const escapeCell = (val: string | number | boolean | null | undefined): string => {
+  rows: CsvCell[][]
+): string {
+  const escapeCell = (val: CsvCell): string => {
     if (val === null || val === undefined) return "";
     const formula = typeof val === "string" && (
       /^[\t\r\n]/.test(val) || /^[=+\-@＝＋－＠]/.test(val.trimStart())
@@ -19,7 +62,18 @@ export function downloadCsv(
     headers.map(escapeCell).join(","),
     ...rows.map((row) => row.map(escapeCell).join(",")),
   ];
-  downloadBlob(new Blob([lines.join("\n") + "\n"], { type: "text/csv;charset=utf-8;" }), filename);
+  return lines.join("\n") + "\n";
+}
+
+export function downloadCsv(
+  filename: string,
+  headers: string[],
+  rows: CsvCell[][]
+): void {
+  downloadBlob(
+    new Blob([buildCsvContent(headers, rows)], { type: "text/csv;charset=utf-8;" }),
+    normalizeCsvFilename(filename)
+  );
 }
 
 export function downloadBlob(blob: Blob, filename: string): void {
