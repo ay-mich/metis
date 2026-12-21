@@ -162,7 +162,16 @@ _FILE_COLUMNS = {
     ),
     "changes": "occurred_at actor category action entity_type entity_id summary changes",
     "prompt-captures": f"occurred_at session_id {_DEVELOPER} agent_type model tool_name capture_type content_bytes",
+    "developer-summary": (
+        f"{_DEVELOPER} status is_licensed monthly_seat_cost_usd first_seen_at last_seen_at "
+        f"total_cost_usd {_COVERAGE} total_requests sessions active_hours active_time_source "
+        f"errors error_rate_pct avg_latency_ms tool_calls total_tokens {_PROMPT_TOKENS} "
+        "cache_hit_ratio_pct estimated_savings_usd priced_cache_reads"
+    ),
     "developer-daily": f"day {_PERIOD} {_PROMPT_TOKENS} cache_hit_ratio_pct {_SPEND} active_time_source",
+    "developer-models": f"model requests total_tokens {_SPEND}",
+    "developer-surfaces": f"surface requests {_SPEND}",
+    "developer-tools": "tool_name calls accepted rejected failed accept_rate_pct avg_duration_ms",
 }
 
 
@@ -374,11 +383,23 @@ async def build_report_archive(
                     if not request.developer_id:
                         raise DeveloperReportNotFound
                     report = await repo.get_user_detail(
-                        org_id, request.developer_id, agent=request.agent, **dates
+                        org_id,
+                        request.developer_id,
+                        dormant_days=preferences.get("default_dormant_days", 14),
+                        agent=request.agent,
+                        **dates,
                     )
                     if report is None:
                         raise DeveloperReportNotFound
-                    await write("developer-daily", report["daily"])
+                    summary_row = _blank_unpriced_cache_savings({
+                        **(report.get("profile") or {"user_identifier": request.developer_id}),
+                        **(report.get("summary") or {}),
+                    })
+                    await write("developer-summary", [summary_row])
+                    await write("developer-daily", report.get("daily", []))
+                    await write("developer-models", report.get("by_model", []))
+                    await write("developer-surfaces", report.get("surfaces", []))
+                    await write("developer-tools", report.get("top_tools", []))
                 case _:
                     assert_never(section)
     return archive_bytes.getvalue()

@@ -22,6 +22,7 @@ import {
   DollarSign,
   Eye,
   Gauge,
+  History,
   Pencil,
   X,
   Zap,
@@ -47,6 +48,8 @@ import { useAnalyticsData, useReportRefresh } from "../lib/useAnalyticsData";
 import { useServerPagination } from "../lib/useServerPagination";
 import { formatMoneyAxis } from "../lib/money";
 import { useChartTheme } from "../lib/chartTheme";
+import { isPlainLeftClick } from "../lib/router";
+import { getTooltip } from "../lib/tooltips";
 import {
   CaptureFeedCard,
   DataTable,
@@ -69,6 +72,8 @@ interface Props {
   privacyMode?: PrivacyMode;
   canViewCaptures?: boolean;
   backLabel: string;
+  historyHref?: string;
+  onViewHistory?: () => void;
   onBack: () => void;
   onTeamsChanged?: () => void;
   onUserNameLoaded?: (displayName: string) => void;
@@ -91,6 +96,8 @@ export function UserDetail({
   privacyMode,
   canViewCaptures = false,
   backLabel,
+  historyHref,
+  onViewHistory,
   onBack,
   onTeamsChanged,
   onUserNameLoaded,
@@ -497,6 +504,22 @@ export function UserDetail({
         </div>
 
         <div className="flex items-center gap-2">
+          {historyHref && onViewHistory && (
+            <a
+              href={historyHref}
+              title={getTooltip("changes_view_history").text}
+              onClick={(e) => {
+                if (isPlainLeftClick(e)) {
+                  e.preventDefault();
+                  onViewHistory();
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+            >
+              <History className="h-3.5 w-3.5" aria-hidden="true" />
+              View history
+            </a>
+          )}
           {canEdit && <button
             type="button"
             onClick={() => (editing ? setEditing(false) : openEditor())}

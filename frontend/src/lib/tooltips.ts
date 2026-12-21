@@ -612,6 +612,14 @@ const TOOLTIPS = {
     title: "Workspace Change Log",
     text: "Chronological audit trail of everything that changed inside this workspace, including who made the change and what values were updated.",
   },
+  changes_view_history: {
+    title: "View Change History",
+    text: "Open the workspace change log filtered to recorded updates for this item.",
+  },
+  changes_entity_filter: {
+    title: "Filtered Target",
+    text: "Showing audit log entries for a single developer seat or ingest API key. Clear the filter to view all workspace changes.",
+  },
 
   // ── Insights, Forecasts & Calculated Metrics ─────────────────────────────
   insights_panel: {

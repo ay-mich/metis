@@ -9,8 +9,9 @@ import {
   Layers,
   User,
   Users,
+  X,
 } from "lucide-react";
-import { DataTable, type Column } from "../components/ui";
+import { DataTable, InfoTooltip, type Column } from "../components/ui";
 import { KpiCard } from "../components/KpiCard";
 import {
   api,
@@ -28,8 +29,31 @@ interface ChangesPageProps {
   days: number;
   startDate?: string;
   endDate?: string;
+  entityType?: string;
+  entityId?: string;
+  onClearEntityFilter?: () => void;
   onSelectUser: (userIdentifier: string) => void;
 }
+
+const ENTITY_TYPE_LABELS: Record<string, string> = {
+  seat: "Developer",
+  ingest_key: "API Key",
+  provider: "Provider",
+  collector: "Collector",
+  organization: "Workspace",
+  workspace: "Workspace",
+  membership: "Member",
+  invitation: "Invitation",
+  model_pricing: "Model Pricing",
+  provider_subscription: "Subscription",
+  report: "Report Import",
+  roster: "Roster",
+  seat_group: "Seats",
+  dlq_event: "DLQ Event",
+  content_captures: "Captures",
+  instance_telemetry: "Usage Telemetry",
+  user: "User",
+};
 
 const CATEGORY_META: Record<
   string,
@@ -214,7 +238,15 @@ function renderDiffBadges(changes: Record<string, unknown>) {
   );
 }
 
-export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesPageProps) {
+export function ChangesPage({
+  days,
+  startDate,
+  endDate,
+  entityType,
+  entityId,
+  onClearEntityFilter,
+  onSelectUser,
+}: ChangesPageProps) {
   useAppSettings();
   const [data, setData] = useState<ChangesResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -235,7 +267,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
     setSearchInput,
     onPageSizeChange,
   } = useServerPagination({
-    scopeKey: `${days}|${startDate ?? ""}|${endDate ?? ""}|${category}|${actor}|${sortBy}|${sortDir}`,
+    scopeKey: `${days}|${startDate ?? ""}|${endDate ?? ""}|${category}|${actor}|${entityType ?? ""}|${entityId ?? ""}|${sortBy}|${sortDir}`,
     total: data?.total,
   });
 
@@ -255,7 +287,9 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
         offset,
         sortBy,
         sortDir,
-        controller.signal
+        controller.signal,
+        entityType || undefined,
+        entityId || undefined
       )
       .then((res) => {
         if (!controller.signal.aborted) setData(res);
@@ -272,7 +306,7 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
     return () => {
       controller.abort();
     };
-  }, [days, startDate, endDate, category, actor, debouncedSearch, pageSize, offset, sortBy, sortDir, refreshTick, reportRefresh]);
+  }, [days, startDate, endDate, category, actor, entityType, entityId, debouncedSearch, pageSize, offset, sortBy, sortDir, refreshTick, reportRefresh]);
 
   const columns = useMemo<Column<AuditChangeEntry>[]>(
     () => [
@@ -487,6 +521,42 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
         </div>
       </search>
 
+      {(entityType || entityId) && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3.5 py-2 text-xs text-indigo-900"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <History className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
+            <span>
+              Filtered by{" "}
+              {entityType && (
+                <strong className="font-semibold">
+                  {ENTITY_TYPE_LABELS[entityType] ?? entityType}
+                </strong>
+              )}
+              {entityType && entityId ? ": " : ""}
+              {entityId && (
+                <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[11px] text-indigo-800 ring-1 ring-inset ring-indigo-200">
+                  {entityId}
+                </span>
+              )}
+            </span>
+            <InfoTooltip tooltipKey="changes_entity_filter" />
+          </div>
+          {onClearEntityFilter && (
+            <button
+              type="button"
+              onClick={onClearEntityFilter}
+              className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-white px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+            >
+              <X className="h-3 w-3" aria-hidden="true" />
+              Clear filter
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Changes Table */}
       <DataTable
         title="Workspace Change Log"
@@ -522,7 +592,11 @@ export function ChangesPage({ days, startDate, endDate, onSelectUser }: ChangesP
           onPageSizeChange,
           loading,
         }}
-        emptyMessage="No changes recorded in this date window yet."
+        emptyMessage={
+          entityType || entityId
+            ? "No changes recorded for this target in this date window."
+            : "No changes recorded in this date window yet."
+        }
       />
     </div>
   );
