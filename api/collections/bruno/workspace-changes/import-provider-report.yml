@@ -2,7 +2,7 @@
 info:
   name: Import Provider Report
   type: http
-  seq: 22
+  seq: 23
 http:
   method: POST
   url: '{{base_url}}/api/v1/report-import/:dataset'
@@ -37,4 +37,4 @@ runtime:
       value: '200'
 settings:
   encodeUrl: true
-docs: Import normalized billing, adoption, or delivery records for this workspace.
+docs: Import normalized billing, adoption, or delivery records (JSON or CSV) for this workspace.
