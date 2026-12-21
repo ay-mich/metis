@@ -117,3 +117,27 @@ def test_collection_hook_stages_manual_refresh_and_preserves_local_edits(monkeyp
     with pytest.raises(SystemExit):
         generator.main()
     assert git("show", ":bruno/report.yml") == "manual"
+
+
+@pytest.mark.parametrize("work_tree", [None, "."])
+def test_stage_collections_with_hook_work_tree(monkeypatch, tmp_path, work_tree):
+    source = Path(__file__).resolve().parents[2] / "api" / "collections"
+    monkeypatch.syspath_prepend(str(source))
+    generator = importlib.import_module("generate")
+    monkeypatch.chdir(tmp_path)
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    subprocess.run(["git", "init", "-q"], check=True)
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / ".git"))
+    if work_tree:
+        monkeypatch.setenv("GIT_WORK_TREE", work_tree)
+    root = tmp_path / "api" / "collections"
+    root.mkdir(parents=True)
+    request = root / "bruno" / "report.yml"
+    monkeypatch.setattr(generator, "ROOT", root)
+    monkeypatch.setattr(generator, "render", lambda: {request: generator.GENERATED + "new"})
+    monkeypatch.setattr(sys, "argv", ["generate.py", "--stage"])
+    generator.main()
+    assert subprocess.check_output(["git", "ls-files"], text=True).splitlines() == [
+        "api/collections/bruno/report.yml"
+    ]

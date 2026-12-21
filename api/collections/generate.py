@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from examples import (
     WRITES,
     Example,
 )
+
 from metis.main import app
 
 ROOT = Path(__file__).resolve().parent
@@ -490,6 +492,13 @@ def main() -> None:
         help="Check that the tracked files match the generator",
     )
     args = parser.parse_args()
+    # Hook paths are relative to the caller, but Git runs from api/collections.
+    git_env = os.environ.copy()
+    if git_env.get("GIT_DIR"):
+        git_env.setdefault("GIT_WORK_TREE", str(Path.cwd()))
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        if git_env.get(key):
+            git_env[key] = os.path.abspath(git_env[key])
     files = render()
     obsolete = obsolete_files(files)
     changed = [
@@ -497,9 +506,9 @@ def main() -> None:
     ]
     paths = [str(path.relative_to(ROOT)) for path in files]
     if args.check_index:
-        tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT, text=True)
+        tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT, env=git_env, text=True)
         if set(paths).difference(tracked.split("\0")) or subprocess.run(
-            ["git", "diff", "--quiet", "--", "bruno", "metis.postman_collection.json"], cwd=ROOT
+            ["git", "diff", "--quiet", "--", "bruno", "metis.postman_collection.json"], check=False, cwd=ROOT, env=git_env
         ).returncode:
             parser.exit(1, "Include all generated exports in the staged commit.\n")
     if args.check or args.check_index:
@@ -513,7 +522,7 @@ def main() -> None:
         outputs = [str(path.relative_to(ROOT)) for path in changed + obsolete]
         if args.stage and outputs:
             dirty = subprocess.check_output(
-                ["git", "status", "--porcelain", "--untracked-files=all", "--", *outputs], cwd=ROOT
+                ["git", "status", "--porcelain", "--untracked-files=all", "--", *outputs], cwd=ROOT, env=git_env
             )
             if dirty:
                 parser.exit(1, "Generated files have local changes. Review them before refreshing.\n")
@@ -521,16 +530,16 @@ def main() -> None:
             # A manual refresh can leave correct exports and deletions only in the working tree.
             paths.extend(str(path.relative_to(ROOT)) for path in obsolete)
             deleted = subprocess.check_output(
-                ["git", "ls-files", "--deleted", "-z", "--", "bruno"], cwd=ROOT, text=True
+                ["git", "ls-files", "--deleted", "-z", "--", "bruno"], cwd=ROOT, env=git_env, text=True
             )
             for name in deleted.split("\0"):
                 if name.endswith(".yml") and subprocess.check_output(
-                    ["git", "show", f":./{name}"], cwd=ROOT
+                    ["git", "show", f":./{name}"], cwd=ROOT, env=git_env
                 ).startswith(GENERATED.encode()):
                     paths.append(name)
             if paths:
                 status = subprocess.check_output(
-                    ["git", "status", "--porcelain", "--", *paths], cwd=ROOT
+                    ["git", "status", "--porcelain", "--", *paths], cwd=ROOT, env=git_env
                 )
                 if any(line[:1] not in (b" ", b"?") and line[1:2] != b" " for line in status.splitlines()):
                     parser.exit(1, "Generated exports have partially staged edits. Review the index first.\n")
@@ -540,7 +549,7 @@ def main() -> None:
         for path in obsolete:
             path.unlink()
         if args.stage and paths:
-            subprocess.run(["git", "add", "--", *paths], cwd=ROOT, check=True)
+            subprocess.run(["git", "add", "--", *paths], cwd=ROOT, env=git_env, check=True)
 
 
 if __name__ == "__main__":
