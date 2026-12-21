@@ -1514,6 +1514,14 @@ const TOOLTIPS = {
     title: "Delivery Mode",
     text: "Direct sends OTLP straight to Metis. Local Collector adds an offline-capable 512 MB / 7-day encrypted disk buffer that runs independently of Docker.",
   },
+  empty_state_clear_filters: {
+    title: "Clear active filters",
+    text: "Reset provider, team, and date filters to check whether records exist outside the current filter selection.",
+  },
+  empty_state_open_setup: {
+    title: "Open Agent Setup",
+    text: "Configure an AI coding agent or local collector to begin sending telemetry to this workspace.",
+  },
   table_export_csv: {
     title: "Export table CSV",
     text: "Download the currently filtered and sorted table rows as a formula-safe CSV file.",

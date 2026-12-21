@@ -10,11 +10,12 @@ import {
   YAxis,
 } from "recharts";
 import { Database, Gauge, PiggyBank, Sparkles } from "lucide-react";
-import { Button, DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { Button, DataTable, EmptyState, InsightsPanel, KpiCard, ReportSkeleton, type Column } from "../components/ui";
 import { ChartCard } from "../components/ui/ChartCard";
 import { api, formatCacheSavings, formatNumber, formatMoney, type CacheResponse } from "../lib/api";
 import { useChartTheme } from "../lib/chartTheme";
 import { useAppSettings, useLocalization } from "../lib/localization";
+import { resolveReportEmptyState } from "../lib/reportStates";
 
 import { AnalyticsError } from "../components/AnalyticsError";
 import { InsightHeading } from "../components/InsightHeading";
@@ -29,6 +30,10 @@ interface Props extends DeveloperNavigation {
   endDate?: string;
   team: string;
   agent: string;
+  canConfigure?: boolean;
+  hasActiveFilters?: boolean;
+  onClearFilters?: () => void;
+  onOpenSetup?: () => void;
 }
 
 type CacheUserRow = CacheResponse["by_user"][number];
@@ -45,7 +50,19 @@ const cachePhaseColumns: Column<CachePhaseRow>[] = [
     render: (r) => (r.prompt_tokens > 0 ? `${((100 * r.cache_reads) / r.prompt_tokens).toFixed(1)}%` : "—") },
 ];
 
-export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelectUser, getUserHref }: Props) {
+export function CacheEfficiency({
+  days,
+  startDate,
+  endDate,
+  team,
+  agent,
+  canConfigure = true,
+  hasActiveFilters = false,
+  onClearFilters,
+  onOpenSetup,
+  onSelectUser,
+  getUserHref,
+}: Props) {
   const chartTheme = useChartTheme();
   const appSettings = useAppSettings();
   const { formatChartDate } = useLocalization();
@@ -181,13 +198,17 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
         {failed ? (
           <AnalyticsError retry={retry}>Could not load cache metrics.</AnalyticsError>
         ) : (
-          <p role="status" className="text-sm text-slate-500">Loading cache metrics…</p>
+          <ReportSkeleton label="Loading cache metrics…" kpiCount={5} charts={1} showTable />
         )}
       </div>
     );
   }
 
   const { summary } = data;
+  const isEmptyReport =
+    summary.cache_read_tokens + summary.cache_creation_tokens + summary.uncached_input_tokens === 0 &&
+    data.by_user.length === 0;
+  const cacheEmptyCopy = resolveReportEmptyState("prompt cache telemetry", hasActiveFilters);
 
   return (
     <div className="space-y-6">
@@ -242,6 +263,17 @@ export function CacheEfficiency({ days, startDate, endDate, team, agent, onSelec
           title="Cache Insights"
           headline={data.insights.headline}
           highlights={data.insights.highlights}
+        />
+      )}
+
+      {isEmptyReport && (
+        <EmptyState
+          title={cacheEmptyCopy.title}
+          description={cacheEmptyCopy.description}
+          hasActiveFilters={hasActiveFilters}
+          onClearFilters={onClearFilters}
+          onOpenSetup={onOpenSetup}
+          canConfigure={canConfigure}
         />
       )}
 

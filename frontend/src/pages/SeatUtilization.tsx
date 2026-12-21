@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Upload, UserCheck, UserMinus, Users, Wallet } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { DataTable, InfoTooltip, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { Button, DataTable, EmptyState, InfoTooltip, InsightsPanel, KpiCard, ReportSkeleton, type Column } from "../components/ui";
 import { api, formatKnownCost, formatMoney, knownCost, type SeatRow } from "../lib/api";
 import { formatDate, useAppSettings } from "../lib/localization";
+import { resolveReportEmptyState } from "../lib/reportStates";
 
 import { DeveloperBulkEdit } from "../components/DeveloperBulkEdit";
 import { useBulkDeveloperSelection } from "../lib/useBulkDeveloperSelection";
@@ -22,6 +23,9 @@ interface Props extends DeveloperNavigation {
   availableTeams: string[];
   canEdit: boolean;
   agent: string;
+  hasActiveFilters?: boolean;
+  onClearFilters?: () => void;
+  onOpenSetup?: () => void;
   onTeamsChanged: () => void;
 }
 
@@ -31,6 +35,9 @@ export function SeatUtilization({
   endDate,
   team,
   agent,
+  hasActiveFilters = false,
+  onClearFilters,
+  onOpenSetup,
   onTeamsChanged,
   availableTeams,
   canEdit,
@@ -220,13 +227,18 @@ export function SeatUtilization({
         {failed ? (
           <AnalyticsError retry={retry}>Could not load seat utilization.</AnalyticsError>
         ) : (
-          <p role="status" className="text-sm text-slate-500">Loading seat utilization…</p>
+          <ReportSkeleton label="Loading seat utilization…" kpiCount={4} charts={2} showTable />
         )}
       </div>
     );
   }
 
   const { summary } = data;
+  const seatEmptyCopy = resolveReportEmptyState(
+    "developer seats",
+    hasActiveFilters,
+    "Import a CSV roster or connect a coding agent in Agent Setup to track seat utilization."
+  );
 
   return (
     <div className="space-y-6">
@@ -312,6 +324,28 @@ export function SeatUtilization({
           title="Seat Insights"
           headline={data.insights.headline}
           highlights={data.insights.highlights}
+        />
+      )}
+
+      {data.seats.length === 0 && (
+        <EmptyState
+          title={seatEmptyCopy.title}
+          description={seatEmptyCopy.description}
+          hasActiveFilters={hasActiveFilters}
+          onClearFilters={onClearFilters}
+          onOpenSetup={onOpenSetup}
+          canConfigure={canEdit}
+        />
+      )}
+      {data.seats.length > 0 && filteredSeats.length === 0 && statusFilter !== "all" && (
+        <EmptyState
+          title={`No ${statusFilter} seats found`}
+          description="Show all seats to inspect the full developer roster."
+          actions={
+            <Button variant="secondary" onClick={() => setStatusFilter("all")}>
+              Show all seats
+            </Button>
+          }
         />
       )}
 
