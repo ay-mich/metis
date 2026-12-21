@@ -14,10 +14,11 @@ import {
 import { Code2, GitCommitHorizontal, Layers } from "lucide-react";
 import { ExporterMetricsTable } from "../components/ExporterMetricsTable";
 import { DeliveryOutcomes } from "../components/ImportedReports";
-import { DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { DataTable, EmptyState, InsightsPanel, KpiCard, type Column } from "../components/ui";
 import { ChartCard } from "../components/ui/ChartCard";
 import { useChartTheme } from "../lib/chartTheme";
 import { useLocalization } from "../lib/localization";
+import { resolveReportEmptyState } from "../lib/reportStates";
 import { formatNumber, formatMoney, type DeepInsightSections, type TeamProductivityRow } from "../lib/api";
 
 function DailyProductivity({ rows, kind }: {
@@ -51,12 +52,33 @@ function DailyProductivity({ rows, kind }: {
   </ChartCard>;
 }
 
-export function Productivity({ productivity, session_depth: sess, exporter_productivity: exporterMetrics = [], delivery_outcomes: delivery = [] }:
-  DeepInsightSections["productivity"]) {
+export function Productivity({
+  productivity,
+  session_depth: sess,
+  exporter_productivity: exporterMetrics = [],
+  delivery_outcomes: delivery = [],
+  canConfigure = true,
+  hasActiveFilters = false,
+  onClearFilters,
+  onOpenSetup,
+}: DeepInsightSections["productivity"] & {
+  canConfigure?: boolean;
+  hasActiveFilters?: boolean;
+  onClearFilters?: () => void;
+  onOpenSetup?: () => void;
+}) {
   const chartTheme = useChartTheme();
   const hasCodeOutput = productivity.summary.loc_added > 0 || productivity.summary.loc_removed > 0;
   const hasDeliveryCounts = productivity.summary.commits > 0 || productivity.summary.prs > 0;
   const importedPullRequests = delivery.reduce((total, row) => total + row.pull_requests, 0);
+  const isEmptyReport =
+    productivity.summary.tool_events === 0 &&
+    !hasCodeOutput &&
+    !hasDeliveryCounts &&
+    sess.summary.total_sessions === 0 &&
+    delivery.length === 0 &&
+    exporterMetrics.length === 0;
+  const emptyCopy = resolveReportEmptyState("productivity telemetry", hasActiveFilters);
   const teamProdColumns = useMemo<Column<TeamProductivityRow>[]>(
     () => [
       {
@@ -193,6 +215,17 @@ export function Productivity({ productivity, session_depth: sess, exporter_produ
         headline={highlights.length ? "Recorded code changes and session patterns." : "No code output or session telemetry in this date range."}
         highlights={highlights}
       />
+
+      {isEmptyReport && (
+        <EmptyState
+          title={emptyCopy.title}
+          description={emptyCopy.description}
+          hasActiveFilters={hasActiveFilters}
+          onClearFilters={onClearFilters}
+          onOpenSetup={onOpenSetup}
+          canConfigure={canConfigure}
+        />
+      )}
 
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
         <DailyProductivity kind="tools" rows={(productivity.tool_activity ?? []).map((row) => ({

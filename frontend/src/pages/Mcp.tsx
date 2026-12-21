@@ -6,18 +6,27 @@ import { ExporterTimingChart } from "../components/ExporterTimingChart";
 import { InsightBars } from "../components/InsightBars";
 import { ToolEventCount, useToolEventDrilldown, type ToolEventReportFilters } from "../components/ToolEventDrilldown";
 import { Blocks, Users, Wrench } from "lucide-react";
-import { DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { DataTable, EmptyState, InsightsPanel, KpiCard, type Column } from "../components/ui";
 import { formatNumber, type DeepInsightSections, type McpServerRow, type ToolHotspotRow } from "../lib/api";
+import { resolveReportEmptyState } from "../lib/reportStates";
 
 export function Mcp({
   mcp,
   tool_hotspots: toolHotspots,
   exporter_mcp: exporterMetrics = [],
   exporter_mcp_latency: exporterLatency = [],
+  canConfigure = true,
+  hasActiveFilters = false,
+  onClearFilters,
+  onOpenSetup,
   onSelectTool,
   getToolHref,
   analyticsFilters,
 }: DeepInsightSections["mcp"] & {
+  canConfigure?: boolean;
+  hasActiveFilters?: boolean;
+  onClearFilters?: () => void;
+  onOpenSetup?: () => void;
   onSelectTool: (toolName: string) => void;
   getToolHref: (toolName: string) => string;
   analyticsFilters: ToolEventReportFilters;
@@ -174,6 +183,13 @@ export function Mcp({
   const exporterCallRows = exporterMetrics.filter((row) => row.metric_name === "mcp_calls");
   const exporterCalls = exporterCallRows.reduce((total, row) => total + row.total, 0);
   const highlights = mcpFindings({ mcp, tool_hotspots: toolHotspots });
+  const isEmptyReport =
+    mcp.summary.total_tool_calls === 0 &&
+    exporterMetrics.length === 0 &&
+    exporterLatency.length === 0 &&
+    mcp.servers.length === 0 &&
+    toolHotspots.length === 0;
+  const emptyCopy = resolveReportEmptyState("MCP and tool telemetry", hasActiveFilters);
 
   return (
     <div className="space-y-6">
@@ -212,6 +228,17 @@ export function Mcp({
         headline={mcp.summary.total_tool_calls > 0 ? `${mcp.summary.mcp_share_pct}% of individual tool events were tagged as MCP.` : "No individual tool events in this date range."}
         highlights={highlights}
       />
+
+      {isEmptyReport && (
+        <EmptyState
+          title={emptyCopy.title}
+          description={emptyCopy.description}
+          hasActiveFilters={hasActiveFilters}
+          onClearFilters={onClearFilters}
+          onOpenSetup={onOpenSetup}
+          canConfigure={canConfigure}
+        />
+      )}
 
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
         <InsightBars id="mcp-recovery" className="scroll-mt-6"

@@ -12,10 +12,11 @@ import {
   YAxis,
 } from "recharts";
 import { AlertTriangle, Clock, Terminal, TrendingUp } from "lucide-react";
-import { DataTable, InfoTooltip, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { DataTable, EmptyState, InfoTooltip, InsightsPanel, KpiCard, ReportSkeleton, type Column } from "../components/ui";
 import { ChartCard } from "../components/ui/ChartCard";
 import { api, formatActiveTimeSource, type AdoptionInterval, type AdoptionResponse } from "../lib/api";
 import { useLocalization } from "../lib/localization";
+import { resolveReportEmptyState } from "../lib/reportStates";
 import { useChartTheme } from "../lib/chartTheme";
 
 import { AnalyticsError } from "../components/AnalyticsError";
@@ -30,6 +31,10 @@ interface Props {
   team: string;
   agent: string;
   interval?: AdoptionInterval;
+  canConfigure?: boolean;
+  hasActiveFilters?: boolean;
+  onClearFilters?: () => void;
+  onOpenSetup?: () => void;
   onSelectTool: (toolName: string) => void;
   getToolHref: (toolName: string) => string;
 }
@@ -60,7 +65,7 @@ export function Adoption({ interval: activeInterval = "week", ...filters }: Prop
           ) : patterns ? (
             <AdoptionPatterns {...patterns} />
           ) : (
-            <p role="status" className="py-4 text-sm text-slate-500">Loading adoption patterns…</p>
+            <ReportSkeleton label="Loading adoption patterns…" kpiCount={0} charts={2} showTable />
           )
         }
       />
@@ -68,8 +73,21 @@ export function Adoption({ interval: activeInterval = "week", ...filters }: Prop
   );
 }
 
-function AdoptionReport({ days, startDate, endDate, team, agent, interval, onSelectTool, getToolHref, afterTrends }:
-  Props & { interval: AdoptionInterval; afterTrends: ReactNode }) {
+function AdoptionReport({
+  days,
+  startDate,
+  endDate,
+  team,
+  agent,
+  interval,
+  canConfigure = true,
+  hasActiveFilters = false,
+  onClearFilters,
+  onOpenSetup,
+  onSelectTool,
+  getToolHref,
+  afterTrends,
+}: Props & { interval: AdoptionInterval; afterTrends: ReactNode }) {
   const chartTheme = useChartTheme();
   const { formatChartDate } = useLocalization();
   const load = useCallback(
@@ -222,10 +240,17 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval, onSel
   if (!data) {
     return <div className="space-y-6">
       {failed ? <AnalyticsError retry={retry}>Could not load adoption metrics.</AnalyticsError>
-        : <p role="status" className="text-sm text-slate-500">Loading adoption metrics…</p>}
+        : <ReportSkeleton label="Loading adoption metrics…" kpiCount={4} charts={2} showTable />}
       {afterTrends}
     </div>;
   }
+
+  const isEmptyReport =
+    periods.length === 0 &&
+    data.top_tools.length === 0 &&
+    data.surfaces.length === 0 &&
+    data.errors.length === 0;
+  const emptyCopy = resolveReportEmptyState("adoption activity", hasActiveFilters);
 
   const label = INTERVAL_LABELS[interval];
   const latest = periods.at(-1);
@@ -303,6 +328,17 @@ function AdoptionReport({ days, startDate, endDate, team, agent, interval, onSel
           title="Adoption Insights"
           headline={data.insights.headline}
           highlights={data.insights.highlights}
+        />
+      )}
+
+      {isEmptyReport && (
+        <EmptyState
+          title={emptyCopy.title}
+          description={emptyCopy.description}
+          hasActiveFilters={hasActiveFilters}
+          onClearFilters={onClearFilters}
+          onOpenSetup={onOpenSetup}
+          canConfigure={canConfigure}
         />
       )}
 

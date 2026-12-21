@@ -7,11 +7,12 @@ import { ExporterTimingChart } from "../components/ExporterTimingChart";
 import { InsightSection } from "../components/InsightSection";
 import { InsightBars } from "../components/InsightBars";
 import { Activity, Clock } from "lucide-react";
-import { DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { DataTable, EmptyState, InsightsPanel, KpiCard, type Column } from "../components/ui";
 import { ChartCard } from "../components/ui/ChartCard";
 import { getAgentLabel } from "../lib/agents";
 import { useChartTheme } from "../lib/chartTheme";
 import { formatDate, formatDateTime, useAppSettings, useLocalization } from "../lib/localization";
+import { resolveReportEmptyState } from "../lib/reportStates";
 import type { AnalyticsFilters, ClientVersionRow, DeepInsightSections, LatencyReliabilityRow, TelemetryCoverageRow } from "../lib/api";
 
 const coverageFields = [
@@ -89,12 +90,20 @@ export function Reliability({
   client_versions: clientVersions,
   analyticsFilters,
   telemetry_coverage: coverage = [],
+  canConfigure = true,
+  hasActiveFilters = false,
+  onClearFilters,
+  onOpenSetup,
   onSelectModel,
   getModelHref,
   onSelectClient,
   getClientHref,
 }: DeepInsightSections["reliability_overview"] & {
   analyticsFilters: AnalyticsFilters;
+  canConfigure?: boolean;
+  hasActiveFilters?: boolean;
+  onClearFilters?: () => void;
+  onOpenSetup?: () => void;
   onSelectModel: (modelName: string) => void;
   getModelHref: (modelName: string) => string;
   onSelectClient: (agentType: string, clientVersion: string) => void;
@@ -294,6 +303,12 @@ export function Reliability({
   ];
 
   const highlights = reliabilityFindings({ latency_reliability: latencyRel });
+  const isEmptyReport =
+    latencyRel.summary.total_requests === 0 &&
+    latencyRel.summary.total_errors === 0 &&
+    clientVersions.length === 0 &&
+    coverage.length === 0;
+  const emptyCopy = resolveReportEmptyState("reliability telemetry", hasActiveFilters);
 
   return (
     <div className="space-y-6">
@@ -335,6 +350,17 @@ export function Reliability({
         headline={latencyRel.summary.total_requests + latencyRel.summary.total_errors > 0 ? `API error rate of ${latencyRel.summary.error_rate_pct}% for this date range.` : "No API request or error telemetry in this date range."}
         highlights={highlights}
       />
+
+      {isEmptyReport && (
+        <EmptyState
+          title={emptyCopy.title}
+          description={emptyCopy.description}
+          hasActiveFilters={hasActiveFilters}
+          onClearFilters={onClearFilters}
+          onOpenSetup={onOpenSetup}
+          canConfigure={canConfigure}
+        />
+      )}
 
       <ReliabilityTrends daily={latencyRel.daily ?? []} />
       <InsightBars id="reliability-coverage" className="scroll-mt-6"

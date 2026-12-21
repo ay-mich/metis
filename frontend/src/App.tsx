@@ -1035,6 +1035,11 @@ export default function App() {
     dateRangeLabel:
       startDate && endDate ? formatDateRangeLabel({ days, startDate, endDate }) : undefined,
   });
+  const hasActiveReportFilters =
+    activeFilterChips.length > 0 || days !== appSettings.default_date_range_days;
+  const clearReportFilters = () =>
+    navigate(clearAllHeaderFilters(appSettings.default_date_range_days), { replace: true });
+  const openAgentSetup = () => navigateTab("setup");
 
   const handleCopyLink = async () => {
     if (linkCopyTimerRef.current !== null) {
@@ -1707,6 +1712,8 @@ export default function App() {
                   selectedAgents={selectedAgents}
                   setup={setupData}
                   canConfigure={isAdmin}
+                  hasActiveFilters={hasActiveReportFilters}
+                  onClearFilters={clearReportFilters}
                   onNavigate={(nextTab) => navigateTab(nextTab)}
                   onRedoOnboarding={() => setShowOnboarding(true)}
                 />
@@ -1744,6 +1751,9 @@ export default function App() {
                   availableTeams={teams}
                   canEdit={isAdmin}
                   agent={agentParam}
+                  hasActiveFilters={hasActiveReportFilters}
+                  onClearFilters={clearReportFilters}
+                  onOpenSetup={openAgentSetup}
                   onTeamsChanged={loadTeams}
                   onSelectUser={selectUser}
                   getUserHref={getUserHref}
@@ -1757,6 +1767,9 @@ export default function App() {
                   team={teamParam}
                   availableTeams={teams}
                   canEdit={isAdmin}
+                  hasActiveFilters={hasActiveReportFilters}
+                  onClearFilters={clearReportFilters}
+                  onOpenSetup={openAgentSetup}
                   onTeamsChanged={loadTeams}
                   agent={agentParam}
                   onSelectUser={selectUser}
@@ -1772,6 +1785,10 @@ export default function App() {
                   endDate={endDate}
                   team={teamParam}
                   agent={agentParam}
+                  canConfigure={isAdmin}
+                  hasActiveFilters={hasActiveReportFilters}
+                  onClearFilters={clearReportFilters}
+                  onOpenSetup={openAgentSetup}
                   onSelectUser={selectUser}
                   getUserHref={getUserHref}
                 />
@@ -1780,6 +1797,10 @@ export default function App() {
                 <Adoption
                   {...analyticsFilters}
                   interval={route.adoptionInterval ?? "week"}
+                  canConfigure={isAdmin}
+                  hasActiveFilters={hasActiveReportFilters}
+                  onClearFilters={clearReportFilters}
+                  onOpenSetup={openAgentSetup}
                   onSelectTool={selectTool}
                   getToolHref={getToolHref}
                 />
@@ -1788,7 +1809,15 @@ export default function App() {
                 <div className="space-y-6">
                   <InsightHeading page="productivity" />
                   <InsightSection section="productivity" label="productivity metrics" {...analyticsFilters}>
-                    {(data) => <Productivity {...data} />}
+                    {(data) => (
+                      <Productivity
+                        {...data}
+                        canConfigure={isAdmin}
+                        hasActiveFilters={hasActiveReportFilters}
+                        onClearFilters={clearReportFilters}
+                        onOpenSetup={openAgentSetup}
+                      />
+                    )}
                   </InsightSection>
                 </div>
               )}
@@ -1796,7 +1825,18 @@ export default function App() {
                 <div className="space-y-6">
                   <InsightHeading page="mcp" />
                   <InsightSection section="mcp" label="MCP and tool metrics" {...analyticsFilters}>
-                    {(data) => <Mcp {...data} analyticsFilters={analyticsFilters} onSelectTool={selectTool} getToolHref={getToolHref} />}
+                    {(data) => (
+                      <Mcp
+                        {...data}
+                        analyticsFilters={analyticsFilters}
+                        canConfigure={isAdmin}
+                        hasActiveFilters={hasActiveReportFilters}
+                        onClearFilters={clearReportFilters}
+                        onOpenSetup={openAgentSetup}
+                        onSelectTool={selectTool}
+                        getToolHref={getToolHref}
+                      />
+                    )}
                   </InsightSection>
                 </div>
               )}
@@ -1808,6 +1848,10 @@ export default function App() {
                       <Reliability
                         {...data}
                         analyticsFilters={analyticsFilters}
+                        canConfigure={isAdmin}
+                        hasActiveFilters={hasActiveReportFilters}
+                        onClearFilters={clearReportFilters}
+                        onOpenSetup={openAgentSetup}
                         onSelectModel={selectModel}
                         getModelHref={getModelHref}
                         onSelectClient={selectClient}

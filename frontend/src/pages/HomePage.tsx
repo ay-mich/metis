@@ -3,7 +3,7 @@ import { ArrowRight, Eye } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { AnalyticsError } from "../components/AnalyticsError";
 import { ChartCard } from "../components/ui/ChartCard";
-import { InfoTooltip, InsightsPanel, KpiCard, PageHeading } from "../components/ui";
+import { Button, EmptyState, InfoTooltip, InsightsPanel, KpiCard, PageHeading, ReportSkeleton } from "../components/ui";
 import { api, formatNumber, type SetupResponse } from "../lib/api";
 import { useChartTheme } from "../lib/chartTheme";
 import { useLocalization } from "../lib/localization";
@@ -17,12 +17,24 @@ interface Props {
   selectedAgents: string[];
   setup: SetupResponse | null;
   canConfigure: boolean;
+  hasActiveFilters?: boolean;
+  onClearFilters?: () => void;
   onNavigate: (tab: "adoption" | "seats" | "setup" | "captures") => void;
   onRedoOnboarding: () => void;
 }
 
 export function HomePage({
-  days, startDate, endDate, team, selectedAgents, setup, canConfigure, onNavigate, onRedoOnboarding,
+  days,
+  startDate,
+  endDate,
+  team,
+  selectedAgents,
+  setup,
+  canConfigure,
+  hasActiveFilters = false,
+  onClearFilters,
+  onNavigate,
+  onRedoOnboarding,
 }: Props) {
   const chartTheme = useChartTheme();
   const { settings: { default_dormant_days: dormantDays }, formatChartDate } = useLocalization();
@@ -60,71 +72,92 @@ export function HomePage({
       {seatsFailed && <AnalyticsError retry={retrySeats}>Could not load seat utilization.</AnalyticsError>}
       {activityFailed && <AnalyticsError retry={retryActivity}>Could not load agent activity.</AnalyticsError>}
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-        <KpiCard
-          label="Active Licensed Seats (30d)"
-          tooltipKey="active_seats_overview"
-          value={seats ? `${seats.summary.active_30d} / ${seats.summary.licensed_seats}` : "—"}
-          subtext={seats ? `${seats.summary.utilization_pct.toFixed(0)}% utilization` : undefined}
-        />
-        <KpiCard label="API Requests" tooltipKey="api_requests" value={activity ? formatNumber(requests) : "—"} accent="indigo" />
-        <KpiCard label="Tool Calls" tooltipKey="tool_calls_count" value={activity ? formatNumber(activity.total_tool_calls) : "—"} accent="emerald" />
-      </div>
-
-      {groups.length > 0 && (
-        <InsightsPanel
-          title="Workspace Insights"
-          headline={seats?.insights?.headline || activity?.insights?.headline || "Review activity and seat utilization."}
-          groups={groups}
-          onActionClick={(card) => {
-            if (card.action_target === "seats" || card.action_target === "adoption") onNavigate(card.action_target);
-          }}
-        />
-      )}
-
-      {activity ? (
-        hasActivity ? (
-          <div className="grid min-w-0 gap-4 xl:grid-cols-2">
-            {([
-              { field: "active_users", title: "Daily Active Developers", tooltip: "overview_active_developers", color: chartTheme.series.indigo },
-              { field: "requests", title: "Daily API Requests", tooltip: "overview_daily_requests", color: chartTheme.series.emerald },
-            ] as const).map(({ field, title, tooltip, color }) => (
-              <ChartCard key={field} title={title} tooltipKey={tooltip} isEmpty={!daily.some((day) => day[field] > 0)}>
-                <div className="h-56">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <BarChart data={daily}>
-                      <CartesianGrid stroke={chartTheme.gridStroke} strokeDasharray="3 3" />
-                      <XAxis dataKey="period_start" tickFormatter={(value) => formatChartDate(value)} tick={{ fontSize: 11, fill: chartTheme.tickFill }} />
-                      <YAxis allowDecimals={false} tickFormatter={formatNumber} tick={{ fontSize: 11, fill: chartTheme.tickFill }} />
-                      <Tooltip
-                        contentStyle={chartTheme.tooltipContentStyle}
-                        labelFormatter={formatChartDate}
-                        formatter={(value) => typeof value === "number" ? formatNumber(value) : value}
-                      />
-                      <Bar dataKey={field} name={field === "requests" ? "Requests" : "Active developers"} fill={color} radius={[3, 3, 0, 0]} />
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
-              </ChartCard>
-            ))}
+      {!seats && !seatsFailed && !activity && !activityFailed ? (
+        <ReportSkeleton label="Loading workspace overview…" kpiCount={3} charts={2} showTable={false} />
+      ) : (
+        <>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <KpiCard
+              label="Active Licensed Seats (30d)"
+              tooltipKey="active_seats_overview"
+              value={seats ? `${seats.summary.active_30d} / ${seats.summary.licensed_seats}` : "—"}
+              subtext={seats ? `${seats.summary.utilization_pct.toFixed(0)}% utilization` : undefined}
+            />
+            <KpiCard label="API Requests" tooltipKey="api_requests" value={activity ? formatNumber(requests) : "—"} accent="indigo" />
+            <KpiCard label="Tool Calls" tooltipKey="tool_calls_count" value={activity ? formatNumber(activity.total_tool_calls) : "—"} accent="emerald" />
           </div>
-        ) : (
-          <section className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center">
-            <h2 className="text-sm font-semibold text-slate-900">
-              {hasConfiguredAgents ? "No agent activity in this period" : "Waiting for your first OpenTelemetry event"}
-            </h2>
-            <p className="mt-1 text-xs text-slate-500">
-              {hasConfiguredAgents ? "Try a wider date range or different filters." : "Connect a coding agent to see activity here."}
-            </p>
-            {!hasConfiguredAgents && canConfigure && (
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-                {setup && <button type="button" className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white hover:bg-indigo-700" onClick={onRedoOnboarding}>Open Onboarding</button>}
-                <button type="button" className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50" onClick={() => onNavigate("setup")}>Agent Setup</button>
+
+          {groups.length > 0 && (
+            <InsightsPanel
+              title="Workspace Insights"
+              headline={seats?.insights?.headline || activity?.insights?.headline || "Review activity and seat utilization."}
+              groups={groups}
+              onActionClick={(card) => {
+                if (card.action_target === "seats" || card.action_target === "adoption") onNavigate(card.action_target);
+              }}
+            />
+          )}
+
+          {activity ? (
+            hasActivity ? (
+              <div className="grid min-w-0 gap-4 xl:grid-cols-2">
+                {([
+                  { field: "active_users", title: "Daily Active Developers", tooltip: "overview_active_developers", color: chartTheme.series.indigo },
+                  { field: "requests", title: "Daily API Requests", tooltip: "overview_daily_requests", color: chartTheme.series.emerald },
+                ] as const).map(({ field, title, tooltip, color }) => (
+                  <ChartCard key={field} title={title} tooltipKey={tooltip} isEmpty={!daily.some((day) => day[field] > 0)}>
+                    <div className="h-56">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <BarChart data={daily}>
+                          <CartesianGrid stroke={chartTheme.gridStroke} strokeDasharray="3 3" />
+                          <XAxis dataKey="period_start" tickFormatter={(value) => formatChartDate(value)} tick={{ fontSize: 11, fill: chartTheme.tickFill }} />
+                          <YAxis allowDecimals={false} tickFormatter={formatNumber} tick={{ fontSize: 11, fill: chartTheme.tickFill }} />
+                          <Tooltip
+                            contentStyle={chartTheme.tooltipContentStyle}
+                            labelFormatter={formatChartDate}
+                            formatter={(value) => typeof value === "number" ? formatNumber(value) : value}
+                          />
+                          <Bar dataKey={field} name={field === "requests" ? "Requests" : "Active developers"} fill={color} radius={[3, 3, 0, 0]} />
+                        </BarChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </ChartCard>
+                ))}
               </div>
-            )}
-          </section>
-        )
-      ) : !activityFailed && <p role="status" className="text-sm text-slate-500">Loading agent activity…</p>}
+            ) : (
+              <EmptyState
+                title={
+                  hasActiveFilters
+                    ? "No agent activity matches the current filters"
+                    : hasConfiguredAgents
+                      ? "No agent activity in this period"
+                      : "Waiting for your first OpenTelemetry event"
+                }
+                description={
+                  hasActiveFilters
+                    ? "Try clearing active filters or choosing a wider date range."
+                    : hasConfiguredAgents
+                      ? "Try a wider date range or send new telemetry from a connected agent."
+                      : "Connect a coding agent to see activity here."
+                }
+                hasActiveFilters={hasActiveFilters}
+                onClearFilters={onClearFilters}
+                onOpenSetup={() => onNavigate("setup")}
+                canConfigure={canConfigure}
+                actions={
+                  !hasActiveFilters && !hasConfiguredAgents && canConfigure && setup ? (
+                    <Button variant="primary" onClick={onRedoOnboarding}>
+                      Open Onboarding
+                    </Button>
+                  ) : undefined
+                }
+              />
+            )
+          ) : !activityFailed && (
+            <ReportSkeleton label="Loading agent activity…" kpiCount={0} charts={2} showTable={false} />
+          )}
+        </>
+      )}
 
       {captureEnabled && (
         <section className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200 bg-indigo-50/40 px-4 py-3">

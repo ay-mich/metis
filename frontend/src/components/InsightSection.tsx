@@ -2,6 +2,7 @@ import { useCallback, type ReactNode } from "react";
 import { api, type AnalyticsFilters, type DeepInsightSections } from "../lib/api";
 import { useAnalyticsData } from "../lib/useAnalyticsData";
 import { AnalyticsError } from "./AnalyticsError";
+import { ReportSkeleton } from "./ui";
 
 interface Props<S extends keyof DeepInsightSections> extends AnalyticsFilters {
   section: S;
@@ -19,6 +20,15 @@ export function InsightSection<S extends keyof DeepInsightSections>({
   const { data, failed, retry } = useAnalyticsData(load);
 
   if (failed) return <AnalyticsError retry={retry}>{`Could not load ${label}.`}</AnalyticsError>;
-  if (!data) return <p role="status" className="py-4 text-sm text-slate-500">Loading {label}…</p>;
+  if (!data) {
+    return (
+      <ReportSkeleton
+        label={`Loading ${label}…`}
+        kpiCount={section === "reliability_exporter" || section === "spend" ? 0 : 4}
+        charts={section === "reliability_exporter" ? 1 : 2}
+        showTable
+      />
+    );
+  }
   return children(data);
 }

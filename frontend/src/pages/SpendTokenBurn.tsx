@@ -12,11 +12,12 @@ import {
   YAxis,
 } from "recharts";
 import { Cpu, DollarSign, Layers, Zap } from "lucide-react";
-import { DataTable, InsightsPanel, KpiCard, type Column } from "../components/ui";
+import { DataTable, EmptyState, InsightsPanel, KpiCard, ReportSkeleton, type Column } from "../components/ui";
 import { ChartCard } from "../components/ui/ChartCard";
 import { api, formatCostCoverage, formatKnownCost, formatNumber, formatMoney, knownCost, type SpendResponse } from "../lib/api";
 import { formatMoneyAxis } from "../lib/money";
 import { useLocalization } from "../lib/localization";
+import { resolveReportEmptyState } from "../lib/reportStates";
 import { useChartTheme } from "../lib/chartTheme";
 
 import { DeveloperBulkEdit } from "../components/DeveloperBulkEdit";
@@ -36,6 +37,9 @@ interface Props extends DeveloperNavigation {
   team: string;
   availableTeams: string[];
   canEdit: boolean;
+  hasActiveFilters?: boolean;
+  onClearFilters?: () => void;
+  onOpenSetup?: () => void;
   onTeamsChanged: () => void;
   agent: string;
   onSelectModel: (modelName: string) => void;
@@ -46,7 +50,23 @@ type TopUserRow = SpendResponse["top_users"][number];
 type TeamSpendRow = SpendResponse["by_team"][number];
 type ModelSpendRow = SpendResponse["by_model"][number];
 
-export function SpendTokenBurn({ days, startDate, endDate, team, agent, availableTeams, canEdit, onTeamsChanged, onSelectUser, getUserHref, onSelectModel, getModelHref }: Props) {
+export function SpendTokenBurn({
+  days,
+  startDate,
+  endDate,
+  team,
+  agent,
+  availableTeams,
+  canEdit,
+  hasActiveFilters = false,
+  onClearFilters,
+  onOpenSetup,
+  onTeamsChanged,
+  onSelectUser,
+  getUserHref,
+  onSelectModel,
+  getModelHref,
+}: Props) {
   const chartTheme = useChartTheme();
   const { formatChartDate } = useLocalization();
   const load = useCallback(
@@ -318,13 +338,19 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
         {failed ? (
           <AnalyticsError retry={retry}>Could not load spend metrics.</AnalyticsError>
         ) : (
-          <p role="status" className="text-sm text-slate-500">Loading spend metrics…</p>
+          <ReportSkeleton label="Loading spend metrics…" kpiCount={4} charts={2} showTable />
         )}
       </div>
     );
   }
 
   const { summary } = data;
+  const isEmptyReport =
+    summary.total_requests === 0 &&
+    data.by_team.length === 0 &&
+    data.top_users.length === 0 &&
+    data.by_model.length === 0;
+  const spendEmptyCopy = resolveReportEmptyState("spend telemetry", hasActiveFilters);
   const avgPerReq =
     summary.total_requests > 0 && !summary.cost_coverage?.unavailable
       ? summary.total_cost_usd / summary.total_requests : null;
@@ -375,6 +401,17 @@ export function SpendTokenBurn({ days, startDate, endDate, team, agent, availabl
           title="Spend Insights"
           headline={data.insights.headline}
           highlights={data.insights.highlights}
+        />
+      )}
+
+      {isEmptyReport && (
+        <EmptyState
+          title={spendEmptyCopy.title}
+          description={spendEmptyCopy.description}
+          hasActiveFilters={hasActiveFilters}
+          onClearFilters={onClearFilters}
+          onOpenSetup={onOpenSetup}
+          canConfigure={canEdit}
         />
       )}
 
