@@ -1028,6 +1028,29 @@ export interface AdoptionRetentionRow {
 
 export type ReportImportDataset = "billing" | "adoption" | "delivery";
 
+export interface ReportImportFieldError {
+  row: number | null;
+  field: string | null;
+  message: string;
+}
+
+export interface ReportImportBatchSummary {
+  day: string;
+  source: string;
+  kind?: "pull_request" | "deployment" | null;
+  agent_type: string;
+  team_name: string;
+  row_count: number;
+  measures: string[];
+  units: string[];
+}
+
+export interface ReportImportSummaryResponse {
+  dataset: ReportImportDataset;
+  total_rows: number;
+  batches: ReportImportBatchSummary[];
+}
+
 export interface ImportedProviderRow {
   source: string;
   agent_type: string;
@@ -1249,10 +1272,12 @@ interface DashboardSession {
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly errors?: ReportImportFieldError[];
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, errors?: ReportImportFieldError[]) {
     super(message);
     this.status = status;
+    this.errors = errors;
   }
 }
 
@@ -1300,13 +1325,27 @@ async function fetchResponse(url: string, init?: RequestInit, workspace?: string
       sessionEvents.dispatchEvent(new Event("expired"));
     }
     let message = `Request failed (HTTP ${res.status}).`;
+    let errors: ReportImportFieldError[] | undefined;
     if (res.status < 500 && res.headers.get("content-type")?.includes("application/json")) {
       const body: unknown = await res.json().catch(() => null);
-      if (body && typeof body === "object" && "detail" in body && typeof body.detail === "string") {
-        message = body.detail;
+      if (body && typeof body === "object") {
+        if ("detail" in body && typeof body.detail === "string") {
+          message = body.detail;
+        }
+        if ("errors" in body && Array.isArray(body.errors)) {
+          errors = body.errors.filter(
+            (item): item is ReportImportFieldError =>
+              Boolean(item) &&
+              typeof item === "object" &&
+              ("row" in item ? item.row === null || typeof item.row === "number" : false) &&
+              ("field" in item ? item.field === null || typeof item.field === "string" : false) &&
+              "message" in item &&
+              typeof item.message === "string"
+          );
+        }
       }
     }
-    throw new ApiError(res.status, message);
+    throw new ApiError(res.status, message, errors);
   }
   if (url === "/api/v1/auth/login" || url === "/api/v1/auth/logout") ++sessionGeneration;
   return res;
@@ -1600,10 +1639,32 @@ export const api = {
     ),
   setup: (signal?: AbortSignal) => fetchJson<SetupResponse>("/api/v1/setup", { signal }),
   modelPricing: (signal?: AbortSignal) => fetchJson<ModelPricingOverview>("/api/v1/pricing", { signal }),
-  importProviderReport: (dataset: ReportImportDataset, file: File) =>
-    fetchJson<{ processed: number; changed: number }>(`/api/v1/report-import/${dataset}`, {
-      method: "POST", body: file, headers: { "Content-Type": "application/json" },
-    }),
+  importProviderReport: (dataset: ReportImportDataset, file: File) => {
+    const isCsv = file.name.toLowerCase().endsWith(".csv") || file.type === "text/csv";
+    return fetchJson<{ processed: number; changed: number }>(`/api/v1/report-import/${dataset}`, {
+      method: "POST",
+      body: file,
+      headers: { "Content-Type": isCsv ? "text/csv" : "application/json" },
+    });
+  },
+  reportImportSummary: (dataset: ReportImportDataset, signal?: AbortSignal) =>
+    fetchJson<ReportImportSummaryResponse>(`/api/v1/report-import/${dataset}`, { signal }),
+  deleteReportImport: (
+    dataset: ReportImportDataset,
+    params?: { day?: string; source?: string; kind?: string; agent_type?: string; team_name?: string }
+  ) => {
+    const sp = new URLSearchParams();
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined) sp.set(k, v);
+      }
+    }
+    const qs = sp.toString();
+    return fetchJson<{ deleted: number }>(
+      `/api/v1/report-import/${dataset}${qs ? `?${qs}` : ""}`,
+      { method: "DELETE" }
+    );
+  },
   saveModelPricing: (rule: ModelPricingRule) => fetchJson<ModelPricingRule>("/api/v1/pricing", {
     method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(rule),
   }),

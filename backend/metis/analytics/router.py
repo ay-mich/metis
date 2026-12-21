@@ -24,6 +24,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
+from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field, field_validator
 
@@ -46,6 +47,9 @@ from metis.analytics.report_calendar import report_zone
 from metis.analytics.report_imports import (
     MAX_IMPORT_BYTES,
     ImportDataset,
+    ReportImportValidationError,
+    delete_report_import,
+    get_report_import_summary,
     parse_report_import,
     store_report_import,
 )
@@ -2360,8 +2364,8 @@ def _pricing_write_org(request: Request) -> UUID:
         "example": [{"day": "2026-11-01", "source": "openrouter", "unit": "USD", "amount": "0.42"}],
     }}},
 })
-async def import_provider_report(request: Request, dataset: ImportDataset) -> dict[str, int]:
-    """Import normalized billing, adoption, or delivery records for this workspace."""
+async def import_provider_report(request: Request, dataset: ImportDataset) -> Response:
+    """Import normalized billing, adoption, or delivery records (JSON or CSV) for this workspace."""
     org_id = _get_org_id(request)
     if org_id == getattr(request.app.state, "demo_org_id", None):
         raise HTTPException(status_code=403, detail="Demo reports are read-only")
@@ -2370,13 +2374,25 @@ async def import_provider_report(request: Request, dataset: ImportDataset) -> di
         if len(body) + len(chunk) > MAX_IMPORT_BYTES:
             raise HTTPException(status_code=413, detail="Report file exceeds 1 MiB")
         body.extend(chunk)
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    content_format = "csv" if content_type in ("text/csv", "application/csv") else "json"
     try:
-        rows = parse_report_import(dataset, bytes(body), org_id)
+        rows = parse_report_import(dataset, bytes(body), org_id, content_format=content_format)
+    except ReportImportValidationError as exc:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": exc.detail, "errors": [e.to_dict() for e in exc.errors]},
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="Invalid report rows for this dataset") from exc
     async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
         try:
             changed = await store_report_import(conn, org_id, dataset, rows)
+        except ReportImportValidationError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={"detail": exc.detail, "errors": [e.to_dict() for e in exc.errors]},
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail="Use an existing team name or leave the team empty") from exc
         if changed:
@@ -2390,7 +2406,65 @@ async def import_provider_report(request: Request, dataset: ImportDataset) -> di
         telemetry.record_report_import(is_demo=is_demo)
         if changed:
             telemetry.notify_milestone("first_report_imported", is_demo=is_demo)
-    return {"processed": len(rows), "changed": changed}
+    return JSONResponse({"processed": len(rows), "changed": changed})
+
+
+@router.get("/report-import/{dataset}")
+async def get_provider_report_summary(request: Request, dataset: ImportDataset) -> dict[str, Any]:
+    """Return imported batch summaries grouped by day, source, provider, and team."""
+    org_id = _get_org_id(request)
+    async with tenant_connection(request.app.state.pool, org_id) as conn:
+        return await get_report_import_summary(conn, org_id, dataset)
+
+
+@router.delete("/report-import/{dataset}")
+async def delete_provider_report_import(
+    request: Request,
+    dataset: ImportDataset,
+    day: Annotated[date | None, Query()] = None,
+    source: str | None = Query(None, max_length=64),
+    kind: Literal["pull_request", "deployment"] | None = Query(None),
+    agent_type: str | None = Query(None, max_length=40),
+    team_name: str | None = Query(None, max_length=120),
+) -> dict[str, int]:
+    """Delete imported report records for this workspace, optionally scoped by day, source, or team."""
+    org_id = _get_org_id(request)
+    if org_id == getattr(request.app.state, "demo_org_id", None):
+        raise HTTPException(status_code=403, detail="Demo reports are read-only")
+    async with tenant_connection(request.app.state.pool, org_id, transaction=True) as conn:
+        deleted = await delete_report_import(
+            conn,
+            org_id,
+            dataset,
+            day=day,
+            source=source,
+            kind=kind,
+            agent_type=agent_type,
+            team_name=team_name,
+        )
+        if deleted:
+            scope_parts = []
+            if source or kind:
+                scope_parts.append(f"source={kind or source}")
+            if day is not None:
+                scope_parts.append(f"day={day.isoformat()}")
+            if agent_type is not None:
+                scope_parts.append(f"provider={agent_type or 'unattributed'}")
+            if team_name is not None:
+                scope_parts.append(f"team={team_name or 'workspace-wide'}")
+            scope_suffix = f" ({', '.join(scope_parts)})" if scope_parts else " (all batches)"
+            await _get_repo(request).record_audit_log(
+                org_id=org_id,
+                actor=get_current_actor(request),
+                category="budget" if dataset == "billing" else "system",
+                action="report.deleted",
+                entity_type="report",
+                entity_id=dataset,
+                summary=f"Deleted {deleted} {dataset} report records{scope_suffix}",
+                changes={"deleted_records": {"from": deleted, "to": 0}},
+                connection=conn,
+            )
+    return {"deleted": deleted}
 
 
 @router.put("/pricing")

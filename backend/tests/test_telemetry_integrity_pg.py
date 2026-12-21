@@ -791,12 +791,28 @@ async def test_provider_report_imports_are_idempotent_audited_and_tenant_scoped(
             assert duplicate.json()["changed"] == 0
         malformed = await client.post("/api/v1/report-import/billing", json=[{**billing[0], "prompt": "private"}])
         assert malformed.status_code == 422 and "private" not in malformed.text
+        malformed_body = malformed.json()
+        assert malformed_body["errors"][0]["row"] == 0
+        assert malformed_body["errors"][0]["field"] == "prompt"
         demo = await client.post("/api/v1/report-import/billing", json=billing, headers={"X-Metis-Workspace": "demo"})
         assert demo.status_code == 403
+        demo_delete = await client.delete("/api/v1/report-import/billing", headers={"X-Metis-Workspace": "demo"})
+        assert demo_delete.status_code == 403
+        summary = await client.get("/api/v1/report-import/billing")
+        assert summary.status_code == 200
+        assert summary.json()["total_rows"] == 2
+        assert {b["source"]: b["agent_type"] for b in summary.json()["batches"]} == {
+            "openrouter": "openrouter",
+            "copilot_billing": "github_copilot",
+        }
 
     flt = {"start_date": date(2026, 10, 5), "end_date": date(2026, 10, 5)}
     result = await repo.get_deep_insights(org, **flt)
     assert {row["unit"]: row["amount"] for row in result["imported_billing"]} == {"USD": 0.123456, "credits": 3}
+    assert {row["source"]: row["agent_type"] for row in result["imported_billing"]} == {
+        "openrouter": "openrouter",
+        "copilot_billing": "github_copilot",
+    }
     assert result["imported_adoption"][0]["amount"] == 4
     delivery_by_agent = {row["agent_type"]: row for row in result["delivery_outcomes"]}
     assert delivery_by_agent["github_copilot"]["merged"] == 1
@@ -807,6 +823,17 @@ async def test_provider_report_imports_are_idempotent_audited_and_tenant_scoped(
     assert (await repo.get_deep_insights(other, section="productivity", **flt))["delivery_outcomes"] == []
     audits = await pool.fetchval("SELECT COUNT(*) FROM audit_logs WHERE org_id=$1 AND action='report.imported'", org)
     assert audits == 3
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+        deleted = await client.delete(
+            "/api/v1/report-import/billing",
+            params={"day": "2026-10-05", "source": "openrouter", "team_name": ""},
+        )
+        assert deleted.status_code == 200 and deleted.json() == {"deleted": 1}
+        after = await client.get("/api/v1/report-import/billing")
+        assert after.json()["total_rows"] == 1
+    del_audits = await pool.fetchval("SELECT COUNT(*) FROM audit_logs WHERE org_id=$1 AND action='report.deleted'", org)
+    assert del_audits == 1
 
 
 async def test_reprice_leaves_partially_retained_day_consistent(pg):

@@ -2119,6 +2119,52 @@
           ]
         },
         {
+          "name": "Get Provider Report Summary",
+          "request": {
+            "method": "GET",
+            "description": "Return imported batch summaries grouped by day, source, provider, and team.",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/report-import/:dataset",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "report-import",
+                ":dataset"
+              ],
+              "variable": [
+                {
+                  "key": "dataset",
+                  "value": "billing"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "Get Tool Events",
           "request": {
             "method": "GET",
@@ -3138,6 +3184,88 @@
           ]
         },
         {
+          "name": "Delete Provider Report Import",
+          "request": {
+            "method": "DELETE",
+            "description": "Delete imported report records for this workspace, optionally scoped by day, source, or team.\n\n- day: Use YYYY-MM-DD.\n- kind: Allowed values are pull_request, deployment.",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "application/json"
+              },
+              {
+                "key": "X-Metis-CSRF",
+                "value": "1"
+              },
+              {
+                "key": "X-Metis-Workspace",
+                "value": "{{workspace}}"
+              }
+            ],
+            "url": {
+              "raw": "{{base_url}}/api/v1/report-import/:dataset",
+              "host": [
+                "{{base_url}}"
+              ],
+              "path": [
+                "api",
+                "v1",
+                "report-import",
+                ":dataset"
+              ],
+              "query": [
+                {
+                  "key": "day",
+                  "value": "2026-01-01",
+                  "disabled": true,
+                  "description": "Use YYYY-MM-DD."
+                },
+                {
+                  "key": "source",
+                  "value": "example",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "kind",
+                  "value": "pull_request",
+                  "disabled": true,
+                  "description": "Allowed values are pull_request, deployment."
+                },
+                {
+                  "key": "agent_type",
+                  "value": "example",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "team_name",
+                  "value": "example",
+                  "disabled": true,
+                  "description": ""
+                }
+              ],
+              "variable": [
+                {
+                  "key": "dataset",
+                  "value": "billing"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"HTTP 200\", () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
           "name": "Revoke Workspace Invitation",
           "request": {
             "method": "DELETE",
@@ -3546,7 +3674,7 @@
           "name": "Import Provider Report",
           "request": {
             "method": "POST",
-            "description": "Import normalized billing, adoption, or delivery records for this workspace.",
+            "description": "Import normalized billing, adoption, or delivery records (JSON or CSV) for this workspace.",
             "header": [
               {
                 "key": "Accept",
