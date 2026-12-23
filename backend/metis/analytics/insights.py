@@ -42,6 +42,132 @@ def _fmt_usd(amount: float) -> str:
     return f"USD {amount:,.2f}"
 
 
+_MIN_PRICED_COVERAGE_RATIO = 0.80
+_MIN_DROP_BASELINE_USD = 5.0
+_SPEND_ANOMALY_Z_THRESHOLD = 1.8
+
+
+def _day_has_sufficient_coverage(day_row: dict[str, Any], min_ratio: float) -> bool:
+    """Return True unless a daily row's low cost is mostly explained by unpriced requests."""
+    cov = day_row.get("cost_coverage")
+    if not isinstance(cov, dict) or not cov:
+        return True
+    unavail = int(cov.get("unavailable", 0) or 0)
+    if unavail <= 0:
+        return True
+    total = sum(int(v or 0) for v in cov.values())
+    if total <= 0:
+        return False
+    return (total - unavail) / total >= min_ratio
+
+
+def _scan_group_anomalies(items: list[tuple[dict[str, Any], float]]) -> list[dict[str, Any]]:
+    """Detect spikes and drops within a homogeneous day group, re-checking if one side masks the other."""
+    if len(items) < 5:
+        return []
+
+    def _find(
+        subset: list[tuple[dict[str, Any], float]], *, want_spike: bool, want_drop: bool
+    ) -> list[dict[str, Any]]:
+        if len(subset) < 5:
+            return []
+        costs = [c for _, c in subset]
+        avg = _mean(costs)
+        std = _stddev(costs, avg)
+        if std <= 0 or avg <= 0:
+            return []
+        found: list[dict[str, Any]] = []
+        for d, cost in subset:
+            z = (cost - avg) / std
+            if want_spike and z >= _SPEND_ANOMALY_Z_THRESHOLD and cost >= avg * 1.25:
+                found.append(
+                    {
+                        "day": d["day"],
+                        "value": round(cost, 2),
+                        "baseline": round(avg, 2),
+                        "z_score": round(z, 2),
+                        "direction": "spike",
+                        "delta_pct": round(((cost - avg) / avg) * 100.0, 0),
+                    }
+                )
+            elif (
+                want_drop
+                and z <= -_SPEND_ANOMALY_Z_THRESHOLD
+                and avg >= _MIN_DROP_BASELINE_USD
+                and cost <= avg * 0.75
+                and _day_has_sufficient_coverage(d, _MIN_PRICED_COVERAGE_RATIO)
+            ):
+                found.append(
+                    {
+                        "day": d["day"],
+                        "value": round(cost, 2),
+                        "baseline": round(avg, 2),
+                        "z_score": round(z, 2),
+                        "direction": "drop",
+                        "delta_pct": round(((cost - avg) / avg) * 100.0, 0),
+                    }
+                )
+        return found
+
+    first_pass = _find(items, want_spike=True, want_drop=True)
+    spike_days = {a["day"] for a in first_pass if a["direction"] == "spike"}
+    drop_days = {a["day"] for a in first_pass if a["direction"] == "drop"}
+
+    # Re-check the opposite side without flagged outliers so an extreme spike cannot mask a drop (or vice versa).
+    extra: list[dict[str, Any]] = []
+    if spike_days and not drop_days:
+        extra.extend(
+            _find([(d, c) for d, c in items if d["day"] not in spike_days], want_spike=False, want_drop=True)
+        )
+    elif drop_days and not spike_days:
+        extra.extend(
+            _find([(d, c) for d, c in items if d["day"] not in drop_days], want_spike=True, want_drop=False)
+        )
+
+    combined = {a["day"]: a for a in [*first_pass, *extra]}
+    return [combined[d["day"]] for d, _ in items if d["day"] in combined]
+
+
+def _detect_spend_anomalies(
+    daily: list[dict[str, Any]],
+    daily_costs: list[float],
+) -> list[dict[str, Any]]:
+    """Detect daily spend spikes and drops using weekday/weekend-aware baselines when distinct."""
+    if len(daily_costs) < 5:
+        return []
+
+    parsed_days: list[date | None] = []
+    for d in daily:
+        raw_day = d.get("day")
+        try:
+            parsed_days.append(date.fromisoformat(raw_day) if isinstance(raw_day, str) else None)
+        except ValueError:
+            parsed_days.append(None)
+
+    weekday_items = [
+        (d, c) for d, c, dt in zip(daily, daily_costs, parsed_days, strict=False) if dt is not None and dt.weekday() < 5
+    ]
+    weekend_items = [
+        (d, c) for d, c, dt in zip(daily, daily_costs, parsed_days, strict=False) if dt is not None and dt.weekday() >= 5
+    ]
+
+    use_day_type_baselines = False
+    if len(weekday_items) >= 5 and len(weekend_items) >= 2:
+        wd_med = float(median(c for _, c in weekday_items))
+        we_med = float(median(c for _, c in weekend_items))
+        if wd_med > 0 and (we_med <= wd_med * 0.65 or we_med >= wd_med * 1.5):
+            use_day_type_baselines = True
+
+    if use_day_type_baselines:
+        detected = {
+            a["day"]: a
+            for a in (*_scan_group_anomalies(weekday_items), *_scan_group_anomalies(weekend_items))
+        }
+        return [detected[d["day"]] for d in daily if d["day"] in detected]
+
+    return _scan_group_anomalies(list(zip(daily, daily_costs, strict=False)))
+
+
 def compute_spend_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
     """Compute spend forecasts, daily anomalies, concentration, model efficiency, and user outliers."""
     summary = data.get("summary", {})
@@ -58,9 +184,13 @@ def compute_spend_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
     forecast: list[dict[str, Any]] = []
 
     coverage = summary.get("cost_coverage", {})
-    unavailable = int(coverage.get("unavailable", 0))
-    if unavailable:
-        priced = total_requests - unavailable
+    unavailable = int(coverage.get("unavailable", 0) or 0)
+    priced = max(0, total_requests - unavailable)
+    coverage_ratio = (priced / total_requests) if total_requests > 0 else (0.0 if unavailable > 0 else 1.0)
+    coverage_pct = round(coverage_ratio * 100.0, 1)
+    partial_coverage = unavailable > 0
+
+    if partial_coverage and coverage_ratio < _MIN_PRICED_COVERAGE_RATIO:
         return {
             "headline": f"Cost unavailable for {unavailable:,} of {total_requests:,} requests.",
             "highlights": [{
@@ -69,7 +199,10 @@ def compute_spend_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
                 "severity": "warning",
                 "title": "Incomplete cost coverage",
                 "metric": f"{priced:,} of {total_requests:,} classified",
-                "detail": "Spend totals include known costs. Forecasts and cost comparisons require pricing for every recorded request in the selected period.",
+                "detail": (
+                    f"Only {coverage_pct:.1f}% of recorded requests have pricing. "
+                    "Forecasts and cost comparisons require at least 80% priced request coverage."
+                ),
             }],
             "metrics": {
                 "avg_daily_cost_usd": 0.0, "projected_30d_cost_usd": 0.0,
@@ -79,6 +212,19 @@ def compute_spend_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
             "forecast": [],
             "anomalies": [],
         }
+
+    if partial_coverage:
+        highlights.append({
+            "id": "spend_cost_coverage",
+            "kind": "benchmark",
+            "severity": "warning",
+            "title": "Incomplete cost coverage",
+            "metric": f"{priced:,} of {total_requests:,} classified",
+            "detail": (
+                f"Pricing covers {coverage_pct:.1f}% of requests ({unavailable:,} unpriced). "
+                "Forecasts and breakdowns below reflect known spend only."
+            ),
+        })
 
     daily_costs = [float(d.get("cost_usd", 0.0) or 0.0) for d in daily]
     window_days = max(1, days)
@@ -144,43 +290,44 @@ def compute_spend_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
         projected_30d = 0.0
         annualized_usd = 0.0
 
-    # 2. Daily spend anomaly detection (z-score >= 1.8 & meaningful absolute deviation)
-    if len(daily_costs) >= 5 and std_daily_cost > 0:
-        for d, cost in zip(daily, daily_costs, strict=False):
-            z = (cost - active_avg_cost) / std_daily_cost
-            if z >= 1.8 and cost >= active_avg_cost * 1.25:
-                pct_above = (
-                    round(((cost - active_avg_cost) / active_avg_cost) * 100.0, 0)
-                    if active_avg_cost > 0
-                    else 0.0
-                )
-                anomalies.append(
-                    {
-                        "day": d["day"],
-                        "value": round(cost, 2),
-                        "baseline": round(active_avg_cost, 2),
-                        "z_score": round(z, 2),
-                        "direction": "spike",
-                        "delta_pct": pct_above,
-                    }
-                )
+    # 2. Daily spend anomaly detection (spikes and drops, weekday/weekend-aware)
+    anomalies = _detect_spend_anomalies(daily, daily_costs)
+    spikes = [a for a in anomalies if a["direction"] == "spike"]
+    drops = [a for a in anomalies if a["direction"] == "drop"]
 
-        if anomalies:
-            top_anom = max(anomalies, key=lambda a: a["z_score"])
-            highlights.append(
-                {
-                    "id": "spend_anomaly",
-                    "kind": "anomaly",
-                    "severity": "warning",
-                    "title": f"{len(anomalies)} Spend Spike{'s' if len(anomalies) != 1 else ''} Detected",
-                    "metric": f"+{top_anom['delta_pct']:.0f}% on {top_anom['day'][5:]}",
-                    "detail": (
-                        f"Peak day hit {_fmt_usd(top_anom['value'])} vs. the {_fmt_usd(top_anom['baseline'])}/day "
-                        f"baseline ({top_anom['z_score']:.1f}σ above mean)."
-                    ),
-                    "action": "Inspect Top Spenders and model mix for batch runs or runaway agent loops.",
-                }
-            )
+    if spikes:
+        top_anom = max(spikes, key=lambda a: a["z_score"])
+        highlights.append(
+            {
+                "id": "spend_anomaly",
+                "kind": "anomaly",
+                "severity": "warning",
+                "title": f"{len(spikes)} Spend Spike{'s' if len(spikes) != 1 else ''} Detected",
+                "metric": f"+{top_anom['delta_pct']:.0f}% on {top_anom['day'][5:]}",
+                "detail": (
+                    f"Peak day hit {_fmt_usd(top_anom['value'])} vs. the {_fmt_usd(top_anom['baseline'])}/day "
+                    f"baseline ({top_anom['z_score']:.1f}σ above mean)."
+                ),
+                "action": "Inspect Top Spenders and model mix for batch runs or runaway agent loops.",
+            }
+        )
+
+    if drops:
+        worst_drop = min(drops, key=lambda a: a["z_score"])
+        highlights.append(
+            {
+                "id": "spend_drop_anomaly",
+                "kind": "anomaly",
+                "severity": "warning",
+                "title": f"{len(drops)} Spend Drop{'s' if len(drops) != 1 else ''} Detected",
+                "metric": f"{worst_drop['delta_pct']:.0f}% on {worst_drop['day'][5:]}",
+                "detail": (
+                    f"Spend fell to {_fmt_usd(worst_drop['value'])} vs. the {_fmt_usd(worst_drop['baseline'])}/day "
+                    f"baseline ({abs(worst_drop['z_score']):.1f}σ below mean)."
+                ),
+                "action": "Verify telemetry collectors/exporters and check for provider outages or unpriced models on that date.",
+            }
+        )
 
     # 3. Spend concentration & user outliers
     user_costs = [float(u.get("cost_usd", 0.0) or 0.0) for u in top_users if float(u.get("cost_usd", 0.0) or 0.0) > 0]
@@ -296,19 +443,32 @@ def compute_spend_insights(data: dict[str, Any], days: int) -> dict[str, Any]:
                 )
 
     if total_cost == 0:
-        headline = (f"Recorded API usage cost {_fmt_usd(total_cost)}." if total_requests else f"No API requests recorded in this {days}-day period.")
+        headline = (
+            f"Recorded API usage cost {_fmt_usd(total_cost)}."
+            if total_requests
+            else f"No API requests recorded in this {days}-day period."
+        )
     elif not forecast:
         headline = f"Recorded API usage cost {_fmt_usd(total_cost)} on the only day with data."
     elif anomalies:
-        headline = (
-            f"Projected 30-day burn is {_fmt_usd(projected_30d)}/mo with "
-            f"{len(anomalies)} daily spend spike{'s' if len(anomalies) != 1 else ''} flagged."
-        )
+        if spikes and drops:
+            anomaly_summary = (
+                f"{len(spikes)} spend spike{'s' if len(spikes) != 1 else ''} and "
+                f"{len(drops)} spend drop{'s' if len(drops) != 1 else ''}"
+            )
+        elif spikes:
+            anomaly_summary = f"{len(spikes)} daily spend spike{'s' if len(spikes) != 1 else ''}"
+        else:
+            anomaly_summary = f"{len(drops)} daily spend drop{'s' if len(drops) != 1 else ''}"
+        headline = f"Projected 30-day burn is {_fmt_usd(projected_30d)}/mo with {anomaly_summary} flagged."
     else:
         headline = (
             f"Averaging {_fmt_usd(avg_daily_cost)}/day (projected {_fmt_usd(projected_30d)}/mo)"
             f"{f', trending {trend_pct:+.1f}%' if trend_pct is not None else ''}."
         )
+
+    if partial_coverage and total_requests > 0:
+        headline = f"{headline.rstrip('.')} ({priced:,} of {total_requests:,} requests priced)."
 
     return {
         "headline": headline,

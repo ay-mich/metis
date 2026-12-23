@@ -237,32 +237,194 @@ def test_cache_insights_respect_the_workspace_target() -> None:
     assert result["metrics"]["potential_extra_savings_available"]
 
 
-def test_spend_insights_returns_early_when_cost_is_unavailable() -> None:
+def test_spend_insights_returns_early_when_cost_coverage_is_below_threshold() -> None:
     res = compute_spend_insights(
         {
             "summary": {
                 "total_cost_usd": 50.0,
                 "total_requests": 100,
-                "cost_coverage": {"reported": 70, "estimated": 10, "historical": 0, "unavailable": 20},
+                "cost_coverage": {"reported": 8, "estimated": 2, "historical": 0, "unavailable": 90},
             },
             "daily": [
                 {"day": "2026-11-26", "cost_usd": 25.0},
                 {"day": "2026-11-27", "cost_usd": 25.0},
             ],
-            "by_model": [],
+            "by_model": [{"model": "claude-opus-4", "requests": 10, "cost_usd": 50.0}],
             "by_team": [],
             "top_users": [],
         },
         days=7,
     )
-    assert res["headline"] == "Cost unavailable for 20 of 100 requests."
+    assert res["headline"] == "Cost unavailable for 90 of 100 requests."
     assert res["forecast"] == []
     assert res["anomalies"] == []
     assert res["metrics"]["projected_30d_cost_usd"] == 0.0
     assert res["metrics"]["trend_pct"] is None
     assert len(res["highlights"]) == 1
     assert res["highlights"][0]["id"] == "spend_cost_coverage"
-    assert res["highlights"][0]["metric"] == "80 of 100 classified"
+    assert res["highlights"][0]["metric"] == "10 of 100 classified"
+
+
+def test_spend_insights_computes_insights_with_minor_unpriced_gaps() -> None:
+    start = date(2026, 11, 1)
+    daily = [
+        {"day": (start + timedelta(days=i)).isoformat(), "cost_usd": 100.0 + i * 2.0}
+        for i in range(10)
+    ]
+    payload = {
+        "summary": {
+            "total_cost_usd": sum(d["cost_usd"] for d in daily),
+            "total_requests": 1000,
+            "cost_coverage": {"reported": 900, "estimated": 90, "historical": 0, "unavailable": 10},
+        },
+        "daily": daily,
+        "by_model": [
+            {"model": "claude-opus-4", "requests": 150, "cost_usd": 700.0},
+            {"model": "claude-sonnet-4", "requests": 850, "cost_usd": 390.0},
+        ],
+        "by_team": [],
+        "top_users": [
+            {"user_identifier": f"u{i}@acme.dev", "cost_usd": 450.0 if i == 0 else 160.0}
+            for i in range(5)
+        ],
+    }
+    res = compute_spend_insights(payload, days=10)
+    assert len(res["forecast"]) == 7
+    assert res["metrics"]["projected_30d_cost_usd"] > 0
+    assert "990 of 1,000 requests priced" in res["headline"]
+    ids = {h["id"] for h in res["highlights"]}
+    assert "spend_cost_coverage" in ids
+    assert "spend_forecast" in ids
+    assert "model_cost_skew" in ids
+    assert "spend_concentration" in ids
+    coverage_card = next(h for h in res["highlights"] if h["id"] == "spend_cost_coverage")
+    assert coverage_card["severity"] == "warning"
+    assert coverage_card["metric"] == "990 of 1,000 classified"
+
+    # Exactly 80% boundary also computes insights while warning
+    res_80 = compute_spend_insights(
+        {
+            **payload,
+            "summary": {
+                **payload["summary"],
+                "total_requests": 100,
+                "cost_coverage": {"reported": 70, "estimated": 10, "historical": 0, "unavailable": 20},
+            },
+        },
+        days=10,
+    )
+    assert len(res_80["forecast"]) == 7
+    assert any(h["id"] == "spend_cost_coverage" for h in res_80["highlights"])
+
+
+def test_spend_insights_detects_drop_anomalies_and_weekday_baselines() -> None:
+    # 14 days: weekdays ~$100/day, weekends ~$10/day, with one Tuesday drop to $5 (broken collector)
+    start = date(2026, 11, 2)  # Monday
+    daily = []
+    drop_day = (start + timedelta(days=8)).isoformat()  # Second Tuesday
+    for i in range(14):
+        dt = start + timedelta(days=i)
+        if dt.isoformat() == drop_day:
+            cost = 5.0
+        elif dt.weekday() >= 5:
+            cost = 10.0
+        else:
+            cost = 100.0 + (i % 3) * 2.0
+        daily.append({"day": dt.isoformat(), "cost_usd": cost})
+
+    res = compute_spend_insights(
+        {
+            "summary": {"total_cost_usd": sum(d["cost_usd"] for d in daily), "total_requests": 500},
+            "daily": daily,
+            "by_model": [],
+            "by_team": [],
+            "top_users": [],
+        },
+        days=14,
+    )
+    assert res["metrics"]["anomaly_count"] == 1
+    assert len(res["anomalies"]) == 1
+    anom = res["anomalies"][0]
+    assert anom["day"] == drop_day
+    assert anom["direction"] == "drop"
+    assert anom["delta_pct"] < -50.0
+    assert anom["z_score"] <= -1.8
+    assert "daily spend drop flagged" in res["headline"]
+    drop_card = next(h for h in res["highlights"] if h["id"] == "spend_drop_anomaly")
+    assert drop_card["kind"] == "anomaly"
+    assert drop_card["severity"] == "warning"
+    assert "below mean" in drop_card["detail"]
+
+
+def test_spend_insights_handles_both_spikes_and_drops_and_ignores_trivial_or_unpriced_drops() -> None:
+    start = date(2026, 11, 1)
+    # 15 steady days at $100 with 1 spike ($320) and 1 drop ($5)
+    daily = []
+    for i in range(15):
+        cost = 320.0 if i == 4 else (5.0 if i == 10 else 100.0)
+        daily.append({"day": (start + timedelta(days=i)).isoformat(), "cost_usd": cost})
+    res = compute_spend_insights(
+        {
+            "summary": {"total_cost_usd": sum(d["cost_usd"] for d in daily), "total_requests": 1000},
+            "daily": daily,
+            "by_model": [],
+            "by_team": [],
+            "top_users": [],
+        },
+        days=15,
+    )
+    directions = {a["day"]: a["direction"] for a in res["anomalies"]}
+    assert directions[(start + timedelta(days=4)).isoformat()] == "spike"
+    assert directions[(start + timedelta(days=10)).isoformat()] == "drop"
+    assert "1 spend spike and 1 spend drop flagged" in res["headline"]
+    ids = {h["id"] for h in res["highlights"]}
+    assert {"spend_anomaly", "spend_drop_anomaly"}.issubset(ids)
+
+    # Low baseline (< $5/day) should not trigger drop anomalies
+    trivial_daily = [
+        {"day": (start + timedelta(days=i)).isoformat(), "cost_usd": 0.0 if i == 5 else 1.5}
+        for i in range(10)
+    ]
+    res_trivial = compute_spend_insights(
+        {
+            "summary": {"total_cost_usd": sum(d["cost_usd"] for d in trivial_daily), "total_requests": 50},
+            "daily": trivial_daily,
+            "by_model": [],
+            "by_team": [],
+            "top_users": [],
+        },
+        days=10,
+    )
+    assert res_trivial["anomalies"] == []
+
+    # A day with $0 known spend because that day's requests were unpriced should not be flagged as a drop
+    unpriced_day_daily = [
+        {
+            "day": (start + timedelta(days=i)).isoformat(),
+            "cost_usd": 0.0 if i == 5 else 100.0,
+            "cost_coverage": (
+                {"reported": 0, "estimated": 0, "historical": 0, "subscription": 0, "unavailable": 10}
+                if i == 5
+                else {"reported": 100, "estimated": 0, "historical": 0, "subscription": 0, "unavailable": 0}
+            ),
+        }
+        for i in range(10)
+    ]
+    res_unpriced_day = compute_spend_insights(
+        {
+            "summary": {
+                "total_cost_usd": 900.0,
+                "total_requests": 910,
+                "cost_coverage": {"reported": 900, "estimated": 0, "historical": 0, "subscription": 0, "unavailable": 10},
+            },
+            "daily": unpriced_day_daily,
+            "by_model": [],
+            "by_team": [],
+            "top_users": [],
+        },
+        days=10,
+    )
+    assert res_unpriced_day["anomalies"] == []
 
 
 def test_cost_coverage_helper_calculates_and_clamps_unavailable() -> None:

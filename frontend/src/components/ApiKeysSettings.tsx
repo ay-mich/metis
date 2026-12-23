@@ -23,6 +23,7 @@ import {
   Database,
   Download,
   Gauge,
+  History,
   KeyRound,
   Pencil,
   Plus,
@@ -41,6 +42,8 @@ import {
   type IngestKeyStats,
 } from "../lib/api";
 import { downloadCsv } from "../lib/csv";
+import { isPlainLeftClick } from "../lib/router";
+import { getTooltip } from "../lib/tooltips";
 
 import { formatDate, formatDateTime, useLocalization } from "../lib/localization";
 
@@ -49,6 +52,8 @@ interface Props {
   selectedKeyId?: string | null;
   onSelectKey?: (keyId: string | null) => void;
   onSelectedKeyNameChange?: (name: string | null) => void;
+  getHistoryHref?: (keyPrefix: string) => string;
+  onViewHistory?: (keyPrefix: string) => void;
   onKeyCreated?: (rawKey: string) => void;
   onKeysChanged?: () => void;
 }
@@ -105,6 +110,8 @@ export function ApiKeysSettings({
   selectedKeyId: controlledKeyId,
   onSelectKey,
   onSelectedKeyNameChange,
+  getHistoryHref,
+  onViewHistory,
   onKeyCreated,
   onKeysChanged,
 }: Props) {
@@ -591,6 +598,22 @@ export function ApiKeysSettings({
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
               Export CSV
             </button>
+            {getHistoryHref && onViewHistory && (
+              <a
+                href={getHistoryHref(k.key_prefix)}
+                title={getTooltip("changes_view_history").text}
+                onClick={(e) => {
+                  if (isPlainLeftClick(e)) {
+                    e.preventDefault();
+                    onViewHistory(k.key_prefix);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+              >
+                <History className="h-3.5 w-3.5" aria-hidden="true" />
+                View history
+              </a>
+            )}
             {k.status !== "revoked" && (
               <>
                 <button

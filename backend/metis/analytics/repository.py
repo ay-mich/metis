@@ -3043,6 +3043,8 @@ class AnalyticsRepository:
         timezone: str = "UTC",
         category: str | None = None,
         actor: str | None = None,
+        entity_type: str | None = None,
+        entity_id: str | None = None,
         search: str | None = None,
         sort_by: Literal["occurred_at", "actor", "category", "action"] = "occurred_at",
         sort_dir: Literal["asc", "desc"] = "desc",
@@ -3076,6 +3078,12 @@ class AnalyticsRepository:
         if actor:
             params.append(actor)
             clauses.append(f"actor = ${len(params)}")
+        if entity_type:
+            params.append(entity_type)
+            clauses.append(f"entity_type = ${len(params)}")
+        if entity_id:
+            params.append(entity_id)
+            clauses.append(f"entity_id = ${len(params)}")
         if search:
             params.append(f"%{search.strip()}%")
             idx = len(params)

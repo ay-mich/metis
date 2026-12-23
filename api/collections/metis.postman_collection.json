@@ -1577,6 +1577,18 @@
                   "description": ""
                 },
                 {
+                  "key": "entity_type",
+                  "value": "example",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
+                  "key": "entity_id",
+                  "value": "example",
+                  "disabled": true,
+                  "description": ""
+                },
+                {
                   "key": "search",
                   "value": "collection",
                   "disabled": true,

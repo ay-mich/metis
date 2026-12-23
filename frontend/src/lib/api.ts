@@ -1768,13 +1768,17 @@ export const api = {
     offset?: number,
     sortBy?: "occurred_at" | "actor" | "category" | "action",
     sortDir?: "asc" | "desc",
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    entityType?: string,
+    entityId?: string
   ) =>
     fetchJson<ChangesResponse>(
       `/api/v1/changes${buildQuery({
         days,
         category,
         actor,
+        entity_type: entityType,
+        entity_id: entityId,
         search,
         start_date: startDate,
         end_date: endDate,

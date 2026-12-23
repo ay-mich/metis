@@ -311,14 +311,16 @@ export function SpendTokenBurn({
         day: d.day,
         cost_usd: known,
         projected_cost_usd: isLastHist ? known : (null as number | null),
-        anomaly_cost_usd: anom ? known : (null as number | null),
+        anomaly_spike_cost_usd: anom && anom.direction !== "drop" ? known : (null as number | null),
+        anomaly_drop_cost_usd: anom && anom.direction === "drop" ? known : (null as number | null),
       };
     });
     const proj = (data.insights?.forecast ?? []).map((f) => ({
       day: f.day,
       cost_usd: null as number | null,
       projected_cost_usd: f.projected_cost_usd,
-      anomaly_cost_usd: null as number | null,
+      anomaly_spike_cost_usd: null as number | null,
+      anomaly_drop_cost_usd: null as number | null,
     }));
     return [...hist, ...proj];
   }, [data]);
@@ -423,8 +425,14 @@ export function SpendTokenBurn({
           tooltipKey="spend_forecast_chart"
           exportFilename="metis-spend-daily"
           exportCsv={() => ({
-            headers: ["Day", "Actual Spend (USD)", "Forecast Spend (USD)", "Anomaly Spike (USD)"],
-            rows: chartSeries.map((d) => [d.day, d.cost_usd, d.projected_cost_usd, d.anomaly_cost_usd]),
+            headers: ["Day", "Actual Spend (USD)", "Forecast Spend (USD)", "Spend Spike (USD)", "Spend Drop (USD)"],
+            rows: chartSeries.map((d) => [
+              d.day,
+              d.cost_usd,
+              d.projected_cost_usd,
+              d.anomaly_spike_cost_usd,
+              d.anomaly_drop_cost_usd,
+            ]),
           })}
           className="lg:col-span-2"
         >
@@ -483,12 +491,21 @@ export function SpendTokenBurn({
                   dot={false}
                   connectNulls
                 />}
-                {chartSeries.some((day) => day.anomaly_cost_usd !== null) && <Line
+                {chartSeries.some((day) => day.anomaly_spike_cost_usd !== null) && <Line
                   type="monotone"
-                  dataKey="anomaly_cost_usd"
+                  dataKey="anomaly_spike_cost_usd"
                   name="Spend spike"
                   stroke="transparent"
                   dot={{ r: 5, fill: chartTheme.series.amber, stroke: "#b45309", strokeWidth: 2 }}
+                  activeDot={{ r: 6 }}
+                  connectNulls={false}
+                />}
+                {chartSeries.some((day) => day.anomaly_drop_cost_usd !== null) && <Line
+                  type="monotone"
+                  dataKey="anomaly_drop_cost_usd"
+                  name="Spend drop"
+                  stroke="transparent"
+                  dot={{ r: 5, fill: chartTheme.series.rose, stroke: "#be123c", strokeWidth: 2 }}
                   activeDot={{ r: 6 }}
                   connectNulls={false}
                 />}

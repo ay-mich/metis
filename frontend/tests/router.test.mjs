@@ -154,3 +154,28 @@ test("All Insights is a separate overview route with workspace and report filter
   assert.equal(output.searchParams.get("agent"), "codex");
   assert.equal(parseRouteFromLocation("/insights", "").tab, "productivity");
 });
+
+test("changes route parses, serializes, and clears entity_type and entity_id filters", () => {
+  const parsed = parseRouteFromLocation(
+    "/changes",
+    "?entity_type=seat&entity_id=dev001%40acme.dev&days=14"
+  );
+  assert.equal(parsed.tab, "changes");
+  assert.equal(parsed.changesEntityType, "seat");
+  assert.equal(parsed.changesEntityId, "dev001@acme.dev");
+  assert.equal(
+    buildUrlFromRoute(parsed),
+    "/changes?entity_type=seat&entity_id=dev001%40acme.dev&days=14"
+  );
+
+  const keyHistory = buildUrlFromRoute({
+    ...parsed,
+    ...routeForTab("changes"),
+    changesEntityType: "ingest_key",
+    changesEntityId: "mt_live_abc1",
+  });
+  assert.equal(keyHistory, "/changes?entity_type=ingest_key&entity_id=mt_live_abc1&days=14");
+
+  const cleared = buildUrlFromRoute({ ...parsed, ...routeForTab("changes") });
+  assert.equal(cleared, "/changes?days=14");
+});
