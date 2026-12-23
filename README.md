@@ -70,6 +70,14 @@ docker compose up -d --build --wait
 
 Open [the dashboard](http://localhost:8000). To explore synthetic data, follow [Demo workspace](#demo-workspace). To connect your own agents, create an ingest key under **API Keys** and follow **Agent Setup**. New keys expire after 90 days by default; copy the key when it is first displayed.
 
+PostgreSQL 16 remains the default. For a **new installation** on PostgreSQL 19, use a separate project with its own empty database volume. Stop any other stack using the same ports first. Use Docker Compose with `!override` support and keep the same project name and files for subsequent commands.
+
+```bash
+docker compose -p metis19 -f docker-compose.yml -f docker-compose.postgres19.yml up -d --build --wait
+```
+
+This starts a fresh database. Existing PostgreSQL 16 data stays in its original volume. To move existing data, plan a tested backup and restore before switching.
+
 For a shared instance or an upgrade, follow the [deployment security guide](./docs/SECURITY.md). To open the optional local Redpanda Console, run `docker compose --profile diagnostics up -d redpanda-console`.
 
 ### Demo workspace

@@ -195,6 +195,7 @@ jobs:
       - name: Validate Docker Compose configurations
         run: |
           docker compose config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.postgres19.yml config --quiet
           POSTGRES_PASSWORD=placeholder \
           METIS_EDGE_DATABASE_URL=postgresql://edge:placeholder@postgres:5432/metis \
           METIS_WORKER_DATABASE_URL=postgresql://worker:placeholder@postgres:5432/metis \
