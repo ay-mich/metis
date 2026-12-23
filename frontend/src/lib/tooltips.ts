@@ -628,7 +628,7 @@ const TOOLTIPS = {
   },
   spend_forecast_chart: {
     title: "Daily Spend & 7-Day Forecast",
-    text: "Historical daily API spend (solid area) with a 7-day projected run-rate trend (dashed line), daily average reference, and flagged spend spikes (amber/rose dots).",
+    text: "Historical daily API spend (solid area) with a 7-day projected run-rate trend (dashed line), daily average reference, and flagged spend spikes and drops (amber/rose dots).",
   },
   spend_cost_per_req: {
     title: "Cost per Request",
