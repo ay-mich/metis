@@ -29,6 +29,8 @@ export interface RouteState {
   settingsSection?: Exclude<SettingsTab, "exports" | "preferences">;
   exportReport?: ReportSection;
   exportDeveloper?: string;
+  changesEntityType?: string;
+  changesEntityId?: string;
   adoptionInterval?: AdoptionInterval;
   hasExplicitDateRange: boolean;
   days: number;
@@ -51,6 +53,8 @@ export function routeForTab(tab: Tab) {
     selectedKeyId: null,
     exportReport: undefined,
     exportDeveloper: undefined,
+    changesEntityType: undefined,
+    changesEntityId: undefined,
   };
 }
 
@@ -317,11 +321,17 @@ export function parseRouteFromLocation(
     tab === "exports" && rawReport && /^[a-z][a-z0-9_-]{0,63}$/.test(rawReport) &&
     (rawReport !== "developer" || exportDeveloper)
       ? rawReport as ReportSection : undefined;
+  const changesEntityType =
+    tab === "changes" ? params.get("entity_type")?.trim() || undefined : undefined;
+  const changesEntityId =
+    tab === "changes" ? params.get("entity_id")?.trim() || undefined : undefined;
   return {
     tab,
     ...(settingsSection ? { settingsSection } : {}),
     exportReport,
     exportDeveloper,
+    ...(changesEntityType ? { changesEntityType } : {}),
+    ...(changesEntityId ? { changesEntityId } : {}),
     adoptionInterval,
     hasExplicitDateRange,
     selectedUser: null,
@@ -383,6 +393,10 @@ export function buildUrlFromRoute(state: RouteState): string {
   if (state.tab === "exports" && !hasDetail) {
     if (state.exportReport) params.set("report", state.exportReport);
     if (state.exportDeveloper) params.set("developer", state.exportDeveloper);
+  }
+  if (state.tab === "changes" && !hasDetail) {
+    if (state.changesEntityType) params.set("entity_type", state.changesEntityType);
+    if (state.changesEntityId) params.set("entity_id", state.changesEntityId);
   }
   if (
     state.adoptionInterval &&

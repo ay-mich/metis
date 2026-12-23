@@ -265,13 +265,55 @@ async def test_report_exports_all_sections_user_limit_and_date_validation():
         async def get_user_detail(self, org, developer_id, **filters):
             if developer_id == "missing@acme.dev":
                 return None
+            cov = {"reported": 4, "estimated": 0, "historical": 0, "unavailable": 0, "subscription": 0}
             return {
+                "profile": {
+                    "user_identifier": developer_id,
+                    "display_name": "Dev One",
+                    "team_name": "Core",
+                    "is_licensed": True,
+                    "monthly_seat_cost": 30.0,
+                    "first_seen_at": "2026-11-01T00:00:00+00:00",
+                    "last_seen_at": "2026-11-27T12:00:00+00:00",
+                    "status": "active",
+                },
+                "summary": {
+                    "total_cost_usd": 1.25,
+                    "cost_coverage": cov,
+                    "total_requests": 4,
+                    "sessions": 1,
+                    "active_hours": 0.5,
+                    "active_time_source": "measured",
+                    "errors": 0,
+                    "error_rate_pct": 0.0,
+                    "avg_latency_ms": 420.0,
+                    "tool_calls": 3,
+                    "total_tokens": 470,
+                    "input_tokens": 100,
+                    "output_tokens": 50,
+                    "cache_creation_tokens": 20,
+                    "cache_read_tokens": 300,
+                    "cache_hit_ratio_pct": 71.4,
+                    "estimated_savings_usd": 0.45,
+                    "priced_cache_reads": 300,
+                },
                 "daily": [{
                     "day": "2026-11-27", "requests": 4, "sessions": 1, "active_hours": 0.5, "errors": 0,
                     "input_tokens": 100, "output_tokens": 50, "cache_creation_tokens": 20, "cache_read_tokens": 300,
-                    "cache_hit_ratio_pct": 71.4, "cost_usd": 1.25,
-                    "cost_coverage": {"reported": 4, "estimated": 0, "historical": 0, "unavailable": 0},
-                }]
+                    "cache_hit_ratio_pct": 71.4, "cost_usd": 1.25, "active_time_source": "measured",
+                    "cost_coverage": cov,
+                }],
+                "by_model": [{
+                    "model": "claude-sonnet-4", "requests": 4, "total_tokens": 470,
+                    "cost_usd": 1.25, "cost_coverage": cov,
+                }],
+                "surfaces": [{
+                    "surface": "cli", "requests": 4, "cost_usd": 1.25, "cost_coverage": cov,
+                }],
+                "top_tools": [{
+                    "tool_name": "Read", "calls": 3, "accepted": 3, "rejected": 0, "failed": 0,
+                    "accept_rate_pct": 100.0, "avg_duration_ms": 18,
+                }],
             }
 
     app.state.default_org_id = org_id
@@ -312,7 +354,24 @@ async def test_report_exports_all_sections_user_limit_and_date_validation():
         )
         assert dev_ok.status_code == 200
         with ZipFile(io.BytesIO(dev_ok.content)) as archive:
-            assert set(archive.namelist()) == {"developer-daily.csv"}
+            assert set(archive.namelist()) == {
+                "developer-summary.csv",
+                "developer-daily.csv",
+                "developer-models.csv",
+                "developer-surfaces.csv",
+                "developer-tools.csv",
+            }
+            dev_summary = next(csv.DictReader(io.StringIO(archive.read("developer-summary.csv").decode("utf-8-sig"))))
+            assert dev_summary["user_identifier"] == "dev1@acme.dev"
+            assert dev_summary["monthly_seat_cost_usd"] == "30.0"
+            assert dev_summary["total_requests"] == "4"
+            assert dev_summary["estimated_savings_usd"] == "0.45"
+            dev_models = list(csv.DictReader(io.StringIO(archive.read("developer-models.csv").decode("utf-8-sig"))))
+            assert dev_models[0]["model"] == "claude-sonnet-4" and dev_models[0]["total_tokens"] == "470"
+            dev_surfaces = list(csv.DictReader(io.StringIO(archive.read("developer-surfaces.csv").decode("utf-8-sig"))))
+            assert dev_surfaces[0]["surface"] == "cli" and dev_surfaces[0]["requests"] == "4"
+            dev_tools = list(csv.DictReader(io.StringIO(archive.read("developer-tools.csv").decode("utf-8-sig"))))
+            assert dev_tools[0]["tool_name"] == "Read" and dev_tools[0]["failed"] == "0"
 
         # Every section advertised by the catalog builds into one report bundle.
         catalog = await client.get("/api/v1/exports/catalog")
@@ -347,7 +406,9 @@ async def test_report_exports_all_sections_user_limit_and_date_validation():
                 "session-depth.csv",
                 "mcp-summary.csv", "mcp-servers.csv", "tool-hotspots.csv",
                 "reliability-summary.csv", "reliability-models.csv", "reliability-daily.csv", "client-versions.csv",
-                "seat-summary.csv", "seat-roster.csv", "changes.csv", "developer-daily.csv", "prompt-captures.csv",
+                "seat-summary.csv", "seat-roster.csv", "changes.csv",
+                "developer-summary.csv", "developer-daily.csv", "developer-models.csv",
+                "developer-surfaces.csv", "developer-tools.csv", "prompt-captures.csv",
             }.issubset(names)
             captures_csv = archive.read("prompt-captures.csv").decode("utf-8-sig")
             capture = next(csv.DictReader(io.StringIO(captures_csv)))
@@ -532,3 +593,58 @@ async def test_changes_csv_exports_more_than_one_page_and_rejects_oversized_repo
     monkeypatch.setattr(exports, "MAX_REPORT_ROWS", 500)
     with pytest.raises(exports.ReportExportTooLarge):
         await exports.build_report_archive(Repo(), uuid4(), request, {"timezone": "UTC"})
+
+
+async def test_developer_export_blanks_unpriced_cache_savings_and_neutralizes_formulas():
+    class Repo:
+        async def get_user_detail(self, org, developer_id, **filters):
+            cov = {"reported": 0, "estimated": 0, "historical": 0, "unavailable": 2, "subscription": 0}
+            return {
+                "profile": {
+                    "user_identifier": "=dev",
+                    "display_name": "+Formula Dev",
+                    "team_name": "@Core",
+                    "is_licensed": False,
+                    "monthly_seat_cost": 0.0,
+                    "first_seen_at": "2026-11-01T00:00:00+00:00",
+                    "last_seen_at": None,
+                    "status": "dormant",
+                },
+                "summary": {
+                    "total_cost_usd": 0.0,
+                    "cost_coverage": cov,
+                    "total_requests": 2,
+                    "sessions": 1,
+                    "active_hours": 0.2,
+                    "active_time_source": "estimated",
+                    "errors": 0,
+                    "error_rate_pct": 0.0,
+                    "avg_latency_ms": 0.0,
+                    "tool_calls": 0,
+                    "total_tokens": 500,
+                    "input_tokens": 100,
+                    "output_tokens": 50,
+                    "cache_creation_tokens": 50,
+                    "cache_read_tokens": 300,
+                    "cache_hit_ratio_pct": 66.7,
+                    "estimated_savings_usd": 0.0,
+                    "priced_cache_reads": 0,
+                },
+                "daily": [],
+                "by_model": [],
+                "surfaces": [],
+                "top_tools": [],
+            }
+
+    request = exports.ReportExportRequest(sections=["developer"], developer_id="=dev")
+    archive_bytes = await exports.build_report_archive(
+        Repo(), uuid4(), request, {"timezone": "Australia/Sydney", "default_dormant_days": 14}
+    )
+    with ZipFile(io.BytesIO(archive_bytes)) as archive:
+        summary = next(csv.DictReader(io.StringIO(archive.read("developer-summary.csv").decode("utf-8-sig"))))
+        assert summary["user_identifier"] == "'=dev"
+        assert summary["display_name"] == "'+Formula Dev"
+        assert summary["team_name"] == "'@Core"
+        assert summary["total_cost_usd"] == ""
+        assert summary["estimated_savings_usd"] == ""
+        assert summary["first_seen_at"].endswith("+11:00")
