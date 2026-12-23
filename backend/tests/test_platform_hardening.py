@@ -230,6 +230,8 @@ class _StubAnalyticsRepo:
         timezone: str = "UTC",
         category: str | None = None,
         actor: str | None = None,
+        entity_type: str | None = None,
+        entity_id: str | None = None,
         search: str | None = None,
         sort_by: str = "occurred_at",
         sort_dir: str = "desc",
@@ -238,6 +240,8 @@ class _StubAnalyticsRepo:
     ) -> dict:
         self.last_audit_kwargs = {
             "org_id": org_id,
+            "entity_type": entity_type,
+            "entity_id": entity_id,
             "sort_by": sort_by,
             "sort_dir": sort_dir,
             "limit": limit,

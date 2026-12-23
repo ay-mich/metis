@@ -637,3 +637,101 @@ async def test_bulk_seat_license_reclamation_records_audit_log_and_enforces_seat
     assert restored == 2
     assert len(conn.audits) == 2
     assert json.loads(conn.audits[1][-1])["is_licensed"] == {"from": False, "to": True}
+
+
+@pytest.mark.asyncio
+async def test_get_audit_logs_filters_by_entity_type_and_entity_id() -> None:
+    org_id = uuid4()
+    entry_id = uuid4()
+    now = datetime(2026, 11, 28, 12, 30, tzinfo=UTC)
+    pool = _RecordingPool(
+        fetchval_results=[1],
+        fetch_results=[
+            [
+                {
+                    "id": entry_id,
+                    "occurred_at": now,
+                    "actor": "admin",
+                    "category": "api_key",
+                    "action": "api_key.updated",
+                    "entity_type": "ingest_key",
+                    "entity_id": "mt_live_key1",
+                    "summary": 'Updated API key "CI Key"',
+                    "changes": json.dumps({"name": {"from": "Old", "to": "CI Key"}}),
+                }
+            ],
+            [{"category": "api_key", "cnt": 1, "latest_at": now}],
+            [{"actor": "admin"}],
+        ],
+    )
+
+    repo = AnalyticsRepository(pool)  # type: ignore[arg-type]
+    result = await repo.get_audit_logs(
+        org_id,
+        days=30,
+        entity_type="ingest_key",
+        entity_id="mt_live_key1",
+    )
+
+    assert result["total"] == 1
+    assert len(result["changes"]) == 1
+    assert result["changes"][0]["entity_type"] == "ingest_key"
+    assert result["changes"][0]["entity_id"] == "mt_live_key1"
+
+    main_query, main_args = pool.conn.fetch_calls[0]
+    assert "org_id = $1" in main_query
+    assert "entity_type = $4" in main_query
+    assert "entity_id = $5" in main_query
+    assert main_args[0] == org_id
+    assert main_args[3] == "ingest_key"
+    assert main_args[4] == "mt_live_key1"
+
+
+@pytest.mark.asyncio
+async def test_changes_endpoint_passes_entity_filters_scoped_by_org(monkeypatch) -> None:
+    org_id = uuid4()
+    recorded: list[tuple[str, dict]] = []
+
+    class _StubRepo:
+        async def get_app_settings(self, org):
+            return {"settings": {"timezone": "UTC"}}
+
+        async def get_audit_logs(self, org, **kwargs):
+            recorded.append((str(org), kwargs))
+            return {
+                "days": kwargs["days"],
+                "total": 0,
+                "limit": kwargs["limit"],
+                "offset": kwargs["offset"],
+                "summary": {
+                    "total_changes": 0,
+                    "by_category": {},
+                    "unique_actors": 0,
+                    "latest_change_at": None,
+                },
+                "actors": [],
+                "changes": [],
+            }
+
+    monkeypatch.setattr(app.state, "analytics_repo", _StubRepo(), raising=False)
+    monkeypatch.setattr(app.state, "default_org_id", org_id, raising=False)
+    monkeypatch.setattr(app.state, "demo_org_id", uuid4(), raising=False)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+        resp = await client.get(
+            "/api/v1/changes",
+            params={"entity_type": " seat ", "entity_id": " dev001@acme.dev "},
+        )
+        assert resp.status_code == 200
+
+        blank_resp = await client.get(
+            "/api/v1/changes",
+            params={"entity_type": "   ", "entity_id": ""},
+        )
+        assert blank_resp.status_code == 200
+
+    assert recorded[0][0] == str(org_id)
+    assert recorded[0][1]["entity_type"] == "seat"
+    assert recorded[0][1]["entity_id"] == "dev001@acme.dev"
+    assert recorded[1][1]["entity_type"] is None
+    assert recorded[1][1]["entity_id"] is None

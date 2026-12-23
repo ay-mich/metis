@@ -437,6 +437,8 @@ export default function App() {
         selectedProvider: null,
         selectedKeyId: null,
         exportDeveloper: undefined,
+        changesEntityType: undefined,
+        changesEntityId: undefined,
       }, { replace: true });
     }
     loadTeams();
@@ -583,6 +585,8 @@ export default function App() {
         selectedClient: null,
         selectedProvider: null,
         selectedKeyId: null,
+        changesEntityType: undefined,
+        changesEntityId: undefined,
         ...(destination ? routeForTab(destination) : {}),
       },
       { replace: true }
@@ -1633,6 +1637,26 @@ export default function App() {
               privacyMode={setupData?.privacy_mode}
               canViewCaptures={isAdmin}
               backLabel={NAV_ITEMS.find((n) => n.id === tab)?.label ?? "Dashboard"}
+              historyHref={
+                isAdmin
+                  ? viewUrl({
+                      ...route,
+                      ...routeForTab("changes"),
+                      changesEntityType: "seat",
+                      changesEntityId: selectedUser,
+                    })
+                  : undefined
+              }
+              onViewHistory={
+                isAdmin
+                  ? () =>
+                      navigate({
+                        ...routeForTab("changes"),
+                        changesEntityType: "seat",
+                        changesEntityId: selectedUser,
+                      })
+                  : undefined
+              }
               onBack={() => navigate({ selectedUser: null })}
               onTeamsChanged={loadTeams}
               onUserNameLoaded={handleUserProfileName}
@@ -1739,6 +1763,11 @@ export default function App() {
                   days={days}
                   startDate={startDate}
                   endDate={endDate}
+                  entityType={route.changesEntityType}
+                  entityId={route.changesEntityId}
+                  onClearEntityFilter={() =>
+                    navigate({ changesEntityType: undefined, changesEntityId: undefined })
+                  }
                   onSelectUser={(userId) => navigate({ selectedUser: userId })}
                 />
               )}
@@ -1885,6 +1914,21 @@ export default function App() {
                   selectedKeyId={selectedKeyId}
                   onSelectKey={(keyId) => navigate({ selectedKeyId: keyId })}
                   onSelectedKeyNameChange={handleSelectedKeyNameChange}
+                  getHistoryHref={(keyPrefix) =>
+                    viewUrl({
+                      ...route,
+                      ...routeForTab("changes"),
+                      changesEntityType: "ingest_key",
+                      changesEntityId: keyPrefix,
+                    })
+                  }
+                  onViewHistory={(keyPrefix) =>
+                    navigate({
+                      ...routeForTab("changes"),
+                      changesEntityType: "ingest_key",
+                      changesEntityId: keyPrefix,
+                    })
+                  }
                   onKeysChanged={() => loadSetup(workspace === "demo" || !isAdmin)}
                 />
               )}
