@@ -1013,25 +1013,55 @@ async def seed_demo_data(
 
                 for req_idx in range(rng.randint(3, 12)):
                     req_dt = min(ts_dt + timedelta(seconds=req_idx * 15), now)
-                    r_pick = rng.random()
-                    cum = 0.0
-                    chosen = MODELS[0]
-                    for m in MODELS:
-                        cum += m[1]
-                        if r_pick <= cum:
-                            chosen = m
-                            break
-                    model_name, _, inp_p, out_p, cw_p, cr_p = chosen
+                    provider_pick = rng.random()
+                    if provider_pick < 0.65:
+                        agent_type = "claude_code"
+                        r_pick = rng.random()
+                        cum = 0.0
+                        chosen = MODELS[0]
+                        for m in MODELS:
+                            cum += m[1]
+                            if r_pick <= cum:
+                                chosen = m
+                                break
+                        model_name, _, inp_p, out_p, cw_p, cr_p = chosen
+                        client_ver = (
+                            "1.0.50"
+                            if (email_bucket(email) % 10 < 6)
+                            else ("1.0.48" if email_bucket(email) % 10 < 9 else "1.0.44")
+                        )
+                    elif provider_pick < 0.80:
+                        agent_type = "codex"
+                        model_name, inp_p, out_p, cw_p, cr_p = ("gpt-5", 1.25, 10.0, 1.25, 0.125)
+                        client_ver = "0.24.0" if (email_bucket(email) % 3 != 0) else "0.23.1"
+                    elif provider_pick < 0.92:
+                        agent_type = "gemini_cli"
+                        if rng.random() < 0.7:
+                            model_name, inp_p, out_p, cw_p, cr_p = ("gemini-2.5-pro", 1.25, 10.0, 1.25, 0.3125)
+                        else:
+                            model_name, inp_p, out_p, cw_p, cr_p = ("gemini-2.5-flash", 0.15, 0.60, 0.15, 0.0375)
+                        client_ver = "0.8.2"
+                    else:
+                        agent_type = "cursor"
+                        model_name, _, inp_p, out_p, cw_p, cr_p = MODELS[0]
+                        client_ver = "1.2.0"
 
                     inp = rng.randint(400, 4500)
                     out = rng.randint(150, 2200)
                     reasoning_tok = (
                         int(out * rng.uniform(0.35, 0.65))
-                        if ("opus" in model_name or ("sonnet" in model_name and rng.random() < 0.35))
+                        if (
+                            "opus" in model_name
+                            or "gpt-5" in model_name
+                            or "gemini-2.5-pro" in model_name
+                            or ("sonnet" in model_name and rng.random() < 0.35)
+                        )
                         else 0
                     )
                     cache_create = (
-                        rng.randint(1000, 18000) if req_idx == 0 else rng.randint(0, 2000)
+                        (rng.randint(1000, 18000) if req_idx == 0 else rng.randint(0, 2000))
+                        if agent_type in ("claude_code", "cursor")
+                        else 0
                     )
                     cache_read = (
                         rng.randint(8000, 65000)
@@ -1047,11 +1077,6 @@ async def seed_demo_data(
                             )
                         )
                     )
-                    client_ver = (
-                        "1.0.50"
-                        if (email_bucket(email) % 10 < 6)
-                        else ("1.0.48" if email_bucket(email) % 10 < 9 else "1.0.44")
-                    )
 
                     cost_val: Decimal | None = None if rng.random() < 0.10 else cost
                     day_items.append(
@@ -1062,7 +1087,7 @@ async def seed_demo_data(
                             user_identifier=email,
                             account_uuid=acct_uuid,
                             team_name=team,
-                            agent_type="claude_code",
+                            agent_type=agent_type,
                             client_surface=surface,
                             client_version=client_ver,
                             model=model_name,
@@ -1078,10 +1103,16 @@ async def seed_demo_data(
                     )
 
                     if rng.random() < 0.02:
-                        status_code = rng.choice([429, 529, 500])
-                        err_type = {429: "rate_limit", 529: "overloaded", 500: "server_error"}[
-                            status_code
-                        ]
+                        status_code, err_type = rng.choice([
+                            (429, "rate_limit"),
+                            (429, "rate_limit"),
+                            (529, "overloaded"),
+                            (500, "server_error"),
+                            (503, "server_error"),
+                            (400, "bad_request"),
+                            (401, "auth_error"),
+                            (403, "auth_error"),
+                        ])
                         day_items.append(
                             ApiEvent(
                                 org_id=org_id,
@@ -1090,9 +1121,9 @@ async def seed_demo_data(
                                 user_identifier=email,
                                 account_uuid=acct_uuid,
                                 team_name=team,
-                                agent_type="claude_code",
+                                agent_type=agent_type,
                                 client_surface=surface,
-                                client_version="1.0.50",
+                                client_version=client_ver,
                                 model=model_name,
                                 event_type="api_error",
                                 input_tokens=0,

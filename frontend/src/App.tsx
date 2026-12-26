@@ -1820,6 +1820,8 @@ export default function App() {
                   onOpenSetup={openAgentSetup}
                   onSelectUser={selectUser}
                   getUserHref={getUserHref}
+                  onSelectModel={selectModel}
+                  getModelHref={getModelHref}
                 />
               )}
               {tab === "adoption" && (

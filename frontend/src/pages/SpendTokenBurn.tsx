@@ -15,6 +15,7 @@ import { Cpu, DollarSign, Layers, Zap } from "lucide-react";
 import { DataTable, EmptyState, InsightsPanel, KpiCard, ReportSkeleton, type Column } from "../components/ui";
 import { ChartCard } from "../components/ui/ChartCard";
 import { api, formatCostCoverage, formatKnownCost, formatNumber, formatMoney, knownCost, type SpendResponse } from "../lib/api";
+import { getAgentLabel } from "../lib/agents";
 import { formatMoneyAxis } from "../lib/money";
 import { useLocalization } from "../lib/localization";
 import { resolveReportEmptyState } from "../lib/reportStates";
@@ -47,6 +48,7 @@ interface Props extends DeveloperNavigation {
 }
 
 type TopUserRow = SpendResponse["top_users"][number];
+type ProviderSpendRow = NonNullable<SpendResponse["by_provider"]>[number];
 type TeamSpendRow = SpendResponse["by_team"][number];
 type ModelSpendRow = SpendResponse["by_model"][number];
 
@@ -253,6 +255,66 @@ export function SpendTokenBurn({
     []
   );
 
+  const providerColumns = useMemo<Column<ProviderSpendRow>[]>(
+    () => [
+      {
+        key: "agent_type",
+        label: "Provider",
+        sortValue: (row) => getAgentLabel(row.agent_type),
+        searchValue: (row) => `${getAgentLabel(row.agent_type)} ${row.agent_type}`,
+        render: (row) => (
+          <div className="[overflow-wrap:anywhere]">
+            <div className="font-medium text-slate-900">{getAgentLabel(row.agent_type)}</div>
+            <div className="mt-0.5 text-[11px] tabular-nums text-slate-500 sm:hidden">
+              {row.active_users.toLocaleString()} active · {row.requests.toLocaleString()} reqs · {formatNumber(row.total_tokens)} tokens
+            </div>
+          </div>
+        ),
+      },
+      {
+        key: "developers",
+        label: "Active Developers",
+        tooltipKey: "spend_provider_developers",
+        align: "right",
+        headerClassName: "hidden sm:table-cell",
+        cellClassName: "hidden sm:table-cell tabular-nums",
+        sortValue: (row) => row.active_users,
+        render: (row) => row.active_users.toLocaleString(),
+      },
+      {
+        key: "requests",
+        label: "Requests",
+        tooltipKey: "api_requests",
+        align: "right",
+        headerClassName: "hidden md:table-cell",
+        cellClassName: "hidden md:table-cell tabular-nums",
+        sortValue: (row) => row.requests,
+        render: (row) => row.requests.toLocaleString(),
+      },
+      {
+        key: "tokens",
+        label: "Tokens",
+        tooltipKey: "total_tokens",
+        align: "right",
+        headerClassName: "hidden sm:table-cell",
+        cellClassName: "hidden sm:table-cell tabular-nums",
+        sortValue: (row) => row.total_tokens,
+        render: (row) => formatNumber(row.total_tokens),
+      },
+      {
+        key: "cost",
+        label: "Known Cost",
+        tooltipKey: "estimated_spend",
+        align: "right",
+        cellClassName: "font-semibold tabular-nums",
+        sortValue: (row) => knownCost(row.cost_usd, row.cost_coverage),
+        searchValue: (row) => formatKnownCost(row.cost_usd, row.cost_coverage),
+        render: (row) => formatKnownCost(row.cost_usd, row.cost_coverage),
+      },
+    ],
+    []
+  );
+
   const modelCoverageColumns = useMemo<Column<ModelSpendRow>[]>(
     () => [
       {
@@ -333,6 +395,14 @@ export function SpendTokenBurn({
     [data?.by_model]
   );
 
+  const providerSpendChartData = useMemo(
+    () =>
+      (data?.by_provider ?? [])
+        .map((row) => ({ ...row, label: getAgentLabel(row.agent_type), cost_usd: knownCost(row.cost_usd, row.cost_coverage) }))
+        .filter((row): row is typeof row & { cost_usd: number } => row.cost_usd !== null),
+    [data?.by_provider]
+  );
+
   if (!data) {
     return (
       <div className="space-y-6">
@@ -349,6 +419,7 @@ export function SpendTokenBurn({
   const { summary } = data;
   const isEmptyReport =
     summary.total_requests === 0 &&
+    (data.by_provider ?? []).length === 0 &&
     data.by_team.length === 0 &&
     data.top_users.length === 0 &&
     data.by_model.length === 0;
@@ -528,6 +599,51 @@ export function SpendTokenBurn({
           series={[{ key: "cost_usd", label: "Known spend", color: "indigoSoft" }]}
           formatAxis={formatMoneyAxis}
           formatValue={formatMoney}
+        />
+      </div>
+
+      <div id="spend-by-provider" className="grid scroll-mt-6 grid-cols-1 gap-6 xl:grid-cols-2">
+        <InsightBars
+          title="Known Spend by Provider"
+          tooltipKey="spend_by_provider"
+          exportFilename="metis-spend-by-provider-chart"
+          exportCsv={() => ({
+            headers: ["Provider", "Known Spend (USD)"],
+            rows: providerSpendChartData.map((r) => [r.label, r.cost_usd]),
+          })}
+          minHeight={200}
+          emptyMessage="No priced provider requests in the selected period."
+          rows={providerSpendChartData.map((r) => ({
+            label: r.label,
+            detail: `${r.active_users.toLocaleString()} active · ${r.requests.toLocaleString()} reqs`,
+            cost_usd: r.cost_usd,
+          }))}
+          series={[{ key: "cost_usd", label: "Known spend", color: "indigo" }]}
+          formatAxis={formatMoneyAxis}
+          formatValue={formatMoney}
+        />
+        <DataTable
+          title="Spend by Provider"
+          titleTooltipKey="spend_by_provider"
+          rows={data.by_provider ?? []}
+          rowKey={(row) => row.agent_type}
+          defaultSortKey="cost"
+          defaultSortDir="desc"
+          searchPlaceholder="Search providers…"
+          emptyMessage="No provider spend records in this period."
+          columns={providerColumns}
+          exportFilename="metis-spend-by-provider.csv"
+          exportRows={(rows) => ({
+            headers: ["Provider", "Active Developers", "Requests", "Total Tokens", "Known Cost (USD)", "Unpriced Requests"],
+            rows: rows.map((row) => [
+              getAgentLabel(row.agent_type),
+              row.active_users,
+              row.requests,
+              row.total_tokens,
+              knownCost(row.cost_usd, row.cost_coverage),
+              row.cost_coverage?.unavailable ?? 0,
+            ]),
+          })}
         />
       </div>
 
