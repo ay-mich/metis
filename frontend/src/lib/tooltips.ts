@@ -35,8 +35,8 @@ const TOOLTIPS = {
     text: "The coding agent whose telemetry this rate applies to.",
   },
   pricing_model: {
-    title: "Model ID",
-    text: "The exact model ID shown in the workspace's usage telemetry.",
+    title: "Model ID or pattern",
+    text: "Exact model ID (e.g. claude-sonnet-4-20250514) or wildcard LIKE pattern using % (e.g. claude-sonnet-4% or %sonnet-4). Exact rules always take priority over wildcard patterns.",
   },
   pricing_billing_mode: {
     title: "Billing mode",
@@ -50,9 +50,45 @@ const TOOLTIPS = {
     title: "Recalculate retained requests",
     text: "Apply current billing rules where all requests for a daily total are still retained. Provider-reported charges and historical costs are preserved.",
   },
+  pricing_builtin_catalog: {
+    title: "Built-in pricing catalog",
+    text: "Read-only default USD rates per million tokens used when telemetry omits cost and no workspace rule or subscription matches. Workspace overrides always take precedence.",
+  },
+  pricing_catalog_provider: {
+    title: "Catalog provider scope",
+    text: "The specific coding agent this built-in rule applies to, or All providers when shared across agents.",
+  },
+  pricing_catalog_pattern: {
+    title: "Catalog pattern",
+    text: "Case-insensitive LIKE pattern matched against telemetry model IDs. Patterns with more literal characters take precedence.",
+  },
+  pricing_catalog_mode: {
+    title: "Catalog billing mode",
+    text: "Whether Metis estimates per-token USD spend from token counts or marks matching requests as subscription-included.",
+  },
+  pricing_catalog_input: {
+    title: "Input rate",
+    text: "Default USD rate per million uncached input tokens.",
+  },
+  pricing_catalog_output: {
+    title: "Output rate",
+    text: "Default USD rate per million output tokens.",
+  },
+  pricing_catalog_cache_read: {
+    title: "Cache read rate",
+    text: "Default USD rate per million cached input tokens read.",
+  },
+  pricing_catalog_cache_write: {
+    title: "Cache write rate",
+    text: "Default USD rate per million cache creation tokens written.",
+  },
+  pricing_catalog_override: {
+    title: "Override catalog rate",
+    text: "Pre-fill the workspace pricing form above with this catalog pattern and rates so you can customize it for your workspace.",
+  },
   right_sizing_alternative: {
     title: "Alternative model",
-    text: "An exact model ID with a verified metered rate in this workspace for the same provider. Use a model you intend to evaluate for similar work.",
+    text: "An exact model ID for the same provider to compare short sessions against, priced via workspace rules or Metis's built-in catalog. Leave blank to use the default catalog alternative for frontier models.",
   },
   rel_timed_requests: {
     title: "Timed requests",
@@ -726,7 +762,7 @@ const TOOLTIPS = {
   },
   right_sizing_savings: {
     title: "Model Right-Sizing Savings",
-    text: "Compares known costs for short sessions with the same token volumes at a configured alternative model rate. The estimate assumes all alternative prompt tokens are billable at its uncached input rate.",
+    text: "Compares known costs for short sessions with the same token volumes at a configured alternative model rate or built-in catalog fallback. The estimate assumes all alternative prompt tokens are billable at its uncached input rate.",
   },
   latency_p95: {
     title: "Model P95 Latency",

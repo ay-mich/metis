@@ -39,7 +39,11 @@ from metis.ingest.allowlist import REDACTED_CREDENTIAL_MARKER, redact_credential
 from metis.ingest.genai_metrics import EXPORTER_METRIC_GROUPS
 from metis.ingest.otlp import SCHEMA_OBSERVED_NAMES
 from metis.platform_telemetry import sanitize_client_network, sanitize_user_agent
-from metis.pricing import lock_pricing_workspaces, matching_rate
+from metis.pricing import (
+    lock_pricing_workspaces,
+    matching_rate,
+    workspace_pattern_match_sql,
+)
 from metis.tenant import tenant_connection
 
 
@@ -4145,21 +4149,45 @@ class AnalyticsRepository:
                                BOOL_AND(input_tokens::bigint + output_tokens + cache_read_tokens
                                    + cache_creation_tokens > 0) AS has_usage
                         FROM scoped GROUP BY 1, 2, 3, 4
-                    ), opportunities AS (
-                        SELECT p.*, rules.replacement_model,
-                            CASE WHEN p.turns <= 2 AND p.fully_priced AND p.has_usage
-                                    AND alt.billing_mode = 'per_token'
-                                 THEN GREATEST(0, p.source_cost - (
-                                     p.prompt_tokens * alt.input_per_1m + p.output_tokens * alt.output_per_1m
-                                 ) / 1000000.0)
-                            END AS potential_saving
+                    ), candidates AS (
+                        SELECT p.*,
+                               rules.replacement_model AS configured_replacement,
+                               COALESCE(
+                                   rules.replacement_model,
+                                   CASE
+                                       WHEN p.agent_type = 'github_copilot' OR rules.billing_mode = 'subscription' THEN NULL
+                                       WHEN lower(p.model) ~ '(^|[/:])claude-opus([-.:]|$)' THEN
+                                           CASE WHEN lower(p.model) LIKE 'anthropic/%'
+                                                THEN 'anthropic/claude-sonnet'
+                                                ELSE 'claude-sonnet-4'
+                                           END
+                                       WHEN lower(p.model) ~ '(^|[/:])gemini-[0-9.]+-pro([-.:]|$)' THEN
+                                           CASE WHEN lower(p.model) LIKE 'google/%'
+                                                THEN 'google/gemini-2.5-flash'
+                                                WHEN lower(p.model) ~ '(^|[/:])gemini-3([.-]|$)'
+                                                THEN 'gemini-3-flash'
+                                                ELSE 'gemini-2.5-flash'
+                                           END
+                                       WHEN lower(p.model) ~ '(^|[/:])gpt-[56]([-.:]|$)'
+                                        AND lower(p.model) !~ '(^|[-.])(mini|nano|luna|terra|flash)([-.]|$)'
+                                           THEN 'gpt-4.1-mini'
+                                       WHEN lower(p.model) ~ '(^|[/:])o[134]([-.:]|$)'
+                                        AND lower(p.model) !~ '(^|[-.])(mini|nano|luna|terra|flash)([-.]|$)'
+                                           THEN 'o4-mini'
+                                       ELSE NULL
+                                   END
+                               ) AS effective_replacement
                         FROM per_session p
-                        LEFT JOIN workspace_model_pricing rules ON (
-                            rules.org_id, rules.agent_type, rules.model_pattern
-                        ) = (p.org_id, p.agent_type, lower(p.model))
-                        LEFT JOIN workspace_model_pricing alt ON (
-                            alt.org_id, alt.agent_type, alt.model_pattern
-                        ) = (p.org_id, p.agent_type, rules.replacement_model)
+                        LEFT JOIN LATERAL (
+                            SELECT w.billing_mode, w.replacement_model
+                            FROM workspace_model_pricing w
+                            WHERE w.org_id = p.org_id AND w.agent_type = p.agent_type
+                              AND {workspace_pattern_match_sql("p.model", "w")}
+                            ORDER BY (position('%' in w.model_pattern) > 0),
+                                     length(replace(w.model_pattern, '%', '')) DESC,
+                                     w.model_pattern
+                            LIMIT 1
+                        ) rules ON TRUE
                         WHERE p.model_count = 1 AND (
                             rules.replacement_model IS NOT NULL OR
                             (
@@ -4170,6 +4198,21 @@ class AnalyticsRepository:
                                 )
                             )
                         )
+                    ), opportunities AS (
+                        SELECT c.*,
+                            CASE WHEN c.configured_replacement IS NOT NULL
+                                   OR alt.billing_mode = 'per_token'
+                                 THEN c.effective_replacement
+                            END AS replacement_model,
+                            CASE WHEN c.turns <= 2 AND c.fully_priced AND c.has_usage
+                                    AND alt.billing_mode = 'per_token'
+                                 THEN GREATEST(0, c.source_cost - (
+                                     c.prompt_tokens * alt.input_per_1m + c.output_tokens * alt.output_per_1m
+                                 ) / 1000000.0)
+                            END AS potential_saving
+                        FROM candidates c
+                        LEFT JOIN LATERAL ({matching_rate("c.org_id", "c.agent_type", "c.effective_replacement")}) alt
+                            ON c.effective_replacement IS NOT NULL
                     ), models AS (
                         SELECT model, agent_type, MAX(replacement_model) AS replacement_model,
                                COUNT(*) AS total_sessions,
@@ -5646,8 +5689,18 @@ class AnalyticsRepository:
                 org_id,
                 sorted(SCHEMA_OBSERVED_NAMES),
             )
+            catalog_rules = await conn.fetch(
+                """
+                SELECT agent_type, model_pattern, input_per_1m::float, output_per_1m::float,
+                       cache_write_per_1m::float, cache_read_per_1m::float, billing_mode, updated_at
+                FROM model_pricing
+                WHERE enabled
+                ORDER BY agent_type NULLS FIRST, model_pattern
+                """,
+            )
         return {
             "rules": [dict(row) for row in rules],
+            "catalog_rules": [dict(row) for row in catalog_rules],
             "provider_subscriptions": [dict(row) for row in provider_subs],
             "unpriced_models": [dict(row) for row in unpriced],
             "schema_observations": [dict(row) for row in observations],
