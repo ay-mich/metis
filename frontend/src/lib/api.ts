@@ -104,8 +104,11 @@ interface AdoptionInsights {
   headline: string;
   highlights: InsightCard[];
   metrics: {
+    interval?: AdoptionInterval;
     projected_next_wau: number;
+    projected_next_active_users?: number;
     wau_4w_change_pct: number | null;
+    period_change_pct?: number | null;
     hours_per_active_user: number;
     avg_error_rate_pct: number;
     dominant_surface: { surface: string; share_pct: number } | null;
@@ -113,9 +116,62 @@ interface AdoptionInsights {
   };
   anomalies: Array<{
     week_start: string;
+    period_start?: string;
     error_rate_pct: number;
     baseline: number;
   }>;
+}
+
+export interface ReliabilityInsights {
+  headline: string;
+  highlights: InsightCard[];
+  metrics: {
+    error_rate_pct: number;
+    rate_limit_share_pct: number;
+    p95_ms: number;
+    p95_p50_ratio: number | null;
+    latency_anomaly_count: number;
+    rate_limit_burst_count: number;
+    outdated_client_users: number;
+    version_fragmentation_providers: number;
+  };
+  anomalies: Array<{
+    day: string;
+    metric: string;
+    value: number;
+    baseline: number;
+    z_score: number;
+    delta_pct?: number;
+  }>;
+}
+
+export interface McpInsights {
+  headline: string;
+  highlights: InsightCard[];
+  metrics: {
+    mcp_share_pct: number;
+    unique_servers: number;
+    failing_server_count: number;
+    slow_server_count: number;
+    overall_recovery_rate_pct: number | null;
+    low_recovery_tool_count: number;
+    high_failure_tool_count: number;
+  };
+}
+
+export interface ProductivityInsights {
+  headline: string;
+  highlights: InsightCard[];
+  metrics: {
+    loc_trend_pct: number | null;
+    pr_trend_pct: number | null;
+    short_session_pct: number;
+    multi_model_share_pct: number;
+    tool_success_rate_pct: number | null;
+    pr_merge_rate_pct: number | null;
+    ci_pass_rate_pct: number | null;
+    deploy_failure_rate_pct: number | null;
+  };
 }
 
 interface SeatSummary {
@@ -1221,14 +1277,17 @@ interface DeepInsightsResponse {
     candidates: RightSizingCandidateRow[];
   };
   tool_hotspots: ToolHotspotRow[];
+  productivity_insights?: ProductivityInsights;
+  mcp_insights?: McpInsights;
+  reliability_insights?: ReliabilityInsights;
 }
 
 export interface DeepInsightSections {
   spend: Pick<DeepInsightsResponse, "reasoning" | "right_sizing" | "exporter_tokens" | "exporter_cost" | "imported_billing">;
   adoption: Pick<DeepInsightsResponse, "heatmap" | "cohorts" | "adoption_retention" | "adoption_mix" | "imported_adoption">;
-  productivity: Pick<DeepInsightsResponse, "productivity" | "session_depth" | "exporter_productivity" | "delivery_outcomes">;
-  mcp: Pick<DeepInsightsResponse, "mcp" | "tool_hotspots" | "exporter_mcp" | "exporter_mcp_latency">;
-  reliability_overview: Pick<DeepInsightsResponse, "latency_reliability" | "client_versions" | "telemetry_coverage">;
+  productivity: Pick<DeepInsightsResponse, "productivity" | "session_depth" | "exporter_productivity" | "delivery_outcomes" | "productivity_insights">;
+  mcp: Pick<DeepInsightsResponse, "mcp" | "tool_hotspots" | "exporter_mcp" | "exporter_mcp_latency" | "mcp_insights">;
+  reliability_overview: Pick<DeepInsightsResponse, "latency_reliability" | "client_versions" | "telemetry_coverage" | "reliability_insights">;
   reliability_exporter: Pick<DeepInsightsResponse, "exporter_latency" | "exporter_reliability_activity">;
 }
 

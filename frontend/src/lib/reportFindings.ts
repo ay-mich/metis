@@ -1,6 +1,24 @@
-import { formatNumber, type DeepInsightSections, type InsightCard } from "./api";
+import { formatNumber, type DeepInsightSections, type InsightCard } from "./api.ts";
 
-export function productivityFindings({ session_depth: sess, productivity }: Pick<DeepInsightSections["productivity"], "session_depth" | "productivity">): InsightCard[] {
+type ProductivityFindingInput = Pick<
+  DeepInsightSections["productivity"],
+  "session_depth" | "productivity" | "productivity_insights"
+>;
+
+export function productivityHeadline(input: ProductivityFindingInput): string {
+  if (input.productivity_insights?.headline) return input.productivity_insights.headline;
+  const hasFindings = productivityFindings(input).length > 0;
+  return hasFindings
+    ? "Recorded code changes and session patterns."
+    : "No code output or session telemetry in this date range.";
+}
+
+export function productivityFindings({
+  session_depth: sess,
+  productivity,
+  productivity_insights: backendInsights,
+}: ProductivityFindingInput): InsightCard[] {
+  if (backendInsights) return backendInsights.highlights;
   const highlights: InsightCard[] = [];
   if (sess.summary.total_sessions > 0) {
     highlights.push({
@@ -25,7 +43,26 @@ export function productivityFindings({ session_depth: sess, productivity }: Pick
   return highlights;
 }
 
-export function reliabilityFindings({ latency_reliability: latencyRel }: Pick<DeepInsightSections["reliability_overview"], "latency_reliability">): InsightCard[] {
+type ReliabilityFindingInput = Pick<
+  DeepInsightSections["reliability_overview"],
+  "latency_reliability" | "reliability_insights"
+>;
+
+export function reliabilityHeadline({
+  latency_reliability: latencyRel,
+  reliability_insights: backendInsights,
+}: ReliabilityFindingInput): string {
+  if (backendInsights?.headline) return backendInsights.headline;
+  return latencyRel.summary.total_requests + latencyRel.summary.total_errors > 0
+    ? `API error rate of ${latencyRel.summary.error_rate_pct}% for this date range.`
+    : "No API request or error telemetry in this date range.";
+}
+
+export function reliabilityFindings({
+  latency_reliability: latencyRel,
+  reliability_insights: backendInsights,
+}: ReliabilityFindingInput): InsightCard[] {
+  if (backendInsights) return backendInsights.highlights;
   const highlights: InsightCard[] = [];
   if (latencyRel.summary.rate_limit_errors > 0) {
     highlights.push({
@@ -50,7 +87,27 @@ export function reliabilityFindings({ latency_reliability: latencyRel }: Pick<De
   return highlights;
 }
 
-export function mcpFindings({ mcp, tool_hotspots: toolHotspots }: Pick<DeepInsightSections["mcp"], "mcp" | "tool_hotspots">): InsightCard[] {
+type McpFindingInput = Pick<
+  DeepInsightSections["mcp"],
+  "mcp" | "tool_hotspots" | "mcp_insights"
+>;
+
+export function mcpHeadline({
+  mcp,
+  mcp_insights: backendInsights,
+}: Pick<DeepInsightSections["mcp"], "mcp" | "mcp_insights">): string {
+  if (backendInsights?.headline) return backendInsights.headline;
+  return mcp.summary.total_tool_calls > 0
+    ? `${mcp.summary.mcp_share_pct}% of individual tool events were tagged as MCP.`
+    : "No individual tool events in this date range.";
+}
+
+export function mcpFindings({
+  mcp,
+  tool_hotspots: toolHotspots,
+  mcp_insights: backendInsights,
+}: McpFindingInput): InsightCard[] {
+  if (backendInsights) return backendInsights.highlights;
   const highlights: InsightCard[] = [];
   const busiestServer = mcp.servers[0];
   if (busiestServer) {

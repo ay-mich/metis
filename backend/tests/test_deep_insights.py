@@ -229,6 +229,9 @@ async def test_get_deep_insights_aggregates_productivity_mcp_sessions_heatmap_co
     assert result["tool_hotspots"][0]["failure_rate_pct"] == 10.0
     assert result["tool_hotspots"][0]["reject_rate_pct"] == 20.0
     assert result["tool_hotspots"][0]["p95_duration_ms"] == 2100.0
+    assert result["productivity_insights"]["highlights"]
+    assert result["mcp_insights"]["highlights"]
+    assert result["reliability_insights"]["highlights"]
 
 
 async def test_get_deep_insights_handles_empty_dataset() -> None:
@@ -292,11 +295,12 @@ async def test_get_deep_insights_handles_empty_dataset() -> None:
     [
         ("spend", {"reasoning", "right_sizing", "exporter_tokens", "exporter_cost", "imported_billing"}, [[], [], [], []]),
         ("adoption", {"cohorts", "heatmap", "adoption_retention", "adoption_mix", "imported_adoption"}, [[], [], None, []]),
-        ("productivity", {"productivity", "session_depth", "exporter_productivity", "delivery_outcomes"},
+        ("productivity", {"productivity", "session_depth", "exporter_productivity", "delivery_outcomes",
+                          "productivity_insights"},
          [[], [], [], [], None, [], []]),
-        ("mcp", {"mcp", "tool_hotspots", "exporter_mcp", "exporter_mcp_latency"}, [[], None, [], []]),
+        ("mcp", {"mcp", "tool_hotspots", "exporter_mcp", "exporter_mcp_latency", "mcp_insights"}, [[], None, [], []]),
         ("reliability", {"client_versions", "latency_reliability", "exporter_latency", "exporter_reliability_activity",
-                         "telemetry_coverage"}, [[], [], None, [], []]),
+                         "telemetry_coverage", "reliability_insights"}, [[], [], None, [], []]),
     ],
 )
 async def test_deep_insights_runs_only_section_queries(section, fields, responses) -> None:
@@ -544,3 +548,32 @@ async def test_disconnected_report_cancels_repository_work(monkeypatch) -> None:
         if not request.done():
             request.cancel()
             await asyncio.gather(request, return_exceptions=True)
+
+
+
+@pytest.mark.parametrize("interval", ["day", "month"])
+async def test_adoption_route_computes_insights_for_day_and_month_intervals(monkeypatch, interval: str) -> None:
+    conn = _FakeConn([
+        None,
+        [],
+        [
+            {"period_start": date(2026, 10, 1), "wau": 10, "sessions": 30, "requests": 100, "errors": 0},
+            {"period_start": date(2026, 10, 2) if interval == "day" else date(2026, 11, 1), "wau": 12, "sessions": 36, "requests": 120, "errors": 1},
+        ],
+        [{"client_surface": "cli", "users": 12, "requests": 220}],
+        [],
+        [],
+    ])
+    org_id = uuid4()
+    monkeypatch.setattr(app.state, "default_org_id", org_id, raising=False)
+    monkeypatch.setattr(app.state, "analytics_repo", AnalyticsRepository(_FakePool(conn)), raising=False)  # type: ignore[arg-type]
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        response = await client.get(f"/api/v1/adoption?interval={interval}&days=30")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["insights"]["metrics"]["interval"] == interval
+    assert body["insights"]["highlights"]
+    assert "periods" in body

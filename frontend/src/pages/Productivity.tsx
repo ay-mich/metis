@@ -1,4 +1,4 @@
-import { productivityFindings } from "../lib/reportFindings";
+import { productivityFindings, productivityHeadline } from "../lib/reportFindings";
 import { useMemo } from "react";
 import {
   Area,
@@ -62,6 +62,7 @@ export function Productivity({
   session_depth: sess,
   exporter_productivity: exporterMetrics = [],
   delivery_outcomes: delivery = [],
+  productivity_insights: productivityInsights,
   canConfigure = true,
   hasActiveFilters = false,
   onClearFilters,
@@ -143,7 +144,16 @@ export function Productivity({
     []
   );
 
-  const highlights = productivityFindings({ session_depth: sess, productivity });
+  const highlights = productivityFindings({
+    session_depth: sess,
+    productivity,
+    productivity_insights: productivityInsights,
+  });
+  const headline = productivityHeadline({
+    session_depth: sess,
+    productivity,
+    productivity_insights: productivityInsights,
+  });
 
   const modelObservedSessions = sess.summary.model_observed_sessions ?? 0;
   const multiModelSessions = sess.summary.multi_model_sessions ?? 0;
@@ -217,7 +227,7 @@ export function Productivity({
       <InsightsPanel
         storageKey="productivity"
         title="Productivity Insights"
-        headline={highlights.length ? "Recorded code changes and session patterns." : "No code output or session telemetry in this date range."}
+        headline={headline}
         highlights={highlights}
       />
 

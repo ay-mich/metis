@@ -326,7 +326,7 @@ async def test_exporter_histograms_and_counters_use_deltas_and_existing_filters(
 
     overview = await repo.get_deep_insights(org, section="reliability_overview", **flt)
     exporter = await repo.get_deep_insights(org, section="reliability_exporter", **flt)
-    assert set(overview) == {"days", "latency_reliability", "client_versions", "telemetry_coverage"}
+    assert set(overview) == {"days", "latency_reliability", "client_versions", "telemetry_coverage", "reliability_insights"}
     assert set(exporter) == {"days", "exporter_latency", "exporter_reliability_activity"}
     assert {**overview, **exporter} == reliability
 

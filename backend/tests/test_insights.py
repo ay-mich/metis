@@ -540,3 +540,292 @@ def test_adoption_insights_prefers_complete_week_for_depth_and_checks_date_gaps(
     ]
     res_gapped = compute_adoption_insights({"weekly": gapped})
     assert "WoW" not in res_gapped["highlights"][0]["detail"]
+
+
+def test_adoption_insights_day_and_month_intervals() -> None:
+    from metis.analytics.insights import compute_adoption_insights
+
+    day_start = date(2026, 11, 1)
+    daily_periods = [
+        {
+            "period_start": (day_start + timedelta(days=i)).isoformat(),
+            "active_users": 10 + i,
+            "sessions": 20 + i * 2,
+            "sessions_per_user": 2.0,
+            "active_hours": (10 + i) * 1.2,
+            "requests": 200,
+            "errors": 12 if i == 7 else 2,
+            "error_rate_pct": 5.66 if i == 7 else 0.99,
+            "is_complete": True,
+        }
+        for i in range(8)
+    ]
+    day_res = compute_adoption_insights(
+        {
+            "periods": daily_periods,
+            "surfaces": [{"surface": "cli", "users": 15, "requests": 1000}],
+            "top_tools": [],
+            "errors": [{"error_type": "rate_limit", "count": 12}],
+        },
+        interval="day",
+    )
+    assert day_res["metrics"]["interval"] == "day"
+    assert day_res["metrics"]["projected_next_active_users"] == 18
+    assert day_res["metrics"]["period_change_pct"] == 70.0
+    assert day_res["metrics"]["wau_4w_change_pct"] is None
+    assert day_res["metrics"]["hours_per_active_user"] == 1.2
+    assert day_res["metrics"]["anomaly_count"] == 1
+    assert any(h["id"] == "wau_momentum" and "DoD" in h["detail"] and "7 days" in h["detail"] for h in day_res["highlights"])
+    assert any(h["id"] == "error_spike" for h in day_res["highlights"])
+
+    monthly_periods = [
+        {"period_start": "2026-08-01", "active_users": 20, "sessions": 160, "sessions_per_user": 8.0, "active_hours": 300.0, "error_rate_pct": 0.5, "is_complete": True},
+        {"period_start": "2026-09-01", "active_users": 25, "sessions": 200, "sessions_per_user": 8.0, "active_hours": 375.0, "error_rate_pct": 0.4, "is_complete": True},
+        {"period_start": "2026-10-01", "active_users": 30, "sessions": 240, "sessions_per_user": 8.0, "active_hours": 450.0, "error_rate_pct": 0.5, "is_complete": True},
+        {"period_start": "2026-11-01", "active_users": 35, "sessions": 280, "sessions_per_user": 8.0, "active_hours": 525.0, "error_rate_pct": 0.3, "is_complete": True},
+        {"period_start": "2026-12-01", "active_users": 10, "sessions": 30, "sessions_per_user": 3.0, "active_hours": 30.0, "error_rate_pct": 0.0, "is_complete": False},
+    ]
+    month_res = compute_adoption_insights({"periods": monthly_periods}, interval="month")
+    assert month_res["metrics"]["interval"] == "month"
+    assert month_res["metrics"]["projected_next_active_users"] == 40
+    assert month_res["metrics"]["period_change_pct"] == 75.0
+    assert month_res["metrics"]["hours_per_active_user"] == 15.0
+    assert "partial month" in month_res["highlights"][0]["detail"]
+    assert "MoM" not in month_res["highlights"][0]["detail"]
+
+    empty_month = compute_adoption_insights({"periods": []}, interval="month")
+    assert empty_month["headline"] == "No monthly adoption activity recorded yet."
+    assert empty_month["highlights"] == []
+
+
+def test_reliability_insights_empty_healthy_and_degraded() -> None:
+    from metis.analytics.insights import compute_reliability_insights
+
+    empty = compute_reliability_insights(
+        {
+            "latency_reliability": {
+                "summary": {
+                    "total_requests": 0, "timed_requests": 0, "total_errors": 0,
+                    "rate_limit_errors": 0, "error_rate_pct": 0.0, "p50_ms": 0.0, "p95_ms": 0.0, "p99_ms": 0.0,
+                },
+                "by_model": [],
+                "daily": [],
+            },
+            "client_versions": [],
+        },
+        days=14,
+    )
+    assert empty["highlights"] == []
+    assert empty["anomalies"] == []
+    assert empty["metrics"]["p95_ms"] == 0.0
+    assert empty["metrics"]["outdated_client_users"] == 0
+
+    healthy = compute_reliability_insights(
+        {
+            "latency_reliability": {
+                "summary": {
+                    "total_requests": 500, "timed_requests": 500, "total_errors": 2,
+                    "rate_limit_errors": 0, "error_rate_pct": 0.4, "p50_ms": 800.0, "p95_ms": 2100.0, "p99_ms": 2800.0,
+                },
+                "by_model": [{"model": "claude-sonnet-4-5", "agent_type": "claude_code", "requests": 500, "timed_requests": 500, "errors": 2, "rate_limit_errors": 0, "error_rate_pct": 0.4, "p50_ms": 800.0, "p95_ms": 2100.0}],
+                "daily": [
+                    {"day": f"2026-11-{i + 1:02d}", "requests": 100, "errors": 0, "timed_requests": 100, "rate_limit_errors": 0, "p50_ms": 800.0, "p95_ms": 2000.0 + i * 20}
+                    for i in range(6)
+                ],
+            },
+            "client_versions": [
+                {"agent_type": "claude_code", "client_surface": "cli", "client_version": "2.1.0", "active_users": 10, "requests": 500},
+            ],
+        },
+        days=30,
+    )
+    healthy_ids = {h["id"]: h for h in healthy["highlights"]}
+    assert healthy_ids["reliability_latency_healthy"]["severity"] == "positive"
+    assert healthy_ids["reliability_error_healthy"]["severity"] == "positive"
+    assert "reliability_client_version_drift" not in healthy_ids
+    assert healthy["anomalies"] == []
+
+    start = date(2026, 11, 1)
+    degraded_daily = [
+        {
+            "day": (start + timedelta(days=i)).isoformat(),
+            "requests": 100,
+            "errors": 28 if i == 6 else 1,
+            "timed_requests": 100,
+            "rate_limit_errors": 25 if i == 6 else 0,
+            "p50_ms": 900.0,
+            "p95_ms": 12500.0 if i == 5 else 2100.0,
+        }
+        for i in range(8)
+    ]
+    degraded = compute_reliability_insights(
+        {
+            "latency_reliability": {
+                "summary": {
+                    "total_requests": 800, "timed_requests": 800, "total_errors": 35,
+                    "rate_limit_errors": 25, "error_rate_pct": 4.19, "p50_ms": 900.0, "p95_ms": 12500.0, "p99_ms": 16000.0,
+                },
+                "by_model": [
+                    {"model": "claude-opus-4-6", "agent_type": "claude_code", "requests": 800, "timed_requests": 800, "errors": 35, "rate_limit_errors": 25, "error_rate_pct": 4.19, "p50_ms": 900.0, "p95_ms": 12500.0},
+                ],
+                "daily": degraded_daily,
+            },
+            "client_versions": [
+                {"agent_type": "claude_code", "client_surface": "cli", "client_version": "2.1.4", "active_users": 8, "requests": 400},
+                {"agent_type": "claude_code", "client_surface": "cli", "client_version": "2.0.1", "active_users": 3, "requests": 120},
+                {"agent_type": "claude_code", "client_surface": "cli", "client_version": "1.0.50", "active_users": 2, "requests": 60},
+            ],
+        },
+        days=30,
+    )
+    deg_ids = {h["id"]: h for h in degraded["highlights"]}
+    assert deg_ids["reliability_p95_spike"]["severity"] == "critical"
+    assert deg_ids["reliability_p95_spike"]["kind"] == "anomaly"
+    assert deg_ids["reliability_rate_limits"]["severity"] == "critical"
+    assert deg_ids["reliability_error_rate"]["severity"] == "warning"
+    assert deg_ids["reliability_client_version_drift"]["severity"] == "warning"
+    assert degraded["metrics"]["latency_anomaly_count"] == 1
+    assert degraded["metrics"]["rate_limit_burst_count"] == 1
+    assert degraded["metrics"]["outdated_client_users"] == 5
+    assert degraded["metrics"]["version_fragmentation_providers"] == 1
+
+
+def test_mcp_insights_empty_healthy_and_degraded() -> None:
+    from metis.analytics.insights import compute_mcp_insights
+
+    empty = compute_mcp_insights(
+        {
+            "mcp": {"summary": {"total_mcp_calls": 0, "total_tool_calls": 0, "mcp_share_pct": 0.0, "unique_servers": 0}, "servers": []},
+            "tool_hotspots": [],
+        },
+        days=30,
+    )
+    assert empty["highlights"] == []
+    assert empty["metrics"]["overall_recovery_rate_pct"] is None
+
+    healthy = compute_mcp_insights(
+        {
+            "mcp": {
+                "summary": {"total_mcp_calls": 80, "total_tool_calls": 200, "mcp_share_pct": 40.0, "unique_servers": 2},
+                "servers": [
+                    {"server_name": "github", "calls": 60, "unique_users": 8, "accept_rate_pct": 95.0, "success_rate_pct": 98.3, "avg_duration_ms": 320.0},
+                    {"server_name": "linear", "calls": 20, "unique_users": 4, "accept_rate_pct": 90.0, "success_rate_pct": 95.0, "avg_duration_ms": 410.0},
+                ],
+            },
+            "tool_hotspots": [
+                {"tool_name": "mcp__github__get_issue", "calls": 60, "failure_count": 1, "failure_rate_pct": 1.7, "eligible_failures": 1, "followed_by_success": 1},
+            ],
+        },
+        days=30,
+    )
+    healthy_ids = {h["id"]: h for h in healthy["highlights"]}
+    assert healthy_ids["mcp_server_health"]["severity"] == "positive"
+    assert healthy["metrics"]["failing_server_count"] == 0
+    assert healthy["metrics"]["slow_server_count"] == 0
+
+    degraded = compute_mcp_insights(
+        {
+            "mcp": {
+                "summary": {"total_mcp_calls": 100, "total_tool_calls": 150, "mcp_share_pct": 66.7, "unique_servers": 3},
+                "servers": [
+                    {"server_name": "jira", "calls": 40, "unique_users": 5, "accept_rate_pct": 85.0, "success_rate_pct": 65.0, "avg_duration_ms": 5400.0},
+                    {"server_name": "github", "calls": 40, "unique_users": 7, "accept_rate_pct": 96.0, "success_rate_pct": 97.5, "avg_duration_ms": 220.0},
+                    {"server_name": "slack", "calls": 20, "unique_users": 4, "accept_rate_pct": 90.0, "success_rate_pct": 95.0, "avg_duration_ms": 280.0},
+                ],
+            },
+            "tool_hotspots": [
+                {
+                    "tool_name": "mcp__jira__search",
+                    "calls": 40,
+                    "failure_count": 14,
+                    "failure_rate_pct": 35.0,
+                    "eligible_failures": 10,
+                    "followups": 4,
+                    "followed_by_success": 1,
+                },
+            ],
+        },
+        days=30,
+    )
+    deg_ids = {h["id"]: h for h in degraded["highlights"]}
+    assert deg_ids["mcp_failing_servers"]["severity"] == "critical"
+    assert deg_ids["mcp_slow_servers"]["severity"] == "warning"
+    assert deg_ids["mcp_poor_recovery"]["severity"] == "critical"
+    assert deg_ids["mcp_tool_failures"]["severity"] == "critical"
+    assert degraded["metrics"]["failing_server_count"] == 1
+    assert degraded["metrics"]["slow_server_count"] == 1
+    assert degraded["metrics"]["overall_recovery_rate_pct"] == 10.0
+    assert degraded["metrics"]["low_recovery_tool_count"] == 1
+
+
+def test_productivity_insights_empty_healthy_and_degraded() -> None:
+    from metis.analytics.insights import compute_productivity_insights
+
+    empty = compute_productivity_insights(
+        {
+            "productivity": {"summary": {"loc_added": 0, "loc_removed": 0, "net_loc": 0, "commits": 0, "prs": 0, "tool_events": 0, "successful_tools": 0}, "daily": [], "by_team": []},
+            "session_depth": {"summary": {"total_sessions": 0, "median_turns": 0, "p90_turns": 0, "avg_duration_min": 0}, "buckets": []},
+            "delivery_outcomes": [],
+        },
+        days=30,
+    )
+    assert empty["highlights"] == []
+    assert empty["metrics"]["pr_trend_pct"] is None
+    assert empty["metrics"]["tool_success_rate_pct"] is None
+
+    healthy = compute_productivity_insights(
+        {
+            "productivity": {
+                "summary": {"loc_added": 1200, "loc_removed": 200, "net_loc": 1000, "commits": 24, "prs": 12, "tool_events": 100, "successful_tools": 96},
+                "daily": [
+                    {"day": f"2026-11-{i + 1:02d}", "loc_added": 100 if i < 3 else 300, "loc_removed": 20, "commits": 2, "prs": 1 if i < 3 else 3}
+                    for i in range(6)
+                ],
+                "by_team": [{"team_name": "Platform", "loc_added": 800, "loc_removed": 120, "net_loc": 680, "commits": 16, "prs": 8},
+                            {"team_name": "Core", "loc_added": 400, "loc_removed": 80, "net_loc": 320, "commits": 8, "prs": 4}],
+            },
+            "session_depth": {
+                "summary": {"total_sessions": 40, "model_observed_sessions": 40, "multi_model_sessions": 10, "median_turns": 8.0, "p90_turns": 18.0, "avg_duration_min": 14.0},
+                "buckets": [{"bucket": "1-2 turns", "sessions": 6}, {"bucket": "6-15 turns", "sessions": 34}],
+            },
+            "delivery_outcomes": [
+                {"agent_type": "claude_code", "pull_requests": 12, "settled": 10, "merged": 9, "ci_known": 10, "ci_passed": 9, "deployments": 5, "failure_known": 5, "failed": 0},
+            ],
+        },
+        days=30,
+    )
+    h_ids = {h["id"]: h for h in healthy["highlights"]}
+    assert h_ids["productivity_pr_trend"]["severity"] == "positive"
+    assert h_ids["productivity_delivery_merge_rate"]["severity"] == "positive"
+    assert h_ids["session_depth"]["severity"] == "positive"
+    assert healthy["metrics"]["pr_trend_pct"] == 200.0
+    assert healthy["metrics"]["pr_merge_rate_pct"] == 90.0
+    assert healthy["metrics"]["ci_pass_rate_pct"] == 90.0
+
+    degraded = compute_productivity_insights(
+        {
+            "productivity": {
+                "summary": {"loc_added": 600, "loc_removed": 500, "net_loc": 100, "commits": 10, "prs": 6, "tool_events": 40, "successful_tools": 28},
+                "daily": [
+                    {"day": f"2026-11-{i + 1:02d}", "loc_added": 100, "loc_removed": 80, "commits": 2, "prs": 2 if i < 3 else 0}
+                    for i in range(6)
+                ],
+                "by_team": [],
+            },
+            "session_depth": {
+                "summary": {"total_sessions": 20, "model_observed_sessions": 20, "multi_model_sessions": 2, "median_turns": 2.0, "p90_turns": 6.0, "avg_duration_min": 3.0},
+                "buckets": [{"bucket": "1-2 turns", "sessions": 14}, {"bucket": "3-5 turns", "sessions": 6}],
+            },
+            "delivery_outcomes": [
+                {"agent_type": "claude_code", "pull_requests": 8, "settled": 6, "merged": 2, "ci_known": 6, "ci_passed": 3, "deployments": 6, "failure_known": 5, "failed": 2},
+            ],
+        },
+        days=30,
+    )
+    d_ids = {h["id"]: h for h in degraded["highlights"]}
+    assert d_ids["productivity_pr_trend"]["severity"] == "warning"
+    assert d_ids["productivity_ci_pass_rate"]["severity"] == "critical"
+    assert d_ids["productivity_deploy_failures"]["severity"] == "critical"
+    assert d_ids["productivity_shallow_sessions"]["kind"] == "opportunity"
+    assert d_ids["productivity_tool_reliability"]["severity"] == "warning"
+    assert d_ids["productivity_high_churn"]["kind"] == "trend"
