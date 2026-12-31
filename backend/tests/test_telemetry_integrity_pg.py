@@ -2102,7 +2102,8 @@ async def test_workspace_wildcard_pricing_catalog_overview_and_rightsizing_fallb
 
     overview = await repo.get_model_pricing_overview(org)
     assert any(r["model_pattern"] == "claude-opus-4%" for r in overview["catalog_rules"])
-    assert [r["model"] for r in overview["unpriced_models"]] == ["custom-model-1"]
+    # The migration fixture also seeds a zero-cost legacy request.
+    assert {r["model"] for r in overview["unpriced_models"]} == {"custom-model-1", "legacy-model"}
 
     span = {"start_date": t.date(), "end_date": t.date()}
     insights = await repo.get_deep_insights(org, section="spend", **span)

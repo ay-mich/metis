@@ -16,6 +16,7 @@ import { DataTable, EmptyState, InfoTooltip, InsightsPanel, KpiCard, ReportSkele
 import { ChartCard } from "../components/ui/ChartCard";
 import { api, formatActiveTimeSource, type AdoptionInterval, type AdoptionResponse } from "../lib/api";
 import { useLocalization } from "../lib/localization";
+import { describeHttpErrorStatus } from "../lib/httpErrors";
 import { resolveReportEmptyState } from "../lib/reportStates";
 import { useChartTheme } from "../lib/chartTheme";
 
@@ -249,7 +250,8 @@ function AdoptionReport({
     periods.length === 0 &&
     data.top_tools.length === 0 &&
     data.surfaces.length === 0 &&
-    data.errors.length === 0;
+    data.errors.length === 0 &&
+    (data.errors_by_status ?? []).length === 0;
   const emptyCopy = resolveReportEmptyState("adoption activity", hasActiveFilters);
 
   const label = INTERVAL_LABELS[interval];
@@ -446,6 +448,29 @@ function AdoptionReport({
               ))}
               {data.errors.length === 0 && (
                 <p className="text-xs text-slate-400">No API errors recorded.</p>
+              )}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
+            <h2 className="mb-3 inline-flex items-center gap-1.5 text-sm font-semibold text-slate-900">
+              <span>API Errors by HTTP Status</span>
+              <InfoTooltip tooltipKey="api_errors_by_status" />
+            </h2>
+            <div className="space-y-2">
+              {(data.errors_by_status ?? []).map((e) => {
+                const meta = describeHttpErrorStatus(e.status_code);
+                return (
+                  <div key={String(e.status_code ?? "unreported")} className="flex items-center justify-between text-xs">
+                    <span className="font-mono text-slate-700">{meta.label}</span>
+                    <span className="rounded-full bg-rose-50 px-2 py-0.5 font-medium tabular-nums text-rose-700">
+                      {e.count.toLocaleString()}
+                    </span>
+                  </div>
+                );
+              })}
+              {(data.errors_by_status ?? []).length === 0 && (
+                <p className="text-xs text-slate-400">No HTTP status errors recorded.</p>
               )}
             </div>
           </div>

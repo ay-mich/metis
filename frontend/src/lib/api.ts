@@ -194,6 +194,14 @@ export interface SpendResponse {
     cache_read_tokens: number;
     cache_creation_tokens: number;
   }>;
+  by_provider?: Array<{
+    agent_type: string;
+    active_users: number;
+    requests: number;
+    cost_usd: number;
+    cost_coverage?: CostCoverage;
+    total_tokens: number;
+  }>;
   by_model: Array<{
     model: string;
     requests: number;
@@ -248,6 +256,32 @@ export interface CacheResponse {
     cache_upside_usd: number | null;
     priced_cache_reads?: number;
     cache_read_tokens: number;
+    cache_creation_tokens?: number;
+    uncached_input_tokens?: number;
+    total_prompt_tokens: number;
+  }>;
+  by_team?: Array<{
+    team_name: string;
+    active_users: number;
+    cache_hit_ratio_pct: number;
+    estimated_savings_usd: number;
+    cache_upside_usd: number | null;
+    priced_cache_reads?: number;
+    cache_read_tokens: number;
+    cache_creation_tokens?: number;
+    uncached_input_tokens?: number;
+    total_prompt_tokens: number;
+  }>;
+  by_model?: Array<{
+    model: string;
+    active_users: number;
+    cache_hit_ratio_pct: number;
+    estimated_savings_usd: number;
+    cache_upside_usd: number | null;
+    priced_cache_reads?: number;
+    cache_read_tokens: number;
+    cache_creation_tokens?: number;
+    uncached_input_tokens?: number;
     total_prompt_tokens: number;
   }>;
   insights?: CacheInsights;
@@ -288,6 +322,10 @@ export interface AdoptionResponse {
   }>;
   errors: Array<{
     error_type: string;
+    count: number;
+  }>;
+  errors_by_status?: Array<{
+    status_code: number | null;
     count: number;
   }>;
   insights?: AdoptionInsights;
@@ -1218,6 +1256,10 @@ interface DeepInsightsResponse {
       rate_limit_errors: number;
       p50_ms: number | null;
       p95_ms: number | null;
+    }>;
+    errors_by_status?: Array<{
+      status_code: number | null;
+      count: number;
     }>;
   };
   right_sizing: {

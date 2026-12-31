@@ -105,6 +105,7 @@ _FILE_COLUMNS = {
     ),
     "spend-summary": f"total_cost_usd total_requests total_tokens {_PROMPT_TOKENS} {_COVERAGE}",
     "spend-daily": f"day {_SPEND} {_PROMPT_TOKENS}",
+    "spend-providers": f"agent_type active_users requests total_tokens {_SPEND}",
     "spend-models": f"model requests total_tokens {_SPEND}",
     "spend-teams": f"team_name active_users total_tokens {_SPEND}",
     "spend-developers": f"{_DEVELOPER} requests {_SPEND} {_PROMPT_TOKENS}",
@@ -123,9 +124,20 @@ _FILE_COLUMNS = {
         f"{_DEVELOPER} cache_hit_ratio_pct estimated_savings_usd "
         "cache_read_tokens priced_cache_reads total_prompt_tokens cache_upside_usd"
     ),
+    "cache-teams": (
+        "team_name active_users cache_hit_ratio_pct estimated_savings_usd "
+        "cache_read_tokens priced_cache_reads cache_creation_tokens uncached_input_tokens "
+        "total_prompt_tokens cache_upside_usd"
+    ),
+    "cache-models": (
+        "model active_users cache_hit_ratio_pct estimated_savings_usd "
+        "cache_read_tokens priced_cache_reads cache_creation_tokens uncached_input_tokens "
+        "total_prompt_tokens cache_upside_usd"
+    ),
     "adoption-activity": f"period_start active_users is_complete {_PERIOD} sessions_per_user error_rate_pct active_time_source",
     "adoption-surfaces": "surface users requests",
     "adoption-errors": "error_type count",
+    "adoption-error-statuses": "status_code count",
     "adoption-tools": "tool_name calls accepted rejected accept_rate_pct avg_duration_ms",
     "adoption-cohorts": "tier label users pct total_requests",
     "adoption-cohorts-by-team": "team_name power regular casual dormant total",
@@ -149,6 +161,7 @@ _FILE_COLUMNS = {
     "reliability-summary": "total_requests total_errors rate_limit_errors error_rate_pct p50_ms p95_ms p99_ms timed_requests",
     "reliability-models": "agent_type model requests errors rate_limit_errors error_rate_pct p50_ms p95_ms p99_ms timed_requests",
     "reliability-daily": "day requests errors rate_limit_errors timed_requests p50_ms p95_ms",
+    "reliability-status-errors": "status_code count",
     "client-versions": "agent_type client_surface client_version active_users requests timed_requests p95_ms last_seen_at",
     "telemetry-coverage": (
         "agent_type requests with_usage with_duration with_version with_cost subscription_requests "
@@ -281,6 +294,8 @@ async def build_report_archive(
                         ("by_team", "spend-teams"), ("top_users", "spend-developers"),
                     ):
                         await write(filename, report[path])
+                    if report.get("by_provider"):
+                        await write("spend-providers", report["by_provider"])
                     breakdown = await repo.get_deep_insights(org_id, section="spend", **filters)
                     await write("spend-reasoning", breakdown["reasoning"]["by_model"])
                     await write_exporter_metrics(breakdown)
@@ -303,6 +318,16 @@ async def build_report_archive(
                         "cache-developers",
                         [_blank_unpriced_cache_savings(r) for r in report["by_user"]],
                     )
+                    if report.get("by_team"):
+                        await write(
+                            "cache-teams",
+                            [_blank_unpriced_cache_savings(r) for r in report["by_team"]],
+                        )
+                    if report.get("by_model"):
+                        await write(
+                            "cache-models",
+                            [_blank_unpriced_cache_savings(r) for r in report["by_model"]],
+                        )
                 case "adoption":
                     report = await repo.get_weekly_adoption(
                         org_id, interval=request.adoption_interval, **filters
@@ -316,6 +341,8 @@ async def build_report_archive(
                     await write("adoption-activity", periods)
                     await write("adoption-surfaces", report["surfaces"])
                     await write("adoption-errors", report["errors"])
+                    if report.get("errors_by_status"):
+                        await write("adoption-error-statuses", report["errors_by_status"])
                     await write("adoption-tools", report["top_tools"])
                     breakdown = await repo.get_deep_insights(
                         org_id, section="adoption", **filters
@@ -369,6 +396,8 @@ async def build_report_archive(
                     await write("reliability-summary", [report["latency_reliability"]["summary"]])
                     await write("reliability-models", report["latency_reliability"]["by_model"])
                     await write("reliability-daily", report["latency_reliability"]["daily"])
+                    if report["latency_reliability"].get("errors_by_status"):
+                        await write("reliability-status-errors", report["latency_reliability"]["errors_by_status"])
                     await write("client-versions", report["client_versions"])
                     if report.get("telemetry_coverage"):
                         await write("telemetry-coverage", report["telemetry_coverage"])

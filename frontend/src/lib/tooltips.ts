@@ -1574,6 +1574,50 @@ const TOOLTIPS = {
     title: "Export chart",
     text: "Download this chart as a theme-matched PNG image or export its underlying series as CSV when available.",
   },
+  spend_by_provider: {
+    title: "Spend by Provider",
+    text: "Breaks down known API spend, active developers, requests, and token volume by coding agent provider.",
+  },
+  spend_provider_developers: {
+    title: "Active developers",
+    text: "Distinct developers with recorded model activity for this coding agent provider in the selected period.",
+  },
+  cache_by_team: {
+    title: "Cache Efficiency by Team",
+    text: "Compares prompt cache hit ratio, cache read volume, estimated savings, and savings upside across engineering teams.",
+  },
+  cache_by_model: {
+    title: "Cache Efficiency by Model",
+    text: "Compares prompt cache hit ratio, cache read volume, estimated savings, and savings upside across models.",
+  },
+  cache_team_developers: {
+    title: "Active developers",
+    text: "Distinct developers with recorded prompt token usage in this team during the selected period.",
+  },
+  cache_model_developers: {
+    title: "Active developers",
+    text: "Distinct developers who sent prompts to this model during the selected period.",
+  },
+  reliability_status_errors: {
+    title: "API Errors by HTTP Status",
+    text: "Breaks down failed API calls by recorded HTTP status code (such as 400, 401/403, 429, and 5xx), or marks events without a status code as Unreported.",
+  },
+  reliability_status_code: {
+    title: "HTTP Status Code",
+    text: "HTTP status code recorded on the failed API event, or Unreported when the provider omitted a numeric status.",
+  },
+  reliability_status_category: {
+    title: "Error Category",
+    text: "Normalized HTTP error group distinguishing bad requests, auth failures, rate limits, server errors, and unreported statuses.",
+  },
+  reliability_status_share: {
+    title: "Share of Errors",
+    text: "Percentage of all recorded API errors in the selected window attributable to this HTTP status code.",
+  },
+  api_errors_by_status: {
+    title: "API Errors by HTTP Status",
+    text: "Groups failed API calls by recorded HTTP status code (400, 401/403, 429, 5xx) without storing prompt or response content.",
+  },
 } as const satisfies Record<string, TooltipEntry>;
 
 export type TooltipKey = keyof typeof TOOLTIPS;
