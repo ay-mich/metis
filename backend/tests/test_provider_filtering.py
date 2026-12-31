@@ -319,12 +319,22 @@ async def test_setup_resolves_observed_agents_from_daily_user_stats_with_demo_an
 @pytest.mark.asyncio
 async def test_pricing_overview_uses_partial_index_predicate_and_org_scope() -> None:
     org_id = uuid4()
+    catalog_row = {
+        "agent_type": None,
+        "model_pattern": "claude-sonnet-4%",
+        "input_per_1m": 3.0,
+        "output_per_1m": 15.0,
+        "cache_write_per_1m": 3.75,
+        "cache_read_per_1m": 0.3,
+        "billing_mode": "per_token",
+    }
     conn = _RecordingConn(
         fetch_results=[
             [],  # rules
             [],  # provider_subs
             [{"model": "custom-unpriced", "agent_type": "opencode", "requests": 4, "requests_with_usage": 3}],
             [],  # observations
+            [catalog_row],  # catalog_rules
         ]
     )
     repo = AnalyticsRepository(_RecordingPool(conn))  # type: ignore[arg-type]
@@ -332,11 +342,16 @@ async def test_pricing_overview_uses_partial_index_predicate_and_org_scope() -> 
 
     assert len(overview["unpriced_models"]) == 1
     assert overview["unpriced_models"][0]["model"] == "custom-unpriced"
+    assert overview["catalog_rules"] == [catalog_row]
     unpriced_sql, unpriced_args = conn.queries[2]
     assert "FROM api_events" in unpriced_sql
     assert "WHERE org_id = $1 AND event_type = 'api_request'" in unpriced_sql
     assert "(cost_source = 'unavailable' OR (cost_source IS NULL AND cost_usd = 0))" in unpriced_sql
     assert unpriced_args == (org_id,)
+    catalog_sql, catalog_args = conn.queries[4]
+    assert "FROM model_pricing" in catalog_sql
+    assert "WHERE enabled" in catalog_sql
+    assert catalog_args == ()
 
 
 def test_alembic_unpriced_partial_index_migration_is_linear_head() -> None:

@@ -2055,3 +2055,62 @@ async def test_setup_uses_daily_user_stats_and_pricing_uses_unpriced_partial_ind
     assert live_setup.json()["observed_agents"] == ["claude_code", "opencode"]
     assert demo_setup.status_code == 200
     assert demo_setup.json()["observed_agents"] == ["codex"]
+
+
+async def test_workspace_wildcard_pricing_catalog_overview_and_rightsizing_fallback(pg):
+    pool, org = pg
+    repo, worker = AnalyticsRepository(pool), IngestWorker(pool)
+    t = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
+
+    # Seed events:
+    # 1) claude-sonnet-4-20250514 matches wildcard claude-sonnet-4%
+    # 2) claude-sonnet-4-exact matches exact rule over wildcard claude-sonnet-4%
+    # 3) custom-model-1 must NOT match workspace rule custom_model% (_ escaped)
+    # 4) claude-opus-4-6 has NO workspace rule, so right-sizing falls back to model_pricing (claude-sonnet-4)
+    ev_wildcard = _request(org, t, model="claude-sonnet-4-20250514", cost=None)
+    ev_wildcard.session_id = "s-wild"
+    ev_exact = _request(org, t + timedelta(minutes=1), model="claude-sonnet-4-exact", cost=None)
+    ev_exact.session_id = "s-exact"
+    ev_underscore = _request(org, t + timedelta(minutes=2), model="custom-model-1", cost=None)
+    ev_underscore.session_id = "s-under"
+    ev_opus = _request(org, t + timedelta(minutes=3), model="claude-opus-4-6", cost=None)
+    ev_opus.session_id = "s-opus"
+
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL ROLE metis_edge_runtime")
+        await conn.execute("SELECT set_config('metis.tenant_id', $1, true)", str(org))
+        await repo.upsert_model_pricing(
+            org, "claude_code", "claude-sonnet-4%", connection=conn,
+            input_per_1m=Decimal(4), output_per_1m=Decimal(16),
+            cache_write_per_1m=Decimal(0), cache_read_per_1m=Decimal(0),
+            billing_mode="per_token", replacement_model=None,
+        )
+        await repo.upsert_model_pricing(
+            org, "claude_code", "claude-sonnet-4-exact", connection=conn,
+            input_per_1m=Decimal(2), output_per_1m=Decimal(8),
+            cache_write_per_1m=Decimal(0), cache_read_per_1m=Decimal(0),
+            billing_mode="per_token", replacement_model=None,
+        )
+        await repo.upsert_model_pricing(
+            org, "claude_code", "custom_model%", connection=conn,
+            input_per_1m=Decimal(9), output_per_1m=Decimal(9),
+            cache_write_per_1m=Decimal(0), cache_read_per_1m=Decimal(0),
+            billing_mode="per_token", replacement_model=None,
+        )
+
+    await worker.flush_batch([ev_wildcard, ev_exact, ev_underscore, ev_opus])
+
+    overview = await repo.get_model_pricing_overview(org)
+    assert any(r["model_pattern"] == "claude-opus-4%" for r in overview["catalog_rules"])
+    # The migration fixture also seeds a zero-cost legacy request.
+    assert {r["model"] for r in overview["unpriced_models"]} == {"custom-model-1", "legacy-model"}
+
+    span = {"start_date": t.date(), "end_date": t.date()}
+    insights = await repo.get_deep_insights(org, section="spend", **span)
+    rs = insights["right_sizing"]
+    assert rs["summary"]["comparable_short_sessions"] == 1
+    assert rs["summary"]["estimated_monthly_savings_usd"] is not None
+    assert rs["summary"]["estimated_monthly_savings_usd"] > 0
+    assert rs["candidates"][0]["model"] == "claude-opus-4-6"
+    assert rs["candidates"][0]["replacement_model"] == "claude-sonnet-4"
+

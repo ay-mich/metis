@@ -32,6 +32,14 @@ http:
       value: admin
       type: query
       disabled: true
+    - name: entity_type
+      value: example
+      type: query
+      disabled: true
+    - name: entity_id
+      value: example
+      type: query
+      disabled: true
     - name: search
       value: collection
       type: query

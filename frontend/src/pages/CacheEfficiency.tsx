@@ -13,6 +13,7 @@ import { Database, Gauge, PiggyBank, Sparkles } from "lucide-react";
 import { Button, DataTable, EmptyState, InsightsPanel, KpiCard, ReportSkeleton, type Column } from "../components/ui";
 import { ChartCard } from "../components/ui/ChartCard";
 import { api, formatCacheSavings, formatNumber, formatMoney, type CacheResponse } from "../lib/api";
+import { DrilldownLink } from "../components/DrilldownLink";
 import { useChartTheme } from "../lib/chartTheme";
 import { useAppSettings, useLocalization } from "../lib/localization";
 import { resolveReportEmptyState } from "../lib/reportStates";
@@ -34,9 +35,13 @@ interface Props extends DeveloperNavigation {
   hasActiveFilters?: boolean;
   onClearFilters?: () => void;
   onOpenSetup?: () => void;
+  onSelectModel?: (modelName: string) => void;
+  getModelHref?: (modelName: string) => string;
 }
 
 type CacheUserRow = CacheResponse["by_user"][number];
+type CacheTeamRow = NonNullable<CacheResponse["by_team"]>[number];
+type CacheModelRow = NonNullable<CacheResponse["by_model"]>[number];
 type CachePhaseRow = NonNullable<CacheResponse["session_phases"]>[number];
 
 const cachePhaseColumns: Column<CachePhaseRow>[] = [
@@ -62,6 +67,8 @@ export function CacheEfficiency({
   onOpenSetup,
   onSelectUser,
   getUserHref,
+  onSelectModel,
+  getModelHref,
 }: Props) {
   const chartTheme = useChartTheme();
   const appSettings = useAppSettings();
@@ -178,6 +185,175 @@ export function CacheEfficiency({
     [getUserHref, onSelectUser, orgHitRatio]
   );
 
+  const teamColumns = useMemo<Column<CacheTeamRow>[]>(
+    () => [
+      {
+        key: "team",
+        label: "Team",
+        sortValue: (t) => t.team_name,
+        cellClassName: "font-medium text-slate-900",
+        render: (t) => t.team_name,
+      },
+      {
+        key: "developers",
+        label: "Active Developers",
+        tooltipKey: "cache_team_developers",
+        align: "right",
+        sortValue: (t) => t.active_users,
+        cellClassName: "tabular-nums text-slate-700",
+        render: (t) => t.active_users.toLocaleString(),
+      },
+      {
+        key: "hit_ratio",
+        label: "Hit Ratio",
+        tooltipKey: "cache_hit_ratio",
+        align: "right",
+        sortValue: (t) => t.cache_hit_ratio_pct,
+        searchValue: (t) => `${t.cache_hit_ratio_pct}%`,
+        render: (t) => (
+          <span
+            className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums ${
+              t.cache_hit_ratio_pct < 50 ? "bg-amber-50 text-amber-700" : "bg-emerald-50 text-emerald-700"
+            }`}
+          >
+            {t.cache_hit_ratio_pct}%
+          </span>
+        ),
+      },
+      {
+        key: "cache_read",
+        label: "Cache Read",
+        tooltipKey: "cache_read_tokens",
+        align: "right",
+        sortValue: (t) => t.cache_read_tokens,
+        searchValue: (t) => formatNumber(t.cache_read_tokens),
+        cellClassName: "tabular-nums text-slate-700",
+        render: (t) => formatNumber(t.cache_read_tokens),
+      },
+      {
+        key: "saved",
+        label: "Est. Saved",
+        tooltipKey: "cache_savings_usd",
+        align: "right",
+        sortValue: (t) =>
+          t.priced_cache_reads === 0 && t.cache_read_tokens > 0 ? null : t.estimated_savings_usd,
+        searchValue: (t) => formatCacheSavings(t.estimated_savings_usd, t.cache_read_tokens, t.priced_cache_reads),
+        cellClassName: "tabular-nums",
+        render: (t) => {
+          const text = formatCacheSavings(t.estimated_savings_usd, t.cache_read_tokens, t.priced_cache_reads);
+          return (
+            <span className={text === "Unavailable" ? "font-normal text-slate-400" : "font-medium text-emerald-700"}>
+              {text}
+            </span>
+          );
+        },
+      },
+      {
+        key: "est_upside",
+        label: "Est. Upside",
+        tooltipKey: "cache_est_upside",
+        align: "right",
+        sortValue: (t) => t.cache_upside_usd,
+        cellClassName: "tabular-nums",
+        render: (t) => {
+          if (t.cache_upside_usd == null) return <span className="text-slate-400">Unavailable</span>;
+          return t.cache_upside_usd > 0
+            ? <span className="font-medium text-indigo-700">+{formatMoney(t.cache_upside_usd)}</span>
+            : <span className="text-slate-400">—</span>;
+        },
+      },
+    ],
+    []
+  );
+
+  const modelColumns = useMemo<Column<CacheModelRow>[]>(
+    () => [
+      {
+        key: "model",
+        label: "Model",
+        sortValue: (m) => m.model,
+        cellClassName: "font-mono text-xs font-medium text-slate-900",
+        render: (m) =>
+          onSelectModel && getModelHref ? (
+            <DrilldownLink href={getModelHref(m.model)} onNavigate={() => onSelectModel(m.model)}>
+              {m.model}
+            </DrilldownLink>
+          ) : (
+            m.model
+          ),
+      },
+      {
+        key: "developers",
+        label: "Active Developers",
+        tooltipKey: "cache_model_developers",
+        align: "right",
+        sortValue: (m) => m.active_users,
+        cellClassName: "tabular-nums text-slate-700",
+        render: (m) => m.active_users.toLocaleString(),
+      },
+      {
+        key: "hit_ratio",
+        label: "Hit Ratio",
+        tooltipKey: "cache_hit_ratio",
+        align: "right",
+        sortValue: (m) => m.cache_hit_ratio_pct,
+        searchValue: (m) => `${m.cache_hit_ratio_pct}%`,
+        render: (m) => (
+          <span
+            className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums ${
+              m.cache_hit_ratio_pct < 50 ? "bg-amber-50 text-amber-700" : "bg-emerald-50 text-emerald-700"
+            }`}
+          >
+            {m.cache_hit_ratio_pct}%
+          </span>
+        ),
+      },
+      {
+        key: "cache_read",
+        label: "Cache Read",
+        tooltipKey: "cache_read_tokens",
+        align: "right",
+        sortValue: (m) => m.cache_read_tokens,
+        searchValue: (m) => formatNumber(m.cache_read_tokens),
+        cellClassName: "tabular-nums text-slate-700",
+        render: (m) => formatNumber(m.cache_read_tokens),
+      },
+      {
+        key: "saved",
+        label: "Est. Saved",
+        tooltipKey: "cache_savings_usd",
+        align: "right",
+        sortValue: (m) =>
+          m.priced_cache_reads === 0 && m.cache_read_tokens > 0 ? null : m.estimated_savings_usd,
+        searchValue: (m) => formatCacheSavings(m.estimated_savings_usd, m.cache_read_tokens, m.priced_cache_reads),
+        cellClassName: "tabular-nums",
+        render: (m) => {
+          const text = formatCacheSavings(m.estimated_savings_usd, m.cache_read_tokens, m.priced_cache_reads);
+          return (
+            <span className={text === "Unavailable" ? "font-normal text-slate-400" : "font-medium text-emerald-700"}>
+              {text}
+            </span>
+          );
+        },
+      },
+      {
+        key: "est_upside",
+        label: "Est. Upside",
+        tooltipKey: "cache_est_upside",
+        align: "right",
+        sortValue: (m) => m.cache_upside_usd,
+        cellClassName: "tabular-nums",
+        render: (m) => {
+          if (m.cache_upside_usd == null) return <span className="text-slate-400">Unavailable</span>;
+          return m.cache_upside_usd > 0
+            ? <span className="font-medium text-indigo-700">+{formatMoney(m.cache_upside_usd)}</span>
+            : <span className="text-slate-400">—</span>;
+        },
+      },
+    ],
+    [getModelHref, onSelectModel]
+  );
+
   const dailySeries = useMemo(() => {
     if (!data) return [];
     const anomSet = new Set((data.insights?.anomalies ?? []).map((a) => a.day));
@@ -207,7 +383,9 @@ export function CacheEfficiency({
   const { summary } = data;
   const isEmptyReport =
     summary.cache_read_tokens + summary.cache_creation_tokens + summary.uncached_input_tokens === 0 &&
-    data.by_user.length === 0;
+    data.by_user.length === 0 &&
+    (data.by_team ?? []).length === 0 &&
+    (data.by_model ?? []).length === 0;
   const cacheEmptyCopy = resolveReportEmptyState("prompt cache telemetry", hasActiveFilters);
 
   return (
@@ -419,6 +597,95 @@ export function CacheEfficiency({
           />
         </section>
       )}
+
+      <div id="cache-team-model" className="scroll-mt-6 grid gap-4 xl:grid-cols-2">
+        <InsightBars
+          title="Cache Hit Ratio by Team"
+          tooltipKey="cache_by_team"
+          unit="%"
+          minHeight={200}
+          exportFilename="metis-cache-by-team-chart"
+          exportCsv={() => ({
+            headers: ["Team", "Cache Hit Ratio (%)", "Cache Read Tokens"],
+            rows: (data.by_team ?? []).map((t) => [t.team_name, t.cache_hit_ratio_pct, t.cache_read_tokens]),
+          })}
+          emptyMessage="No team cache records in this date range."
+          rows={(data.by_team ?? []).map((t) => ({
+            label: t.team_name,
+            detail: `${t.active_users.toLocaleString()} devs · ${formatNumber(t.cache_read_tokens)} reads`,
+            ratio: t.cache_hit_ratio_pct,
+          }))}
+          series={[{ key: "ratio", label: "Cache hit ratio", color: "emerald" }]}
+        />
+        <InsightBars
+          title="Cache Hit Ratio by Model"
+          tooltipKey="cache_by_model"
+          unit="%"
+          categoryWidth={156}
+          minHeight={200}
+          exportFilename="metis-cache-by-model-chart"
+          exportCsv={() => ({
+            headers: ["Model", "Cache Hit Ratio (%)", "Cache Read Tokens"],
+            rows: (data.by_model ?? []).map((m) => [m.model, m.cache_hit_ratio_pct, m.cache_read_tokens]),
+          })}
+          emptyMessage="No model cache records in this date range."
+          rows={(data.by_model ?? []).map((m) => ({
+            label: m.model,
+            detail: `${m.active_users.toLocaleString()} devs · ${formatNumber(m.cache_read_tokens)} reads`,
+            ratio: m.cache_hit_ratio_pct,
+          }))}
+          series={[{ key: "ratio", label: "Cache hit ratio", color: "indigoSoft" }]}
+        />
+      </div>
+
+      <DataTable
+        title="Cache Efficiency by Team"
+        titleTooltipKey="cache_by_team"
+        rows={data.by_team ?? []}
+        columns={teamColumns}
+        rowKey={(t) => t.team_name}
+        defaultSortKey="cache_read"
+        defaultSortDir="desc"
+        searchPlaceholder="Search teams…"
+        emptyMessage="No team cache efficiency records yet."
+        exportFilename="metis-cache-by-team.csv"
+        exportRows={(rows) => ({
+          headers: ["Team", "Active Developers", "Hit Ratio (%)", "Cache Read Tokens", "Est. Saved (USD)", "Est. Upside (USD)"],
+          rows: rows.map((t) => [
+            t.team_name,
+            t.active_users,
+            t.cache_hit_ratio_pct,
+            t.cache_read_tokens,
+            t.priced_cache_reads === 0 && t.cache_read_tokens > 0 ? null : t.estimated_savings_usd,
+            t.cache_upside_usd,
+          ]),
+        })}
+      />
+
+      <DataTable
+        title="Cache Efficiency by Model"
+        titleTooltipKey="cache_by_model"
+        rows={data.by_model ?? []}
+        columns={modelColumns}
+        rowKey={(m) => m.model}
+        defaultSortKey="cache_read"
+        defaultSortDir="desc"
+        searchPlaceholder="Search models…"
+        emptyMessage="No model cache efficiency records yet."
+        onRowClick={onSelectModel ? (m) => onSelectModel(m.model) : undefined}
+        exportFilename="metis-cache-by-model.csv"
+        exportRows={(rows) => ({
+          headers: ["Model", "Active Developers", "Hit Ratio (%)", "Cache Read Tokens", "Est. Saved (USD)", "Est. Upside (USD)"],
+          rows: rows.map((m) => [
+            m.model,
+            m.active_users,
+            m.cache_hit_ratio_pct,
+            m.cache_read_tokens,
+            m.priced_cache_reads === 0 && m.cache_read_tokens > 0 ? null : m.estimated_savings_usd,
+            m.cache_upside_usd,
+          ]),
+        })}
+      />
 
       <section id="developer-cache" tabIndex={-1} aria-label="Developer cache usage">
         <DataTable

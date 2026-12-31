@@ -42,7 +42,11 @@ from metis.ingest.allowlist import REDACTED_CREDENTIAL_MARKER, redact_credential
 from metis.ingest.genai_metrics import EXPORTER_METRIC_GROUPS
 from metis.ingest.otlp import SCHEMA_OBSERVED_NAMES
 from metis.platform_telemetry import sanitize_client_network, sanitize_user_agent
-from metis.pricing import lock_pricing_workspaces, matching_rate
+from metis.pricing import (
+    lock_pricing_workspaces,
+    matching_rate,
+    workspace_pattern_match_sql,
+)
 from metis.tenant import tenant_connection
 
 
@@ -687,7 +691,8 @@ class AnalyticsRepository:
             spend = await conn.fetchrow(
                 f"""
                 WITH scoped AS MATERIALIZED (
-                    SELECT d.day, d.model, d.user_identifier, COALESCE(s.display_name, d.user_identifier) AS display_name,
+                    SELECT d.day, d.agent_type, d.model, d.user_identifier,
+                           COALESCE(s.display_name, d.user_identifier) AS display_name,
                            COALESCE(s.team_name, d.team_name) AS team_name, d.request_count, d.cost_usd,
                            d.input_tokens, d.output_tokens, d.cache_read_tokens, d.cache_creation_tokens,
                            d.reported_cost_count, d.estimated_cost_count, d.historical_cost_count, d.subscription_cost_count
@@ -699,6 +704,9 @@ class AnalyticsRepository:
                     SELECT {spend_totals} FROM scoped
                 ), daily AS (
                     SELECT day, {spend_totals} FROM scoped GROUP BY day
+                ), providers AS (
+                    SELECT agent_type, COUNT(DISTINCT user_identifier)::int AS active_users, {spend_totals}
+                    FROM scoped GROUP BY agent_type
                 ), models AS (
                     SELECT model, {spend_totals} FROM scoped GROUP BY model
                 ), teams AS (
@@ -711,6 +719,8 @@ class AnalyticsRepository:
                 )
                 SELECT to_jsonb(totals)::text AS totals,
                        (SELECT COALESCE(jsonb_agg(daily ORDER BY day), '[]')::text FROM daily) AS daily,
+                       (SELECT COALESCE(jsonb_agg(providers ORDER BY cost_usd DESC, agent_type), '[]')::text
+                           FROM providers) AS by_provider,
                        (SELECT COALESCE(jsonb_agg(models ORDER BY cost_usd DESC, model), '[]')::text FROM models)
                            AS by_model,
                        (SELECT COALESCE(jsonb_agg(teams ORDER BY cost_usd DESC, team_name), '[]')::text FROM teams)
@@ -721,8 +731,9 @@ class AnalyticsRepository:
                 """,
                 *params,
             )
-        totals, daily_rows, by_model_rows, by_team_rows, by_user_rows = (
-            json.loads(spend[key]) for key in ("totals", "daily", "by_model", "by_team", "by_user")
+        totals, daily_rows, by_provider_rows, by_model_rows, by_team_rows, by_user_rows = (
+            json.loads(spend.get(key) or "[]")
+            for key in ("totals", "daily", "by_provider", "by_model", "by_team", "by_user")
         )
 
         total_tokens = (
@@ -754,6 +765,22 @@ class AnalyticsRepository:
                     "cache_creation_tokens": r["cache_creation_tokens"],
                 }
                 for r in daily_rows
+            ],
+            "by_provider": [
+                {
+                    "agent_type": r["agent_type"],
+                    "active_users": r["active_users"],
+                    "requests": r["requests"],
+                    "cost_usd": round(r["cost_usd"], 6),
+                    "cost_coverage": cost_coverage(r),
+                    "total_tokens": (
+                        r["input_tokens"]
+                        + r["output_tokens"]
+                        + r["cache_read_tokens"]
+                        + r["cache_creation_tokens"]
+                    ),
+                }
+                for r in by_provider_rows
             ],
             "by_model": [
                 {
@@ -903,7 +930,7 @@ class AnalyticsRepository:
                 user_params.append(user_limit)
                 user_limit_clause = f"LIMIT ${len(user_params)}"
 
-            by_user_rows = await conn.fetch(
+            cache_breakdown_row = await conn.fetchrow(
                 f"""
                 WITH model_usage AS (
                     SELECT d.org_id, d.user_identifier, d.agent_type, lower(d.model) AS model,
@@ -917,14 +944,14 @@ class AnalyticsRepository:
                     WHERE d.org_id = $1 AND d.day >= $2 {until_clause} AND d.model <> ''
                         {team_join_clause} {agent_clause}
                     GROUP BY 1, 2, 3, 4, 5, 6
-                ), opportunities AS (
+                ), opportunities AS MATERIALIZED (
                     SELECT u.*, r.billing_mode, r.input_per_1m - r.cache_read_per_1m AS discount,
                            GREATEST(0, LEAST(u.input_tokens,
                                (u.input_tokens + u.cache_creation_tokens + u.cache_read_tokens)
                                    * {target_param} / 100 - u.cache_read_tokens)) AS extra_reads
                     FROM model_usage u
                     LEFT JOIN LATERAL ({matching_rate("u.org_id", "u.agent_type", "u.model")}) r ON TRUE
-                ), by_user AS (
+                ), by_user_all AS (
                     SELECT user_identifier, display_name, team_name,
                            SUM(input_tokens)::bigint AS input_tokens,
                            SUM(cache_creation_tokens)::bigint AS cache_creation_tokens,
@@ -940,21 +967,89 @@ class AnalyticsRepository:
                     FROM opportunities
                     GROUP BY user_identifier, display_name, team_name
                     HAVING SUM(input_tokens + cache_creation_tokens + cache_read_tokens) > 0
+                ), by_user AS (
+                    SELECT *
+                    FROM by_user_all
+                    ORDER BY cache_read_tokens::float / (input_tokens + cache_creation_tokens + cache_read_tokens),
+                        user_identifier, team_name
+                    {user_limit_clause}
+                ), by_team AS (
+                    SELECT team_name,
+                           COUNT(DISTINCT user_identifier)::int AS active_users,
+                           SUM(input_tokens)::bigint AS input_tokens,
+                           SUM(cache_creation_tokens)::bigint AS cache_creation_tokens,
+                           SUM(cache_read_tokens)::bigint AS cache_read_tokens,
+                           COALESCE(SUM(cache_read_tokens) FILTER (WHERE billing_mode = 'per_token'), 0)::bigint
+                               AS priced_cache_reads,
+                           COALESCE(SUM(cache_read_tokens * discount) FILTER (WHERE billing_mode = 'per_token'), 0)
+                               / 1000000 AS estimated_savings_usd,
+                           CASE WHEN BOOL_OR(extra_reads > 0 AND billing_mode IS NULL) THEN NULL
+                                ELSE COALESCE(SUM(extra_reads * GREATEST(0, discount))
+                                       FILTER (WHERE billing_mode = 'per_token'), 0) / 1000000
+                           END AS cache_upside_usd
+                    FROM opportunities
+                    GROUP BY team_name
+                    HAVING SUM(input_tokens + cache_creation_tokens + cache_read_tokens) > 0
+                ), by_model AS (
+                    SELECT model,
+                           COUNT(DISTINCT user_identifier)::int AS active_users,
+                           SUM(input_tokens)::bigint AS input_tokens,
+                           SUM(cache_creation_tokens)::bigint AS cache_creation_tokens,
+                           SUM(cache_read_tokens)::bigint AS cache_read_tokens,
+                           COALESCE(SUM(cache_read_tokens) FILTER (WHERE billing_mode = 'per_token'), 0)::bigint
+                               AS priced_cache_reads,
+                           COALESCE(SUM(cache_read_tokens * discount) FILTER (WHERE billing_mode = 'per_token'), 0)
+                               / 1000000 AS estimated_savings_usd,
+                           CASE WHEN BOOL_OR(extra_reads > 0 AND billing_mode IS NULL) THEN NULL
+                                ELSE COALESCE(SUM(extra_reads * GREATEST(0, discount))
+                                       FILTER (WHERE billing_mode = 'per_token'), 0) / 1000000
+                           END AS cache_upside_usd
+                    FROM opportunities
+                    GROUP BY model
+                    HAVING SUM(input_tokens + cache_creation_tokens + cache_read_tokens) > 0
                 )
-                SELECT by_user.*,
-                       CASE WHEN COUNT(cache_upside_usd) OVER () = COUNT(*) OVER ()
-                            THEN SUM(cache_upside_usd) OVER () END AS total_cache_upside_usd
-                FROM by_user
-                ORDER BY cache_read_tokens::float / (input_tokens + cache_creation_tokens + cache_read_tokens),
-                    user_identifier, team_name
-                {user_limit_clause}
+                SELECT
+                    (SELECT CASE WHEN COUNT(*) > 0 AND COUNT(cache_upside_usd) = COUNT(*)
+                                 THEN SUM(cache_upside_usd)::float END FROM by_user_all) AS total_cache_upside_usd,
+                    (SELECT COALESCE(
+                        jsonb_agg(u ORDER BY
+                            cache_read_tokens::float / (input_tokens + cache_creation_tokens + cache_read_tokens),
+                            user_identifier, team_name),
+                        '[]'
+                    )::text FROM by_user u) AS by_user,
+                    (SELECT COALESCE(jsonb_agg(t ORDER BY cache_read_tokens DESC, team_name), '[]')::text
+                        FROM by_team t) AS by_team,
+                    (SELECT COALESCE(jsonb_agg(m ORDER BY cache_read_tokens DESC, model), '[]')::text
+                        FROM by_model m) AS by_model
                 """,
                 *user_params,
             )
 
+        by_user_rows, by_team_rows, by_model_rows = (
+            json.loads((cache_breakdown_row.get(key) if cache_breakdown_row else None) or "[]")
+            for key in ("by_user", "by_team", "by_model")
+        )
+
         def _hit_ratio(inp: int, cc: int, cr: int) -> float:
             denom = inp + cc + cr
             return round((cr / denom) * 100.0, 1) if denom > 0 else 0.0
+
+        def _format_cache_metrics(r: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "cache_hit_ratio_pct": _hit_ratio(
+                    r["input_tokens"], r["cache_creation_tokens"], r["cache_read_tokens"]
+                ),
+                "estimated_savings_usd": round(float(r["estimated_savings_usd"]), 6),
+                "cache_upside_usd": round(float(r["cache_upside_usd"]), 6)
+                if r["cache_upside_usd"] is not None else None,
+                "cache_read_tokens": r["cache_read_tokens"],
+                "priced_cache_reads": r.get("priced_cache_reads", r["cache_read_tokens"]),
+                "cache_creation_tokens": r["cache_creation_tokens"],
+                "uncached_input_tokens": r["input_tokens"],
+                "total_prompt_tokens": (
+                    r["input_tokens"] + r["cache_creation_tokens"] + r["cache_read_tokens"]
+                ),
+            }
 
         org_ratio = _hit_ratio(
             summary_row["input_tokens"],
@@ -989,22 +1084,28 @@ class AnalyticsRepository:
                     "user_identifier": r["user_identifier"],
                     "display_name": r["display_name"],
                     "team_name": r["team_name"],
-                    "cache_hit_ratio_pct": _hit_ratio(
-                        r["input_tokens"], r["cache_creation_tokens"], r["cache_read_tokens"]
-                    ),
-                    "estimated_savings_usd": round(float(r["estimated_savings_usd"]), 6),
-                    "cache_upside_usd": round(float(r["cache_upside_usd"]), 6)
-                    if r["cache_upside_usd"] is not None else None,
-                    "cache_read_tokens": r["cache_read_tokens"],
-                    "priced_cache_reads": r.get("priced_cache_reads", r["cache_read_tokens"]),
-                    "total_prompt_tokens": (
-                        r["input_tokens"] + r["cache_creation_tokens"] + r["cache_read_tokens"]
-                    ),
+                    **_format_cache_metrics(r),
                 }
                 for r in by_user_rows
             ],
+            "by_team": [
+                {
+                    "team_name": r["team_name"],
+                    "active_users": r["active_users"],
+                    **_format_cache_metrics(r),
+                }
+                for r in by_team_rows
+            ],
+            "by_model": [
+                {
+                    "model": r["model"],
+                    "active_users": r["active_users"],
+                    **_format_cache_metrics(r),
+                }
+                for r in by_model_rows
+            ],
         }
-        total_cache_upside = by_user_rows[0]["total_cache_upside_usd"] if by_user_rows else None
+        total_cache_upside = cache_breakdown_row["total_cache_upside_usd"] if cache_breakdown_row else None
         result["insights"] = compute_cache_insights(
             result,
             days=span_days,
@@ -1205,20 +1306,38 @@ class AnalyticsRepository:
                 *params_ts,
             )
 
-            error_rows = await conn.fetch(
+            error_summary_row = await conn.fetchrow(
                 f"""
+                WITH scoped_errors AS MATERIALIZED (
+                    SELECT
+                        COALESCE(e.error_type, 'unknown') AS error_type,
+                        e.status_code
+                    FROM api_events e
+                    LEFT JOIN seats s
+                        ON s.org_id = e.org_id AND s.user_identifier = e.user_identifier
+                    WHERE e.org_id = $1 AND e.occurred_at >= $2 {until_e_clause}
+                      AND e.event_type = 'api_error' {team_e_clause} {agent_e_clause}
+                ), by_type AS (
+                    SELECT error_type, COUNT(*)::int AS count
+                    FROM scoped_errors
+                    GROUP BY error_type
+                ), by_status AS (
+                    SELECT status_code::int AS status_code, COUNT(*)::int AS count
+                    FROM scoped_errors
+                    GROUP BY status_code
+                )
                 SELECT
-                    COALESCE(e.error_type, 'unknown') AS error_type,
-                    COUNT(*)::int AS count
-                FROM api_events e
-                LEFT JOIN seats s
-                    ON s.org_id = e.org_id AND s.user_identifier = e.user_identifier
-                WHERE e.org_id = $1 AND e.occurred_at >= $2 {until_e_clause} AND e.event_type = 'api_error' {team_e_clause} {agent_e_clause}
-                GROUP BY 1
-                ORDER BY count DESC
+                    (SELECT COALESCE(jsonb_agg(by_type ORDER BY count DESC, error_type), '[]')::text
+                        FROM by_type) AS errors,
+                    (SELECT COALESCE(jsonb_agg(by_status ORDER BY count DESC, status_code NULLS LAST), '[]')::text
+                        FROM by_status) AS errors_by_status
                 """,
                 *params_ts,
             )
+        error_rows = json.loads((error_summary_row.get("errors") if error_summary_row else None) or "[]")
+        error_status_rows = json.loads(
+            (error_summary_row.get("errors_by_status") if error_summary_row else None) or "[]"
+        )
 
         periods = []
         # The current workspace day is in progress even at the end of a report week.
@@ -1282,6 +1401,10 @@ class AnalyticsRepository:
             "errors": [
                 {"error_type": r["error_type"], "count": r["count"]}
                 for r in error_rows
+            ],
+            "errors_by_status": [
+                {"status_code": r["status_code"], "count": r["count"]}
+                for r in error_status_rows
             ],
         }
         if interval == "week":
@@ -3989,8 +4112,21 @@ class AnalyticsRepository:
                 # 8. Model Latency Percentiles (P50 / P95 / P99) & Rate-Limit Reliability
                 latency_summary_row = await conn.fetchrow(
                     f"""
-                    WITH request_activity AS (
-                    SELECT (e.occurred_at AT TIME ZONE {SQL_ZONE})::date AS day,
+                    WITH base_events AS MATERIALIZED (
+                        SELECT (e.occurred_at AT TIME ZONE {SQL_ZONE})::date AS day,
+                               e.event_type,
+                               e.duration_ms,
+                               e.error_type,
+                               e.status_code
+                        FROM api_events e {roster_join}
+                        WHERE e.org_id = $1
+                          AND occurred_at >= $2
+                          AND event_type IN ('api_request', 'api_error')
+                          {event_until_f}
+                          {event_team_f}
+                          {event_agent_f}
+                    ), request_activity AS (
+                    SELECT day,
                         COUNT(*) FILTER (WHERE event_type = 'api_request') AS requests,
                         COUNT(*) FILTER (WHERE event_type = 'api_request' AND duration_ms > 0) AS timed_requests,
                         COUNT(*) FILTER (WHERE event_type = 'api_error') AS errors,
@@ -4013,14 +4149,14 @@ class AnalyticsRepository:
                             FILTER (WHERE event_type = 'api_request' AND duration_ms > 0),
                             0
                         ) AS p99_ms
-                    FROM api_events e {roster_join}
-                    WHERE e.org_id = $1
-                      AND occurred_at >= $2
-                      AND event_type IN ('api_request', 'api_error')
-                      {event_until_f}
-                      {event_team_f}
-                      {event_agent_f}
-                    GROUP BY GROUPING SETS (((e.occurred_at AT TIME ZONE {SQL_ZONE})::date), ())
+                    FROM base_events
+                    GROUP BY GROUPING SETS ((day), ())
+                    ), error_statuses AS (
+                        SELECT status_code::int AS status_code,
+                               COUNT(*)::int AS count
+                        FROM base_events
+                        WHERE event_type = 'api_error'
+                        GROUP BY status_code
                     )
                     SELECT requests, timed_requests, errors, rate_limit_errors, p50_ms, p95_ms, p99_ms, COALESCE((
                         SELECT jsonb_agg(jsonb_build_object(
@@ -4030,7 +4166,14 @@ class AnalyticsRepository:
                             'p95_ms', CASE WHEN timed_requests > 0 THEN ROUND(p95_ms::numeric, 1) END
                         ) ORDER BY day)
                         FROM request_activity WHERE day IS NOT NULL
-                    ), '[]'::jsonb)::text AS daily
+                    ), '[]'::jsonb)::text AS daily,
+                    COALESCE((
+                        SELECT jsonb_agg(jsonb_build_object(
+                            'status_code', status_code,
+                            'count', count
+                        ) ORDER BY count DESC, status_code NULLS LAST)
+                        FROM error_statuses
+                    ), '[]'::jsonb)::text AS errors_by_status
                     FROM request_activity WHERE day IS NULL
                     """,
                     *event_params,
@@ -4124,6 +4267,9 @@ class AnalyticsRepository:
                     },
                     "by_model": latency_by_model,
                     "daily": json.loads(latency_summary_row.get("daily") or "[]") if latency_summary_row else [],
+                    "errors_by_status": json.loads(latency_summary_row.get("errors_by_status") or "[]")
+                    if latency_summary_row
+                    else [],
                 }
 
             if section in (None, "spend"):
@@ -4148,21 +4294,45 @@ class AnalyticsRepository:
                                BOOL_AND(input_tokens::bigint + output_tokens + cache_read_tokens
                                    + cache_creation_tokens > 0) AS has_usage
                         FROM scoped GROUP BY 1, 2, 3, 4
-                    ), opportunities AS (
-                        SELECT p.*, rules.replacement_model,
-                            CASE WHEN p.turns <= 2 AND p.fully_priced AND p.has_usage
-                                    AND alt.billing_mode = 'per_token'
-                                 THEN GREATEST(0, p.source_cost - (
-                                     p.prompt_tokens * alt.input_per_1m + p.output_tokens * alt.output_per_1m
-                                 ) / 1000000.0)
-                            END AS potential_saving
+                    ), candidates AS (
+                        SELECT p.*,
+                               rules.replacement_model AS configured_replacement,
+                               COALESCE(
+                                   rules.replacement_model,
+                                   CASE
+                                       WHEN p.agent_type = 'github_copilot' OR rules.billing_mode = 'subscription' THEN NULL
+                                       WHEN lower(p.model) ~ '(^|[/:])claude-opus([-.:]|$)' THEN
+                                           CASE WHEN lower(p.model) LIKE 'anthropic/%'
+                                                THEN 'anthropic/claude-sonnet'
+                                                ELSE 'claude-sonnet-4'
+                                           END
+                                       WHEN lower(p.model) ~ '(^|[/:])gemini-[0-9.]+-pro([-.:]|$)' THEN
+                                           CASE WHEN lower(p.model) LIKE 'google/%'
+                                                THEN 'google/gemini-2.5-flash'
+                                                WHEN lower(p.model) ~ '(^|[/:])gemini-3([.-]|$)'
+                                                THEN 'gemini-3-flash'
+                                                ELSE 'gemini-2.5-flash'
+                                           END
+                                       WHEN lower(p.model) ~ '(^|[/:])gpt-[56]([-.:]|$)'
+                                        AND lower(p.model) !~ '(^|[-.])(mini|nano|luna|terra|flash)([-.]|$)'
+                                           THEN 'gpt-4.1-mini'
+                                       WHEN lower(p.model) ~ '(^|[/:])o[134]([-.:]|$)'
+                                        AND lower(p.model) !~ '(^|[-.])(mini|nano|luna|terra|flash)([-.]|$)'
+                                           THEN 'o4-mini'
+                                       ELSE NULL
+                                   END
+                               ) AS effective_replacement
                         FROM per_session p
-                        LEFT JOIN workspace_model_pricing rules ON (
-                            rules.org_id, rules.agent_type, rules.model_pattern
-                        ) = (p.org_id, p.agent_type, lower(p.model))
-                        LEFT JOIN workspace_model_pricing alt ON (
-                            alt.org_id, alt.agent_type, alt.model_pattern
-                        ) = (p.org_id, p.agent_type, rules.replacement_model)
+                        LEFT JOIN LATERAL (
+                            SELECT w.billing_mode, w.replacement_model
+                            FROM workspace_model_pricing w
+                            WHERE w.org_id = p.org_id AND w.agent_type = p.agent_type
+                              AND {workspace_pattern_match_sql("p.model", "w")}
+                            ORDER BY (position('%' in w.model_pattern) > 0),
+                                     length(replace(w.model_pattern, '%', '')) DESC,
+                                     w.model_pattern
+                            LIMIT 1
+                        ) rules ON TRUE
                         WHERE p.model_count = 1 AND (
                             rules.replacement_model IS NOT NULL OR
                             (
@@ -4173,6 +4343,21 @@ class AnalyticsRepository:
                                 )
                             )
                         )
+                    ), opportunities AS (
+                        SELECT c.*,
+                            CASE WHEN c.configured_replacement IS NOT NULL
+                                   OR alt.billing_mode = 'per_token'
+                                 THEN c.effective_replacement
+                            END AS replacement_model,
+                            CASE WHEN c.turns <= 2 AND c.fully_priced AND c.has_usage
+                                    AND alt.billing_mode = 'per_token'
+                                 THEN GREATEST(0, c.source_cost - (
+                                     c.prompt_tokens * alt.input_per_1m + c.output_tokens * alt.output_per_1m
+                                 ) / 1000000.0)
+                            END AS potential_saving
+                        FROM candidates c
+                        LEFT JOIN LATERAL ({matching_rate("c.org_id", "c.agent_type", "c.effective_replacement")}) alt
+                            ON c.effective_replacement IS NOT NULL
                     ), models AS (
                         SELECT model, agent_type, MAX(replacement_model) AS replacement_model,
                                COUNT(*) AS total_sessions,
@@ -5656,8 +5841,18 @@ class AnalyticsRepository:
                 org_id,
                 sorted(SCHEMA_OBSERVED_NAMES),
             )
+            catalog_rules = await conn.fetch(
+                """
+                SELECT agent_type, model_pattern, input_per_1m::float, output_per_1m::float,
+                       cache_write_per_1m::float, cache_read_per_1m::float, billing_mode, updated_at
+                FROM model_pricing
+                WHERE enabled
+                ORDER BY agent_type NULLS FIRST, model_pattern
+                """,
+            )
         return {
             "rules": [dict(row) for row in rules],
+            "catalog_rules": [dict(row) for row in catalog_rules],
             "provider_subscriptions": [dict(row) for row in provider_subs],
             "unpriced_models": [dict(row) for row in unpriced],
             "schema_observations": [dict(row) for row in observations],
