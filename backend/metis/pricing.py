@@ -6,6 +6,16 @@ from uuid import UUID
 import asyncpg
 
 
+def workspace_pattern_match_sql(model_expr: str, alias: str = "") -> str:
+    """Return a SQL predicate matching exact or wildcard workspace pricing patterns."""
+    col = f"{alias}.model_pattern" if alias else "model_pattern"
+    return (
+        f"({col} = lower({model_expr}) "
+        f"OR (position('%' in {col}) > 0 "
+        f"AND lower({model_expr}) LIKE replace(lower({col}), '_', '\\_')))"
+    )
+
+
 def matching_rate(org: str, agent: str, model: str) -> str:
     """Return a lateral query over trusted SQL expressions."""
     return f"""
@@ -14,7 +24,8 @@ def matching_rate(org: str, agent: str, model: str) -> str:
             SELECT model_pattern, input_per_1m, output_per_1m, cache_write_per_1m,
                    cache_read_per_1m, billing_mode, 0 AS priority
             FROM workspace_model_pricing
-            WHERE org_id = {org} AND agent_type = {agent} AND model_pattern = lower({model})
+            WHERE org_id = {org} AND agent_type = {agent}
+              AND {workspace_pattern_match_sql(model)}
             UNION ALL
             SELECT '' AS model_pattern, 0::numeric AS input_per_1m, 0::numeric AS output_per_1m,
                    0::numeric AS cache_write_per_1m, 0::numeric AS cache_read_per_1m,
@@ -28,7 +39,7 @@ def matching_rate(org: str, agent: str, model: str) -> str:
             WHERE enabled AND (agent_type IS NULL OR agent_type = {agent})
               AND lower({model}) LIKE replace(lower(model_pattern), '_', '\\_')
         ) rates
-        ORDER BY priority, length(replace(model_pattern, '%', '')) DESC, model_pattern
+        ORDER BY priority, (position('%' in model_pattern) > 0), length(replace(model_pattern, '%', '')) DESC, model_pattern
         LIMIT 1
     """
 

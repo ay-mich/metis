@@ -2313,7 +2313,7 @@ async def get_changes(
 
 class ModelPricingRequest(BaseModel):
     agent_type: str = Field(min_length=1, max_length=40)
-    model_pattern: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/+@-]*$")
+    model_pattern: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9%][A-Za-z0-9._:/+@%-]*$")
     input_per_1m: Decimal = Field(ge=0, le=10000, decimal_places=4)
     output_per_1m: Decimal = Field(ge=0, le=10000, decimal_places=4)
     cache_write_per_1m: Decimal = Field(ge=0, le=10000, decimal_places=4)
@@ -2326,6 +2326,24 @@ class ModelPricingRequest(BaseModel):
     def _known_agent(cls, value: str) -> str:
         if value not in VALID_AGENTS:
             raise ValueError("Unknown coding agent")
+        return value
+
+    @field_validator("model_pattern")
+    @classmethod
+    def _valid_model_pattern(cls, value: str) -> str:
+        if "%" not in value:
+            if not value[0].isalnum():
+                raise ValueError("Model ID must start with a letter or digit")
+            return value
+        if "%%" in value:
+            raise ValueError("Wildcard pattern cannot contain consecutive '%' characters")
+        if value.count("%") > 2:
+            raise ValueError("Wildcard pattern may include at most two '%' wildcards")
+        if not value[0].isalnum() and not value.startswith("%"):
+            raise ValueError("Model pattern must start with a letter, digit, or '%'")
+        literal = value.replace("%", "")
+        if sum(ch.isalnum() for ch in literal) < 2:
+            raise ValueError("Wildcard pattern must include at least two alphanumeric characters")
         return value
 
 

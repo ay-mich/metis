@@ -995,6 +995,17 @@ export interface ModelPricingRule {
   replacement_model: string | null;
 }
 
+export interface CatalogPricingRule {
+  agent_type: string | null;
+  model_pattern: string;
+  billing_mode: "per_token" | "subscription";
+  input_per_1m: number;
+  output_per_1m: number;
+  cache_read_per_1m: number;
+  cache_write_per_1m: number;
+  updated_at?: string;
+}
+
 export interface ProviderSubscriptionRule {
   agent_type: string;
   plan_name: string;
@@ -1017,6 +1028,7 @@ export interface ProviderSubscriptionInput {
 
 export interface ModelPricingOverview {
   rules: ModelPricingRule[];
+  catalog_rules: CatalogPricingRule[];
   provider_subscriptions: ProviderSubscriptionRule[];
   unpriced_models: { agent_type: string; model: string; requests: number; requests_with_usage: number }[];
   schema_observations: {
