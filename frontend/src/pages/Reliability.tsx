@@ -10,6 +10,7 @@ import { Activity, Clock } from "lucide-react";
 import { DataTable, EmptyState, InsightsPanel, KpiCard, type Column } from "../components/ui";
 import { ChartCard } from "../components/ui/ChartCard";
 import { getAgentLabel } from "../lib/agents";
+import { describeHttpErrorStatus } from "../lib/httpErrors";
 import { useChartTheme } from "../lib/chartTheme";
 import { formatDate, formatDateTime, useAppSettings, useLocalization } from "../lib/localization";
 import { resolveReportEmptyState } from "../lib/reportStates";
@@ -298,6 +299,68 @@ export function Reliability({
     [appSettings, getClientHref, onSelectClient]
   );
 
+  const errorsByStatus = useMemo(() => latencyRel.errors_by_status ?? [], [latencyRel.errors_by_status]);
+  const totalStatusErrors = useMemo(
+    () => errorsByStatus.reduce((sum, row) => sum + row.count, 0),
+    [errorsByStatus]
+  );
+
+  type ErrorStatusRow = NonNullable<DeepInsightSections["reliability_overview"]["latency_reliability"]["errors_by_status"]>[number];
+  const statusErrorColumns = useMemo<Column<ErrorStatusRow>[]>(
+    () => [
+      {
+        key: "status_code",
+        label: "HTTP Status",
+        tooltipKey: "reliability_status_code",
+        sortValue: (r) => r.status_code ?? 9999,
+        searchValue: (r) => describeHttpErrorStatus(r.status_code).label,
+        cellClassName: "font-mono text-xs font-medium text-slate-900",
+        render: (r) => {
+          const meta = describeHttpErrorStatus(r.status_code);
+          const toneClass =
+            meta.tone === "amber"
+              ? "bg-amber-50 text-amber-800"
+              : meta.tone === "rose"
+                ? "bg-rose-50 text-rose-800"
+                : "bg-slate-100 text-slate-700";
+          return (
+            <span className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums ${toneClass}`}>
+              {meta.code}
+            </span>
+          );
+        },
+      },
+      {
+        key: "category",
+        label: "Category",
+        tooltipKey: "reliability_status_category",
+        sortValue: (r) => describeHttpErrorStatus(r.status_code).category,
+        cellClassName: "text-xs text-slate-700",
+        render: (r) => describeHttpErrorStatus(r.status_code).category,
+      },
+      {
+        key: "count",
+        label: "Errors",
+        tooltipKey: "api_errors_by_status",
+        align: "right",
+        sortValue: (r) => r.count,
+        cellClassName: "tabular-nums font-medium text-slate-900",
+        render: (r) => r.count.toLocaleString(),
+      },
+      {
+        key: "share",
+        label: "Share",
+        tooltipKey: "reliability_status_share",
+        align: "right",
+        sortValue: (r) => (totalStatusErrors > 0 ? r.count / totalStatusErrors : 0),
+        cellClassName: "tabular-nums text-slate-600",
+        render: (r) =>
+          totalStatusErrors > 0 ? `${((100 * r.count) / totalStatusErrors).toFixed(1)}%` : "—",
+      },
+    ],
+    [totalStatusErrors]
+  );
+
   const coverageColumns: Column<TelemetryCoverageRow>[] = [
     { key: "agent_type", label: "Provider", tooltipKey: "exporter_metric_provider",
       sortValue: (r) => getAgentLabel(r.agent_type), render: (r) => getAgentLabel(r.agent_type) },
@@ -321,6 +384,7 @@ export function Reliability({
   const isEmptyReport =
     latencyRel.summary.total_requests === 0 &&
     latencyRel.summary.total_errors === 0 &&
+    errorsByStatus.length === 0 &&
     clientVersions.length === 0 &&
     coverage.length === 0;
   const emptyCopy = resolveReportEmptyState("reliability telemetry", hasActiveFilters);
@@ -378,6 +442,56 @@ export function Reliability({
       )}
 
       <ReliabilityTrends daily={latencyRel.daily ?? []} />
+      <div id="reliability-status-errors" className="scroll-mt-6 grid grid-cols-1 gap-6 xl:grid-cols-2">
+        <InsightBars
+          title="API Errors by HTTP Status"
+          tooltipKey="reliability_status_errors"
+          allowDecimals={false}
+          minHeight={200}
+          exportFilename="metis-reliability-errors-by-status-chart"
+          exportCsv={() => ({
+            headers: ["HTTP Status", "Category", "Errors"],
+            rows: errorsByStatus.map((r) => {
+              const meta = describeHttpErrorStatus(r.status_code);
+              return [meta.code, meta.category, r.count];
+            }),
+          })}
+          emptyMessage="No API errors recorded in this date range."
+          rows={errorsByStatus.map((r) => {
+            const meta = describeHttpErrorStatus(r.status_code);
+            return {
+              label: meta.label,
+              detail: totalStatusErrors > 0 ? `${((100 * r.count) / totalStatusErrors).toFixed(1)}% of errors` : undefined,
+              count: r.count,
+            };
+          })}
+          series={[{ key: "count", label: "Errors", color: "rose" }]}
+        />
+        <DataTable
+          title="HTTP Status Error Breakdown"
+          titleTooltipKey="reliability_status_errors"
+          rows={errorsByStatus}
+          columns={statusErrorColumns}
+          rowKey={(r) => String(r.status_code ?? "unreported")}
+          defaultSortKey="count"
+          defaultSortDir="desc"
+          searchPlaceholder="Search HTTP statuses…"
+          emptyMessage="No API error status codes recorded in this window."
+          exportFilename="metis-reliability-errors-by-status.csv"
+          exportRows={(rows) => ({
+            headers: ["HTTP Status", "Category", "Errors", "Share (%)"],
+            rows: rows.map((r) => {
+              const meta = describeHttpErrorStatus(r.status_code);
+              return [
+                meta.code,
+                meta.category,
+                r.count,
+                totalStatusErrors > 0 ? Number(((100 * r.count) / totalStatusErrors).toFixed(1)) : null,
+              ];
+            }),
+          })}
+        />
+      </div>
       <InsightBars id="reliability-coverage" className="scroll-mt-6"
         title="Request Telemetry Coverage" tooltipKey="request_coverage_chart" unit="%"
         exportFilename="metis-reliability-telemetry-coverage-chart"
