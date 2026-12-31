@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlencode
@@ -22,6 +23,11 @@ from examples import (
     WRITES,
     Example,
 )
+
+# A shared virtualenv may have an editable install from a different worktree.
+# Always render the API from the checkout containing this script.
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend"))
 
 from metis.main import app
 

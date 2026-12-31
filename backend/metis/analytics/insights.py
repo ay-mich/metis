@@ -6,9 +6,12 @@ every report view receives actionable explanations without extra SQL queries.
 from __future__ import annotations
 
 import math
+import re
 from datetime import date, timedelta
 from statistics import median
 from typing import Any
+
+from metis.ingest.providers import PROVIDER_SPECS
 
 
 def _mean(values: list[float]) -> float:
@@ -848,19 +851,50 @@ def compute_cache_insights(
     }
 
 
-def _week_gap_days(w1: dict[str, Any], w2: dict[str, Any]) -> int | None:
-    s1, s2 = w1.get("week_start"), w2.get("week_start")
-    if not isinstance(s1, str) or not isinstance(s2, str):
+def _parse_iso_date(raw: Any) -> date | None:
+    if not isinstance(raw, str):
         return None
     try:
-        return (date.fromisoformat(s2) - date.fromisoformat(s1)).days
+        return date.fromisoformat(raw[:10])
     except ValueError:
         return None
 
 
-def compute_adoption_insights(data: dict[str, Any]) -> dict[str, Any]:
-    """Compute WAU momentum, next-week forecast, session depth, reliability spikes, and tool friction."""
-    weekly = data.get("weekly", [])
+def _period_gap_days(p1: dict[str, Any], p2: dict[str, Any]) -> int | None:
+    d1 = _parse_iso_date(p1.get("period_start") or p1.get("week_start"))
+    d2 = _parse_iso_date(p2.get("period_start") or p2.get("week_start"))
+    if d1 is None or d2 is None:
+        return None
+    return (d2 - d1).days
+
+
+def _month_diff(p1: dict[str, Any], p2: dict[str, Any]) -> int | None:
+    d1 = _parse_iso_date(p1.get("period_start") or p1.get("week_start"))
+    d2 = _parse_iso_date(p2.get("period_start") or p2.get("week_start"))
+    if d1 is None or d2 is None:
+        return None
+    return (d2.year * 12 + d2.month) - (d1.year * 12 + d1.month)
+
+
+def compute_adoption_insights(data: dict[str, Any], interval: str = "week") -> dict[str, Any]:
+    """Compute active-developer momentum, next-period forecast, session depth, reliability spikes, and tool friction."""
+    norm_interval = interval if interval in {"day", "week", "month"} else "week"
+    raw_periods = data.get("periods")
+    if raw_periods is None:
+        raw_periods = data.get("weekly", [])
+
+    periods: list[dict[str, Any]] = []
+    for row in raw_periods or []:
+        p_start = str(row.get("period_start") or row.get("week_start") or "")
+        active_users = int(row.get("active_users") if "active_users" in row else (row.get("wau", 0) or 0))
+        periods.append(
+            {
+                **row,
+                "period_start": p_start,
+                "active_users": active_users,
+            }
+        )
+
     surfaces = data.get("surfaces", [])
     top_tools = data.get("top_tools", [])
     errors = data.get("errors", [])
@@ -868,76 +902,137 @@ def compute_adoption_insights(data: dict[str, Any]) -> dict[str, Any]:
     highlights: list[dict[str, Any]] = []
     anomalies: list[dict[str, Any]] = []
 
-    complete_weeks = [w for w in weekly if w.get("is_complete", True)]
-    can_project = len(complete_weeks) >= 3
-    wau_series = [float(w.get("wau", 0) or 0) for w in complete_weeks]
-    err_series = [float(w.get("error_rate_pct", 0.0) or 0.0) for w in weekly]
-    latest = weekly[-1] if weekly else None
-    prev = weekly[-2] if len(weekly) >= 2 else None
-    depth_week = complete_weeks[-1] if complete_weeks else latest
+    interval_meta = {
+        "day": {
+            "noun": "day",
+            "adj": "Daily",
+            "short": "day",
+            "pop_label": "DoD",
+            "depth_positive_hours": 0.5,
+            "lookback_steps": 7,
+            "lookback_label": "7 days",
+        },
+        "week": {
+            "noun": "week",
+            "adj": "Weekly",
+            "short": "wk",
+            "pop_label": "WoW",
+            "depth_positive_hours": 3.0,
+            "lookback_steps": 4,
+            "lookback_label": "4 weeks",
+        },
+        "month": {
+            "noun": "month",
+            "adj": "Monthly",
+            "short": "mo",
+            "pop_label": "MoM",
+            "depth_positive_hours": 12.0,
+            "lookback_steps": 3,
+            "lookback_label": "3 months",
+        },
+    }[norm_interval]
+    unit_noun = str(interval_meta["noun"])
+    adj_noun = str(interval_meta["adj"])
+    short_unit = str(interval_meta["short"])
+    pop_label = str(interval_meta["pop_label"])
+    depth_positive_hours = float(interval_meta["depth_positive_hours"])
+    lookback_steps = int(interval_meta["lookback_steps"])
+    lookback_label = str(interval_meta["lookback_label"])
 
-    # 1. WAU Momentum & next-week projection
-    wau_slope, wau_intercept = _linear_regression(wau_series)
-    projected_next_wau = max(0, round(wau_intercept + wau_slope * len(wau_series))) if can_project else 0
-    wau_4w_change_pct: float | None = None
-    if len(complete_weeks) >= 5 and _week_gap_days(complete_weeks[-5], complete_weeks[-1]) == 28:
-        base_wau = complete_weeks[-5]["wau"]
-        if base_wau > 0:
-            wau_4w_change_pct = round(((complete_weeks[-1]["wau"] - base_wau) / base_wau) * 100.0, 1)
+    def _is_adjacent(p1: dict[str, Any], p2: dict[str, Any]) -> bool:
+        if norm_interval == "day":
+            return _period_gap_days(p1, p2) == 1
+        if norm_interval == "month":
+            return _month_diff(p1, p2) == 1
+        return _period_gap_days(p1, p2) == 7
+
+    def _matches_lookback(p1: dict[str, Any], p2: dict[str, Any]) -> bool:
+        if norm_interval == "day":
+            return _period_gap_days(p1, p2) == lookback_steps
+        if norm_interval == "month":
+            return _month_diff(p1, p2) == lookback_steps
+        return _period_gap_days(p1, p2) == 28
+
+    complete_periods = [p for p in periods if p.get("is_complete", True)]
+    can_project = len(complete_periods) >= 3
+    active_series = [float(p.get("active_users", 0) or 0) for p in complete_periods]
+    err_series = [float(p.get("error_rate_pct", 0.0) or 0.0) for p in periods]
+    latest = periods[-1] if periods else None
+    prev = periods[-2] if len(periods) >= 2 else None
+    depth_period = complete_periods[-1] if complete_periods else latest
+
+    # 1. Active developer momentum & next-period projection
+    slope, intercept = _linear_regression(active_series)
+    projected_next = max(0, round(intercept + slope * len(active_series))) if can_project else 0
+    period_change_pct: float | None = None
+    if len(complete_periods) >= lookback_steps + 1 and _matches_lookback(
+        complete_periods[-(lookback_steps + 1)], complete_periods[-1]
+    ):
+        base_users = complete_periods[-(lookback_steps + 1)]["active_users"]
+        if base_users > 0:
+            period_change_pct = round(
+                ((complete_periods[-1]["active_users"] - base_users) / base_users) * 100.0, 1
+            )
+    wau_4w_change_pct = period_change_pct if norm_interval == "week" else None
 
     hours_per_active_user = (
-        round(depth_week["active_hours"] / depth_week["wau"], 1)
-        if depth_week and depth_week["wau"] > 0
+        round(float(depth_period.get("active_hours", 0.0) or 0.0) / depth_period["active_users"], 1)
+        if depth_period and depth_period["active_users"] > 0
         else 0.0
     )
 
     if latest:
-        wow_pct = (
-            round(((latest["wau"] - prev["wau"]) / prev["wau"]) * 100.0, 1)
+        pop_pct = (
+            round(((latest["active_users"] - prev["active_users"]) / prev["active_users"]) * 100.0, 1)
             if (
                 prev
-                and prev["wau"] > 0
+                and prev["active_users"] > 0
                 and latest.get("is_complete", True)
                 and prev.get("is_complete", True)
-                and _week_gap_days(prev, latest) == 7
+                and _is_adjacent(prev, latest)
             )
             else None
         )
         sev = (
             "positive"
-            if (wau_4w_change_pct is not None and wau_4w_change_pct >= 10.0)
-            else ("warning" if (wau_4w_change_pct is not None and wau_4w_change_pct <= -15.0) else "info")
+            if (period_change_pct is not None and period_change_pct >= 10.0)
+            else ("warning" if (period_change_pct is not None and period_change_pct <= -15.0) else "info")
         )
         highlights.append(
             {
                 "id": "wau_momentum",
                 "kind": "forecast" if can_project else "trend",
                 "severity": sev,
-                "title": "Weekly Adoption Forecast" if can_project else "Weekly Active Developers",
-                "metric": f"~{projected_next_wau} next full week" if can_project else f"{latest['wau']} active",
+                "title": f"{adj_noun} Adoption Forecast" if can_project else f"{adj_noun} Active Developers",
+                "metric": f"~{projected_next} next full {unit_noun}" if can_project else f"{latest['active_users']} active",
                 "detail": (
-                    f"The latest {'week' if latest.get('is_complete', True) else 'partial week'} reached {latest['wau']} active developers"
-                    f"{f' ({wow_pct:+.1f}% WoW)' if wow_pct is not None else ''}"
-                    f"{f' and {wau_4w_change_pct:+.1f}% over 4 weeks' if wau_4w_change_pct is not None else ''}."
+                    f"The latest {unit_noun if latest.get('is_complete', True) else f'partial {unit_noun}'} "
+                    f"reached {latest['active_users']} active developers"
+                    f"{f' ({pop_pct:+.1f}% {pop_label})' if pop_pct is not None else ''}"
+                    f"{f' and {period_change_pct:+.1f}% over {lookback_label}' if period_change_pct is not None else ''}."
                 ),
-                "action": "Investigate drop-off in Seat Utilization if WAU declines two weeks in a row."
+                "action": (
+                    "Investigate drop-off in Seat Utilization if WAU declines two weeks in a row."
+                    if norm_interval == "week"
+                    else f"Investigate drop-off in Seat Utilization if active developers decline across consecutive {unit_noun}s."
+                )
                 if sev == "warning"
                 else None,
             }
         )
 
-        if depth_week:
-            week_label = "the latest full week" if complete_weeks else "the latest partial week"
+        if depth_period:
+            period_label = f"the latest full {unit_noun}" if complete_periods else f"the latest partial {unit_noun}"
             highlights.append(
                 {
                     "id": "session_depth",
                     "kind": "benchmark",
-                    "severity": "positive" if hours_per_active_user >= 3.0 else "info",
+                    "severity": "positive" if hours_per_active_user >= depth_positive_hours else "info",
                     "title": "Engagement Depth",
-                    "metric": f"{hours_per_active_user:.1f}h / dev / wk",
+                    "metric": f"{hours_per_active_user:.1f}h / dev / {short_unit}",
                     "detail": (
-                        f"Active engineers averaged {depth_week['sessions_per_user']} sessions and "
-                        f"{hours_per_active_user:.1f} active coding hours in {week_label}."
+                        f"Active engineers averaged {depth_period.get('sessions_per_user', 0)} sessions and "
+                        f"{hours_per_active_user:.1f} active coding hours in {period_label}."
                     ),
                     "action": None,
                 }
@@ -946,29 +1041,45 @@ def compute_adoption_insights(data: dict[str, Any]) -> dict[str, Any]:
     # 2. API reliability & error spikes
     avg_err = _mean(err_series)
     std_err = _stddev(err_series, avg_err)
-    for w in weekly:
-        er = float(w.get("error_rate_pct", 0.0) or 0.0)
+    for p in periods:
+        er = float(p.get("error_rate_pct", 0.0) or 0.0)
         if er >= 3.0 and (std_err == 0 or (er - avg_err) / std_err >= 1.5 or er >= 5.0):
             anomalies.append(
                 {
-                    "week_start": w["week_start"],
+                    "week_start": p["period_start"],
+                    "period_start": p["period_start"],
                     "error_rate_pct": er,
                     "baseline": round(avg_err, 2),
                 }
             )
 
-    if anomalies or (latest and latest["error_rate_pct"] >= 3.0):
+    if anomalies or (latest and float(latest.get("error_rate_pct", 0.0) or 0.0) >= 3.0):
         top_err = errors[0]["error_type"] if errors else "unknown"
-        peak_week = max(weekly, key=lambda w: w["error_rate_pct"]) if weekly else None
+        peak_period = max(periods, key=lambda p: float(p.get("error_rate_pct", 0.0) or 0.0)) if periods else None
+        if peak_period:
+            peak_ref = (
+                peak_period["period_start"][:7]
+                if norm_interval == "month"
+                else peak_period["period_start"][5:]
+            )
+            peak_phrase = (
+                f"day {peak_ref}"
+                if norm_interval == "day"
+                else (f"month {peak_ref}" if norm_interval == "month" else f"week of {peak_ref}")
+            )
+            peak_rate = peak_period.get("error_rate_pct", 0.0)
+        else:
+            peak_phrase = "recent period"
+            peak_rate = None
         highlights.append(
             {
                 "id": "error_spike",
                 "kind": "anomaly",
-                "severity": "critical" if (peak_week and peak_week["error_rate_pct"] >= 5.0) else "warning",
+                "severity": "critical" if (peak_period and float(peak_period.get("error_rate_pct", 0.0) or 0.0) >= 5.0) else "warning",
                 "title": "Elevated API Error Rate",
-                "metric": f"{peak_week['error_rate_pct']}% peak" if peak_week else "Elevated",
+                "metric": f"{peak_rate}% peak" if peak_rate is not None else "Elevated",
                 "detail": (
-                    f"Error rate peaked in week of {peak_week['week_start'][5:] if peak_week else 'recent'} "
+                    f"Error rate peaked in {peak_phrase} "
                     f"(baseline {avg_err:.2f}%). Top category: {top_err}."
                 ),
                 "action": "Check provider rate limits or tier quotas for the top error category.",
@@ -1007,22 +1118,29 @@ def compute_adoption_insights(data: dict[str, Any]) -> dict[str, Any]:
         share = round((int(top_s["requests"]) / total_surface_reqs) * 100.0, 1)
         dominant_surface = {"surface": top_s["surface"], "share_pct": share}
 
-    if not weekly:
-        headline = "No weekly adoption activity recorded yet."
+    if not periods:
+        headline = f"No {adj_noun.lower()} adoption activity recorded yet."
     else:
-        assert latest is not None and depth_week is not None
+        assert latest is not None and depth_period is not None
         headline = (
-            f"{latest['wau']} weekly active developers averaging {hours_per_active_user:.1f}h/dev "
-            f"({depth_week['sessions_per_user']} sessions/dev)."
-            + (f" Forecast from full weeks: ~{projected_next_wau} active developers." if can_project else "")
+            f"{latest['active_users']} {adj_noun.lower()} active developers averaging {hours_per_active_user:.1f}h/dev "
+            f"({depth_period.get('sessions_per_user', 0)} sessions/dev)."
+            + (
+                f" Forecast from full {unit_noun}s: ~{projected_next} active developers."
+                if can_project
+                else ""
+            )
         )
 
     return {
         "headline": headline,
         "highlights": highlights,
         "metrics": {
-            "projected_next_wau": projected_next_wau,
+            "interval": norm_interval,
+            "projected_next_wau": projected_next,
+            "projected_next_active_users": projected_next,
             "wau_4w_change_pct": wau_4w_change_pct,
+            "period_change_pct": period_change_pct,
             "hours_per_active_user": hours_per_active_user,
             "avg_error_rate_pct": round(avg_err, 2),
             "dominant_surface": dominant_surface,
@@ -1489,5 +1607,854 @@ def compute_content_capture_insights(data: dict[str, Any], days: int) -> dict[st
             "duplicate_prompt_rate_pct": round(duplicate_rate_pct, 1),
             "prompts_with_code_pct": round(code_pct, 1),
             "sensitive_pattern_count": sensitive_count,
+        },
+    }
+
+
+
+_VERSION_PART_RE = re.compile(r"^v?(\d+(?:\.\d+)+)")
+
+
+def _agent_label(agent_type: str) -> str:
+    spec = PROVIDER_SPECS.get(agent_type)
+    return str(spec["name"]) if spec and spec.get("name") else agent_type
+
+
+def _parse_semver(version: str) -> tuple[int, ...] | None:
+    match = _VERSION_PART_RE.match(version.strip())
+    if not match:
+        return None
+    parts = [int(p) for p in match.group(1).split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def compute_reliability_insights(data: dict[str, Any], days: int = 30) -> dict[str, Any]:
+    """Compute latency spikes, 429/529 rate-limit bursts, error anomalies, and client-version drift."""
+    latency_rel = data.get("latency_reliability", {})
+    summary = latency_rel.get("summary", {})
+    by_model = latency_rel.get("by_model", [])
+    daily = latency_rel.get("daily", [])
+    client_versions = data.get("client_versions", [])
+
+    total_requests = int(summary.get("total_requests", 0) or 0)
+    timed_requests = int(summary.get("timed_requests", 0) or 0)
+    total_errors = int(summary.get("total_errors", 0) or 0)
+    rate_limit_errors = int(summary.get("rate_limit_errors", 0) or 0)
+    error_rate_pct = float(summary.get("error_rate_pct", 0.0) or 0.0)
+    p50_ms = float(summary.get("p50_ms", 0.0) or 0.0)
+    p95_ms = float(summary.get("p95_ms", 0.0) or 0.0)
+
+    total_calls = total_requests + total_errors
+    rate_limit_share_pct = round((rate_limit_errors / total_errors) * 100.0, 1) if total_errors > 0 else 0.0
+    p95_p50_ratio = round(p95_ms / p50_ms, 2) if p50_ms > 0 and p95_ms > 0 else None
+
+    highlights: list[dict[str, Any]] = []
+    anomalies: list[dict[str, Any]] = []
+
+    if total_calls == 0 and not client_versions:
+        return {
+            "headline": f"No API request or error telemetry recorded in this {days}-day period.",
+            "highlights": [],
+            "metrics": {
+                "error_rate_pct": 0.0,
+                "rate_limit_share_pct": 0.0,
+                "p95_ms": 0.0,
+                "p95_p50_ratio": None,
+                "latency_anomaly_count": 0,
+                "rate_limit_burst_count": 0,
+                "outdated_client_users": 0,
+                "version_fragmentation_providers": 0,
+            },
+            "anomalies": [],
+        }
+
+    # 1. Daily P95 latency spike detection
+    timed_days = [
+        (d, float(d["p95_ms"]))
+        for d in daily
+        if int(d.get("timed_requests", 0) or 0) > 0 and d.get("p95_ms") is not None and float(d["p95_ms"]) > 0
+    ]
+    lat_spikes: list[dict[str, Any]] = []
+    if len(timed_days) >= 5:
+        p95_vals = [val for _, val in timed_days]
+        avg_p95 = _mean(p95_vals)
+        std_p95 = _stddev(p95_vals, avg_p95)
+        if std_p95 > 0 and avg_p95 > 0:
+            for d, val in timed_days:
+                z = (val - avg_p95) / std_p95
+                if z >= 1.8 and val >= avg_p95 * 1.35 and val >= 1000.0:
+                    entry = {
+                        "day": d["day"],
+                        "metric": "p95_ms",
+                        "value": round(val, 1),
+                        "baseline": round(avg_p95, 1),
+                        "z_score": round(z, 2),
+                        "delta_pct": round(((val - avg_p95) / avg_p95) * 100.0, 0),
+                    }
+                    lat_spikes.append(entry)
+                    anomalies.append(entry)
+
+    slowest_model = max(
+        (m for m in by_model if int(m.get("timed_requests", 0) or 0) > 0 and float(m.get("p95_ms", 0) or 0) > 0),
+        key=lambda m: float(m.get("p95_ms", 0) or 0),
+        default=None,
+    )
+
+    if lat_spikes:
+        top_lat = max(lat_spikes, key=lambda a: a["z_score"])
+        highlights.append(
+            {
+                "id": "reliability_p95_spike",
+                "kind": "anomaly",
+                "severity": "critical"
+                if top_lat["value"] >= max(10000.0, top_lat["baseline"] * 2.5)
+                else "warning",
+                "title": f"{len(lat_spikes)} P95 Latency Spike{'s' if len(lat_spikes) != 1 else ''} Detected",
+                "metric": f"{round(top_lat['value']):,} ms on {top_lat['day'][5:]}",
+                "detail": (
+                    f"P95 latency reached {round(top_lat['value']):,} ms vs. the "
+                    f"{round(top_lat['baseline']):,} ms daily baseline (+{top_lat['delta_pct']:.0f}%, "
+                    f"{top_lat['z_score']:.1f}σ)."
+                ),
+                "action": "Inspect the daily latency chart and model breakdown for slow endpoints or oversized contexts.",
+            }
+        )
+    elif p95_ms > 0 and (p95_ms >= 8000.0 or (p95_p50_ratio is not None and p95_p50_ratio >= 4.0 and p95_ms >= 3000.0)):
+        model_note = (
+            f", led by {slowest_model['model']} ({round(float(slowest_model['p95_ms'])):,} ms)"
+            if slowest_model
+            else ""
+        )
+        ratio_note = f" ({p95_p50_ratio:.1f}× the {round(p50_ms):,} ms P50 median)" if p95_p50_ratio is not None else ""
+        highlights.append(
+            {
+                "id": "reliability_tail_latency",
+                "kind": "outlier",
+                "severity": "warning" if p95_ms >= 10000.0 else "info",
+                "title": "High Tail Latency (P95)",
+                "metric": f"{round(p95_ms):,} ms P95",
+                "detail": f"P95 response time is {round(p95_ms):,} ms{ratio_note}{model_note}.",
+                "action": "Compare P50 and P95 by model to route latency-sensitive tasks to faster models.",
+            }
+        )
+    elif p95_ms > 0 and timed_requests > 0:
+        highlights.append(
+            {
+                "id": "reliability_latency_healthy",
+                "kind": "benchmark",
+                "severity": "positive" if p95_ms <= 5000.0 else "info",
+                "title": "Latency Within Normal Range",
+                "metric": f"{round(p95_ms):,} ms P95",
+                "detail": (
+                    f"95% of {timed_requests:,} timed requests completed within {round(p95_ms):,} ms "
+                    f"(P50 median {round(p50_ms):,} ms)."
+                ),
+            }
+        )
+
+    # 2. Rate-limit (429/529) burst detection & error rate assessment
+    rl_bursts: list[dict[str, Any]] = []
+    if len(daily) >= 5:
+        rl_series = [float(d.get("rate_limit_errors", 0) or 0) for d in daily]
+        avg_rl = _mean(rl_series)
+        std_rl = _stddev(rl_series, avg_rl)
+        for d, rl_val in zip(daily, rl_series, strict=False):
+            if rl_val < 3:
+                continue
+            z = ((rl_val - avg_rl) / std_rl) if std_rl > 0 else 0.0
+            if (std_rl > 0 and z >= 1.8 and rl_val >= max(3.0, avg_rl * 1.5)) or (avg_rl == 0 and rl_val >= 10):
+                entry = {
+                    "day": d["day"],
+                    "metric": "rate_limit_errors",
+                    "value": int(rl_val),
+                    "baseline": round(avg_rl, 1),
+                    "z_score": round(z, 2),
+                }
+                rl_bursts.append(entry)
+                anomalies.append(entry)
+
+    worst_rl_model = max(
+        (m for m in by_model if int(m.get("rate_limit_errors", 0) or 0) > 0),
+        key=lambda m: int(m.get("rate_limit_errors", 0) or 0),
+        default=None,
+    )
+    model_rl_note = (
+        f" Most impacted: {worst_rl_model['model']} ({int(worst_rl_model['rate_limit_errors']):,})."
+        if worst_rl_model
+        else ""
+    )
+
+    if rl_bursts:
+        top_burst = max(rl_bursts, key=lambda a: (a["value"], a["z_score"]))
+        highlights.append(
+            {
+                "id": "reliability_rate_limits",
+                "kind": "anomaly",
+                "severity": "critical" if (top_burst["value"] >= 20 or rate_limit_errors >= 25) else "warning",
+                "title": f"Rate-Limit Burst{'s' if len(rl_bursts) != 1 else ''} (429/529)",
+                "metric": f"{int(top_burst['value']):,} on {top_burst['day'][5:]}",
+                "detail": (
+                    f"Recorded {rate_limit_errors:,} rate-limit/overload errors ({rate_limit_share_pct:.1f}% of all errors), "
+                    f"peaking at {int(top_burst['value']):,} vs. {top_burst['baseline']:.1f}/day baseline.{model_rl_note}"
+                ),
+                "action": "Review provider concurrency limits or distribute heavy workloads across tiers.",
+            }
+        )
+    elif rate_limit_errors > 0:
+        highlights.append(
+            {
+                "id": "reliability_rate_limits",
+                "kind": "outlier",
+                "severity": "critical" if rate_limit_errors >= 25 else "warning",
+                "title": "Rate Limits and Overload (429/529)",
+                "metric": f"{rate_limit_errors:,} error{'s' if rate_limit_errors != 1 else ''}",
+                "detail": (
+                    f"{rate_limit_errors:,} rate-limit/overload responses accounted for {rate_limit_share_pct:.1f}% "
+                    f"of {total_errors:,} API errors.{model_rl_note}"
+                ),
+                "action": "Use the model breakdown below to identify models hitting capacity or quota limits.",
+            }
+        )
+
+    high_err_model = max(
+        (
+            m
+            for m in by_model
+            if (int(m.get("requests", 0) or 0) + int(m.get("errors", 0) or 0)) >= 10
+            and float(m.get("error_rate_pct", 0.0) or 0.0) >= 3.0
+        ),
+        key=lambda m: float(m.get("error_rate_pct", 0.0) or 0.0),
+        default=None,
+    )
+
+    if error_rate_pct >= 2.0:
+        model_err_note = (
+            f" Highest model error rate: {high_err_model['model']} ({high_err_model['error_rate_pct']}%)."
+            if high_err_model
+            else ""
+        )
+        highlights.append(
+            {
+                "id": "reliability_error_rate",
+                "kind": "anomaly" if error_rate_pct >= 5.0 else "outlier",
+                "severity": "critical" if error_rate_pct >= 5.0 else "warning",
+                "title": "Elevated API Error Rate",
+                "metric": f"{error_rate_pct:.2f}%",
+                "detail": f"{total_errors:,} errors across {total_calls:,} API calls.{model_err_note}",
+                "action": "Inspect failing models and error categories in the breakdown below.",
+            }
+        )
+    elif total_calls > 0 and rate_limit_errors == 0:
+        highlights.append(
+            {
+                "id": "reliability_error_healthy",
+                "kind": "benchmark",
+                "severity": "positive",
+                "title": "High API Reliability",
+                "metric": f"{100.0 - error_rate_pct:.2f}% success",
+                "detail": f"{total_errors:,} error{'s' if total_errors != 1 else ''} across {total_calls:,} API calls ({error_rate_pct:.2f}% error rate).",
+            }
+        )
+
+    # 3. Client-version drift detection (per provider)
+    by_provider: dict[str, list[tuple[tuple[int, ...], str, int, int]]] = {}
+    for row in client_versions:
+        ver_str = str(row.get("client_version") or "").strip()
+        if not ver_str or ver_str == "unknown":
+            continue
+        parsed = _parse_semver(ver_str)
+        if parsed is None:
+            continue
+        agent = str(row.get("agent_type") or "unknown")
+        users = int(row.get("active_users", 0) or 0)
+        reqs = int(row.get("requests", 0) or 0)
+        by_provider.setdefault(agent, []).append((parsed, ver_str, users, reqs))
+
+    drift_providers: list[dict[str, Any]] = []
+    outdated_client_users = 0
+    for agent, entries in by_provider.items():
+        distinct_tuples = {item[0] for item in entries}
+        if len(distinct_tuples) < 2:
+            continue
+        latest_tuple = max(distinct_tuples)
+        oldest_tuple = min(distinct_tuples)
+        latest_str = next(item[1] for item in entries if item[0] == latest_tuple)
+        oldest_str = next(item[1] for item in entries if item[0] == oldest_tuple)
+        older_users = sum(item[2] for item in entries if item[0] < latest_tuple)
+        older_reqs = sum(item[3] for item in entries if item[0] < latest_tuple)
+        if older_users > 0 or older_reqs > 0:
+            outdated_client_users += older_users
+            drift_providers.append(
+                {
+                    "agent_type": agent,
+                    "provider_label": _agent_label(agent),
+                    "distinct_versions": len(distinct_tuples),
+                    "latest_version": latest_str,
+                    "oldest_version": oldest_str,
+                    "older_users": older_users,
+                    "older_requests": older_reqs,
+                }
+            )
+
+    if drift_providers:
+        worst_drift = max(drift_providers, key=lambda d: (d["older_users"], d["distinct_versions"], d["older_requests"]))
+        highlights.append(
+            {
+                "id": "reliability_client_version_drift",
+                "kind": "outlier",
+                "severity": "warning"
+                if (outdated_client_users >= 3 or worst_drift["distinct_versions"] >= 3)
+                else "info",
+                "title": "Client Version Drift Detected",
+                "metric": f"{outdated_client_users:,} behind ({worst_drift['provider_label']})",
+                "detail": (
+                    f"{worst_drift['provider_label']} is running {worst_drift['distinct_versions']} distinct versions "
+                    f"(latest {worst_drift['latest_version']}, oldest {worst_drift['oldest_version']}); "
+                    f"{worst_drift['older_users']:,} active user-version seat{'s' if worst_drift['older_users'] != 1 else ''} "
+                    "remain on older releases."
+                ),
+                "action": "Standardize outdated clients in Client Version Inventory to avoid fixed-bug regressions.",
+            }
+        )
+
+    if total_calls == 0:
+        headline = f"Tracking {len(client_versions)} client version build{'s' if len(client_versions) != 1 else ''} with no API requests in this {days}-day period."
+    elif lat_spikes or rl_bursts or error_rate_pct >= 5.0:
+        headline = (
+            f"Reliability attention needed: {error_rate_pct:.2f}% API error rate "
+            f"({rate_limit_errors:,} rate-limit errors)"
+            + (f" and {round(p95_ms):,} ms P95 latency." if p95_ms > 0 else ".")
+        )
+    else:
+        p95_note = f" with {round(p95_ms):,} ms P95 latency" if p95_ms > 0 else ""
+        headline = f"API reliability at {100.0 - error_rate_pct:.2f}% success ({error_rate_pct:.2f}% error rate){p95_note}."
+
+    return {
+        "headline": headline,
+        "highlights": highlights,
+        "metrics": {
+            "error_rate_pct": round(error_rate_pct, 2),
+            "rate_limit_share_pct": rate_limit_share_pct,
+            "p95_ms": round(p95_ms, 0),
+            "p95_p50_ratio": p95_p50_ratio,
+            "latency_anomaly_count": len(lat_spikes),
+            "rate_limit_burst_count": len(rl_bursts),
+            "outdated_client_users": outdated_client_users,
+            "version_fragmentation_providers": len(drift_providers),
+        },
+        "anomalies": anomalies,
+    }
+
+
+def compute_mcp_insights(data: dict[str, Any], days: int = 30) -> dict[str, Any]:
+    """Compute failing/slow MCP servers, tool failure-recovery signals, and execution hotspots."""
+    mcp = data.get("mcp", {})
+    summary = mcp.get("summary", {})
+    servers = mcp.get("servers", [])
+    tool_hotspots = data.get("tool_hotspots", [])
+
+    total_mcp_calls = int(summary.get("total_mcp_calls", 0) or 0)
+    total_tool_calls = int(summary.get("total_tool_calls", 0) or 0)
+    mcp_share_pct = float(summary.get("mcp_share_pct", 0.0) or 0.0)
+    unique_servers = int(summary.get("unique_servers", 0) or 0)
+
+    highlights: list[dict[str, Any]] = []
+
+    if total_tool_calls == 0 and not servers and not tool_hotspots:
+        return {
+            "headline": f"No MCP or tool execution telemetry recorded in this {days}-day period.",
+            "highlights": [],
+            "metrics": {
+                "mcp_share_pct": 0.0,
+                "unique_servers": 0,
+                "failing_server_count": 0,
+                "slow_server_count": 0,
+                "overall_recovery_rate_pct": None,
+                "low_recovery_tool_count": 0,
+                "high_failure_tool_count": 0,
+            },
+        }
+
+    # 1. Failing MCP servers (success_rate_pct < 90% with >= 3 calls)
+    failing_servers = [
+        s
+        for s in servers
+        if s.get("success_rate_pct") is not None
+        and int(s.get("calls", 0) or 0) >= 3
+        and float(s["success_rate_pct"]) < 90.0
+    ]
+    if failing_servers:
+        worst_srv = min(failing_servers, key=lambda s: (float(s["success_rate_pct"]), -int(s.get("calls", 0) or 0)))
+        worst_rate = float(worst_srv["success_rate_pct"])
+        highlights.append(
+            {
+                "id": "mcp_failing_servers",
+                "kind": "anomaly",
+                "severity": "critical" if worst_rate < 75.0 else "warning",
+                "title": "Failing MCP Server" if len(failing_servers) == 1 else f"{len(failing_servers)} Failing MCP Servers",
+                "metric": f"{worst_srv['server_name']} ({worst_rate:.1f}% ok)",
+                "detail": (
+                    f"Server '{worst_srv['server_name']}' succeeded on {worst_rate:.1f}% of "
+                    f"{int(worst_srv['calls']):,} calls across {int(worst_srv.get('unique_users', 0) or 0):,} "
+                    f"developer{'s' if int(worst_srv.get('unique_users', 0) or 0) != 1 else ''}."
+                ),
+                "action": "Inspect tool hotspots below and verify MCP server authentication, timeouts, or schemas.",
+            }
+        )
+
+    # 2. Slow MCP servers (>= 2.5s avg or >= 2.5x fleet median when >= 3 timed servers)
+    timed_servers = [
+        s for s in servers if int(s.get("calls", 0) or 0) >= 3 and float(s.get("avg_duration_ms", 0.0) or 0.0) > 0
+    ]
+    med_server_ms = float(median(float(s["avg_duration_ms"]) for s in timed_servers)) if len(timed_servers) >= 2 else 0.0
+    slow_servers = [
+        s
+        for s in timed_servers
+        if float(s["avg_duration_ms"]) >= 2500.0
+        or (len(timed_servers) >= 3 and med_server_ms > 0 and float(s["avg_duration_ms"]) >= max(1500.0, med_server_ms * 2.5))
+    ]
+    if slow_servers:
+        slowest_srv = max(slow_servers, key=lambda s: float(s["avg_duration_ms"]))
+        slowest_ms = float(slowest_srv["avg_duration_ms"])
+        median_note = (
+            f" vs. {round(med_server_ms):,} ms fleet median"
+            if len(timed_servers) >= 2 and med_server_ms > 0
+            else ""
+        )
+        highlights.append(
+            {
+                "id": "mcp_slow_servers",
+                "kind": "outlier",
+                "severity": "warning" if slowest_ms >= 5000.0 else "info",
+                "title": "Slow MCP Server" if len(slow_servers) == 1 else f"{len(slow_servers)} Slow MCP Servers",
+                "metric": f"{slowest_srv['server_name']} ({round(slowest_ms):,} ms)",
+                "detail": (
+                    f"'{slowest_srv['server_name']}' averaged {round(slowest_ms):,} ms per call "
+                    f"across {int(slowest_srv['calls']):,} invocations{median_note}."
+                ),
+                "action": "Check remote API round-trips, pagination limits, or caching on slow MCP tools.",
+            }
+        )
+
+    # 3. Same-tool failure-recovery rates within 5 minutes
+    total_eligible = sum(int(t.get("eligible_failures", 0) or 0) for t in tool_hotspots)
+    total_recovered = sum(int(t.get("followed_by_success", 0) or 0) for t in tool_hotspots)
+    overall_recovery_pct = round((total_recovered / total_eligible) * 100.0, 1) if total_eligible > 0 else None
+    low_recovery_tools = [
+        t
+        for t in tool_hotspots
+        if int(t.get("eligible_failures", 0) or 0) >= 3
+        and (int(t.get("followed_by_success", 0) or 0) / int(t["eligible_failures"])) < 0.5
+    ]
+    if low_recovery_tools:
+        worst_rec = min(
+            low_recovery_tools,
+            key=lambda t: (
+                int(t.get("followed_by_success", 0) or 0) / int(t["eligible_failures"]),
+                -int(t["eligible_failures"]),
+            ),
+        )
+        rec_pct = round(
+            (int(worst_rec.get("followed_by_success", 0) or 0) / int(worst_rec["eligible_failures"])) * 100.0,
+            1,
+        )
+        highlights.append(
+            {
+                "id": "mcp_poor_recovery",
+                "kind": "anomaly",
+                "severity": "critical" if rec_pct < 25.0 else "warning",
+                "title": "Poor Tool Failure Recovery",
+                "metric": f"{worst_rec['tool_name']} ({rec_pct:.0f}% recovered)",
+                "detail": (
+                    f"Only {int(worst_rec.get('followed_by_success', 0) or 0):,} of "
+                    f"{int(worst_rec['eligible_failures']):,} failed {worst_rec['tool_name']} calls "
+                    f"recovered with a successful retry within 5 min (overall recovery {overall_recovery_pct:.1f}%)."
+                ),
+                "action": "Return clearer actionable errors to the agent or review tool permissions.",
+            }
+        )
+    elif total_eligible >= 5 and overall_recovery_pct is not None and overall_recovery_pct < 50.0:
+        highlights.append(
+            {
+                "id": "mcp_poor_recovery",
+                "kind": "anomaly",
+                "severity": "warning",
+                "title": "Low Overall Tool Recovery",
+                "metric": f"{overall_recovery_pct:.1f}% recovered",
+                "detail": (
+                    f"Across all tools, only {total_recovered:,} of {total_eligible:,} eligible failures "
+                    "were followed by a successful retry within 5 minutes."
+                ),
+                "action": "Inspect Same-Tool Follow-Up Outcomes above to isolate unrecovered failures.",
+            }
+        )
+
+    # 4. High-failure tool hotspots
+    high_fail_tools = [
+        t
+        for t in tool_hotspots
+        if t.get("failure_rate_pct") is not None
+        and int(t.get("calls", 0) or 0) >= 5
+        and int(t.get("failure_count", 0) or 0) > 0
+        and float(t["failure_rate_pct"]) >= 10.0
+    ]
+    if high_fail_tools:
+        top_fail = max(high_fail_tools, key=lambda t: (int(t["failure_count"]), float(t["failure_rate_pct"])))
+        fail_rate = float(top_fail["failure_rate_pct"])
+        highlights.append(
+            {
+                "id": "mcp_tool_failures",
+                "kind": "outlier",
+                "severity": "critical" if fail_rate >= 25.0 else "warning",
+                "title": "High Tool Failure Rate",
+                "metric": f"{top_fail['tool_name']} ({fail_rate:.1f}%)",
+                "detail": (
+                    f"{int(top_fail['failure_count']):,} of {int(top_fail['calls']):,} "
+                    f"{top_fail['tool_name']} executions failed."
+                ),
+                "action": "Click the failure count in Tool Latency & Error Hotspots to inspect failing sessions.",
+            }
+        )
+
+    # 5. Primary healthy MCP server summary
+    if servers and not failing_servers and not slow_servers:
+        busiest = servers[0]
+        succ_note = (
+            f" with {busiest['success_rate_pct']}% success rate"
+            if busiest.get("success_rate_pct") is not None
+            else ""
+        )
+        highlights.append(
+            {
+                "id": "mcp_server_health",
+                "kind": "benchmark",
+                "severity": "positive"
+                if (busiest.get("success_rate_pct") is not None and float(busiest["success_rate_pct"]) >= 95.0)
+                else "info",
+                "title": "Primary MCP Server",
+                "metric": str(busiest["server_name"]),
+                "detail": (
+                    f"{int(busiest.get('unique_users', 0) or 0):,} developers made "
+                    f"{int(busiest['calls']):,} calls to '{busiest['server_name']}' "
+                    f"({mcp_share_pct:.1f}% total MCP share){succ_note}."
+                ),
+            }
+        )
+    elif not servers and tool_hotspots and not high_fail_tools and not low_recovery_tools:
+        top_tool = max(tool_hotspots, key=lambda t: int(t.get("calls", 0) or 0))
+        highlights.append(
+            {
+                "id": "mcp_tool_health",
+                "kind": "benchmark",
+                "severity": "info",
+                "title": "Most-Used Tool",
+                "metric": str(top_tool["tool_name"]),
+                "detail": f"{int(top_tool['calls']):,} executions of {top_tool['tool_name']} across {total_tool_calls:,} total tool calls.",
+            }
+        )
+
+    if failing_servers or low_recovery_tools:
+        issues: list[str] = []
+        if failing_servers:
+            issues.append(f"{len(failing_servers)} failing MCP server{'s' if len(failing_servers) != 1 else ''}")
+        if low_recovery_tools:
+            issues.append(f"{len(low_recovery_tools)} low-recovery tool{'s' if len(low_recovery_tools) != 1 else ''}")
+        headline = f"{' and '.join(issues).capitalize()} flagged across {total_tool_calls:,} tool events ({mcp_share_pct:.1f}% MCP)."
+    elif total_mcp_calls > 0 and servers:
+        headline = (
+            f"{mcp_share_pct:.1f}% of {total_tool_calls:,} tool events used {unique_servers:,} MCP "
+            f"server{'s' if unique_servers != 1 else ''}; top server is {servers[0]['server_name']}."
+        )
+    else:
+        headline = f"{total_tool_calls:,} tool events recorded in this {days}-day period with no MCP-tagged server calls."
+
+    return {
+        "headline": headline,
+        "highlights": highlights,
+        "metrics": {
+            "mcp_share_pct": round(mcp_share_pct, 1),
+            "unique_servers": unique_servers,
+            "failing_server_count": len(failing_servers),
+            "slow_server_count": len(slow_servers),
+            "overall_recovery_rate_pct": overall_recovery_pct,
+            "low_recovery_tool_count": len(low_recovery_tools),
+            "high_failure_tool_count": len(high_fail_tools),
+        },
+    }
+
+
+def compute_productivity_insights(data: dict[str, Any], days: int = 30) -> dict[str, Any]:
+    """Compute delivery/PR trends, CI/merge outcomes, session depth, and code-churn insights."""
+    productivity = data.get("productivity", {})
+    summary = productivity.get("summary", {})
+    daily = productivity.get("daily", [])
+    by_team = productivity.get("by_team", [])
+    sess = data.get("session_depth", {})
+    sess_summary = sess.get("summary", {})
+    sess_buckets = sess.get("buckets", [])
+    delivery_outcomes = data.get("delivery_outcomes", [])
+
+    loc_added = int(summary.get("loc_added", 0) or 0)
+    loc_removed = int(summary.get("loc_removed", 0) or 0)
+    net_loc = int(summary.get("net_loc", loc_added - loc_removed) or 0)
+    commits = int(summary.get("commits", 0) or 0)
+    prs = int(summary.get("prs", 0) or 0)
+    tool_events = int(summary.get("tool_events", 0) or 0)
+    successful_tools = int(summary.get("successful_tools", 0) or 0)
+
+    total_sessions = int(sess_summary.get("total_sessions", 0) or 0)
+    median_turns = float(sess_summary.get("median_turns", 0.0) or 0.0)
+    p90_turns = float(sess_summary.get("p90_turns", 0.0) or 0.0)
+    avg_duration_min = float(sess_summary.get("avg_duration_min", 0.0) or 0.0)
+    model_observed = int(sess_summary.get("model_observed_sessions", 0) or 0)
+    multi_model = int(sess_summary.get("multi_model_sessions", 0) or 0)
+    multi_model_share_pct = round((multi_model / model_observed) * 100.0, 1) if model_observed > 0 else 0.0
+
+    short_sessions = sum(int(b.get("sessions", 0) or 0) for b in sess_buckets if b.get("bucket") == "1-2 turns")
+    short_session_pct = round((short_sessions / total_sessions) * 100.0, 1) if total_sessions > 0 else 0.0
+    tool_success_rate_pct = (
+        round((successful_tools / tool_events) * 100.0, 1)
+        if tool_events > 0 and successful_tools > 0
+        else None
+    )
+
+    total_imported_prs = sum(int(r.get("pull_requests", 0) or 0) for r in delivery_outcomes)
+    total_settled = sum(int(r.get("settled", 0) or 0) for r in delivery_outcomes)
+    total_merged = sum(int(r.get("merged", 0) or 0) for r in delivery_outcomes)
+    ci_known = sum(int(r.get("ci_known", 0) or 0) for r in delivery_outcomes)
+    ci_passed = sum(int(r.get("ci_passed", 0) or 0) for r in delivery_outcomes)
+    deployments = sum(int(r.get("deployments", 0) or 0) for r in delivery_outcomes)
+    fail_known = sum(int(r.get("failure_known", 0) or 0) for r in delivery_outcomes)
+    failed_deploys = sum(int(r.get("failed", 0) or 0) for r in delivery_outcomes)
+
+    pr_merge_rate_pct = round((total_merged / total_settled) * 100.0, 1) if total_settled > 0 else None
+    ci_pass_rate_pct = round((ci_passed / ci_known) * 100.0, 1) if ci_known > 0 else None
+    deploy_failure_rate_pct = round((failed_deploys / fail_known) * 100.0, 1) if fail_known > 0 else None
+
+    highlights: list[dict[str, Any]] = []
+
+    if (
+        total_sessions == 0
+        and loc_added == 0
+        and loc_removed == 0
+        and commits == 0
+        and prs == 0
+        and tool_events == 0
+        and not delivery_outcomes
+    ):
+        return {
+            "headline": f"No code output, tool activity, or session telemetry recorded in this {days}-day period.",
+            "highlights": [],
+            "metrics": {
+                "loc_trend_pct": None,
+                "pr_trend_pct": None,
+                "short_session_pct": 0.0,
+                "multi_model_share_pct": 0.0,
+                "tool_success_rate_pct": None,
+                "pr_merge_rate_pct": None,
+                "ci_pass_rate_pct": None,
+                "deploy_failure_rate_pct": None,
+            },
+        }
+
+    # 1. Daily PR & LOC half-window trends
+    loc_trend_pct: float | None = None
+    pr_trend_pct: float | None = None
+    if len(daily) >= 6:
+        mid = len(daily) // 2
+        first_loc = _mean([float(d.get("loc_added", 0) or 0) for d in daily[:mid]])
+        second_loc = _mean([float(d.get("loc_added", 0) or 0) for d in daily[mid:]])
+        if first_loc > 0:
+            loc_trend_pct = round(((second_loc - first_loc) / first_loc) * 100.0, 1)
+
+        first_prs = _mean([float(d.get("prs", 0) or 0) for d in daily[:mid]])
+        second_prs = _mean([float(d.get("prs", 0) or 0) for d in daily[mid:]])
+        if prs >= 4 and first_prs > 0:
+            pr_trend_pct = round(((second_prs - first_prs) / first_prs) * 100.0, 1)
+
+    if pr_trend_pct is not None and abs(pr_trend_pct) >= 15.0:
+        highlights.append(
+            {
+                "id": "productivity_pr_trend",
+                "kind": "trend",
+                "severity": "positive" if pr_trend_pct >= 15.0 else "warning",
+                "title": "Pull Request Output Trend",
+                "metric": f"{pr_trend_pct:+.1f}% ({prs:,} PRs)",
+                "detail": (
+                    f"Agent-reported pull requests shifted {pr_trend_pct:+.1f}% between the first and second halves "
+                    f"of the {days}-day window ({commits:,} total commits)."
+                ),
+                "action": "Review Productivity by Team below to see which teams slowed down."
+                if pr_trend_pct <= -15.0
+                else None,
+            }
+        )
+    elif loc_trend_pct is not None and abs(loc_trend_pct) >= 20.0:
+        highlights.append(
+            {
+                "id": "productivity_loc_trend",
+                "kind": "trend",
+                "severity": "positive" if loc_trend_pct >= 20.0 else "info",
+                "title": "Code Output Trend",
+                "metric": f"{loc_trend_pct:+.1f}% LOC added",
+                "detail": (
+                    f"Daily lines added shifted {loc_trend_pct:+.1f}% across the {days}-day window "
+                    f"(+{loc_added:,} added, -{loc_removed:,} removed)."
+                ),
+            }
+        )
+
+    # 2. Imported delivery outcomes (CI pass rate, PR merge rate, deployment failure rate)
+    if ci_pass_rate_pct is not None and ci_known >= 3 and ci_pass_rate_pct < 80.0:
+        highlights.append(
+            {
+                "id": "productivity_ci_pass_rate",
+                "kind": "anomaly",
+                "severity": "critical" if ci_pass_rate_pct < 60.0 else "warning",
+                "title": "Low First-Pass CI Rate",
+                "metric": f"{ci_pass_rate_pct:.1f}% ({ci_passed:,}/{ci_known:,})",
+                "detail": (
+                    f"Only {ci_passed:,} of {ci_known:,} PRs with CI status passed on their first check "
+                    f"({total_imported_prs:,} imported PRs)."
+                ),
+                "action": "Tighten project test commands or repository instructions given to coding agents.",
+            }
+        )
+    elif pr_merge_rate_pct is not None and total_settled >= 3:
+        highlights.append(
+            {
+                "id": "productivity_delivery_merge_rate",
+                "kind": "benchmark",
+                "severity": "positive" if pr_merge_rate_pct >= 75.0 else ("warning" if pr_merge_rate_pct < 50.0 else "info"),
+                "title": "PR Merge Rate",
+                "metric": f"{pr_merge_rate_pct:.1f}% merged",
+                "detail": (
+                    f"{total_merged:,} of {total_settled:,} settled pull requests merged"
+                    + (f" ({ci_pass_rate_pct:.1f}% first-pass CI)." if ci_pass_rate_pct is not None else ".")
+                ),
+                "action": "Review unmerged PR feedback to improve prompt templates."
+                if pr_merge_rate_pct < 50.0
+                else None,
+            }
+        )
+
+    if deploy_failure_rate_pct is not None and fail_known >= 3 and deploy_failure_rate_pct >= 15.0:
+        highlights.append(
+            {
+                "id": "productivity_deploy_failures",
+                "kind": "anomaly",
+                "severity": "critical" if deploy_failure_rate_pct >= 30.0 else "warning",
+                "title": "Elevated Deployment Failure Rate",
+                "metric": f"{deploy_failure_rate_pct:.1f}% ({failed_deploys:,}/{fail_known:,})",
+                "detail": f"{failed_deploys:,} of {fail_known:,} deployments with recorded outcome failed.",
+                "action": "Audit pre-merge checks and deployment verification for agent-authored changes.",
+            }
+        )
+
+    # 3. Session depth & shallow-session share
+    if total_sessions > 0:
+        if short_session_pct >= 55.0 and total_sessions >= 5:
+            highlights.append(
+                {
+                    "id": "productivity_shallow_sessions",
+                    "kind": "opportunity",
+                    "severity": "info",
+                    "title": "High Share of 1–2 Turn Sessions",
+                    "metric": f"{short_session_pct:.0f}% shallow",
+                    "detail": (
+                        f"{short_sessions:,} of {total_sessions:,} sessions finished within 2 turns "
+                        f"(median {median_turns} turns, P90 {p90_turns} turns)."
+                    ),
+                    "action": "Route short Q&A sessions to lighter models to cut latency and token spend.",
+                }
+            )
+        else:
+            highlights.append(
+                {
+                    "id": "session_depth",
+                    "kind": "benchmark",
+                    "severity": "positive" if median_turns >= 5.0 else "info",
+                    "title": "Session Depth",
+                    "metric": f"{median_turns:g} median turns",
+                    "detail": (
+                        f"Across {total_sessions:,} recorded sessions, 90% finished within {p90_turns:g} turns "
+                        f"(avg {avg_duration_min:g} min)."
+                    ),
+                }
+            )
+
+    # 4. Tool execution reliability
+    if tool_events >= 10 and tool_success_rate_pct is not None and tool_success_rate_pct < 85.0:
+        highlights.append(
+            {
+                "id": "productivity_tool_reliability",
+                "kind": "outlier",
+                "severity": "warning",
+                "title": "Low Tool Execution Success",
+                "metric": f"{tool_success_rate_pct:.1f}%",
+                "detail": (
+                    f"Only {successful_tools:,} of {tool_events:,} tool executions succeeded in this {days}-day window."
+                ),
+                "action": "Open MCP → Tool Latency & Error Hotspots to isolate failing tools.",
+            }
+        )
+
+    # 5. Code churn / team output concentration
+    if loc_added > 0 or loc_removed > 0:
+        churn_ratio = (loc_removed / loc_added) if loc_added > 0 else None
+        if churn_ratio is not None and churn_ratio >= 0.75 and (loc_added + loc_removed) >= 500:
+            highlights.append(
+                {
+                    "id": "productivity_high_churn",
+                    "kind": "trend",
+                    "severity": "info",
+                    "title": "High Refactor & Code Churn Ratio",
+                    "metric": f"{churn_ratio:.2f}× removed/added",
+                    "detail": (
+                        f"Agents removed {loc_removed:,} lines alongside {loc_added:,} added "
+                        f"(net {net_loc:+,} LOC), reflecting cleanup or refactoring work."
+                    ),
+                }
+            )
+        elif len(by_team) >= 2 and loc_added > 0:
+            top_team = max(by_team, key=lambda t: int(t.get("loc_added", 0) or 0))
+            top_share = round((int(top_team["loc_added"]) / loc_added) * 100.0, 1)
+            if top_share >= 60.0:
+                highlights.append(
+                    {
+                        "id": "productivity_team_concentration",
+                        "kind": "benchmark",
+                        "severity": "info",
+                        "title": "Top Code-Output Team",
+                        "metric": f"{top_team['team_name']} ({top_share:.0f}%)",
+                        "detail": (
+                            f"{top_team['team_name']} produced {top_share:.1f}% of reported lines added "
+                            f"(+{int(top_team['loc_added']):,} LOC, {int(top_team.get('prs', 0) or 0):,} PRs)."
+                        ),
+                    }
+                )
+
+    if loc_added > 0 or loc_removed > 0:
+        delivery_note = f" ({commits:,} commits, {prs:,} PRs)." if (commits > 0 or prs > 0) else "."
+        headline = f"Net {net_loc:+,} LOC across {total_sessions:,} sessions{delivery_note}"
+    elif total_sessions > 0:
+        headline = f"{total_sessions:,} coding sessions (median {median_turns:g} turns) and {tool_events:,} tool executions."
+    else:
+        headline = f"{total_imported_prs:,} imported pull requests and {deployments:,} deployments recorded."
+
+    return {
+        "headline": headline,
+        "highlights": highlights,
+        "metrics": {
+            "loc_trend_pct": loc_trend_pct,
+            "pr_trend_pct": pr_trend_pct,
+            "short_session_pct": short_session_pct,
+            "multi_model_share_pct": multi_model_share_pct,
+            "tool_success_rate_pct": tool_success_rate_pct,
+            "pr_merge_rate_pct": pr_merge_rate_pct,
+            "ci_pass_rate_pct": ci_pass_rate_pct,
+            "deploy_failure_rate_pct": deploy_failure_rate_pct,
         },
     }

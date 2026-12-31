@@ -23,7 +23,10 @@ from metis.analytics.insights import (
     compute_adoption_insights,
     compute_cache_insights,
     compute_content_capture_insights,
+    compute_mcp_insights,
     compute_platform_health_insights,
+    compute_productivity_insights,
+    compute_reliability_insights,
     compute_seat_insights,
     compute_spend_insights,
 )
@@ -1413,9 +1416,9 @@ class AnalyticsRepository:
                 }}
                 for row in periods
             ]
-            result["insights"] = compute_adoption_insights(result)
         else:
             result["periods"] = periods
+        result["insights"] = compute_adoption_insights(result, interval=interval)
         return result
 
     async def get_user_detail(
@@ -4609,6 +4612,13 @@ class AnalyticsRepository:
                     *delivery_params,
                 )
                 result["delivery_outcomes"] = [dict(row) for row in delivery_rows]
+
+            if section in (None, "productivity"):
+                result["productivity_insights"] = compute_productivity_insights(result, span_days)
+            if section in (None, "mcp"):
+                result["mcp_insights"] = compute_mcp_insights(result, span_days)
+            if section in (None, "reliability", "reliability_overview"):
+                result["reliability_insights"] = compute_reliability_insights(result, span_days)
 
         return result
 

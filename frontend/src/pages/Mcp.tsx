@@ -1,4 +1,4 @@
-import { mcpFindings } from "../lib/reportFindings";
+import { mcpFindings, mcpHeadline } from "../lib/reportFindings";
 import { useMemo } from "react";
 import { DrilldownLink } from "../components/DrilldownLink";
 import { ExporterMetricsTable } from "../components/ExporterMetricsTable";
@@ -15,6 +15,7 @@ export function Mcp({
   tool_hotspots: toolHotspots,
   exporter_mcp: exporterMetrics = [],
   exporter_mcp_latency: exporterLatency = [],
+  mcp_insights: mcpInsights,
   canConfigure = true,
   hasActiveFilters = false,
   onClearFilters,
@@ -182,7 +183,8 @@ export function Mcp({
 
   const exporterCallRows = exporterMetrics.filter((row) => row.metric_name === "mcp_calls");
   const exporterCalls = exporterCallRows.reduce((total, row) => total + row.total, 0);
-  const highlights = mcpFindings({ mcp, tool_hotspots: toolHotspots });
+  const highlights = mcpFindings({ mcp, tool_hotspots: toolHotspots, mcp_insights: mcpInsights });
+  const headline = mcpHeadline({ mcp, mcp_insights: mcpInsights });
   const isEmptyReport =
     mcp.summary.total_tool_calls === 0 &&
     exporterMetrics.length === 0 &&
@@ -225,7 +227,7 @@ export function Mcp({
       <InsightsPanel
         storageKey="mcp"
         title="MCP Insights"
-        headline={mcp.summary.total_tool_calls > 0 ? `${mcp.summary.mcp_share_pct}% of individual tool events were tagged as MCP.` : "No individual tool events in this date range."}
+        headline={headline}
         highlights={highlights}
       />
 

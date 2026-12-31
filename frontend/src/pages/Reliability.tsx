@@ -1,4 +1,4 @@
-import { reliabilityFindings } from "../lib/reportFindings";
+import { reliabilityFindings, reliabilityHeadline } from "../lib/reportFindings";
 import { useMemo } from "react";
 import { Bar, CartesianGrid, ComposedChart, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { DrilldownLink } from "../components/DrilldownLink";
@@ -106,6 +106,7 @@ export function Reliability({
   client_versions: clientVersions,
   analyticsFilters,
   telemetry_coverage: coverage = [],
+  reliability_insights: reliabilityInsights,
   canConfigure = true,
   hasActiveFilters = false,
   onClearFilters,
@@ -380,7 +381,14 @@ export function Reliability({
       sortValue: (r) => r.last_seen_at, render: (r) => r.last_seen_at ? formatDateTime(r.last_seen_at, appSettings) : "—" },
   ];
 
-  const highlights = reliabilityFindings({ latency_reliability: latencyRel });
+  const highlights = reliabilityFindings({
+    latency_reliability: latencyRel,
+    reliability_insights: reliabilityInsights,
+  });
+  const headline = reliabilityHeadline({
+    latency_reliability: latencyRel,
+    reliability_insights: reliabilityInsights,
+  });
   const isEmptyReport =
     latencyRel.summary.total_requests === 0 &&
     latencyRel.summary.total_errors === 0 &&
@@ -426,7 +434,7 @@ export function Reliability({
       <InsightsPanel
         storageKey="reliability"
         title="Reliability Insights"
-        headline={latencyRel.summary.total_requests + latencyRel.summary.total_errors > 0 ? `API error rate of ${latencyRel.summary.error_rate_pct}% for this date range.` : "No API request or error telemetry in this date range."}
+        headline={headline}
         highlights={highlights}
       />
 

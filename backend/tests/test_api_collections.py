@@ -1,11 +1,23 @@
 import importlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 import yaml
+
+
+def test_generator_uses_its_checkout_even_with_a_stale_install(tmp_path):
+    source = Path(__file__).resolve().parents[2] / "api" / "collections"
+    (tmp_path / "metis.py").write_text("raise RuntimeError('stale checkout')")
+    subprocess.run(
+        [sys.executable, str(source / "generate.py"), "--check"],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(tmp_path)},
+        check=True,
+    )
 
 
 def test_collection_refresh_follows_openapi_without_example_overrides(monkeypatch, tmp_path):
