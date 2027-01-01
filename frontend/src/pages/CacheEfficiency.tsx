@@ -10,12 +10,13 @@ import {
   YAxis,
 } from "recharts";
 import { Database, Gauge, PiggyBank, Sparkles } from "lucide-react";
-import { Button, DataTable, EmptyState, InsightsPanel, KpiCard, ReportSkeleton, type Column } from "../components/ui";
+import { Button, DataTable, EmptyState, InfoTooltip, InsightsPanel, KpiCard, ReportSkeleton, type Column } from "../components/ui";
 import { ChartCard } from "../components/ui/ChartCard";
 import { api, formatCacheSavings, formatNumber, formatMoney, type CacheResponse } from "../lib/api";
 import { DrilldownLink } from "../components/DrilldownLink";
 import { useChartTheme } from "../lib/chartTheme";
 import { useAppSettings, useLocalization } from "../lib/localization";
+import { buildPctDelta, buildPpDelta, windowDeltaContext } from "../lib/periodDelta";
 import { resolveReportEmptyState } from "../lib/reportStates";
 
 import { AnalyticsError } from "../components/AnalyticsError";
@@ -80,6 +81,7 @@ export function CacheEfficiency({
   const { data, failed, retry } = useAnalyticsData(load);
 
   const [fullCacheScale, setFullCacheScale] = useState(false);
+  const [comparePrevious, setComparePrevious] = useState(false);
   const orgHitRatio = data?.summary.cache_hit_ratio_pct ?? 0;
   const targetHitPct = appSettings.cache_hit_target_pct || data?.insights?.metrics.target_hit_ratio_pct || 70;
 
@@ -357,12 +359,34 @@ export function CacheEfficiency({
   const dailySeries = useMemo(() => {
     if (!data) return [];
     const anomSet = new Set((data.insights?.anomalies ?? []).map((a) => a.day));
-    return data.daily.map((d) => ({
-      ...d,
-      anomaly_hit_ratio: anomSet.has(d.day) ? d.cache_hit_ratio_pct : null,
-    }));
-  }, [data]);
-  const lowestRatio = dailySeries.reduce((min, day) => Math.min(min, day.cache_hit_ratio_pct), 100);
+    const prevMap = new Map(
+      (data.previous_daily ?? []).map((d) => [d.aligned_day ?? d.day, d])
+    );
+    const currMap = new Map(data.daily.map((d) => [d.day, d]));
+    const daysList = comparePrevious
+      ? Array.from(new Set([...currMap.keys(), ...prevMap.keys()])).sort()
+      : data.daily.map((d) => d.day);
+    return daysList.map((day) => {
+      const curr = currMap.get(day);
+      const prev = prevMap.get(day);
+      const hitRatio = curr ? curr.cache_hit_ratio_pct : null;
+      return {
+        day,
+        cache_hit_ratio_pct: hitRatio,
+        cache_read_tokens: curr ? curr.cache_read_tokens : 0,
+        prev_cache_hit_ratio_pct: comparePrevious ? (prev ? prev.cache_hit_ratio_pct : null) : null,
+        anomaly_hit_ratio: curr && anomSet.has(day) ? curr.cache_hit_ratio_pct : null,
+      };
+    });
+  }, [data, comparePrevious]);
+  const lowestRatio = dailySeries.reduce((min, day) => {
+    let next = min;
+    if (day.cache_hit_ratio_pct !== null) next = Math.min(next, day.cache_hit_ratio_pct);
+    if (comparePrevious && day.prev_cache_hit_ratio_pct !== null) {
+      next = Math.min(next, day.prev_cache_hit_ratio_pct);
+    }
+    return next;
+  }, 100);
   const canFocusScale = dailySeries.length > 0 && lowestRatio >= 85;
   const hitRatioFloor = canFocusScale && !fullCacheScale ? Math.min(95, Math.floor(lowestRatio) - 1) : 0;
   const targetInView = targetHitPct >= hitRatioFloor;
@@ -380,9 +404,19 @@ export function CacheEfficiency({
     );
   }
 
-  const { summary } = data;
+  const { summary, previous_summary: prevSummary } = data;
+  const windowDays = data.days ?? days;
+  const deltaContext = windowDeltaContext(windowDays);
+  const hasPromptTokens =
+    summary.cache_read_tokens + summary.cache_creation_tokens + summary.uncached_input_tokens > 0;
+  const currSavingsPriced =
+    summary.cache_read_tokens > 0 && (summary.priced_cache_reads ?? summary.cache_read_tokens) > 0;
+  const prevSavingsPriced =
+    prevSummary != null &&
+    prevSummary.cache_read_tokens > 0 &&
+    (prevSummary.priced_cache_reads ?? prevSummary.cache_read_tokens) > 0;
   const isEmptyReport =
-    summary.cache_read_tokens + summary.cache_creation_tokens + summary.uncached_input_tokens === 0 &&
+    !hasPromptTokens &&
     data.by_user.length === 0 &&
     (data.by_team ?? []).length === 0 &&
     (data.by_model ?? []).length === 0;
@@ -398,8 +432,12 @@ export function CacheEfficiency({
         <KpiCard
           label="Org Cache Hit Ratio"
           tooltipKey="cache_hit_ratio"
-          value={summary.cache_read_tokens + summary.cache_creation_tokens + summary.uncached_input_tokens > 0
-            ? `${summary.cache_hit_ratio_pct}%` : "—"}
+          value={hasPromptTokens ? `${summary.cache_hit_ratio_pct}%` : "—"}
+          delta={buildPpDelta(
+            hasPromptTokens ? summary.cache_hit_ratio_pct : null,
+            prevSummary?.cache_hit_ratio_pct,
+            { context: deltaContext, polarity: "up-good", metricLabel: "Cache hit ratio" }
+          )}
           subtext="cache_read / all prompt tokens"
           accent={summary.cache_hit_ratio_pct >= targetHitPct ? "emerald" : "amber"}
           icon={<Gauge className="h-4 w-4" />}
@@ -408,14 +446,26 @@ export function CacheEfficiency({
           label="Estimated Cache Savings"
           tooltipKey="cache_savings_usd"
           value={formatCacheSavings(summary.estimated_savings_usd, summary.cache_read_tokens, summary.priced_cache_reads)}
+          delta={buildPctDelta(
+            currSavingsPriced ? summary.estimated_savings_usd : null,
+            prevSavingsPriced ? prevSummary?.estimated_savings_usd : null,
+            { context: deltaContext, polarity: "up-good", metricLabel: "Estimated cache savings" }
+          )}
           subtext={summary.priced_cache_reads !== undefined && summary.priced_cache_reads < summary.cache_read_tokens
             ? `${formatNumber(summary.cache_read_tokens - summary.priced_cache_reads)} read tokens unpriced`
             : "Compared with uncached input rates"}
           accent="emerald"
           icon={<PiggyBank className="h-4 w-4" />}
         />
-        <KpiCard label="Net Cache Savings" tooltipKey="cache_net_savings"
+        <KpiCard
+          label="Net Cache Savings"
+          tooltipKey="cache_net_savings"
           value={summary.net_cache_savings_usd == null ? "Unavailable" : formatMoney(summary.net_cache_savings_usd)}
+          delta={buildPctDelta(summary.net_cache_savings_usd, prevSummary?.net_cache_savings_usd, {
+            context: deltaContext,
+            polarity: "up-good",
+            metricLabel: "Net cache savings",
+          })}
           subtext="After incremental cache-write cost"
           accent={summary.net_cache_savings_usd != null && summary.net_cache_savings_usd < 0 ? "amber" : "default"}
         />
@@ -423,6 +473,11 @@ export function CacheEfficiency({
           label="Cache Read Tokens"
           tooltipKey="cache_read_tokens"
           value={formatNumber(summary.cache_read_tokens)}
+          delta={buildPctDelta(summary.cache_read_tokens, prevSummary?.cache_read_tokens, {
+            context: deltaContext,
+            polarity: "up-good",
+            metricLabel: "Cache read tokens",
+          })}
           subtext="Observed cached input"
           icon={<Sparkles className="h-4 w-4" />}
         />
@@ -430,6 +485,11 @@ export function CacheEfficiency({
           label="Uncached Input Tokens"
           tooltipKey="uncached_input_tokens"
           value={formatNumber(summary.uncached_input_tokens)}
+          delta={buildPctDelta(summary.uncached_input_tokens, prevSummary?.uncached_input_tokens, {
+            context: deltaContext,
+            polarity: "neutral",
+            metricLabel: "Uncached input tokens",
+          })}
           subtext={`Cache writes: ${formatNumber(summary.cache_creation_tokens)}`}
           icon={<Database className="h-4 w-4" />}
         />
@@ -463,12 +523,14 @@ export function CacheEfficiency({
           headers: [
             "Day",
             "Cache Hit Ratio (%)",
+            ...(comparePrevious ? ["Previous Period Hit Ratio (%)"] : []),
             "Cache Read Tokens",
             "Anomaly",
           ],
           rows: dailySeries.map((d) => [
             d.day,
             d.cache_hit_ratio_pct,
+            ...(comparePrevious ? [d.prev_cache_hit_ratio_pct] : []),
             d.cache_read_tokens,
             d.anomaly_hit_ratio !== null ? "Yes" : "No",
           ]),
@@ -476,11 +538,27 @@ export function CacheEfficiency({
         subtitle={hitRatioFloor > 0
           ? `Focused scale ${hitRatioFloor}–100%.${targetInView ? "" : ` The ${targetHitPct}% target is below this range.`}`
           : undefined}
-        headerRight={canFocusScale && (
-          <Button type="button" variant="secondary" aria-pressed={fullCacheScale}
-            title={getTooltip("cache_ratio_scale").text} onClick={() => setFullCacheScale((full) => !full)}>
-            Full scale
-          </Button>
+        headerRight={(
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-1">
+              <Button
+                type="button"
+                variant="secondary"
+                aria-pressed={comparePrevious}
+                title={getTooltip("compare_previous_period").text}
+                onClick={() => setComparePrevious((prev) => !prev)}
+              >
+                Compare previous period
+              </Button>
+              <InfoTooltip tooltipKey="compare_previous_period" />
+            </div>
+            {canFocusScale && (
+              <Button type="button" variant="secondary" aria-pressed={fullCacheScale}
+                title={getTooltip("cache_ratio_scale").text} onClick={() => setFullCacheScale((full) => !full)}>
+                Full scale
+              </Button>
+            )}
+          </div>
         )}
         isEmpty={dailySeries.length === 0}
         emptyMessage="No prompt cache telemetry in the selected period."
@@ -528,7 +606,20 @@ export function CacheEfficiency({
                 stroke={chartTheme.series.emerald}
                 strokeWidth={2}
                 dot={{ r: 3 }}
+                connectNulls={false}
               />
+              {comparePrevious && (
+                <Line
+                  type="monotone"
+                  dataKey="prev_cache_hit_ratio_pct"
+                  name="Previous period"
+                  stroke={chartTheme.series.slate}
+                  strokeDasharray="4 4"
+                  strokeWidth={2}
+                  dot={false}
+                  connectNulls
+                />
+              )}
               {dailySeries.some((day) => day.anomaly_hit_ratio !== null) && <Line
                 type="monotone"
                 dataKey="anomaly_hit_ratio"

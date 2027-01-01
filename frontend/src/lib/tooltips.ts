@@ -1618,6 +1618,10 @@ const TOOLTIPS = {
     title: "API Errors by HTTP Status",
     text: "Groups failed API calls by recorded HTTP status code (400, 401/403, 429, 5xx) without storing prompt or response content.",
   },
+  compare_previous_period: {
+    title: "Compare previous period",
+    text: "Overlays the immediately preceding date window of equal length as a dashed line aligned day-for-day against the current period.",
+  },
 } as const satisfies Record<string, TooltipEntry>;
 
 export type TooltipKey = keyof typeof TOOLTIPS;

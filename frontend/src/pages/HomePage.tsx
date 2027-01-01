@@ -7,6 +7,7 @@ import { Button, EmptyState, InfoTooltip, InsightsPanel, KpiCard, PageHeading, R
 import { api, formatNumber, type SetupResponse } from "../lib/api";
 import { useChartTheme } from "../lib/chartTheme";
 import { useLocalization } from "../lib/localization";
+import { buildPctDelta, windowDeltaContext } from "../lib/periodDelta";
 import { useAnalyticsData } from "../lib/useAnalyticsData";
 
 interface Props {
@@ -48,7 +49,9 @@ export function HomePage({
     [days, team, agent, startDate, endDate]
   ));
   const daily = activity?.periods ?? [];
-  const requests = daily.reduce((sum, day) => sum + day.requests, 0);
+  const requests = activity?.summary?.requests ?? daily.reduce((sum, day) => sum + day.requests, 0);
+  const windowDays = activity?.days ?? days;
+  const deltaContext = windowDeltaContext(windowDays);
   const hasActivity = requests > 0 || (activity?.total_tool_calls ?? 0) > 0 || daily.some((day) => day.active_users > 0);
   const hasConfiguredAgents = Boolean(setup?.observed_agents.length || setup?.onboarding_completed);
   const captureEnabled = canConfigure && setup?.privacy_mode === "full_capture";
@@ -81,10 +84,35 @@ export function HomePage({
               label="Active Licensed Seats (30d)"
               tooltipKey="active_seats_overview"
               value={seats ? `${seats.summary.active_30d} / ${seats.summary.licensed_seats}` : "—"}
+              delta={seats ? buildPctDelta(seats.summary.active_30d, seats.previous_summary?.active_30d, {
+                context: "vs prior 30d",
+                polarity: "up-good",
+                metricLabel: "Active licensed seats",
+              }) : undefined}
               subtext={seats ? `${seats.summary.utilization_pct.toFixed(0)}% utilization` : undefined}
             />
-            <KpiCard label="API Requests" tooltipKey="api_requests" value={activity ? formatNumber(requests) : "—"} accent="indigo" />
-            <KpiCard label="Tool Calls" tooltipKey="tool_calls_count" value={activity ? formatNumber(activity.total_tool_calls) : "—"} accent="emerald" />
+            <KpiCard
+              label="API Requests"
+              tooltipKey="api_requests"
+              value={activity ? formatNumber(requests) : "—"}
+              delta={activity ? buildPctDelta(requests, activity.previous_summary?.requests, {
+                context: deltaContext,
+                polarity: "neutral",
+                metricLabel: "API requests",
+              }) : undefined}
+              accent="indigo"
+            />
+            <KpiCard
+              label="Tool Calls"
+              tooltipKey="tool_calls_count"
+              value={activity ? formatNumber(activity.total_tool_calls) : "—"}
+              delta={activity ? buildPctDelta(activity.total_tool_calls, activity.previous_summary?.total_tool_calls, {
+                context: deltaContext,
+                polarity: "neutral",
+                metricLabel: "Tool calls",
+              }) : undefined}
+              accent="emerald"
+            />
           </div>
 
           {groups.length > 0 && (

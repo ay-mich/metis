@@ -226,30 +226,42 @@ export interface SeatRow {
 
 export interface SeatsResponse {
   summary: SeatSummary;
+  previous_summary?: {
+    active_30d: number;
+    utilization_pct: number;
+  };
   seats: SeatRow[];
   insights?: SeatInsights;
 }
 
+export interface SpendSummary {
+  total_cost_usd: number;
+  cost_coverage?: CostCoverage;
+  total_requests: number;
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+}
+
+export interface SpendDailyPoint {
+  day: string;
+  aligned_day?: string;
+  cost_usd: number;
+  cost_coverage?: CostCoverage;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+}
+
 export interface SpendResponse {
-  summary: {
-    total_cost_usd: number;
-    cost_coverage?: CostCoverage;
-    total_requests: number;
-    total_tokens: number;
-    input_tokens: number;
-    output_tokens: number;
-    cache_read_tokens: number;
-    cache_creation_tokens: number;
-  };
-  daily: Array<{
-    day: string;
-    cost_usd: number;
-    cost_coverage?: CostCoverage;
-    input_tokens: number;
-    output_tokens: number;
-    cache_read_tokens: number;
-    cache_creation_tokens: number;
-  }>;
+  days?: number;
+  summary: SpendSummary;
+  previous_summary?: SpendSummary;
+  daily: SpendDailyPoint[];
+  previous_daily?: SpendDailyPoint[];
   by_provider?: Array<{
     agent_type: string;
     active_users: number;
@@ -287,22 +299,32 @@ export interface SpendResponse {
   insights?: SpendInsights;
 }
 
+export interface CacheSummary {
+  cache_hit_ratio_pct: number;
+  estimated_savings_usd: number;
+  net_cache_savings_usd?: number | null;
+  priced_cache_reads?: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  uncached_input_tokens: number;
+}
+
+export interface CacheDailyPoint {
+  day: string;
+  aligned_day?: string;
+  cache_hit_ratio_pct: number;
+  cache_read_tokens: number;
+}
+
 export interface CacheResponse {
-  summary: {
-    cache_hit_ratio_pct: number;
-    estimated_savings_usd: number;
-    net_cache_savings_usd?: number | null;
-    priced_cache_reads?: number;
-    cache_read_tokens: number;
-    cache_creation_tokens: number;
-    uncached_input_tokens: number;
+  days?: number;
+  summary: CacheSummary;
+  previous_summary?: Omit<CacheSummary, "cache_hit_ratio_pct"> & {
+    cache_hit_ratio_pct: number | null;
   };
   session_phases?: { phase: "first" | "later"; requests: number; cache_reads: number; prompt_tokens: number }[];
-  daily: Array<{
-    day: string;
-    cache_hit_ratio_pct: number;
-    cache_read_tokens: number;
-  }>;
+  daily: CacheDailyPoint[];
+  previous_daily?: CacheDailyPoint[];
   by_user: Array<{
     user_identifier: string;
     display_name: string;
@@ -359,8 +381,23 @@ interface AdoptionPeriod {
   error_rate_pct: number;
 }
 
-export interface AdoptionResponse {
+export interface AdoptionWindowSummary {
+  active_users: number;
+  sessions: number;
+  sessions_per_user: number;
+  active_hours: number;
+  active_time_source: ActiveTimeSource;
+  requests: number;
+  errors: number;
+  error_rate_pct: number;
   total_tool_calls: number;
+}
+
+export interface AdoptionResponse {
+  days?: number;
+  total_tool_calls: number;
+  summary?: AdoptionWindowSummary;
+  previous_summary?: AdoptionWindowSummary;
   weekly?: Array<Omit<AdoptionPeriod, "period_start" | "active_users"> & { week_start: string; wau: number }>;
   periods?: AdoptionPeriod[];
   surfaces: Array<{
@@ -1212,6 +1249,16 @@ interface DeepInsightsResponse {
       tool_events: number;
       successful_tools: number;
     };
+    previous_summary?: {
+      loc_added: number;
+      loc_removed: number;
+      net_loc: number;
+      commits: number;
+      prs: number;
+      loc_per_commit: number;
+      tool_events: number;
+      successful_tools: number;
+    };
     daily: Array<{
       day: string;
       loc_added: number;
@@ -1233,6 +1280,18 @@ interface DeepInsightsResponse {
   };
   session_depth: {
     summary: {
+      total_sessions: number;
+      model_observed_sessions?: number;
+      multi_model_sessions?: number;
+      avg_turns: number;
+      median_turns: number;
+      p90_turns: number;
+      avg_cost_usd: number;
+      priced_sessions: number;
+      avg_tokens: number;
+      avg_duration_min: number;
+    };
+    previous_summary?: {
       total_sessions: number;
       model_observed_sessions?: number;
       multi_model_sessions?: number;
@@ -1303,6 +1362,16 @@ interface DeepInsightsResponse {
       p95_ms: number;
       p99_ms: number;
     };
+    previous_summary?: {
+      total_requests: number;
+      timed_requests: number;
+      total_errors: number;
+      rate_limit_errors: number;
+      error_rate_pct: number;
+      p50_ms: number;
+      p95_ms: number;
+      p99_ms: number;
+    };
     by_model: LatencyReliabilityRow[];
     daily: Array<{
       day: string;
@@ -1339,9 +1408,9 @@ interface DeepInsightsResponse {
 export interface DeepInsightSections {
   spend: Pick<DeepInsightsResponse, "reasoning" | "right_sizing" | "exporter_tokens" | "exporter_cost" | "imported_billing">;
   adoption: Pick<DeepInsightsResponse, "heatmap" | "cohorts" | "adoption_retention" | "adoption_mix" | "imported_adoption">;
-  productivity: Pick<DeepInsightsResponse, "productivity" | "session_depth" | "exporter_productivity" | "delivery_outcomes" | "productivity_insights">;
+  productivity: Pick<DeepInsightsResponse, "productivity" | "session_depth" | "exporter_productivity" | "delivery_outcomes" | "productivity_insights"> & { days?: number };
   mcp: Pick<DeepInsightsResponse, "mcp" | "tool_hotspots" | "exporter_mcp" | "exporter_mcp_latency" | "mcp_insights">;
-  reliability_overview: Pick<DeepInsightsResponse, "latency_reliability" | "client_versions" | "telemetry_coverage" | "reliability_insights">;
+  reliability_overview: Pick<DeepInsightsResponse, "latency_reliability" | "client_versions" | "telemetry_coverage" | "reliability_insights"> & { days?: number };
   reliability_exporter: Pick<DeepInsightsResponse, "exporter_latency" | "exporter_reliability_activity">;
 }
 

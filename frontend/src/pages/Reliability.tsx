@@ -13,6 +13,7 @@ import { getAgentLabel } from "../lib/agents";
 import { describeHttpErrorStatus } from "../lib/httpErrors";
 import { useChartTheme } from "../lib/chartTheme";
 import { formatDate, formatDateTime, useAppSettings, useLocalization } from "../lib/localization";
+import { buildPctDelta, buildPpDelta, windowDeltaContext } from "../lib/periodDelta";
 import { resolveReportEmptyState } from "../lib/reportStates";
 import type { AnalyticsFilters, ClientVersionRow, DeepInsightSections, LatencyReliabilityRow, TelemetryCoverageRow } from "../lib/api";
 
@@ -102,6 +103,7 @@ function ReliabilityTrends({ daily }: { daily: DeepInsightSections["reliability_
 }
 
 export function Reliability({
+  days,
   latency_reliability: latencyRel,
   client_versions: clientVersions,
   analyticsFilters,
@@ -396,6 +398,10 @@ export function Reliability({
     clientVersions.length === 0 &&
     coverage.length === 0;
   const emptyCopy = resolveReportEmptyState("reliability telemetry", hasActiveFilters);
+  const deltaContext = windowDeltaContext(days ?? analyticsFilters.days);
+  const prevSummary = latencyRel.previous_summary;
+  const currHasCalls = latencyRel.summary.total_requests + latencyRel.summary.total_errors > 0;
+  const prevHasCalls = Boolean(prevSummary && prevSummary.total_requests + prevSummary.total_errors > 0);
 
   return (
     <div className="space-y-6">
@@ -407,6 +413,11 @@ export function Reliability({
               ? `${Math.round(latencyRel.summary.p95_ms).toLocaleString()} ms`
               : "—"
           }
+          delta={buildPctDelta(
+            latencyRel.summary.p95_ms > 0 ? latencyRel.summary.p95_ms : null,
+            prevSummary && prevSummary.p95_ms > 0 ? prevSummary.p95_ms : null,
+            { context: deltaContext, polarity: "down-good", metricLabel: "Model P95 latency" }
+          )}
           subtext={
             latencyRel.summary.p50_ms > 0
               ? `${(latencyRel.summary.timed_requests ?? 0).toLocaleString()} of ${latencyRel.summary.total_requests.toLocaleString()} requests timed`
@@ -418,6 +429,11 @@ export function Reliability({
         <KpiCard
           label="Rate-Limit Errors (429/529)"
           value={latencyRel.summary.rate_limit_errors.toLocaleString()}
+          delta={buildPctDelta(latencyRel.summary.rate_limit_errors, prevSummary?.rate_limit_errors, {
+            context: deltaContext,
+            polarity: "down-good",
+            metricLabel: "Rate-limit errors",
+          })}
           subtext={`${latencyRel.summary.total_errors.toLocaleString()} total errors (${latencyRel.summary.error_rate_pct}% error rate)`}
           accent={latencyRel.summary.rate_limit_errors > 0 ? "amber" : "default"}
           tooltipKey="rate_limit_errors"
@@ -425,7 +441,12 @@ export function Reliability({
         />
         <KpiCard
           label="API Error Rate"
-          value={latencyRel.summary.total_requests + latencyRel.summary.total_errors > 0 ? `${latencyRel.summary.error_rate_pct}%` : "—"}
+          value={currHasCalls ? `${latencyRel.summary.error_rate_pct}%` : "—"}
+          delta={buildPpDelta(
+            currHasCalls ? latencyRel.summary.error_rate_pct : null,
+            prevHasCalls ? prevSummary?.error_rate_pct : null,
+            { context: deltaContext, polarity: "down-good", metricLabel: "API error rate" }
+          )}
           subtext={`${latencyRel.summary.total_errors.toLocaleString()} recorded API errors`}
           tooltipKey="reliability_error_rate"
         />

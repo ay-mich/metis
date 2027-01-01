@@ -365,6 +365,7 @@ class AnalyticsRepository:
         now = datetime.now(UTC)
         cutoff_7d = now - timedelta(days=7)
         cutoff_30d = now - timedelta(days=30)
+        cutoff_60d = now - timedelta(days=60)
         cutoff_dormant = now - timedelta(days=dormant_days)
         since_day, until_day, since_ts, until_ts, _span_days = _resolve_date_window(
             days, start_date, end_date, timezone
@@ -397,6 +398,9 @@ class AnalyticsRepository:
             if user_limit is not None:
                 params.append(user_limit)
                 limit_clause = f"LIMIT ${len(params)}"
+            params.extend([cutoff_60d.date(), cutoff_30d.date()])
+            cutoff_60d_param = f"${len(params) - 1}::date"
+            cutoff_30d_param = f"${len(params)}::date"
 
             rows = await conn.fetch(
                 f"""
@@ -411,6 +415,15 @@ class AnalyticsRepository:
                     FROM {stats} AS daily_stats
                     WHERE org_id = $1 AND day >= $2 AND day <= {until_day_param} {agent_filter}
                     GROUP BY user_identifier
+                ),
+                prior_30d_active AS (
+                    SELECT DISTINCT user_identifier
+                    FROM daily_user_stats
+                    WHERE org_id = $1
+                      AND day >= {cutoff_60d_param}
+                      AND day < {cutoff_30d_param}
+                      AND (request_count > 0 OR tool_calls > 0 OR session_count > 0)
+                      {agent_filter}
                 ),
                 distinct_sessions AS (
                     SELECT
@@ -436,10 +449,12 @@ class AnalyticsRepository:
                     ps.historical_cost_count, ps.subscription_cost_count,
                     COALESCE(ps.active_time_seconds, 0)::float AS active_time_seconds,
                     COALESCE(ps.total_tokens, 0)::bigint AS total_tokens,
-                    {dormant_expr}
+                    {dormant_expr},
+                    (p30.user_identifier IS NOT NULL) AS was_active_prev_30d
                 FROM seats s
                 CROSS JOIN workspace_sub_meta wsm
                 LEFT JOIN period_stats ps ON ps.user_identifier = s.user_identifier
+                LEFT JOIN prior_30d_active p30 ON p30.user_identifier = s.user_identifier
                 LEFT JOIN distinct_sessions ds ON ds.user_identifier = s.user_identifier
                 LEFT JOIN user_provider_subs ups ON ups.user_identifier = s.user_identifier
                 {agent_seen_join}
@@ -453,6 +468,7 @@ class AnalyticsRepository:
         licensed_total = 0
         active_7d = 0
         active_30d = 0
+        prev_active_30d = 0
         dormant_count = 0
         reclaimable_monthly_usd = 0.0
         total_monthly_seat_spend_usd = 0.0
@@ -465,6 +481,8 @@ class AnalyticsRepository:
             if row_map["is_licensed"]:
                 licensed_total += 1
                 total_monthly_seat_spend_usd += effective_seat_cost
+                if row_map.get("was_active_prev_30d"):
+                    prev_active_30d += 1
             if row_map["is_licensed"] and last_seen and last_seen >= cutoff_7d:
                 active_7d += 1
             if row_map["is_licensed"] and last_seen and last_seen >= cutoff_30d:
@@ -498,6 +516,9 @@ class AnalyticsRepository:
         utilization_pct = (
             round((active_30d / licensed_total) * 100.0, 1) if licensed_total > 0 else 0.0
         )
+        prev_utilization_pct = (
+            round((prev_active_30d / licensed_total) * 100.0, 1) if licensed_total > 0 else 0.0
+        )
 
         result: dict[str, Any] = {
             "summary": {
@@ -509,6 +530,10 @@ class AnalyticsRepository:
                 "utilization_pct": utilization_pct,
                 "reclaimable_monthly_usd": round(reclaimable_monthly_usd, 2),
                 "total_monthly_seat_spend_usd": round(total_monthly_seat_spend_usd, 2),
+            },
+            "previous_summary": {
+                "active_30d": prev_active_30d,
+                "utilization_pct": prev_utilization_pct,
             },
             "seats": seats_out,
         }
@@ -665,6 +690,7 @@ class AnalyticsRepository:
         since_day, until_day, _since_ts, _until_ts, span_days = _resolve_date_window(
             days, start_date, end_date, timezone
         )
+        prev_since_day = _safe_date_sub(since_day, timedelta(days=span_days))
         team_vals = _normalize_filter_values(team)
         agent_vals = _normalize_filter_values(agent)
         params: list[Any] = [org_id, since_day]
@@ -672,11 +698,13 @@ class AnalyticsRepository:
         agent_d_clause = _sql_in_clause("d.agent_type", agent_vals, params)
         params.append(until_day)
         until_param = f"${len(params)}::date"
-        stats = report_rollup(timezone, "$2::date", f"({until_param} + 1)")
         user_limit_clause = ""
         if user_limit is not None:
             params.append(user_limit)
             user_limit_clause = f"LIMIT ${len(params)}"
+        params.append(prev_since_day)
+        prev_since_param = f"${len(params)}::date"
+        stats = report_rollup(timezone, prev_since_param, f"({until_param} + 1)")
 
         spend_totals = f"""
             {_daily_cost_columns()},
@@ -698,27 +726,34 @@ class AnalyticsRepository:
                            d.reported_cost_count, d.estimated_cost_count, d.historical_cost_count, d.subscription_cost_count
                     FROM {stats} d
                     LEFT JOIN seats s USING (org_id, user_identifier)
-                    WHERE d.org_id = $1 AND d.day >= $2 AND d.day <= {until_param}
+                    WHERE d.org_id = $1 AND d.day >= {prev_since_param} AND d.day <= {until_param}
                       AND d.model <> '' {team_join_clause} {agent_d_clause}
                 ), totals AS (
-                    SELECT {spend_totals} FROM scoped
+                    SELECT {spend_totals} FROM scoped WHERE day >= $2
+                ), prev_totals AS (
+                    SELECT {spend_totals} FROM scoped WHERE day < $2
                 ), daily AS (
-                    SELECT day, {spend_totals} FROM scoped GROUP BY day
+                    SELECT day, {spend_totals} FROM scoped WHERE day >= $2 GROUP BY day
+                ), prev_daily AS (
+                    SELECT day, {spend_totals} FROM scoped WHERE day < $2 GROUP BY day
                 ), providers AS (
                     SELECT agent_type, COUNT(DISTINCT user_identifier)::int AS active_users, {spend_totals}
-                    FROM scoped GROUP BY agent_type
+                    FROM scoped WHERE day >= $2 GROUP BY agent_type
                 ), models AS (
-                    SELECT model, {spend_totals} FROM scoped GROUP BY model
+                    SELECT model, {spend_totals} FROM scoped WHERE day >= $2 GROUP BY model
                 ), teams AS (
                     SELECT team_name, COUNT(DISTINCT user_identifier)::int AS active_users, {spend_totals}
-                    FROM scoped GROUP BY team_name
+                    FROM scoped WHERE day >= $2 GROUP BY team_name
                 ), developers AS (
                     SELECT user_identifier, display_name, team_name, {spend_totals}
-                    FROM scoped GROUP BY user_identifier, display_name, team_name
+                    FROM scoped WHERE day >= $2 GROUP BY user_identifier, display_name, team_name
                     ORDER BY cost_usd DESC, user_identifier, team_name {user_limit_clause}
                 )
                 SELECT to_jsonb(totals)::text AS totals,
+                       (SELECT to_jsonb(prev_totals)::text FROM prev_totals) AS previous_totals,
                        (SELECT COALESCE(jsonb_agg(daily ORDER BY day), '[]')::text FROM daily) AS daily,
+                       (SELECT COALESCE(jsonb_agg(prev_daily ORDER BY day), '[]')::text FROM prev_daily)
+                           AS previous_daily,
                        (SELECT COALESCE(jsonb_agg(providers ORDER BY cost_usd DESC, agent_type), '[]')::text
                            FROM providers) AS by_provider,
                        (SELECT COALESCE(jsonb_agg(models ORDER BY cost_usd DESC, model), '[]')::text FROM models)
@@ -731,10 +766,20 @@ class AnalyticsRepository:
                 """,
                 *params,
             )
-        totals, daily_rows, by_provider_rows, by_model_rows, by_team_rows, by_user_rows = (
+        totals, daily_rows, prev_daily_rows, by_provider_rows, by_model_rows, by_team_rows, by_user_rows = (
             json.loads(spend.get(key) or "[]")
-            for key in ("totals", "daily", "by_provider", "by_model", "by_team", "by_user")
+            for key in ("totals", "daily", "previous_daily", "by_provider", "by_model", "by_team", "by_user")
         )
+        raw_prev_totals = json.loads(spend.get("previous_totals") or "{}")
+        prev_totals = {
+            "cost_usd": 0.0,
+            "requests": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            **raw_prev_totals,
+        }
 
         total_tokens = (
             totals["input_tokens"]
@@ -742,8 +787,15 @@ class AnalyticsRepository:
             + totals["cache_read_tokens"]
             + totals["cache_creation_tokens"]
         )
+        prev_total_tokens = (
+            prev_totals["input_tokens"]
+            + prev_totals["output_tokens"]
+            + prev_totals["cache_read_tokens"]
+            + prev_totals["cache_creation_tokens"]
+        )
 
         result: dict[str, Any] = {
+            "days": span_days,
             "summary": {
                 "total_cost_usd": round(totals["cost_usd"], 6),
                 "cost_coverage": cost_coverage(totals),
@@ -753,6 +805,16 @@ class AnalyticsRepository:
                 "output_tokens": totals["output_tokens"],
                 "cache_read_tokens": totals["cache_read_tokens"],
                 "cache_creation_tokens": totals["cache_creation_tokens"],
+            },
+            "previous_summary": {
+                "total_cost_usd": round(prev_totals["cost_usd"], 6),
+                "cost_coverage": cost_coverage(prev_totals),
+                "total_requests": prev_totals["requests"],
+                "total_tokens": prev_total_tokens,
+                "input_tokens": prev_totals["input_tokens"],
+                "output_tokens": prev_totals["output_tokens"],
+                "cache_read_tokens": prev_totals["cache_read_tokens"],
+                "cache_creation_tokens": prev_totals["cache_creation_tokens"],
             },
             "daily": [
                 {
@@ -765,6 +827,19 @@ class AnalyticsRepository:
                     "cache_creation_tokens": r["cache_creation_tokens"],
                 }
                 for r in daily_rows
+            ],
+            "previous_daily": [
+                {
+                    "day": r["day"],
+                    "aligned_day": _safe_date_add(date.fromisoformat(r["day"]), timedelta(days=span_days)).isoformat(),
+                    "cost_usd": round(r["cost_usd"], 6),
+                    "cost_coverage": cost_coverage(r),
+                    "input_tokens": r["input_tokens"],
+                    "output_tokens": r["output_tokens"],
+                    "cache_read_tokens": r["cache_read_tokens"],
+                    "cache_creation_tokens": r["cache_creation_tokens"],
+                }
+                for r in prev_daily_rows
             ],
             "by_provider": [
                 {
@@ -843,6 +918,7 @@ class AnalyticsRepository:
         since_day, until_day, since_ts, until_ts, span_days = _resolve_date_window(
             days, start_date, end_date, timezone
         )
+        prev_since_day = _safe_date_sub(since_day, timedelta(days=span_days))
         team_vals = _normalize_filter_values(team)
         agent_vals = _normalize_filter_values(agent)
         params: list[Any] = [org_id, since_day]
@@ -851,6 +927,9 @@ class AnalyticsRepository:
         params.append(until_day)
         stats = report_rollup(timezone, "$2::date", f"(${len(params)}::date + 1)")
         until_clause = f"AND d.day <= ${len(params)}"
+        history_params = [*params, prev_since_day]
+        prev_since_param = f"${len(history_params)}::date"
+        history_stats = report_rollup(timezone, prev_since_param, f"(${len(params)}::date + 1)")
 
         async with report_connection(self.pool, org_id, timezone) as conn:
             # Estimate the value of cache reads using the matching catalog rate:
@@ -859,45 +938,66 @@ class AnalyticsRepository:
                 f"""
                 SELECT
                     (SELECT app_settings FROM organizations WHERE id = $1) AS app_settings,
-                    COALESCE(SUM(d.input_tokens), 0)::bigint AS input_tokens,
-                    COALESCE(SUM(d.cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
-                    COALESCE(SUM(d.cache_read_tokens), 0)::bigint AS cache_read_tokens,
-                    COALESCE(SUM(d.cache_read_tokens) FILTER (WHERE mp.billing_mode = 'per_token'), 0)::bigint
-                        AS priced_cache_reads,
+                    COALESCE(SUM(d.input_tokens) FILTER (WHERE d.day >= $2), 0)::bigint AS input_tokens,
+                    COALESCE(SUM(d.cache_creation_tokens) FILTER (WHERE d.day >= $2), 0)::bigint
+                        AS cache_creation_tokens,
+                    COALESCE(SUM(d.cache_read_tokens) FILTER (WHERE d.day >= $2), 0)::bigint AS cache_read_tokens,
+                    COALESCE(SUM(d.cache_read_tokens) FILTER (WHERE d.day >= $2 AND mp.billing_mode = 'per_token'), 0)
+                        ::bigint AS priced_cache_reads,
                     COALESCE(SUM(
                         d.cache_read_tokens * (mp.input_per_1m - mp.cache_read_per_1m) / 1000000.0
-                    ) FILTER (WHERE mp.billing_mode = 'per_token'), 0)::float AS estimated_savings_usd,
+                    ) FILTER (WHERE d.day >= $2 AND mp.billing_mode = 'per_token'), 0)::float AS estimated_savings_usd,
                     CASE WHEN BOOL_AND(mp.billing_mode IS NOT NULL)
-                             FILTER (WHERE d.cache_read_tokens > 0 OR d.cache_creation_tokens > 0)
+                             FILTER (WHERE d.day >= $2 AND (d.cache_read_tokens > 0 OR d.cache_creation_tokens > 0))
                          THEN COALESCE(SUM((d.cache_read_tokens * (mp.input_per_1m - mp.cache_read_per_1m)
                              - d.cache_creation_tokens * (mp.cache_write_per_1m - mp.input_per_1m)) / 1000000.0)
-                             FILTER (WHERE mp.billing_mode = 'per_token'), 0)::float
-                    END AS net_cache_savings_usd
-                FROM {stats} d
+                             FILTER (WHERE d.day >= $2 AND mp.billing_mode = 'per_token'), 0)::float
+                    END AS net_cache_savings_usd,
+                    COALESCE(SUM(d.input_tokens) FILTER (WHERE d.day < $2), 0)::bigint AS prev_input_tokens,
+                    COALESCE(SUM(d.cache_creation_tokens) FILTER (WHERE d.day < $2), 0)::bigint
+                        AS prev_cache_creation_tokens,
+                    COALESCE(SUM(d.cache_read_tokens) FILTER (WHERE d.day < $2), 0)::bigint
+                        AS prev_cache_read_tokens,
+                    COALESCE(SUM(d.cache_read_tokens) FILTER (WHERE d.day < $2 AND mp.billing_mode = 'per_token'), 0)
+                        ::bigint AS prev_priced_cache_reads,
+                    COALESCE(SUM(
+                        d.cache_read_tokens * (mp.input_per_1m - mp.cache_read_per_1m) / 1000000.0
+                    ) FILTER (WHERE d.day < $2 AND mp.billing_mode = 'per_token'), 0)::float
+                        AS prev_estimated_savings_usd,
+                    CASE WHEN BOOL_AND(mp.billing_mode IS NOT NULL)
+                             FILTER (WHERE d.day < $2 AND (d.cache_read_tokens > 0 OR d.cache_creation_tokens > 0))
+                         THEN COALESCE(SUM((d.cache_read_tokens * (mp.input_per_1m - mp.cache_read_per_1m)
+                             - d.cache_creation_tokens * (mp.cache_write_per_1m - mp.input_per_1m)) / 1000000.0)
+                             FILTER (WHERE d.day < $2 AND mp.billing_mode = 'per_token'), 0)::float
+                    END AS prev_net_cache_savings_usd
+                FROM {history_stats} d
                 LEFT JOIN seats s
                     ON s.org_id = d.org_id AND s.user_identifier = d.user_identifier
                 LEFT JOIN LATERAL ({matching_rate("d.org_id", "d.agent_type", "d.model")})
                     mp ON TRUE
-                WHERE d.org_id = $1 AND d.day >= $2 {until_clause} AND d.model <> '' {team_join_clause} {agent_clause}
+                WHERE d.org_id = $1 AND d.day >= {prev_since_param} {until_clause}
+                  AND d.model <> '' {team_join_clause} {agent_clause}
                 """,
-                *params,
+                *history_params,
             )
 
             daily_rows = await conn.fetch(
                 f"""
                 SELECT
+                    (d.day >= $2) AS is_current,
                     d.day,
                     COALESCE(SUM(d.input_tokens), 0)::bigint AS input_tokens,
                     COALESCE(SUM(d.cache_creation_tokens), 0)::bigint AS cache_creation_tokens,
                     COALESCE(SUM(d.cache_read_tokens), 0)::bigint AS cache_read_tokens
-                FROM {stats} d
+                FROM {history_stats} d
                 LEFT JOIN seats s
                     ON s.org_id = d.org_id AND s.user_identifier = d.user_identifier
-                WHERE d.org_id = $1 AND d.day >= $2 {until_clause} AND d.model <> '' {team_join_clause} {agent_clause}
-                GROUP BY d.day
+                WHERE d.org_id = $1 AND d.day >= {prev_since_param} {until_clause}
+                  AND d.model <> '' {team_join_clause} {agent_clause}
+                GROUP BY 1, d.day
                 ORDER BY d.day ASC
                 """,
-                *params,
+                *history_params,
             )
 
             phase_params: list[Any] = [org_id, since_ts, until_ts]
@@ -1056,8 +1156,15 @@ class AnalyticsRepository:
             summary_row["cache_creation_tokens"],
             summary_row["cache_read_tokens"],
         )
+        prev_input = int(summary_row.get("prev_input_tokens") or 0)
+        prev_cc = int(summary_row.get("prev_cache_creation_tokens") or 0)
+        prev_cr = int(summary_row.get("prev_cache_read_tokens") or 0)
+        prev_prompt = prev_input + prev_cc + prev_cr
+        curr_daily_rows = [r for r in daily_rows if r.get("is_current", True)]
+        prev_daily_rows = [r for r in daily_rows if not r.get("is_current", True)]
 
         result: dict[str, Any] = {
+            "days": span_days,
             "summary": {
                 "cache_hit_ratio_pct": org_ratio,
                 "estimated_savings_usd": round(summary_row["estimated_savings_usd"], 6),
@@ -1068,6 +1175,19 @@ class AnalyticsRepository:
                 "cache_creation_tokens": summary_row["cache_creation_tokens"],
                 "uncached_input_tokens": summary_row["input_tokens"],
             },
+            "previous_summary": {
+                "cache_hit_ratio_pct": _hit_ratio(prev_input, prev_cc, prev_cr) if prev_prompt > 0 else None,
+                "estimated_savings_usd": round(float(summary_row.get("prev_estimated_savings_usd") or 0.0), 6),
+                "net_cache_savings_usd": (
+                    round(float(summary_row["prev_net_cache_savings_usd"]), 6)
+                    if summary_row.get("prev_net_cache_savings_usd") is not None
+                    else None
+                ),
+                "cache_read_tokens": prev_cr,
+                "priced_cache_reads": int(summary_row.get("prev_priced_cache_reads") or 0),
+                "cache_creation_tokens": prev_cc,
+                "uncached_input_tokens": prev_input,
+            },
             "daily": [
                 {
                     "day": r["day"].isoformat(),
@@ -1076,7 +1196,18 @@ class AnalyticsRepository:
                     ),
                     "cache_read_tokens": r["cache_read_tokens"],
                 }
-                for r in daily_rows
+                for r in curr_daily_rows
+            ],
+            "previous_daily": [
+                {
+                    "day": r["day"].isoformat(),
+                    "aligned_day": _safe_date_add(r["day"], timedelta(days=span_days)).isoformat(),
+                    "cache_hit_ratio_pct": _hit_ratio(
+                        r["input_tokens"], r["cache_creation_tokens"], r["cache_read_tokens"]
+                    ),
+                    "cache_read_tokens": r["cache_read_tokens"],
+                }
+                for r in prev_daily_rows
             ],
             "session_phases": [dict(r) for r in phase_rows],
             "by_user": [
@@ -1181,9 +1312,11 @@ class AnalyticsRepository:
         *,
         timezone: str = "UTC",
     ) -> dict[str, Any]:
-        since_day, until_day, since_ts, until_ts, _span = _resolve_date_window(
+        since_day, until_day, since_ts, until_ts, span_days = _resolve_date_window(
             days if days is not None else weeks * 7, start_date, end_date, timezone
         )
+        prev_since_day = _safe_date_sub(since_day, timedelta(days=span_days))
+        prev_since_ts = report_midnight(prev_since_day, timezone)
         team_vals = _normalize_filter_values(team)
         agent_vals = _normalize_filter_values(agent)
         params_day: list[Any] = [org_id, since_day]
@@ -1215,6 +1348,10 @@ class AnalyticsRepository:
         week_start = f"($2::timestamptz AT TIME ZONE {SQL_ZONE})::date"
         week_stats = report_rollup(timezone, week_start, week_end, activity=True)
         surface_stats = report_rollup(timezone, "$2::date", f"(${u_idx}::date + 1)")
+        summary_params = [*params_ts, prev_since_ts]
+        prev_idx = len(summary_params)
+        prev_start_day = f"(${prev_idx}::timestamptz AT TIME ZONE {SQL_ZONE})::date"
+        prev_week_stats = report_rollup(timezone, prev_start_day, week_end, activity=True)
 
         # SQL expressions are selected from trusted literals, independent of query input text.
         event_day = f"e.occurred_at AT TIME ZONE {SQL_ZONE}"
@@ -1308,31 +1445,110 @@ class AnalyticsRepository:
 
             error_summary_row = await conn.fetchrow(
                 f"""
-                WITH scoped_errors AS MATERIALIZED (
+                WITH scoped_api AS MATERIALIZED (
                     SELECT
-                        COALESCE(e.error_type, 'unknown') AS error_type,
+                        (e.occurred_at >= $2) AS is_current,
+                        (e.occurred_at AT TIME ZONE {SQL_ZONE})::date AS day,
+                        e.user_identifier,
+                        e.agent_type,
+                        e.session_id,
+                        e.occurred_at,
+                        e.event_type,
+                        e.error_type,
                         e.status_code
                     FROM api_events e
                     LEFT JOIN seats s
                         ON s.org_id = e.org_id AND s.user_identifier = e.user_identifier
-                    WHERE e.org_id = $1 AND e.occurred_at >= $2 {until_e_clause}
-                      AND e.event_type = 'api_error' {team_e_clause} {agent_e_clause}
+                    WHERE e.org_id = $1 AND e.occurred_at >= ${prev_idx} {until_e_clause}
+                      {team_e_clause} {agent_e_clause}
                 ), by_type AS (
-                    SELECT error_type, COUNT(*)::int AS count
-                    FROM scoped_errors
-                    GROUP BY error_type
+                    SELECT COALESCE(error_type, 'unknown') AS error_type, COUNT(*)::int AS count
+                    FROM scoped_api
+                    WHERE is_current AND event_type = 'api_error'
+                    GROUP BY 1
                 ), by_status AS (
                     SELECT status_code::int AS status_code, COUNT(*)::int AS count
-                    FROM scoped_errors
+                    FROM scoped_api
+                    WHERE is_current AND event_type = 'api_error'
                     GROUP BY status_code
+                ), api_totals AS (
+                    SELECT
+                        COUNT(DISTINCT user_identifier) FILTER (WHERE is_current)::int AS curr_active_users,
+                        COUNT(DISTINCT NULLIF(NULLIF(session_id, ''), 'unknown')) FILTER (WHERE is_current)::int
+                            AS curr_distinct_sessions,
+                        COUNT(*) FILTER (WHERE is_current AND event_type = 'api_request')::int AS curr_requests,
+                        COUNT(*) FILTER (WHERE is_current AND event_type = 'api_error')::int AS curr_errors,
+                        COUNT(DISTINCT user_identifier) FILTER (WHERE NOT is_current)::int AS prev_active_users,
+                        COUNT(DISTINCT NULLIF(NULLIF(session_id, ''), 'unknown')) FILTER (WHERE NOT is_current)::int
+                            AS prev_distinct_sessions,
+                        COUNT(*) FILTER (WHERE NOT is_current AND event_type = 'api_request')::int AS prev_requests,
+                        COUNT(*) FILTER (WHERE NOT is_current AND event_type = 'api_error')::int AS prev_errors
+                    FROM scoped_api
+                ), metric_totals AS (
+                    SELECT
+                        COALESCE(SUM(d.session_count) FILTER (WHERE d.day >= {week_start}), 0)::int
+                            AS curr_metric_sessions,
+                        COALESCE(SUM(d.session_count) FILTER (WHERE d.day < {week_start}), 0)::int
+                            AS prev_metric_sessions
+                    FROM {prev_week_stats} d
+                    LEFT JOIN seats s
+                        ON s.org_id = d.org_id AND s.user_identifier = d.user_identifier
+                    WHERE d.org_id = $1 AND d.day >= {prev_start_day} AND d.day < {week_end}
+                      {team_d_clause} {agent_d_clause}
+                ), prev_tool_totals AS (
+                    SELECT COUNT(*)::int AS prev_tool_calls
+                    FROM tool_events e
+                    LEFT JOIN seats s
+                        ON s.org_id = e.org_id AND s.user_identifier = e.user_identifier
+                    WHERE e.org_id = $1 AND e.occurred_at >= ${prev_idx} AND e.occurred_at < $2
+                      {team_e_clause} {agent_e_clause}
+                ), prev_measured AS (
+                    SELECT d.day, d.user_identifier, d.agent_type, SUM(d.active_time_seconds) AS seconds
+                    FROM {prev_week_stats} d
+                    LEFT JOIN seats s
+                        ON s.org_id = d.org_id AND s.user_identifier = d.user_identifier
+                    WHERE d.org_id = $1 AND d.day >= {prev_start_day} AND d.day < {week_start}
+                      AND d.active_time_seconds > 0 {team_d_clause} {agent_d_clause}
+                    GROUP BY 1, 2, 3
+                ), prev_ordered AS (
+                    SELECT day, user_identifier, agent_type, session_id, occurred_at,
+                        LAG(occurred_at) OVER (
+                            PARTITION BY day, user_identifier, agent_type, session_id
+                            ORDER BY occurred_at
+                        ) AS previous_at
+                    FROM scoped_api
+                    WHERE NOT is_current AND session_id NOT IN ('', 'unknown')
+                ), prev_estimated AS (
+                    SELECT day, user_identifier, agent_type,
+                           30 * COUNT(DISTINCT session_id) + COALESCE(SUM(
+                               EXTRACT(EPOCH FROM (occurred_at - previous_at))
+                           ) FILTER (WHERE occurred_at - previous_at <= INTERVAL '5 minutes'), 0) AS seconds
+                    FROM prev_ordered
+                    GROUP BY 1, 2, 3
+                ), prev_active_time AS (
+                    SELECT
+                        COALESCE(SUM(m.seconds), 0)::float AS prev_measured_sec,
+                        COALESCE(SUM(pe.seconds) FILTER (WHERE m.seconds IS NULL), 0)::float AS prev_estimated_sec
+                    FROM prev_measured m
+                    FULL OUTER JOIN prev_estimated pe USING (day, user_identifier, agent_type)
                 )
                 SELECT
                     (SELECT COALESCE(jsonb_agg(by_type ORDER BY count DESC, error_type), '[]')::text
                         FROM by_type) AS errors,
                     (SELECT COALESCE(jsonb_agg(by_status ORDER BY count DESC, status_code NULLS LAST), '[]')::text
-                        FROM by_status) AS errors_by_status
+                        FROM by_status) AS errors_by_status,
+                    api_totals.*,
+                    metric_totals.curr_metric_sessions,
+                    metric_totals.prev_metric_sessions,
+                    prev_tool_totals.prev_tool_calls,
+                    prev_active_time.prev_measured_sec,
+                    prev_active_time.prev_estimated_sec
+                FROM api_totals
+                CROSS JOIN metric_totals
+                CROSS JOIN prev_tool_totals
+                CROSS JOIN prev_active_time
                 """,
-                *params_ts,
+                *summary_params,
             )
         error_rows = json.loads((error_summary_row.get("errors") if error_summary_row else None) or "[]")
         error_status_rows = json.loads(
@@ -1373,8 +1589,66 @@ class AnalyticsRepository:
                 }
             )
 
+        total_tool_calls = int(tool_rows[0]["total_tool_calls"]) if tool_rows else 0
+        curr_measured, curr_estimated = _active_time_totals(time_by_day, since_day, until_day)
+        if hasattr(error_summary_row, "get") and error_summary_row.get("curr_requests") is not None:
+            curr_active_users = int(error_summary_row["curr_active_users"] or 0)
+            curr_sessions = max(
+                int(error_summary_row["curr_distinct_sessions"] or 0),
+                int(error_summary_row["curr_metric_sessions"] or 0),
+            )
+            curr_requests = int(error_summary_row["curr_requests"] or 0)
+            curr_errors = int(error_summary_row["curr_errors"] or 0)
+            prev_active_users = int(error_summary_row["prev_active_users"] or 0)
+            prev_sessions = max(
+                int(error_summary_row["prev_distinct_sessions"] or 0),
+                int(error_summary_row["prev_metric_sessions"] or 0),
+            )
+            prev_requests = int(error_summary_row["prev_requests"] or 0)
+            prev_errors = int(error_summary_row["prev_errors"] or 0)
+            prev_tool_calls = int(error_summary_row["prev_tool_calls"] or 0)
+            prev_measured = float(error_summary_row["prev_measured_sec"] or 0.0)
+            prev_estimated = float(error_summary_row["prev_estimated_sec"] or 0.0)
+        else:
+            curr_active_users = max((p["active_users"] for p in periods), default=0)
+            curr_sessions = sum(p["sessions"] for p in periods)
+            curr_requests = sum(p["requests"] for p in periods)
+            curr_errors = sum(p["errors"] for p in periods)
+            prev_active_users = 0
+            prev_sessions = 0
+            prev_requests = 0
+            prev_errors = 0
+            prev_tool_calls = 0
+            prev_measured = 0.0
+            prev_estimated = 0.0
+
+        curr_calls = curr_requests + curr_errors
+        prev_calls = prev_requests + prev_errors
         result: dict[str, Any] = {
-            "total_tool_calls": int(tool_rows[0]["total_tool_calls"]) if tool_rows else 0,
+            "days": span_days,
+            "total_tool_calls": total_tool_calls,
+            "summary": {
+                "active_users": curr_active_users,
+                "sessions": curr_sessions,
+                "sessions_per_user": round(curr_sessions / curr_active_users, 1) if curr_active_users > 0 else 0.0,
+                "active_hours": round((curr_measured + curr_estimated) / 3600.0, 1),
+                "active_time_source": _active_time_source(curr_measured, curr_estimated),
+                "requests": curr_requests,
+                "errors": curr_errors,
+                "error_rate_pct": round((curr_errors / curr_calls) * 100.0, 2) if curr_calls > 0 else 0.0,
+                "total_tool_calls": total_tool_calls,
+            },
+            "previous_summary": {
+                "active_users": prev_active_users,
+                "sessions": prev_sessions,
+                "sessions_per_user": round(prev_sessions / prev_active_users, 1) if prev_active_users > 0 else 0.0,
+                "active_hours": round((prev_measured + prev_estimated) / 3600.0, 1),
+                "active_time_source": _active_time_source(prev_measured, prev_estimated),
+                "requests": prev_requests,
+                "errors": prev_errors,
+                "error_rate_pct": round((prev_errors / prev_calls) * 100.0, 2) if prev_calls > 0 else 0.0,
+                "total_tool_calls": prev_tool_calls,
+            },
             "surfaces": [
                 {
                     "surface": r["client_surface"],
@@ -3459,6 +3733,8 @@ class AnalyticsRepository:
         since_day, until_day, since_ts, until_ts, span_days = _resolve_date_window(
             days, start_date, end_date, timezone
         )
+        prev_since_day = _safe_date_sub(since_day, timedelta(days=span_days))
+        prev_since_ts = report_midnight(prev_since_day, timezone)
         team_vals = _normalize_filter_values(team)
         agent_vals = _normalize_filter_values(agent)
 
@@ -3478,6 +3754,8 @@ class AnalyticsRepository:
             event_params.append(until_ts)
             event_until_f = f"AND e.occurred_at < ${len(event_params)}"
         window_end = f"LEAST(NOW(), ${len(event_params)}::timestamptz)" if event_until_f else "NOW()"
+        prev_event_params = [*event_params, prev_since_ts]
+        prev_since_param = f"${len(prev_event_params)}"
 
         result: dict[str, Any] = {"days": span_days}
         async with report_connection(self.pool, org_id, timezone) as conn:
@@ -3499,6 +3777,7 @@ class AnalyticsRepository:
                 prod_daily_rows = await conn.fetch(
                     f"""
                     SELECT
+                        (occurred_at >= $2) AS is_current,
                         DATE(occurred_at AT TIME ZONE {SQL_ZONE}) AS day,
                         COALESCE(SUM(value) FILTER (WHERE metric_name = 'loc_added'), 0) AS loc_added,
                         COALESCE(SUM(value) FILTER (WHERE metric_name = 'loc_removed'), 0) AS loc_removed,
@@ -3506,15 +3785,15 @@ class AnalyticsRepository:
                         COALESCE(SUM(value) FILTER (WHERE metric_name = 'prs'), 0) AS prs
                     FROM activity_metrics e {roster_join}
                     WHERE e.org_id = $1
-                      AND occurred_at >= $2
+                      AND occurred_at >= {prev_since_param}
                       {event_until_f}
                       {event_team_f}
                       {event_agent_f}
                       AND metric_name IN ('loc_added', 'loc_removed', 'commits', 'prs')
-                    GROUP BY 1
-                    ORDER BY 1 ASC
+                    GROUP BY 1, 2
+                    ORDER BY 2 ASC
                     """,
-                    *event_params,
+                    *prev_event_params,
                 )
 
                 prod_team_rows = await conn.fetch(
@@ -3541,34 +3820,44 @@ class AnalyticsRepository:
 
                 tools_by_day = await conn.fetch(
                     f"""
-                    SELECT (e.occurred_at AT TIME ZONE {SQL_ZONE})::date AS day, COUNT(*) AS tool_events,
+                    SELECT (e.occurred_at >= $2) AS is_current,
+                           (e.occurred_at AT TIME ZONE {SQL_ZONE})::date AS day,
+                           COUNT(*) AS tool_events,
                            COUNT(*) FILTER (WHERE e.success IS TRUE) AS successful_tools
                     FROM tool_events e {roster_join}
-                    WHERE e.org_id = $1 AND e.occurred_at >= $2
+                    WHERE e.org_id = $1 AND e.occurred_at >= {prev_since_param}
                         {event_until_f} {event_team_f} {event_agent_f}
-                    GROUP BY 1 ORDER BY 1
+                    GROUP BY 1, 2 ORDER BY 2
                     """,
-                    *event_params,
+                    *prev_event_params,
                 )
 
-                # Format Productivity
-                total_loc_added = sum(int(r["loc_added"] or 0) for r in prod_daily_rows)
-                total_loc_removed = sum(int(r["loc_removed"] or 0) for r in prod_daily_rows)
-                total_commits = sum(int(r["commits"] or 0) for r in prod_daily_rows)
-                total_prs = sum(int(r["prs"] or 0) for r in prod_daily_rows)
-                net_loc = total_loc_added - total_loc_removed
-                loc_per_commit = round(total_loc_added / total_commits, 1) if total_commits > 0 else 0.0
+                curr_prod_rows = [r for r in prod_daily_rows if r.get("is_current", True)]
+                prev_prod_rows = [r for r in prod_daily_rows if not r.get("is_current", True)]
+                curr_tools_rows = [r for r in tools_by_day if r.get("is_current", True)]
+                prev_tools_rows = [r for r in tools_by_day if not r.get("is_current", True)]
+
+                def _prod_summary(
+                    p_rows: list[Any], t_rows: list[Any]
+                ) -> dict[str, int | float]:
+                    loc_added = sum(int(r["loc_added"] or 0) for r in p_rows)
+                    loc_removed = sum(int(r["loc_removed"] or 0) for r in p_rows)
+                    commits = sum(int(r["commits"] or 0) for r in p_rows)
+                    prs = sum(int(r["prs"] or 0) for r in p_rows)
+                    return {
+                        "loc_added": loc_added,
+                        "loc_removed": loc_removed,
+                        "net_loc": loc_added - loc_removed,
+                        "commits": commits,
+                        "prs": prs,
+                        "loc_per_commit": round(loc_added / commits, 1) if commits > 0 else 0.0,
+                        "tool_events": sum(int(r["tool_events"] or 0) for r in t_rows),
+                        "successful_tools": sum(int(r["successful_tools"] or 0) for r in t_rows),
+                    }
+
                 result["productivity"] = {
-                    "summary": {
-                        "loc_added": total_loc_added,
-                        "loc_removed": total_loc_removed,
-                        "net_loc": net_loc,
-                        "commits": total_commits,
-                        "prs": total_prs,
-                        "loc_per_commit": loc_per_commit,
-                        "tool_events": sum(r["tool_events"] for r in tools_by_day),
-                        "successful_tools": sum(r["successful_tools"] for r in tools_by_day),
-                    },
+                    "summary": _prod_summary(curr_prod_rows, curr_tools_rows),
+                    "previous_summary": _prod_summary(prev_prod_rows, prev_tools_rows),
                     "daily": [
                         {
                             "day": r["day"].isoformat(),
@@ -3577,12 +3866,12 @@ class AnalyticsRepository:
                             "commits": int(r["commits"] or 0),
                             "prs": int(r["prs"] or 0),
                         }
-                        for r in prod_daily_rows
+                        for r in curr_prod_rows
                     ],
                     "tool_activity": [
                         {"day": r["day"].isoformat(), "tool_events": r["tool_events"],
                          "successful_tools": r["successful_tools"]}
-                        for r in tools_by_day
+                        for r in curr_tools_rows
                     ],
                     "by_team": [
                         {
@@ -3693,6 +3982,7 @@ class AnalyticsRepository:
                     f"""
                     WITH per_session AS (
                         SELECT
+                            (occurred_at >= $2) AS is_current,
                             session_id,
                             COUNT(*) AS turns,
                             COUNT(DISTINCT NULLIF(NULLIF(LOWER(e.model), ''), 'unknown')) AS models,
@@ -3702,7 +3992,7 @@ class AnalyticsRepository:
                             EXTRACT(EPOCH FROM (MAX(occurred_at) - MIN(occurred_at))) / 60.0 AS duration_min
                         FROM api_events e {roster_join}
                         WHERE e.org_id = $1
-                          AND occurred_at >= $2
+                          AND occurred_at >= {prev_since_param}
                           AND event_type = 'api_request'
                           AND session_id IS NOT NULL
                           AND session_id <> ''
@@ -3710,22 +4000,43 @@ class AnalyticsRepository:
                           {event_until_f}
                           {event_team_f}
                           {event_agent_f}
-                        GROUP BY e.user_identifier, e.agent_type, e.session_id
+                        GROUP BY (occurred_at >= $2), e.user_identifier, e.agent_type, e.session_id
+                    ),
+                    curr AS (
+                        SELECT
+                            COUNT(*) AS total_sessions,
+                            COUNT(*) FILTER (WHERE models > 0) AS model_observed_sessions,
+                            COUNT(*) FILTER (WHERE models > 1) AS multi_model_sessions,
+                            COALESCE(AVG(turns), 0) AS avg_turns,
+                            COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY turns), 0) AS median_turns,
+                            COALESCE(PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY turns), 0) AS p90_turns,
+                            COALESCE(AVG(cost_usd) FILTER (WHERE fully_priced), 0) AS avg_cost_usd,
+                            COUNT(*) FILTER (WHERE fully_priced) AS priced_sessions,
+                            COALESCE(AVG(tokens), 0) AS avg_tokens,
+                            COALESCE(AVG(duration_min), 0) AS avg_duration_min
+                        FROM per_session
+                        WHERE is_current
+                    ),
+                    prev AS (
+                        SELECT
+                            COUNT(*) AS prev_total_sessions,
+                            COUNT(*) FILTER (WHERE models > 0) AS prev_model_observed_sessions,
+                            COUNT(*) FILTER (WHERE models > 1) AS prev_multi_model_sessions,
+                            COALESCE(AVG(turns), 0) AS prev_avg_turns,
+                            COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY turns), 0) AS prev_median_turns,
+                            COALESCE(PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY turns), 0) AS prev_p90_turns,
+                            COALESCE(AVG(cost_usd) FILTER (WHERE fully_priced), 0) AS prev_avg_cost_usd,
+                            COUNT(*) FILTER (WHERE fully_priced) AS prev_priced_sessions,
+                            COALESCE(AVG(tokens), 0) AS prev_avg_tokens,
+                            COALESCE(AVG(duration_min), 0) AS prev_avg_duration_min
+                        FROM per_session
+                        WHERE NOT is_current
                     )
-                    SELECT
-                        COUNT(*) AS total_sessions,
-                        COUNT(*) FILTER (WHERE models > 0) AS model_observed_sessions,
-                        COUNT(*) FILTER (WHERE models > 1) AS multi_model_sessions,
-                        COALESCE(AVG(turns), 0) AS avg_turns,
-                        COALESCE(PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY turns), 0) AS median_turns,
-                        COALESCE(PERCENTILE_CONT(0.9) WITHIN GROUP (ORDER BY turns), 0) AS p90_turns,
-                        COALESCE(AVG(cost_usd) FILTER (WHERE fully_priced), 0) AS avg_cost_usd,
-                        COUNT(*) FILTER (WHERE fully_priced) AS priced_sessions,
-                        COALESCE(AVG(tokens), 0) AS avg_tokens,
-                        COALESCE(AVG(duration_min), 0) AS avg_duration_min
-                    FROM per_session
+                    SELECT curr.*, prev.*
+                    FROM curr
+                    CROSS JOIN prev
                     """,
-                    *event_params,
+                    *prev_event_params,
                 )
 
                 sess_bucket_rows = await conn.fetch(
@@ -3780,36 +4091,36 @@ class AnalyticsRepository:
                     """,
                     *event_params,
                 )
+                def _sess_summary(prefix: str = "") -> dict[str, int | float]:
+                    if not sess_summary_row:
+                        return {
+                            "total_sessions": 0,
+                            "model_observed_sessions": 0,
+                            "multi_model_sessions": 0,
+                            "avg_turns": 0.0,
+                            "median_turns": 0.0,
+                            "p90_turns": 0.0,
+                            "priced_sessions": 0,
+                            "avg_cost_usd": 0.0,
+                            "avg_tokens": 0.0,
+                            "avg_duration_min": 0.0,
+                        }
+                    return {
+                        "total_sessions": int(sess_summary_row.get(f"{prefix}total_sessions") or 0),
+                        "model_observed_sessions": int(sess_summary_row.get(f"{prefix}model_observed_sessions") or 0),
+                        "multi_model_sessions": int(sess_summary_row.get(f"{prefix}multi_model_sessions") or 0),
+                        "avg_turns": round(float(sess_summary_row.get(f"{prefix}avg_turns") or 0.0), 1),
+                        "median_turns": round(float(sess_summary_row.get(f"{prefix}median_turns") or 0.0), 1),
+                        "p90_turns": round(float(sess_summary_row.get(f"{prefix}p90_turns") or 0.0), 1),
+                        "priced_sessions": int(sess_summary_row.get(f"{prefix}priced_sessions") or 0),
+                        "avg_cost_usd": round(float(sess_summary_row.get(f"{prefix}avg_cost_usd") or 0.0), 4),
+                        "avg_tokens": round(float(sess_summary_row.get(f"{prefix}avg_tokens") or 0.0), 0),
+                        "avg_duration_min": round(float(sess_summary_row.get(f"{prefix}avg_duration_min") or 0.0), 1),
+                    }
+
                 result["session_depth"] = {
-                    "summary": {
-                        "total_sessions": int(sess_summary_row["total_sessions"] or 0)
-                        if sess_summary_row
-                        else 0,
-                        "model_observed_sessions": int(sess_summary_row.get("model_observed_sessions") or 0)
-                        if sess_summary_row else 0,
-                        "multi_model_sessions": int(sess_summary_row.get("multi_model_sessions") or 0)
-                        if sess_summary_row else 0,
-                        "avg_turns": round(float(sess_summary_row["avg_turns"] or 0.0), 1)
-                        if sess_summary_row
-                        else 0.0,
-                        "median_turns": round(float(sess_summary_row["median_turns"] or 0.0), 1)
-                        if sess_summary_row
-                        else 0.0,
-                        "p90_turns": round(float(sess_summary_row["p90_turns"] or 0.0), 1)
-                        if sess_summary_row
-                        else 0.0,
-                        "priced_sessions": int(sess_summary_row.get("priced_sessions") or 0)
-                        if sess_summary_row else 0,
-                        "avg_cost_usd": round(float(sess_summary_row["avg_cost_usd"] or 0.0), 4)
-                        if sess_summary_row
-                        else 0.0,
-                        "avg_tokens": round(float(sess_summary_row["avg_tokens"] or 0.0), 0)
-                        if sess_summary_row
-                        else 0.0,
-                        "avg_duration_min": round(float(sess_summary_row["avg_duration_min"] or 0.0), 1)
-                        if sess_summary_row
-                        else 0.0,
-                    },
+                    "summary": _sess_summary(),
+                    "previous_summary": _sess_summary("prev_"),
                     "buckets": [
                         {
                             "bucket": str(r["bucket"]),
@@ -4113,14 +4424,15 @@ class AnalyticsRepository:
                 latency_summary_row = await conn.fetchrow(
                     f"""
                     WITH base_events AS MATERIALIZED (
-                        SELECT (e.occurred_at AT TIME ZONE {SQL_ZONE})::date AS day,
+                        SELECT (e.occurred_at >= $2) AS is_current,
+                               (e.occurred_at AT TIME ZONE {SQL_ZONE})::date AS day,
                                e.event_type,
                                e.duration_ms,
                                e.error_type,
                                e.status_code
                         FROM api_events e {roster_join}
                         WHERE e.org_id = $1
-                          AND occurred_at >= $2
+                          AND occurred_at >= {prev_since_param}
                           AND event_type IN ('api_request', 'api_error')
                           {event_until_f}
                           {event_team_f}
@@ -4150,15 +4462,47 @@ class AnalyticsRepository:
                             0
                         ) AS p99_ms
                     FROM base_events
+                    WHERE is_current
                     GROUP BY GROUPING SETS ((day), ())
+                    ), prev_activity AS (
+                        SELECT
+                            COUNT(*) FILTER (WHERE event_type = 'api_request') AS prev_requests,
+                            COUNT(*) FILTER (WHERE event_type = 'api_request' AND duration_ms > 0)
+                                AS prev_timed_requests,
+                            COUNT(*) FILTER (WHERE event_type = 'api_error') AS prev_errors,
+                            COUNT(*) FILTER (
+                                WHERE event_type = 'api_error'
+                                  AND (error_type IN ('rate_limit', 'overloaded') OR status_code IN (429, 529))
+                            ) AS prev_rate_limit_errors,
+                            COALESCE(
+                                PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY duration_ms)
+                                FILTER (WHERE event_type = 'api_request' AND duration_ms > 0),
+                                0
+                            ) AS prev_p50_ms,
+                            COALESCE(
+                                PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY duration_ms)
+                                FILTER (WHERE event_type = 'api_request' AND duration_ms > 0),
+                                0
+                            ) AS prev_p95_ms,
+                            COALESCE(
+                                PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY duration_ms)
+                                FILTER (WHERE event_type = 'api_request' AND duration_ms > 0),
+                                0
+                            ) AS prev_p99_ms
+                        FROM base_events
+                        WHERE NOT is_current
                     ), error_statuses AS (
                         SELECT status_code::int AS status_code,
                                COUNT(*)::int AS count
                         FROM base_events
-                        WHERE event_type = 'api_error'
+                        WHERE is_current AND event_type = 'api_error'
                         GROUP BY status_code
                     )
-                    SELECT requests, timed_requests, errors, rate_limit_errors, p50_ms, p95_ms, p99_ms, COALESCE((
+                    SELECT request_activity.requests, request_activity.timed_requests,
+                           request_activity.errors, request_activity.rate_limit_errors,
+                           request_activity.p50_ms, request_activity.p95_ms, request_activity.p99_ms,
+                           prev_activity.*,
+                           COALESCE((
                         SELECT jsonb_agg(jsonb_build_object(
                             'day', day, 'requests', requests, 'errors', errors,
                             'timed_requests', timed_requests, 'rate_limit_errors', rate_limit_errors,
@@ -4174,9 +4518,11 @@ class AnalyticsRepository:
                         ) ORDER BY count DESC, status_code NULLS LAST)
                         FROM error_statuses
                     ), '[]'::jsonb)::text AS errors_by_status
-                    FROM request_activity WHERE day IS NULL
+                    FROM request_activity
+                    CROSS JOIN prev_activity
+                    WHERE request_activity.day IS NULL
                     """,
-                    *event_params,
+                    *prev_event_params,
                 )
 
                 latency_model_rows = await conn.fetch(
@@ -4246,10 +4592,17 @@ class AnalyticsRepository:
                             "p99_ms": round(float(r["p99_ms"] or 0.0), 0),
                         }
                     )
+                prev_lat_reqs = int(latency_summary_row.get("prev_requests") or 0) if latency_summary_row else 0
+                prev_lat_errs = int(latency_summary_row.get("prev_errors") or 0) if latency_summary_row else 0
+                prev_lat_rl_errs = (
+                    int(latency_summary_row.get("prev_rate_limit_errors") or 0) if latency_summary_row else 0
+                )
+                prev_lat_total = prev_lat_reqs + prev_lat_errs
                 result["latency_reliability"] = {
                     "summary": {
                         "total_requests": lat_reqs,
-                        "timed_requests": int(latency_summary_row.get("timed_requests") or 0) if latency_summary_row else 0,
+                        "timed_requests": int(latency_summary_row.get("timed_requests") or 0)
+                        if latency_summary_row else 0,
                         "total_errors": lat_errs,
                         "rate_limit_errors": lat_rl_errs,
                         "error_rate_pct": (
@@ -4262,6 +4615,25 @@ class AnalyticsRepository:
                         if latency_summary_row
                         else 0.0,
                         "p99_ms": round(float(latency_summary_row["p99_ms"] or 0.0), 0)
+                        if latency_summary_row
+                        else 0.0,
+                    },
+                    "previous_summary": {
+                        "total_requests": prev_lat_reqs,
+                        "timed_requests": int(latency_summary_row.get("prev_timed_requests") or 0)
+                        if latency_summary_row else 0,
+                        "total_errors": prev_lat_errs,
+                        "rate_limit_errors": prev_lat_rl_errs,
+                        "error_rate_pct": (
+                            round((prev_lat_errs / prev_lat_total) * 100.0, 2) if prev_lat_total > 0 else 0.0
+                        ),
+                        "p50_ms": round(float(latency_summary_row.get("prev_p50_ms") or 0.0), 0)
+                        if latency_summary_row
+                        else 0.0,
+                        "p95_ms": round(float(latency_summary_row.get("prev_p95_ms") or 0.0), 0)
+                        if latency_summary_row
+                        else 0.0,
+                        "p99_ms": round(float(latency_summary_row.get("prev_p99_ms") or 0.0), 0)
                         if latency_summary_row
                         else 0.0,
                     },
