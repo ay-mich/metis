@@ -17,6 +17,7 @@ import { ChartCard } from "../components/ui/ChartCard";
 import { api, formatActiveTimeSource, type AdoptionInterval, type AdoptionResponse } from "../lib/api";
 import { useLocalization } from "../lib/localization";
 import { describeHttpErrorStatus } from "../lib/httpErrors";
+import { buildPctDelta, buildPpDelta } from "../lib/periodDelta";
 import { resolveReportEmptyState } from "../lib/reportStates";
 import { useChartTheme } from "../lib/chartTheme";
 
@@ -256,10 +257,18 @@ function AdoptionReport({
 
   const label = INTERVAL_LABELS[interval];
   const latest = periods.at(-1);
-  const previous = periods.at(-2);
-  const change = latest?.is_complete && previous?.is_complete
-    ? latest.active_users - previous.active_users
-    : null;
+  const completePeriods = periods.filter((p) => p.is_complete !== false);
+  const lastComplete = completePeriods.at(-1);
+  const displayPeriod =
+    lastComplete && (lastComplete.active_users > 0 || !latest?.active_users)
+      ? lastComplete
+      : latest;
+  const displayIdx = displayPeriod ? periods.indexOf(displayPeriod) : -1;
+  const prevPeriod = displayIdx > 0 ? periods[displayIdx - 1] : undefined;
+  const canCompareBuckets = Boolean(
+    displayPeriod?.is_complete !== false && prevPeriod?.is_complete !== false
+  );
+  const bucketContext = `vs prior ${interval}`;
   const formatPeriod = (day: unknown) =>
     interval === "month"
       ? formatChartDate(day, { monthOnly: true })
@@ -270,6 +279,18 @@ function AdoptionReport({
       ? `${formatted} (partial ${interval})`
       : formatted;
   };
+  const currHours =
+    displayPeriod && displayPeriod.active_time_source !== "unavailable"
+      ? displayPeriod.active_hours
+      : null;
+  const prevHours =
+    canCompareBuckets && prevPeriod && prevPeriod.active_time_source !== "unavailable"
+      ? prevPeriod.active_hours
+      : null;
+  const currHasCalls = Boolean(displayPeriod && displayPeriod.requests + displayPeriod.errors > 0);
+  const prevHasCalls = Boolean(
+    canCompareBuckets && prevPeriod && prevPeriod.requests + prevPeriod.errors > 0
+  );
 
   return (
     <div className="space-y-6">
@@ -277,11 +298,16 @@ function AdoptionReport({
         <KpiCard
           label={`${label} Active Developers`}
           tooltipKey="latest_wau"
-          value={latest ? latest.active_users.toLocaleString() : "0"}
+          value={displayPeriod ? displayPeriod.active_users.toLocaleString() : "0"}
+          delta={buildPctDelta(
+            displayPeriod?.active_users,
+            canCompareBuckets ? prevPeriod?.active_users : null,
+            { context: bucketContext, polarity: "up-good", metricLabel: `${label} active developers` }
+          )}
           subtext={
-            latest?.is_complete === false
-              ? `Partial ${interval} · ${formatPeriod(latest.period_start)}`
-              : change !== null ? `${change >= 0 ? "+" : ""}${change} vs prior ${interval}` : undefined
+            displayPeriod?.is_complete === false
+              ? `Partial ${interval} · ${formatPeriod(displayPeriod.period_start)}`
+              : displayPeriod ? formatPeriod(displayPeriod.period_start) : undefined
           }
           accent="indigo"
           icon={<TrendingUp className="h-4 w-4" />}
@@ -289,12 +315,17 @@ function AdoptionReport({
         <KpiCard
           label="Sessions / Active User"
           tooltipKey="sessions_per_user"
-          value={latest ? String(latest.sessions_per_user) : "0"}
+          value={displayPeriod ? String(displayPeriod.sessions_per_user) : "0"}
+          delta={buildPctDelta(
+            displayPeriod?.sessions_per_user,
+            canCompareBuckets ? prevPeriod?.sessions_per_user : null,
+            { context: bucketContext, polarity: "up-good", metricLabel: "Sessions per active user" }
+          )}
           subtext={
-            latest
-              ? latest.is_complete === false
-                ? `Partial ${interval} · ${latest.sessions.toLocaleString()} distinct sessions`
-                : `${latest.sessions.toLocaleString()} distinct sessions`
+            displayPeriod
+              ? displayPeriod.is_complete === false
+                ? `Partial ${interval} · ${displayPeriod.sessions.toLocaleString()} distinct sessions`
+                : `${displayPeriod.sessions.toLocaleString()} distinct sessions`
               : undefined
           }
           icon={<Terminal className="h-4 w-4" />}
@@ -302,24 +333,34 @@ function AdoptionReport({
         <KpiCard
           label="Active Coding Hours"
           tooltipKey="active_coding_hours"
-          value={latest && latest.active_time_source !== "unavailable" ? `${latest.active_hours}h` : "—"}
-          subtext={[latest?.is_complete === false ? `Partial ${interval}` : null,
-            formatActiveTimeSource(latest?.active_time_source)].filter(Boolean).join(" · ")}
+          value={currHours !== null ? `${currHours}h` : "—"}
+          delta={buildPctDelta(currHours, prevHours, {
+            context: bucketContext,
+            polarity: "up-good",
+            metricLabel: "Active coding hours",
+          })}
+          subtext={[displayPeriod?.is_complete === false ? `Partial ${interval}` : null,
+            formatActiveTimeSource(displayPeriod?.active_time_source)].filter(Boolean).join(" · ")}
           accent="emerald"
           icon={<Clock className="h-4 w-4" />}
         />
         <KpiCard
           label="API Error Rate"
           tooltipKey="api_error_rate"
-          value={latest && latest.requests + latest.errors > 0 ? `${latest.error_rate_pct}%` : "—"}
+          value={currHasCalls && displayPeriod ? `${displayPeriod.error_rate_pct}%` : "—"}
+          delta={buildPpDelta(
+            currHasCalls ? displayPeriod?.error_rate_pct : null,
+            prevHasCalls ? prevPeriod?.error_rate_pct : null,
+            { context: bucketContext, polarity: "down-good", metricLabel: "API error rate" }
+          )}
           subtext={
-            latest
-              ? latest.is_complete === false
-                ? `Partial ${interval} · ${latest.errors.toLocaleString()} errors`
-                : `${latest.errors.toLocaleString()} errors`
+            displayPeriod
+              ? displayPeriod.is_complete === false
+                ? `Partial ${interval} · ${displayPeriod.errors.toLocaleString()} errors`
+                : `${displayPeriod.errors.toLocaleString()} errors`
               : undefined
           }
-          accent={latest && latest.error_rate_pct > 5 ? "amber" : "default"}
+          accent={displayPeriod && displayPeriod.error_rate_pct > 5 ? "amber" : "default"}
           icon={<AlertTriangle className="h-4 w-4" />}
         />
       </div>

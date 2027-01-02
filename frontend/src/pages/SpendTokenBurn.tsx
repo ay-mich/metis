@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { DrilldownLink } from "../components/DrilldownLink";
 import {
   Area,
@@ -12,13 +12,15 @@ import {
   YAxis,
 } from "recharts";
 import { Cpu, DollarSign, Layers, Zap } from "lucide-react";
-import { DataTable, EmptyState, InsightsPanel, KpiCard, ReportSkeleton, type Column } from "../components/ui";
+import { Button, DataTable, EmptyState, InfoTooltip, InsightsPanel, KpiCard, ReportSkeleton, type Column } from "../components/ui";
 import { ChartCard } from "../components/ui/ChartCard";
 import { api, formatCostCoverage, formatKnownCost, formatNumber, formatMoney, knownCost, type SpendResponse } from "../lib/api";
 import { getAgentLabel } from "../lib/agents";
 import { formatMoneyAxis } from "../lib/money";
 import { useLocalization } from "../lib/localization";
+import { buildPctDelta, windowDeltaContext } from "../lib/periodDelta";
 import { resolveReportEmptyState } from "../lib/reportStates";
+import { getTooltip } from "../lib/tooltips";
 import { useChartTheme } from "../lib/chartTheme";
 
 import { DeveloperBulkEdit } from "../components/DeveloperBulkEdit";
@@ -76,6 +78,7 @@ export function SpendTokenBurn({
     [days, team, agent, startDate, endDate]
   );
   const { data, failed, retry } = useAnalyticsData(load);
+  const [comparePrevious, setComparePrevious] = useState(false);
   const bulk = useBulkDeveloperSelection(
     JSON.stringify([days, startDate, endDate, team, agent]), retry, onTeamsChanged
   );
@@ -359,19 +362,32 @@ export function SpendTokenBurn({
     [getModelHref, onSelectModel]
   );
 
-  // Merge historical daily spend with 7-day forecast and anomaly markers
+  // Merge historical daily spend with 7-day forecast, anomaly markers, and optional previous-period overlay
   const chartSeries = useMemo(() => {
     if (!data) return [];
     const anomalyMap = new Map(
       (data.insights?.anomalies ?? []).map((a) => [a.day, a])
     );
-    const hist = data.daily.map((d, idx) => {
-      const anom = anomalyMap.get(d.day);
-      const known = knownCost(d.cost_usd, d.cost_coverage);
-      const isLastHist = idx === data.daily.length - 1 && Boolean(data.insights?.forecast.length);
+    const prevMap = new Map(
+      (data.previous_daily ?? []).map((d) => [
+        d.aligned_day ?? d.day,
+        knownCost(d.cost_usd, d.cost_coverage),
+      ])
+    );
+    const currMap = new Map(data.daily.map((d) => [d.day, d]));
+    const histDays = comparePrevious
+      ? Array.from(new Set([...currMap.keys(), ...prevMap.keys()])).sort()
+      : data.daily.map((d) => d.day);
+
+    const hist = histDays.map((day, idx) => {
+      const d = currMap.get(day);
+      const anom = anomalyMap.get(day);
+      const known = d ? knownCost(d.cost_usd, d.cost_coverage) : null;
+      const isLastHist = idx === histDays.length - 1 && Boolean(data.insights?.forecast.length);
       return {
-        day: d.day,
+        day,
         cost_usd: known,
+        prev_cost_usd: comparePrevious ? (prevMap.get(day) ?? null) : null,
         projected_cost_usd: isLastHist ? known : (null as number | null),
         anomaly_spike_cost_usd: anom && anom.direction !== "drop" ? known : (null as number | null),
         anomaly_drop_cost_usd: anom && anom.direction === "drop" ? known : (null as number | null),
@@ -380,12 +396,13 @@ export function SpendTokenBurn({
     const proj = (data.insights?.forecast ?? []).map((f) => ({
       day: f.day,
       cost_usd: null as number | null,
+      prev_cost_usd: null as number | null,
       projected_cost_usd: f.projected_cost_usd,
       anomaly_spike_cost_usd: null as number | null,
       anomaly_drop_cost_usd: null as number | null,
     }));
     return [...hist, ...proj];
-  }, [data]);
+  }, [data, comparePrevious]);
 
   const modelSpendChartData = useMemo(
     () =>
@@ -416,7 +433,11 @@ export function SpendTokenBurn({
     );
   }
 
-  const { summary } = data;
+  const { summary, previous_summary: prevSummary } = data;
+  const windowDays = data.days ?? days;
+  const deltaContext = windowDeltaContext(windowDays);
+  const currKnownCost = knownCost(summary.total_cost_usd, summary.cost_coverage);
+  const prevKnownCost = prevSummary ? knownCost(prevSummary.total_cost_usd, prevSummary.cost_coverage) : null;
   const isEmptyReport =
     summary.total_requests === 0 &&
     (data.by_provider ?? []).length === 0 &&
@@ -440,6 +461,11 @@ export function SpendTokenBurn({
           label="Known API Spend"
           tooltipKey="estimated_spend"
           value={formatKnownCost(summary.total_cost_usd, summary.cost_coverage)}
+          delta={buildPctDelta(currKnownCost, prevKnownCost, {
+            context: deltaContext,
+            polarity: "down-good",
+            metricLabel: "Known API spend",
+          })}
           subtext={formatCostCoverage(summary.cost_coverage)}
           accent="indigo"
           icon={<DollarSign className="h-4 w-4" />}
@@ -448,6 +474,11 @@ export function SpendTokenBurn({
           label="Total Tokens"
           tooltipKey="total_tokens"
           value={formatNumber(summary.total_tokens)}
+          delta={buildPctDelta(summary.total_tokens, prevSummary?.total_tokens, {
+            context: deltaContext,
+            polarity: "neutral",
+            metricLabel: "Total tokens",
+          })}
           subtext={`In: ${formatNumber(summary.input_tokens)} · Out: ${formatNumber(summary.output_tokens)}`}
           icon={<Layers className="h-4 w-4" />}
         />
@@ -455,6 +486,11 @@ export function SpendTokenBurn({
           label="API Requests"
           tooltipKey="api_requests"
           value={summary.total_requests.toLocaleString()}
+          delta={buildPctDelta(summary.total_requests, prevSummary?.total_requests, {
+            context: deltaContext,
+            polarity: "neutral",
+            metricLabel: "API requests",
+          })}
           subtext={avgPerReq === null ? undefined : `Avg ${formatMoney(avgPerReq)} / request`}
           icon={<Zap className="h-4 w-4" />}
         />
@@ -462,6 +498,11 @@ export function SpendTokenBurn({
           label="Cache Read Volume"
           tooltipKey="cache_read_volume"
           value={formatNumber(summary.cache_read_tokens)}
+          delta={buildPctDelta(summary.cache_read_tokens, prevSummary?.cache_read_tokens, {
+            context: deltaContext,
+            polarity: "up-good",
+            metricLabel: "Cache read volume",
+          })}
           subtext={`Cache write: ${formatNumber(summary.cache_creation_tokens)}`}
           accent="emerald"
           icon={<Cpu className="h-4 w-4" />}
@@ -491,15 +532,37 @@ export function SpendTokenBurn({
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <ChartCard
           title={data.insights?.forecast.length ? "Known Daily Spend and Forecast" : "Known Daily Spend"}
-          isEmpty={!chartSeries.some((day) => day.cost_usd !== null)}
+          isEmpty={!chartSeries.some((day) => day.cost_usd !== null || (comparePrevious && day.prev_cost_usd !== null))}
           emptyMessage="No priced requests in the selected period."
           tooltipKey="spend_forecast_chart"
+          headerRight={(
+            <div className="inline-flex items-center gap-1">
+              <Button
+                type="button"
+                variant="secondary"
+                aria-pressed={comparePrevious}
+                title={getTooltip("compare_previous_period").text}
+                onClick={() => setComparePrevious((prev) => !prev)}
+              >
+                Compare previous period
+              </Button>
+              <InfoTooltip tooltipKey="compare_previous_period" />
+            </div>
+          )}
           exportFilename="metis-spend-daily"
           exportCsv={() => ({
-            headers: ["Day", "Actual Spend (USD)", "Forecast Spend (USD)", "Spend Spike (USD)", "Spend Drop (USD)"],
+            headers: [
+              "Day",
+              "Actual Spend (USD)",
+              ...(comparePrevious ? ["Previous Period Spend (USD)"] : []),
+              "Forecast Spend (USD)",
+              "Spend Spike (USD)",
+              "Spend Drop (USD)",
+            ],
             rows: chartSeries.map((d) => [
               d.day,
               d.cost_usd,
+              ...(comparePrevious ? [d.prev_cost_usd] : []),
               d.projected_cost_usd,
               d.anomaly_spike_cost_usd,
               d.anomaly_drop_cost_usd,
@@ -552,6 +615,18 @@ export function SpendTokenBurn({
                   connectNulls={false}
                   dot={{ r: 3 }}
                 />
+                {comparePrevious && (
+                  <Line
+                    type="monotone"
+                    dataKey="prev_cost_usd"
+                    name="Previous period"
+                    stroke={chartTheme.series.slate}
+                    strokeDasharray="4 4"
+                    strokeWidth={2}
+                    dot={false}
+                    connectNulls
+                  />
+                )}
                 {!!data.insights?.forecast.length && <Line
                   type="monotone"
                   dataKey="projected_cost_usd"

@@ -18,6 +18,7 @@ import { DataTable, EmptyState, InsightsPanel, KpiCard, type Column } from "../c
 import { ChartCard } from "../components/ui/ChartCard";
 import { useChartTheme } from "../lib/chartTheme";
 import { useLocalization } from "../lib/localization";
+import { buildPctDelta, buildPpDelta, windowDeltaContext } from "../lib/periodDelta";
 import { resolveReportEmptyState } from "../lib/reportStates";
 import { formatNumber, formatMoney, type DeepInsightSections, type TeamProductivityRow } from "../lib/api";
 
@@ -58,6 +59,7 @@ function DailyProductivity({ rows, kind }: {
 }
 
 export function Productivity({
+  days = 30,
   productivity,
   session_depth: sess,
   exporter_productivity: exporterMetrics = [],
@@ -157,6 +159,14 @@ export function Productivity({
 
   const modelObservedSessions = sess.summary.model_observed_sessions ?? 0;
   const multiModelSessions = sess.summary.multi_model_sessions ?? 0;
+  const deltaContext = windowDeltaContext(days);
+  const prevProd = productivity.previous_summary;
+  const prevSess = sess.previous_summary;
+  const prevObservedSessions = prevSess?.model_observed_sessions ?? 0;
+  const currMultiPct = modelObservedSessions > 0 ? (100 * multiModelSessions) / modelObservedSessions : null;
+  const prevMultiPct = prevObservedSessions > 0
+    ? (100 * (prevSess?.multi_model_sessions ?? 0)) / prevObservedSessions
+    : null;
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -167,6 +177,17 @@ export function Productivity({
               ? `${productivity.summary.net_loc >= 0 ? "+" : ""}${formatNumber(productivity.summary.net_loc)} LOC`
               : productivity.summary.tool_events > 0 ? formatNumber(productivity.summary.tool_events) : "—"
           }
+          delta={hasCodeOutput
+            ? buildPctDelta(
+                productivity.summary.net_loc,
+                prevProd && prevProd.net_loc > 0 ? prevProd.net_loc : null,
+                { context: deltaContext, polarity: "up-good", metricLabel: "Net code output" }
+              )
+            : buildPctDelta(
+                productivity.summary.tool_events,
+                prevProd?.tool_events,
+                { context: deltaContext, polarity: "neutral", metricLabel: "Observed tool activity" }
+              )}
           subtext={
             hasCodeOutput
               ? `+${formatNumber(productivity.summary.loc_added)} / -${formatNumber(productivity.summary.loc_removed)}`
@@ -180,6 +201,11 @@ export function Productivity({
           <KpiCard
             label="Reported Commits & PRs"
             value={`${productivity.summary.commits ? productivity.summary.commits.toLocaleString() : "—"} / ${productivity.summary.prs ? productivity.summary.prs.toLocaleString() : "—"}`}
+            delta={buildPctDelta(
+              productivity.summary.commits + productivity.summary.prs,
+              prevProd ? prevProd.commits + prevProd.prs : null,
+              { context: deltaContext, polarity: "up-good", metricLabel: "Commits and pull requests" }
+            )}
             subtext="Agent-reported commits / pull requests"
             accent="indigo"
             tooltipKey="productivity_commits_prs"
@@ -197,6 +223,11 @@ export function Productivity({
           <KpiCard
             label="Recorded Sessions"
             value={formatNumber(sess.summary.total_sessions)}
+            delta={buildPctDelta(sess.summary.total_sessions, prevSess?.total_sessions, {
+              context: deltaContext,
+              polarity: "neutral",
+              metricLabel: "Recorded sessions",
+            })}
             subtext="Sessions with recorded API requests"
             accent="indigo"
             tooltipKey="productivity_recorded_sessions"
@@ -205,6 +236,11 @@ export function Productivity({
         <KpiCard
           label="Median Session Depth"
           value={sess.summary.total_sessions > 0 ? `${sess.summary.median_turns} turns` : "—"}
+          delta={buildPctDelta(
+            sess.summary.total_sessions > 0 ? sess.summary.median_turns : null,
+            prevSess && prevSess.total_sessions > 0 ? prevSess.median_turns : null,
+            { context: deltaContext, polarity: "neutral", metricLabel: "Median session depth" }
+          )}
           subtext={
             sess.summary.total_sessions > 0
               ? [
@@ -220,6 +256,11 @@ export function Productivity({
         />
         <KpiCard label="Multi-Model Sessions" tooltipKey="productivity_multi_model_sessions"
           value={modelObservedSessions ? `${(100 * multiModelSessions / modelObservedSessions).toFixed(1)}%` : "—"}
+          delta={buildPpDelta(currMultiPct, prevMultiPct, {
+            context: deltaContext,
+            polarity: "neutral",
+            metricLabel: "Multi-model sessions",
+          })}
           subtext={modelObservedSessions ? `${multiModelSessions.toLocaleString()} of ${modelObservedSessions.toLocaleString()} sessions with model data` : "No sessions with model data"}
         />
       </div>
